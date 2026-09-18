@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/open-rails/contentkit v1.0.0-rc.2
+	github.com/open-rails/contentkit v1.0.0-rc.3
 	github.com/open-rails/migratekit v1.8.0
 	github.com/testcontainers/testcontainers-go v0.43.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.43.0
