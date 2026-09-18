@@ -1,0 +1,29 @@
+{
+  "service_tier": "default",
+  "id": "chatcmpl-RLOgvyctkLhSe3MVWiYjADbk",
+  "object": "chat.completion",
+  "created": 1789712552,
+  "model": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"decision\": \"reject\"\n}",
+        "reasoning_content": null,
+        "name": null,
+        "tool_calls": null
+      },
+      "finish_reason": "stop",
+      "logprobs": null
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 25,
+    "total_tokens": 35,
+    "completion_tokens": 10,
+    "estimated_cost": 1.325e-05,
+    "prompt_tokens_details": null,
+    "reasoning_tokens": 0
+  }
+}
