@@ -6,6 +6,7 @@ package pgtest
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"sync"
@@ -93,6 +94,23 @@ func Pool(t testing.TB) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+// DB opens a database/sql handle on the shared test database, for lineages
+// applied through migratekit (this library's and ContentKit's).
+func DB(t testing.TB) *sql.DB {
+	t.Helper()
+	once.Do(start)
+	if startErr != nil {
+		t.Skipf("pgtest: %v", startErr)
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
 // Schema creates a disposable schema, applies the lineage into it the way a

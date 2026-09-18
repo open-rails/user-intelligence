@@ -353,9 +353,13 @@ func (c *OpenAI) attempt(ctx context.Context, path string, raw []byte, out any) 
 		if len(msg) > 500 {
 			msg = msg[:500]
 		}
+		code := ""
+		if env.Error.Code != nil {
+			code = fmt.Sprint(env.Error.Code)
+		}
 		return &Error{
 			Status:    resp.StatusCode,
-			Code:      fmt.Sprint(env.Error.Code),
+			Code:      code,
 			Message:   msg,
 			Retryable: retryableStatus(resp.StatusCode),
 			retryIn:   retryAfter(resp.Header),

@@ -19,6 +19,10 @@ type Policy struct {
 	// AllowReject lets a model verdict reject on its own. False sends every
 	// reject to a human.
 	AllowReject bool
+	// RequireHuman holds everything for review whatever the model answers.
+	// Set it wherever the effect of an approval is not reversible by the
+	// author — a description edit rewrites public content.
+	RequireHuman bool
 	// RejectAt / ApproveAt are the confidence floors for acting without a
 	// human. Anything below either floor is a review.
 	RejectAt  float64
@@ -43,11 +47,11 @@ func DefaultPolicies() []Policy {
 		},
 		{
 			Namespace: NamespaceDescriptions, Prompt: "moderate.descriptions",
-			AllowReject: false, RejectAt: 1, ApproveAt: 0.95, FewShot: 8, MaxRunes: 8000,
+			AllowReject: false, RequireHuman: true, RejectAt: 1, ApproveAt: 1, FewShot: 8, MaxRunes: 8000,
 		},
 		{
 			Namespace: NamespaceReports, Prompt: "moderate.reports",
-			AllowReject: false, RejectAt: 1, ApproveAt: 1, FewShot: 0, MaxRunes: 4000, Theme: true,
+			AllowReject: false, RequireHuman: true, RejectAt: 1, ApproveAt: 1, FewShot: 0, MaxRunes: 4000, Theme: true,
 		},
 	}
 }
@@ -75,6 +79,12 @@ func (p Policy) maxRunes() int {
 // lands on review, which is the only safe default: it keeps the text, shows
 // the author why, and puts a human in front of it.
 func (p Policy) decide(raw Decision, reason string, confidence float64) (Decision, string) {
+	if p.RequireHuman {
+		if reason == "" {
+			reason = ReasonUnsure
+		}
+		return DecisionReview, reason
+	}
 	switch raw {
 	case DecisionApprove:
 		if confidence >= p.ApproveAt {

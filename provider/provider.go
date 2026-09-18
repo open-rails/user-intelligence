@@ -91,6 +91,9 @@ func (e *Error) Error() string {
 	if e.Status == 0 {
 		return fmt.Sprintf("provider: %s (attempts %d)", e.Message, e.Attempts)
 	}
+	if e.Code == "" {
+		return fmt.Sprintf("provider: http %d: %s (attempts %d)", e.Status, e.Message, e.Attempts)
+	}
 	return fmt.Sprintf("provider: http %d %s: %s (attempts %d)", e.Status, e.Code, e.Message, e.Attempts)
 }
 
