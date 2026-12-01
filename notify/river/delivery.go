@@ -1,0 +1,205 @@
+// Package river queues source-side notification delivery in a host's River fleet.
+package river
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	riverkit "github.com/open-rails/helpers/river"
+	"github.com/open-rails/user-intelligence/notify"
+	riverqueue "github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+)
+
+// Queue is the persistent queue name for notification delivery jobs.
+const Queue = "authkit_notifications"
+
+// Transport delivers a batch to one host-configured destination. It runs in
+// the worker. The host supplies destination authentication and credentials.
+type Transport func(context.Context, []notify.Mutation) error
+
+// Delivery queues batches in the source database and contributes their worker
+// to the host fleet. Destination names must remain stable across restarts.
+type Delivery struct {
+	pool     *pgxpool.Pool
+	schema   string
+	targets  map[string]Transport
+	producer *riverqueue.Client[pgx.Tx]
+}
+
+// NewDelivery binds a source pool and River schema to trusted destinations.
+// The host migrates River, composes RiverJobs and owns the client lifecycle.
+func NewDelivery(pool *pgxpool.Pool, schema string, destinations map[string]Transport, log *slog.Logger) (*Delivery, error) {
+	if pool == nil || schema == "" || len(destinations) == 0 {
+		return nil, errors.New("notify delivery: source pool, River schema and destinations are required")
+	}
+	targets := make(map[string]Transport, len(destinations))
+	for name, deliver := range destinations {
+		if name == "" || deliver == nil {
+			return nil, fmt.Errorf("notify delivery: invalid destination %q", name)
+		}
+		targets[name] = deliver
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	client, err := riverqueue.NewClient(riverpgxv5.New(pool), &riverqueue.Config{Schema: schema, Logger: log})
+	if err != nil {
+		return nil, err
+	}
+	return &Delivery{pool: pool, schema: schema, targets: targets, producer: client}, nil
+}
+
+// Publisher returns the producer channel for a configured destination.
+func (d *Delivery) Publisher(name string) (notify.Publisher, error) {
+	if d == nil {
+		return nil, errors.New("notify delivery: delivery is nil")
+	}
+	if _, ok := d.targets[name]; !ok {
+		return nil, fmt.Errorf("notify delivery: unknown destination %q", name)
+	}
+	return &publisher{delivery: d, destination: name}, nil
+}
+
+type deliveryArgs struct {
+	Destination string            `json:"destination"`
+	Mutations   []notify.Mutation `json:"mutations"`
+}
+
+func (deliveryArgs) Kind() string { return "authkit_notification_delivery" }
+
+// RiverJobs verifies that the worker can read the source's committed jobs.
+func (d *Delivery) RiverJobs() riverkit.Contribution {
+	return riverkit.NewContribution("authkit-notification-delivery", func(_ context.Context, cfg *riverqueue.Config) error {
+		if cfg.Schema != d.schema {
+			return errors.New("notify delivery: River schema mismatch")
+		}
+		if q, ok := cfg.Queues[Queue]; ok && q.MaxWorkers < 1 {
+			return errors.New("notify delivery: queue requires workers")
+		} else if !ok {
+			cfg.Queues[Queue] = riverqueue.QueueConfig{MaxWorkers: 2}
+		}
+		return riverqueue.AddWorkerSafely(cfg.Workers, &deliveryWorker{delivery: d})
+	}, func(ctx context.Context, b riverkit.Binding) error {
+		return requireSameDatabase(ctx, d.pool, b.Pool)
+	}, func() error { return nil })
+}
+
+const requestLimit = 8 << 20
+
+// EncodeBatch encodes the bounded mutation payload used by HTTP destinations.
+func EncodeBatch(changes []notify.Mutation) ([]byte, error) {
+	if len(changes) > notify.MaxMutations {
+		return nil, fmt.Errorf("%w: too many notification mutations", notify.ErrInvalid)
+	}
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	// Keep valid batches below the receiver's bound even when data contains HTML.
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(struct {
+		Mutations []notify.Mutation `json:"mutations"`
+	}{changes}); err != nil {
+		return nil, err
+	}
+	if body.Len() > requestLimit {
+		return nil, fmt.Errorf("%w: notification batch exceeds request bound", notify.ErrInvalid)
+	}
+	return body.Bytes(), nil
+}
+
+type publisher struct {
+	delivery    *Delivery
+	destination string
+}
+
+func (p *publisher) Publish(ctx context.Context, batch []notify.Publication, tx ...pgx.Tx) error {
+	if len(batch) > notify.MaxMutations {
+		return fmt.Errorf("%w: too many notification publications", notify.ErrInvalid)
+	}
+	changes := make([]notify.Mutation, len(batch))
+	for i, item := range batch {
+		item, err := notify.ValidatePublication(item)
+		if err != nil {
+			return err
+		}
+		changes[i] = notify.Mutation{
+			Input: notify.Input{
+				Recipient: notify.Recipient{Audience: notify.AudienceUser, ID: item.RecipientID},
+				Origin:    notify.Origin{ID: item.ID},
+				Kind:      item.Kind, Data: item.Data, CreatedAt: item.CreatedAt,
+				ActionRequested: item.ActionRequested, Severity: item.Severity,
+			},
+			Revision: item.Revision,
+		}
+	}
+	return p.accept(ctx, changes, tx)
+}
+
+func (p *publisher) Withdraw(ctx context.Context, batch []notify.Withdrawal, tx ...pgx.Tx) error {
+	if len(batch) > notify.MaxMutations {
+		return fmt.Errorf("%w: too many notification withdrawals", notify.ErrInvalid)
+	}
+	changes := make([]notify.Mutation, len(batch))
+	for i, item := range batch {
+		if err := notify.ValidateWithdrawal(item); err != nil {
+			return err
+		}
+		changes[i] = notify.Mutation{
+			Input: notify.Input{
+				Recipient: notify.Recipient{Audience: notify.AudienceUser, ID: item.RecipientID},
+				Origin:    notify.Origin{ID: item.ID},
+			},
+			Revision: item.Revision, Withdrawn: true,
+		}
+	}
+	return p.accept(ctx, changes, tx)
+}
+
+func (p *publisher) accept(ctx context.Context, changes []notify.Mutation, tx []pgx.Tx) error {
+	if len(tx) > 1 || len(tx) == 1 && tx[0] == nil {
+		return fmt.Errorf("%w: omit transaction or provide exactly one non-nil transaction", notify.ErrInvalid)
+	}
+	if _, err := EncodeBatch(changes); err != nil {
+		return err
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	enqueue := func(batch pgx.Tx) error {
+		_, err := p.delivery.producer.InsertTx(ctx, batch, deliveryArgs{Destination: p.destination, Mutations: changes},
+			&riverqueue.InsertOpts{Queue: Queue, MaxAttempts: 100})
+		return err
+	}
+	if len(tx) == 0 {
+		return pgx.BeginFunc(ctx, p.delivery.pool, enqueue)
+	}
+	return pgx.BeginFunc(ctx, tx[0], enqueue)
+}
+
+type deliveryWorker struct {
+	riverqueue.WorkerDefaults[deliveryArgs]
+	delivery *Delivery
+}
+
+func (*deliveryWorker) Timeout(*riverqueue.Job[deliveryArgs]) time.Duration { return time.Minute }
+
+func (w *deliveryWorker) Work(ctx context.Context, job *riverqueue.Job[deliveryArgs]) error {
+	deliver, ok := w.delivery.targets[job.Args.Destination]
+	if !ok {
+		return fmt.Errorf("notify delivery: destination %q is not configured", job.Args.Destination)
+	}
+	if len(job.Args.Mutations) == 0 {
+		return nil
+	}
+	if len(job.Args.Mutations) > notify.MaxMutations {
+		return fmt.Errorf("%w: too many notification mutations", notify.ErrInvalid)
+	}
+	return deliver(ctx, job.Args.Mutations)
+}
