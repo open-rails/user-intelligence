@@ -104,6 +104,27 @@ func (s Store) List(ctx context.Context, q DBTX, page Page) ([]Receipt, error) {
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Receipt, error) { return scan(row) })
 }
 
+type Requeue struct {
+	ScopeID         uuid.UUID
+	Statuses        []string
+	From, Until     time.Time
+	IdleBefore, Now time.Time
+}
+
+// Requeue returns receipts the host should queue a new attempt for in the
+// same transaction. A sent receipt cannot be requeued; the table's sent
+// check refuses it.
+func (s Store) Requeue(ctx context.Context, q DBTX, r Requeue) ([]Receipt, error) {
+	rows, err := q.Query(ctx, "UPDATE "+s.table+" SET status='queued',updated_at=$6 "+
+		"WHERE scope_id=$1 AND status=ANY($2) AND created_at>=$3 AND created_at<$4 "+
+		"AND (status<>'sending' OR updated_at<$5) RETURNING "+fields,
+		r.ScopeID, r.Statuses, r.From, r.Until, r.IdleBefore, r.Now)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Receipt, error) { return scan(row) })
+}
+
 // DeleteSubject removes the receipt history when a host erases a subject.
 func (s Store) DeleteSubject(ctx context.Context, q DBTX, scope, subject uuid.UUID) error {
 	_, err := q.Exec(ctx, "DELETE FROM "+s.table+" WHERE scope_id=$1 AND subject_id=$2", scope, subject)

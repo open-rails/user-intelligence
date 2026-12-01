@@ -86,7 +86,7 @@ func TestDeliveryAttemptLifecycle(t *testing.T) {
 	claim(r, Capped)
 	foreign := d
 	foreign.ScopeID = uuid.New()
-	_, err = store.Enqueue(ctx, pool, foreign)
+	foreignRow, err := store.Enqueue(ctx, pool, foreign)
 	check(t, err)
 	page, err := store.List(ctx, pool, Page{ScopeID: d.ScopeID, SubjectID: d.SubjectID, Limit: 1})
 	check(t, err)
@@ -104,6 +104,88 @@ func TestDeliveryAttemptLifecycle(t *testing.T) {
 	}
 	if c, err := store.CountScope(ctx, pool, foreign.ScopeID); err != nil || c != 1 {
 		t.Fatalf("erasure crossed scopes: %d %v", c, err)
+	}
+
+	row, err = store.Enqueue(ctx, pool, d)
+	check(t, err)
+	claim(row, Claimed)
+	first, err = store.Get(ctx, pool, row.Key)
+	check(t, err)
+	updated, err = store.Settle(ctx, pool, Settlement{Receipt: first, Status: "failed", LastErrorCode: &code, Now: now})
+	check(t, err)
+	if !updated {
+		t.Fatal("attempt could not record failure")
+	}
+	recovery := Requeue{
+		ScopeID: d.ScopeID, Statuses: []string{"failed", Sending},
+		From: row.CreatedAt, Until: row.CreatedAt.Add(time.Hour),
+		IdleBefore: now.Add(-time.Minute), Now: now.Add(time.Minute).Truncate(time.Microsecond),
+	}
+	var excluded []Receipt
+	for _, createdAt := range []time.Time{recovery.From.Add(-time.Microsecond), recovery.Until} {
+		next.SourceID = uuid.New()
+		r, err := store.Enqueue(ctx, pool, next)
+		check(t, err)
+		_, err = pool.Exec(ctx, "UPDATE "+store.table+" SET status='failed',created_at=$3 WHERE scope_id=$1 AND id=$2",
+			r.ScopeID, r.ID, createdAt)
+		check(t, err)
+		r, err = store.Get(ctx, pool, r.Key)
+		check(t, err)
+		excluded = append(excluded, r)
+	}
+	_, err = pool.Exec(ctx, "UPDATE "+store.table+" SET status='failed',created_at=$3 WHERE scope_id=$1 AND id=$2",
+		foreignRow.ScopeID, foreignRow.ID, recovery.From)
+	check(t, err)
+	foreignRow, err = store.Get(ctx, pool, foreignRow.Key)
+	check(t, err)
+	excluded = append(excluded, foreignRow)
+
+	requeued, err := store.Requeue(ctx, pool, recovery)
+	check(t, err)
+	if len(requeued) != 1 || requeued[0].ID != first.ID || requeued[0].Status != Queued ||
+		requeued[0].Attempts != first.Attempts || !requeued[0].UpdatedAt.Equal(recovery.Now) ||
+		requeued[0].Address == nil || *requeued[0].Address != address ||
+		requeued[0].LastErrorCode == nil || *requeued[0].LastErrorCode != code {
+		t.Fatalf("requeued failure: %+v", requeued)
+	}
+	claim(requeued[0], Claimed)
+	for _, r := range excluded {
+		got, err := store.Get(ctx, pool, r.Key)
+		check(t, err)
+		if got.Status != r.Status || !got.UpdatedAt.Equal(r.UpdatedAt) {
+			t.Fatalf("requeue touched excluded receipt: %+v", got)
+		}
+	}
+	requeued, err = store.Requeue(ctx, pool, recovery)
+	check(t, err)
+	if len(requeued) != 0 {
+		t.Fatalf("requeued active sender: %+v", requeued)
+	}
+	recovery.IdleBefore = now.Truncate(time.Microsecond)
+	requeued, err = store.Requeue(ctx, pool, recovery)
+	check(t, err)
+	if len(requeued) != 0 {
+		t.Fatalf("requeued sender at idle cutoff: %+v", requeued)
+	}
+	recovery.IdleBefore = now.Add(time.Microsecond)
+	requeued, err = store.Requeue(ctx, pool, recovery)
+	check(t, err)
+	if len(requeued) != 1 || requeued[0].ID != first.ID || requeued[0].Status != Queued || requeued[0].Attempts != 2 {
+		t.Fatalf("requeued idle sender: %+v", requeued)
+	}
+	deleted, err := store.Delete(ctx, pool, first)
+	check(t, err)
+	if deleted {
+		t.Fatal("stale attempt deleted receipt")
+	}
+	deleted, err = store.Delete(ctx, pool, requeued[0])
+	check(t, err)
+	if !deleted {
+		t.Fatal("current attempt could not delete receipt")
+	}
+	_, err = store.Get(ctx, pool, row.Key)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("deleted receipt: %v", err)
 	}
 }
 

@@ -66,3 +66,11 @@ func (s Store) Settle(ctx context.Context, q DBTX, v Settlement) (bool, error) {
 		v.ScopeID, v.ID, v.Attempts, v.Status, v.LastErrorCode, v.SentAt, v.Now)
 	return tag.RowsAffected() == 1, err
 }
+
+// Delete removes the receipt only while the observed attempt still owns it,
+// for a host policy that keeps no receipt for an outcome.
+func (s Store) Delete(ctx context.Context, q DBTX, r Receipt) (bool, error) {
+	tag, err := q.Exec(ctx, "DELETE FROM "+s.table+" WHERE scope_id=$1 AND id=$2 "+
+		"AND attempts=$3 AND status IN ('queued','sending')", r.ScopeID, r.ID, r.Attempts)
+	return tag.RowsAffected() == 1, err
+}
