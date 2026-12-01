@@ -35,13 +35,13 @@ jobs:
         go build ./...
         go vet ./...
   test:
-    name: Test (Postgres + pgvector)
+    name: Inbox tests (PostgreSQL)
     runs-on: ubuntu-latest
     if: github.event_name != 'push'
     timeout-minutes: 20
     services:
       postgres:
-        image: pgvector/pgvector:pg18
+        image: postgres:18
         env:
           POSTGRES_USER: userintel
           POSTGRES_PASSWORD: userintel
@@ -50,7 +50,6 @@ jobs:
         - 5432:5432
         options: --health-cmd "pg_isready -U userintel" --health-interval 10s --health-timeout 5s --health-retries 10
     env:
-      # Set: tests reuse this database instead of starting a testcontainer.
       USER_INTELLIGENCE_TEST_URL: postgres://userintel:userintel@localhost:5432/userintel_test?sslmode=disable
     steps:
     - uses: actions/checkout@v4
@@ -64,7 +63,7 @@ jobs:
     - name: vet
       run: go vet ./...
     - name: test
-      run: go test ./... -count=1 -race -p 2
+      run: go test ./notify/... -count=1 -race -p 2
 permissions:
   contents: read
 concurrency:

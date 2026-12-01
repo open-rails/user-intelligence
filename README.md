@@ -1,9 +1,7 @@
-# user-intelligence
+# User Intelligence
 
-The optional AI layer behind [ContentKit](https://github.com/open-rails/contentkit)'s
-ports. ContentKit is deterministic and never links a provider; this library is
-what a host adds when it wants semantic search, moderated comments, free-text
-poll grouping or support assist.
+User Intelligence is a CRM library for site hosts. It owns deterministic user-scoped data and workflows, starting with notification publication, inbox state, and delivery. The host supplies stable user IDs and controls authentication, authorization, and account lifecycle.
 
-Rebuilt from scratch on 2026-09-17 (design: `contentkit/DESIGN.md`). The former
-support-agent library is discarded.
+The `notify` package exposes the producer protocol. `notify/postgres` stores scoped inbox receipts, read and dismissal state, producer revisions, and erasure fences on a host-owned PostgreSQL pool. See the [notification contract](notify/README.md).
+
+Hosts can use the CRM independently of an identity provider or AI service. AI-backed features are optional integrations.
