@@ -258,6 +258,16 @@ func TestRemoteProducerRoute(t *testing.T) {
 	s.deliver("comments", commentsSecret, now, []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
 	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", notify.MaxBatchBytes) + `"}`)
 	s.deliver("comments", commentsSecret, now, huge).want(t, http.StatusRequestEntityTooLarge, inbox.CodeTooLarge)
+	// The headers are checked before the body is read: an unsigned, malformed
+	// or stale oversized request is refused as such, not read.
+	s.deliver("comments", "", now, huge).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	s.deliver("comments", commentsSecret, now.Add(-webhook.Tolerance-time.Minute), huge).want(t, http.StatusUnauthorized, inbox.CodeStaleTimestamp)
+	malformed, err := http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(string(huge)))
+	must(t, err)
+	malformed.Header.Set("Content-Type", "application/json")
+	webhook.Sign(malformed.Header, key, "msg_malformed", now, huge)
+	malformed.Header.Set(webhook.HeaderSignature, "v1,not-base64!")
+	s.do(malformed).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
 	req, err = http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(`{"mutations":[]}`))
 	must(t, err)
 	req.Header.Set("Content-Type", "text/plain")

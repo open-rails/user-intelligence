@@ -309,6 +309,12 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
 		return
 	}
+	// Headers first: an unsigned or stale request is refused before its body
+	// is read.
+	now := time.Now()
+	if !h.signed(w, webhook.CheckHeaders(r.Header, now)) {
+		return
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
 	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == notify.MaxBatchBytes {
 		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
@@ -318,11 +324,7 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		h.internal(w, r, "read batch", err)
 		return
 	}
-	if _, err := webhook.Verify(r.Header, raw, time.Now(), remote.secrets...); errors.Is(err, webhook.ErrTimestamp) {
-		reply(w, http.StatusUnauthorized, CodeStaleTimestamp, err.Error())
-		return
-	} else if err != nil {
-		reply(w, http.StatusUnauthorized, CodeInvalidSignature, "no valid signature")
+	if _, err := webhook.Verify(r.Header, raw, now, remote.secrets...); !h.signed(w, err) {
 		return
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -345,6 +347,19 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// signed answers a failed signature check itself, reporting whether it passed.
+func (h *handler) signed(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, webhook.ErrTimestamp):
+		reply(w, http.StatusUnauthorized, CodeStaleTimestamp, err.Error())
+	case err != nil:
+		reply(w, http.StatusUnauthorized, CodeInvalidSignature, "no valid signature")
+	default:
+		return true
+	}
+	return false
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {

@@ -68,6 +68,39 @@ func TestSignatureMatchesTheReferenceVector(t *testing.T) {
 	}
 }
 
+// The headers alone are checked before a body is read.
+func TestCheckHeadersNeedsNoBody(t *testing.T) {
+	at := time.Unix(vectorTS, 0)
+	h := http.Header{}
+	h.Set(HeaderID, vectorID)
+	h.Set(HeaderTimestamp, "1614265330")
+	h.Set(HeaderSignature, vectorSig)
+	if err := CheckHeaders(h, at); err != nil {
+		t.Fatalf("well-formed headers: %v", err)
+	}
+	for name, c := range map[string]struct {
+		header func(http.Header)
+		now    time.Time
+		want   error
+	}{
+		"no id":             {func(h http.Header) { h.Del(HeaderID) }, at, ErrSignature},
+		"no timestamp":      {func(h http.Header) { h.Del(HeaderTimestamp) }, at, ErrSignature},
+		"no signature":      {func(h http.Header) { h.Del(HeaderSignature) }, at, ErrSignature},
+		"not base64":        {func(h http.Header) { h.Set(HeaderSignature, "v1,not-base64!") }, at, ErrSignature},
+		"not a SHA-256 MAC": {func(h http.Header) { h.Set(HeaderSignature, "v1,AAAA") }, at, ErrSignature},
+		"other version":     {func(h http.Header) { h.Set(HeaderSignature, "v1a,"+strings.TrimPrefix(vectorSig, "v1,")) }, at, ErrSignature},
+		"stale":             {func(http.Header) {}, at.Add(Tolerance + time.Second), ErrTimestamp},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := h.Clone()
+			c.header(h)
+			if err := CheckHeaders(h, c.now); !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
 func TestSecretsAreTwentyFourToSixtyFourBytes(t *testing.T) {
 	for _, bad := range []string{"", "whsec_", "whsec_not base64", "whsec_" + strings.Repeat("A", 28), "whsec_" + strings.Repeat("A", 88)} {
 		if _, err := ParseSecret(bad); err == nil {
