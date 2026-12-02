@@ -124,6 +124,8 @@ A host that keeps its own schema baseline copies the output of `delivery/postgre
 
 `@openrails/user-intelligence-ui` (`sdk/ui`) is the inbox and the feedback box in the browser. It needs no auth library: the client takes the handler's base URL and the host's authenticating `fetch` or headers.
 
+Install it with `npm install @openrails/user-intelligence-ui`; the components need React 19, the `/client` entry nothing. It shares the Go module's version: a `vX.Y.Z` tag on master publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
+
 ```tsx
 import "@openrails/user-intelligence-ui/styles.css"
 import { createInboxClient, FeedbackBox, NotificationBell, NotificationInbox } from "@openrails/user-intelligence-ui"
