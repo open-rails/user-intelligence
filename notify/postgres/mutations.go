@@ -22,18 +22,19 @@ func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 		return nil
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return s.apply(ctx, tx, mutations)
+		return s.apply(ctx, tx, mutations, false)
 	})
 }
 
 // ApplyTx applies a bound batch (notify.Producer.Bind) in the caller's
 // transaction. Users the Directory omits receive nothing, deleted ones receive
 // only withdrawals, and erased recipients (account or app) are dropped, so one
-// gone recipient never blocks the rest of the batch. An invalid mutation or a
-// conflicting revision refuses the whole batch (ErrInvalid, ErrConflict); an
-// unbound batch or one outside the store's app is notify.ErrMisconfigured. Its
-// savepoint keeps the batch atomic even if the caller handles an error and
-// commits other work.
+// gone recipient never blocks the rest of the batch. A version older than the
+// stored one is ignored, and the same version again is a no-op. An invalid
+// mutation or one version with other content refuses the whole batch
+// (ErrInvalid, ErrConflict); an unbound batch or one outside the store's app is
+// notify.ErrMisconfigured. Its savepoint keeps the batch atomic even if the
+// caller handles an error and commits other work.
 func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
@@ -42,11 +43,13 @@ func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutat
 		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
 	}
 	return pgx.BeginFunc(ctx, tx, func(batch pgx.Tx) error {
-		return s.apply(ctx, batch, mutations)
+		return s.apply(ctx, batch, mutations, false)
 	})
 }
 
-func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
+// apply applies a batch; with number it ignores the batch's revisions and
+// numbers each mutation under its notice's lock, for an in-process producer.
+func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation, number bool) error {
 	if len(mutations) > notify.MaxMutations {
 		return fmt.Errorf("%w: at most %d mutations", notify.ErrInvalid, notify.MaxMutations)
 	}
@@ -109,7 +112,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 		if gone[in.Recipient] || in.Visibility == notify.VisibilityApp && fences[appFence{in.Recipient, in.AppID}] {
 			continue
 		}
-		if err := s.applyOne(ctx, tx, in); err != nil {
+		if err := s.applyOne(ctx, tx, in, number); err != nil {
 			return err
 		}
 	}
@@ -146,7 +149,15 @@ func (s *Store) appFences(ctx context.Context, tx pgx.Tx, locked []notify.Recipi
 	return fences, rows.Err()
 }
 
+// nowMicros is the database clock in microseconds. A version is never below it,
+// so versions numbered after a restore pass every one numbered before.
+const nowMicros = `(extract(epoch FROM clock_timestamp())*1000000)::bigint`
+
+// mutationHash identifies a mutation's state, not its version: a retry with
+// insignificant JSON differences hashes the same, and so does the same state
+// published again under a newer version.
 func mutationHash(in notify.Mutation) ([]byte, error) {
+	in.Revision = 0
 	if len(in.Data) > 0 {
 		// Canonicalize object-key order without converting exact JSON numbers
 		// to float64. A retry can have different insignificant JSON whitespace.
@@ -170,56 +181,76 @@ func mutationHash(in notify.Mutation) ([]byte, error) {
 	return digest[:], nil
 }
 
-func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) error {
+func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation, number bool) error {
+	key := []any{s.scope, in.Recipient.Audience, in.Recipient.ID, in.Origin.System, in.Origin.Scope, in.Origin.ID}
+	const identity = `scope=$1 AND audience=$2 AND recipient=$3 AND source=$4 AND source_scope=$5 AND source_id=$6`
+	var revision, next int64
+	var previousHash []byte
+	var visibility notify.Visibility
+	var appID string
+	err := tx.QueryRow(ctx, `SELECT producer_revision,producer_hash,visibility,app_id,greatest(`+nowMicros+`,producer_revision+1) FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).
+		Scan(&revision, &previousHash, &visibility, &appID, &next)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if number {
+		if !found {
+			if err := tx.QueryRow(ctx, `SELECT `+nowMicros).Scan(&next); err != nil {
+				return err
+			}
+		}
+		in.Revision = next
+	}
 	digest, err := mutationHash(in)
 	if err != nil {
 		return err
 	}
-	key := []any{s.scope, in.Recipient.Audience, in.Recipient.ID, in.Origin.System, in.Origin.Scope, in.Origin.ID}
-	const identity = `scope=$1 AND audience=$2 AND recipient=$3 AND source=$4 AND source_scope=$5 AND source_id=$6`
-	var revision int64
-	var previousHash []byte
-	var visibility notify.Visibility
-	var appID string
-	err = tx.QueryRow(ctx, `SELECT producer_revision,producer_hash,visibility,app_id FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).Scan(&revision, &previousHash, &visibility, &appID)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		if visibility != in.Visibility || appID != in.AppID {
-			return fmt.Errorf("%w: origin visibility differs", notify.ErrConflict)
-		}
-		if revision > in.Revision {
-			return nil
-		}
-		if revision == in.Revision {
-			if bytes.Equal(previousHash, digest) {
-				return nil
-			}
-			return fmt.Errorf("%w: producer revision has different content", notify.ErrConflict)
-		}
+	if !found {
+		createdAt, data := in.CreatedAt, in.Data
 		if in.Withdrawn {
-			// The tombstone keeps only the revision fence, never the content.
-			_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
-kind='',data='{}',severity='',source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
-updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Revision, digest)...)
-			return err
+			// A withdrawal of a notice never published is its tombstone.
+			createdAt, data = time.Now().UTC(), json.RawMessage(`{}`)
 		}
-		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,
-kind=$9,data=$10,created_at=$11,status=$12,severity=$13,action_requested=$14,source_subject=$15,
-read_at=CASE WHEN withdrawn THEN NULL ELSE read_at END,
-dismissed_at=CASE WHEN withdrawn THEN NULL ELSE dismissed_at END,
-withdrawn=false,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
-			append(key, in.Revision, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject)...)
-		return err
-	}
-	createdAt, data := in.CreatedAt, in.Data
-	if in.Withdrawn {
-		createdAt, data = time.Now().UTC(), json.RawMessage(`{}`)
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
+		_, err = tx.Exec(ctx, `INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
 id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-		append(key, rand.Text(), in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Revision, digest, in.Withdrawn)...)
+			append(key, rand.Text(), in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Revision, digest, in.Withdrawn)...)
+		return err
+	}
+	if visibility != in.Visibility || appID != in.AppID {
+		return fmt.Errorf("%w: origin visibility differs", notify.ErrConflict)
+	}
+	switch {
+	case revision > in.Revision:
+		// A delayed older version: the newer state stands.
+		return nil
+	case revision == in.Revision:
+		if bytes.Equal(previousHash, digest) {
+			return nil
+		}
+		return fmt.Errorf("%w: producer revision has different content", notify.ErrConflict)
+	case bytes.Equal(previousHash, digest):
+		// The same state again: only the fence moves; the recipient's state stays.
+		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7 WHERE `+identity, append(key, in.Revision)...)
+		return err
+	case in.Withdrawn:
+		// The tombstone keeps only the revision fence, never the content.
+		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
+kind='',data='{}',severity='',source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
+updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Revision, digest)...)
+		return err
+	}
+	// A publication after a withdrawal is a new notice; one over a shown notice
+	// is an update, unread again unless the host keeps updates quiet.
+	readAt := `NULL`
+	if s.quietUpdates {
+		readAt = `CASE WHEN withdrawn THEN NULL ELSE read_at END`
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,
+kind=$9,data=$10,created_at=$11,status=$12,severity=$13,action_requested=$14,source_subject=$15,
+read_at=`+readAt+`,dismissed_at=CASE WHEN withdrawn THEN NULL ELSE dismissed_at END,
+withdrawn=false,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
+		append(key, in.Revision, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject)...)
 	return err
 }

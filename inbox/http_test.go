@@ -21,7 +21,7 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 		"service": {Scope: "tenant-a", Permissions: []string{publishComments}},
 	})
 	sink := s.publisher("tenant-a", "comments")
-	publish(t, sink, notice(alice, "reply:1", 1))
+	publish(t, sink, notice(alice, "reply:1"))
 
 	s.call("GET", "/me/notifications", "", nil).want(t, http.StatusUnauthorized, inbox.CodeUnauthenticated)
 	s.call("GET", "/me/notifications", "service", nil).want(t, http.StatusUnauthorized, inbox.CodeUnauthenticated)
@@ -63,8 +63,8 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 	if read.ReadAt == nil || read.DismissedAt != nil {
 		t.Fatalf("marked read: %+v", read)
 	}
-	// A producer's replay keeps the user's read state.
-	publish(t, sink, notice(alice, "reply:1", 1))
+	// Publishing the same state again keeps the user's read state.
+	publish(t, sink, notice(alice, "reply:1"))
 	if got := s.list("alice", "?unread=true"); len(got.Items) != 0 {
 		t.Fatalf("read item still unread: %+v", got)
 	}
@@ -94,7 +94,7 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 
 	// Pages walk newest first and end with an empty cursor.
 	for i, id := range []string{"reply:2", "reply:3", "reply:4"} {
-		n := notice(alice, id, 1)
+		n := notice(alice, id)
 		n.CreatedAt = n.CreatedAt.Add(time.Duration(i+1) * time.Minute)
 		publish(t, sink, n)
 	}
@@ -111,18 +111,26 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 	}
 }
 
-// A withdrawal hides a notification at once, and an older delayed publication
-// never brings it back; a newer one reopens it unread.
+// A withdrawal hides a notification at once. On the producer route, where
+// queued versions arrive in any order, an older delayed version never brings
+// it back, a newer one reopens it unread, and a withdrawal can arrive before
+// its publication.
 func TestWithdrawalDisappears(t *testing.T) {
 	pool, schema := database(t)
 	s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments}},
-		map[string]inbox.Viewer{"alice": {Scope: "tenant-a", UserID: alice}})
-	sink := s.publisher("tenant-a", "comments")
-	publish(t, sink, notice(alice, "reply:1", 1))
+		map[string]inbox.Viewer{"alice": {Scope: "tenant-a", UserID: alice}, "service": {Scope: "tenant-a", Permissions: []string{publishComments}}})
+	deliver := func(m notify.Mutation) {
+		t.Helper()
+		s.call("POST", "/notifications/comments", "service", batch(m)).want(t, http.StatusNoContent, "")
+	}
+	withdrawn := func(id string, revision int64) notify.Mutation {
+		return notify.Mutation{Input: notify.Input{Recipient: notify.User(alice), Origin: notify.Origin{ID: id}}, Revision: revision, Withdrawn: true}
+	}
+	deliver(remote(alice, "reply:1", 1))
 	id := s.list("alice", "").Items[0].ID
 	s.call("PUT", "/me/notifications/"+id+"/read", "alice", nil).want(t, http.StatusOK, "")
 
-	withdraw(t, sink, withdrawal(alice, "reply:1", 2))
+	deliver(withdrawn("reply:1", 2))
 	for _, q := range []string{"", "?dismissed=true", "?unread=true"} {
 		if got := s.list("alice", q); len(got.Items) != 0 {
 			t.Fatalf("withdrawn item listed (%s): %+v", q, got)
@@ -131,19 +139,18 @@ func TestWithdrawalDisappears(t *testing.T) {
 	s.call("GET", "/me/notifications/"+id, "alice", nil).want(t, http.StatusNotFound, inbox.CodeNotFound)
 	s.call("PUT", "/me/notifications/"+id+"/read", "alice", nil).want(t, http.StatusNotFound, inbox.CodeNotFound)
 
-	publish(t, sink, notice(alice, "reply:1", 1))
+	deliver(remote(alice, "reply:1", 1))
 	if got := s.list("alice", ""); len(got.Items) != 0 {
 		t.Fatalf("a delayed publication revived a withdrawal: %+v", got)
 	}
-	publish(t, sink, notice(alice, "reply:1", 3))
+	deliver(remote(alice, "reply:1", 3))
 	got := s.list("alice", "")
 	if len(got.Items) != 1 || got.Items[0].ID != id || got.Items[0].ReadAt != nil {
 		t.Fatalf("a newer publication did not reopen it unread: %+v", got)
 	}
 
-	// Withdrawal can arrive before its publication.
-	withdraw(t, sink, withdrawal(alice, "reply:late", 2))
-	publish(t, sink, notice(alice, "reply:late", 1))
+	deliver(withdrawn("reply:late", 2))
+	deliver(remote(alice, "reply:late", 1))
 	if got := s.list("alice", ""); !slices.Equal(ids(got), []string{"reply:1"}) {
 		t.Fatalf("withdraw-before-publish lost its tombstone: %v", ids(got))
 	}
@@ -161,10 +168,10 @@ func TestTenantAndAppIsolation(t *testing.T) {
 	one := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments, billing}}, viewers)
 	two := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-two", Producers: []inbox.Producer{comments, billing}}, viewers)
 
-	publish(t, one.publisher("tenant-a", "comments"), notice(alice, "one:reply", 1))
-	publish(t, two.publisher("tenant-a", "comments"), notice(alice, "two:reply", 1))
-	publish(t, one.publisher("tenant-a", "billing"), notice(alice, "tenant:invoice", 1))
-	publish(t, one.publisher("tenant-b", "billing"), notice(alice, "other-tenant:invoice", 1))
+	publish(t, one.publisher("tenant-a", "comments"), notice(alice, "one:reply"))
+	publish(t, two.publisher("tenant-a", "comments"), notice(alice, "two:reply"))
+	publish(t, one.publisher("tenant-a", "billing"), notice(alice, "tenant:invoice"))
+	publish(t, one.publisher("tenant-b", "billing"), notice(alice, "other-tenant:invoice"))
 
 	if got := ids(one.list("alice-a", "")); !slices.Equal(slices.Sorted(slices.Values(got)), []string{"one:reply", "tenant:invoice"}) {
 		t.Fatalf("app one shows %v", got)

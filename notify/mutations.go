@@ -9,10 +9,12 @@ const MaxMutations = 100
 // 64 KiB each, with room for their envelopes.
 const MaxBatchBytes = 8 << 20
 
-// Mutation is the current state of one exact producer identity. The producer
-// durably assigns Revision before delivery; transport retries reuse it. A newer
-// publication replaces the payload, while Withdrawn hides the item even if it
-// has not arrived yet. Neither IDs nor withdrawals interpret wildcards.
+// Mutation is one version of an exact producer identity's current state.
+// Revision is the version the producer's channel numbered: the queue when it
+// accepts the batch (notify/river), or the store when it applies one in
+// process. Transport retries reuse it. A newer publication replaces the
+// payload, while Withdrawn hides the item even if it has not arrived yet.
+// Neither IDs nor withdrawals interpret wildcards.
 type Mutation struct {
 	Input
 	Revision  int64 `json:"revision"`

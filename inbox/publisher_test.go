@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
@@ -53,7 +54,7 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	must(t, err)
 	_, err = tx.Exec(t.Context(), `SET LOCAL search_path = pg_catalog`)
 	must(t, err)
-	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:rolled-back", 1)}, tx))
+	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:rolled-back")}, tx))
 	var searchPath string
 	must(t, tx.QueryRow(t.Context(), `SELECT current_setting('search_path')`).Scan(&searchPath))
 	if searchPath != "pg_catalog" {
@@ -65,9 +66,9 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	}
 	tx, err = single.Begin(t.Context())
 	must(t, err)
-	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:committed", 1)}, tx))
+	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:committed")}, tx))
 	must(t, tx.Commit(t.Context()))
-	publish(t, sink, notice(alice, "implicit", 1))
+	publish(t, sink, notice(alice, "implicit"))
 	if got := listed(); !slices.Equal(slices.Sorted(slices.Values(got)), []string{"implicit", "tx:committed"}) {
 		t.Fatalf("listed %v", got)
 	}
@@ -75,7 +76,7 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 		t.Fatalf("publication opened %d more connections", after-before)
 	}
 
-	nul := notice(alice, "nul", 1)
+	nul := notice(alice, "nul")
 	nul.Data = json.RawMessage(`{"title":"a\u0000b"}`)
 	if err := sink.Publish(t.Context(), []notify.Publication{nul}); !errors.Is(err, notify.ErrInvalid) {
 		t.Fatalf("U+0000 in data was not refused at publication: %v", err)
@@ -89,12 +90,16 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	if err := sink.Withdraw(t.Context(), nil, tx, tx); !errors.Is(err, notify.ErrInvalid) {
 		t.Fatalf("two transactions were accepted: %v", err)
 	}
-	// A refused batch rolls back alone; the caller's own work commits.
+	// A refused batch rolls back alone; the caller's own work commits. Here
+	// comments is redeclared tenant-wide, which its app-visible notices refuse.
 	_, err = tx.Exec(t.Context(), `CREATE TABLE `+pgx.Identifier{schema, "domain_marker"}.Sanitize()+` (id int)`)
 	must(t, err)
-	conflict := notice(alice, "implicit", 1)
-	conflict.Data = json.RawMessage(`{"title":"changed"}`)
-	if err := sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:partial", 1), conflict}, tx); !errors.Is(err, notify.ErrConflict) {
+	redeclared, err := inbox.New(inbox.Config{Pool: single, Schema: schema, AppID: "app-one",
+		Producers: []inbox.Producer{{Name: "comments", Origin: comments.Origin, Visibility: notify.VisibilityTenant}}})
+	must(t, err)
+	widened, err := redeclared.Publisher("tenant-a", "comments")
+	must(t, err)
+	if err := widened.Publish(t.Context(), []notify.Publication{notice(alice, "tx:partial"), notice(alice, "implicit")}, tx); !errors.Is(err, notify.ErrConflict) {
 		t.Fatalf("a conflicting batch returned %v", err)
 	}
 	must(t, tx.Commit(t.Context()))
@@ -102,6 +107,47 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	must(t, single.QueryRow(t.Context(), `SELECT count(*) FROM information_schema.tables WHERE table_schema=$1 AND table_name='domain_marker'`, schema).Scan(&markers))
 	if got := listed(); markers != 1 || slices.Contains(got, "tx:partial") {
 		t.Fatalf("a refused batch leaked an item (%v) or aborted the caller's work (%d)", got, markers)
+	}
+}
+
+// An in-process producer only publishes and withdraws; the store numbers each
+// version under the notice's lock. An update replaces the notice in place and
+// marks it unread unless the host keeps updates quiet. A withdrawal, even of a
+// notice never published, hides it until a new publication shows it again.
+func TestInProcessPublisherNumbersVersions(t *testing.T) {
+	pool, schema := database(t)
+	retrying := func(left int) notify.Publication {
+		n := notice(alice, "subscription:7:payment_method_failed")
+		n.Data = json.RawMessage(fmt.Sprintf(`{"retries_left":%d}`, left))
+		return n
+	}
+	for _, c := range []struct {
+		name  string
+		quiet bool
+	}{{"default", false}, {"quiet", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			scope := "tenant-" + c.name
+			s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", QuietUpdates: c.quiet, Producers: []inbox.Producer{billing}},
+				map[string]inbox.Viewer{"alice": {Scope: scope, UserID: alice}})
+			sink := s.publisher(scope, "billing")
+			publish(t, sink, retrying(3))
+			first := s.list("alice", "").Items[0]
+			s.call("PUT", "/me/notifications/"+first.ID+"/read", "alice", nil).want(t, http.StatusOK, "")
+			publish(t, sink, retrying(2))
+			got := s.list("alice", "").Items
+			if len(got) != 1 || got[0].ID != first.ID || string(got[0].Data) != `{"retries_left":2}` || (got[0].ReadAt == nil) == c.quiet {
+				t.Fatalf("update (quiet %t): %+v", c.quiet, got)
+			}
+			withdraw(t, sink, withdrawal(alice, first.Origin.ID), withdrawal(alice, "never-published"))
+			if got := s.list("alice", ""); len(got.Items) != 0 {
+				t.Fatalf("withdrawn notices listed: %v", ids(got))
+			}
+			publish(t, sink, retrying(3), notice(alice, "never-published"))
+			got = s.list("alice", "").Items
+			if len(got) != 2 || got[0].ReadAt != nil || got[1].ReadAt != nil || !slices.ContainsFunc(got, func(n inbox.Notification) bool { return n.ID == first.ID }) {
+				t.Fatalf("new problems after their withdrawals: %+v", got)
+			}
+		})
 	}
 }
 
@@ -138,7 +184,7 @@ func TestDirectoryAndErasure(t *testing.T) {
 	store, err := s.inbox.Store("tenant-a")
 	must(t, err)
 
-	publish(t, sink, notice(alice, "hello", 1), notice(bob, "hello", 1), notice(carol, "hello", 1))
+	publish(t, sink, notice(alice, "hello"), notice(bob, "hello"), notice(carol, "hello"))
 	for token, want := range map[string]int{"alice": 1, "bob": 0, "carol": 0} {
 		if got := s.list(token, ""); len(got.Items) != want {
 			t.Fatalf("%s has %v, want %d", token, ids(got), want)
@@ -146,17 +192,16 @@ func TestDirectoryAndErasure(t *testing.T) {
 	}
 
 	set(alice, notify.RecipientDeleted)
-	withdraw(t, sink, withdrawal(alice, "hello", 2))
+	withdraw(t, sink, withdrawal(alice, "hello"))
 	set(alice, notify.RecipientActive)
-	publish(t, sink, notice(alice, "hello", 1))
 	if got := s.list("alice", ""); len(got.Items) != 0 {
 		t.Fatalf("a restore revived a withdrawn notification: %v", ids(got))
 	}
 
-	publish(t, sink, notice(alice, "before-erasure", 1))
+	publish(t, sink, notice(alice, "before-erasure"))
 	id := s.list("alice", "").Items[0].ID
 	must(t, store.EraseRecipient(t.Context(), notify.User(alice)))
-	publish(t, sink, notice(alice, "before-erasure", 2), notice(alice, "after-erasure", 1))
+	publish(t, sink, notice(alice, "before-erasure"), notice(alice, "after-erasure"))
 	if got := s.list("alice", "?dismissed=true"); len(got.Items) != 0 {
 		t.Fatalf("an erased archive kept %v", ids(got))
 	}
@@ -166,8 +211,8 @@ func TestDirectoryAndErasure(t *testing.T) {
 	s.call("GET", "/me/notifications/"+id, "alice", nil).want(t, http.StatusNotFound, inbox.CodeNotFound)
 
 	must(t, store.EraseAppRecipient(t.Context(), notify.User(dave), "app-one"))
-	publish(t, sink, notice(dave, "app:reply", 1))
-	publish(t, s.publisher("tenant-a", "billing"), notice(dave, "tenant:invoice", 1))
+	publish(t, sink, notice(dave, "app:reply"))
+	publish(t, s.publisher("tenant-a", "billing"), notice(dave, "tenant:invoice"))
 	if got := ids(s.list("dave", "")); !slices.Equal(got, []string{"tenant:invoice"}) {
 		t.Fatalf("after app erasure dave has %v", got)
 	}

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test"
 
-type Fixture = { UserID: string; ID: string; Revision: number; Withdrawn?: boolean }
+type Fixture = { UserID: string; ID: string; Withdrawn?: boolean }
 
 async function publish(request: APIRequestContext, notification: Fixture) {
   const response = await request.post("/__fixture/notification", { data: notification })
@@ -21,7 +21,7 @@ async function signOut(page: Page) {
 test("the client's reads, receipts and withdrawals stay with the signed-in user", async ({ page, request }) => {
   const alice = randomUUID()
   const bob = randomUUID()
-  const notification = { UserID: alice, ID: "reply:browser", Revision: 1 }
+  const notification = { UserID: alice, ID: "reply:browser" }
   await publish(request, notification)
   await page.goto("/?notifications")
   const refused = await page.evaluate(() => window.uii.client.list().then(() => "", (e: { code: string }) => e.code))
@@ -58,13 +58,14 @@ test("the client's reads, receipts and withdrawals stay with the signed-in user"
   expect(changed.fetched.id).toBe(id)
   expect(changed.updates).toBe(5)
 
-  await publish(request, { ...notification, Revision: 2, Withdrawn: true })
+  await publish(request, { ...notification, Withdrawn: true })
   await page.evaluate(() => window.uii.client.refresh())
   await expect(page.getByTestId("notification-count")).toHaveText("0")
   const gone = await page.evaluate((id) => window.uii.client.get(id).then(() => "", (e: { code: string }) => e.code), id)
   expect(gone).toBe("not_found")
+  // A new publication after a withdrawal is a new notice.
   await publish(request, notification)
-  expect((await page.evaluate(() => window.uii.client.list())).items).toHaveLength(0)
+  expect((await page.evaluate(() => window.uii.client.list())).items).toHaveLength(1)
 
   await signOut(page)
   await signIn(page, bob)
@@ -76,8 +77,8 @@ test("the inbox and bell paginate, share unread state and hide withdrawn notices
   const alice = randomUUID()
   const bob = randomUUID()
   const notices = ["widget:first", "widget:second", "widget:third"]
-  const send = (ID: string, Revision: number, Withdrawn = false) => publish(request, { UserID: alice, ID, Revision, Withdrawn })
-  for (const id of notices) await send(id, 1)
+  const send = (ID: string, Withdrawn = false) => publish(request, { UserID: alice, ID, Withdrawn })
+  for (const id of notices) await send(id)
   await page.goto("/?notification-widgets")
   const inbox = page.getByTestId("notification-inbox")
   await expect(inbox).toContainText("Sign in to see your notifications.")
@@ -127,13 +128,12 @@ test("the inbox and bell paginate, share unread state and hide withdrawn notices
   await first.getByRole("button", { name: "Mark unread", exact: true }).click()
   await expect(bell).toBeVisible()
 
-  await send(notices[0]!, 2, true)
-  await send(notices[0]!, 1)
+  await send(notices[0]!, true)
   await inbox.getByRole("button", { name: "Refresh notifications", exact: true }).click()
   await expect(rows).toHaveCount(2)
   await expect(first).toHaveCount(0)
   await expect(bell).toHaveCount(0)
-  await send(notices[0]!, 3)
+  await send(notices[0]!)
   await inbox.getByRole("button", { name: "Refresh notifications", exact: true }).click()
   await expect(rows).toHaveCount(3)
   await expect(first).toHaveAttribute("data-unread", "true")
@@ -155,7 +155,7 @@ test("the inbox and bell paginate, share unread state and hide withdrawn notices
 
 test("views read on open, return and change, never on a timer, each only its own", async ({ page, request }) => {
   const alice = randomUUID()
-  for (const id of ["reads:first", "reads:second", "reads:third"]) await publish(request, { UserID: alice, ID: id, Revision: 1 })
+  for (const id of ["reads:first", "reads:second", "reads:third"]) await publish(request, { UserID: alice, ID: id })
   await page.clock.install()
   await page.goto("/?notification-widgets&unread-probe")
   // Each signed-in read, named by its view: the unread indicators ask for one

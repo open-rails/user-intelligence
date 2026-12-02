@@ -174,13 +174,13 @@ func (s *site) publisher(scope, producer string) notify.Publisher {
 	return p
 }
 
-func notice(recipient, id string, revision int64) notify.Publication {
-	return notify.Publication{RecipientID: recipient, ID: id, Revision: revision, Kind: "comment.reply",
+func notice(recipient, id string) notify.Publication {
+	return notify.Publication{RecipientID: recipient, ID: id, Kind: "comment.reply",
 		Data: json.RawMessage(`{"title":"` + id + `"}`), CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 }
 
-func withdrawal(recipient, id string, revision int64) notify.Withdrawal {
-	return notify.Withdrawal{RecipientID: recipient, ID: id, Revision: revision}
+func withdrawal(recipient, id string) notify.Withdrawal {
+	return notify.Withdrawal{RecipientID: recipient, ID: id}
 }
 
 func publish(t *testing.T, p notify.Publisher, batch ...notify.Publication) {

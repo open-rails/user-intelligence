@@ -9,11 +9,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Publisher is the producer-facing inbox channel. The receiving host binds the
-// producer's origin and visibility (Producer.Bind). Each batch accepts at most
-// MaxMutations exact identities. Retries reuse the producer's revision; older
-// revisions never undo a newer publication or withdrawal. Producers do not read
-// the inbox to decide what to publish.
+// Publisher is the producer-facing inbox channel. A notice is current state
+// under a deterministic ID the producer builds: Publish shows or replaces its
+// content, Withdraw removes it. The channel numbers each notice's versions as
+// it accepts them, in commit order, so a delayed older version never undoes a
+// newer one; producers keep no state and never read the inbox. The receiving
+// host binds the producer's origin and visibility (Producer.Bind). Each batch
+// accepts at most MaxMutations notices, each at most once.
 //
 // Omit tx to durably accept the batch in a new transaction. Supplying one
 // non-nil transaction from the publisher's source database joins the batch to
@@ -29,7 +31,6 @@ type Publisher interface {
 type Publication struct {
 	RecipientID     string
 	ID              string
-	Revision        int64
 	Kind            string
 	Data            json.RawMessage
 	CreatedAt       time.Time
@@ -37,18 +38,18 @@ type Publication struct {
 	Severity        string
 }
 
-// Withdrawal hides one exact producer identity, including one not yet delivered.
-// The retained revision prevents an older queued publication from reviving it.
+// Withdrawal hides one exact producer identity, including one never published.
+// The inbox keeps it as a tombstone, so an older queued publication cannot
+// revive the notice; a newer one shows it again.
 type Withdrawal struct {
 	RecipientID string
 	ID          string
-	Revision    int64
 }
 
 // ValidatePublication normalizes a publication before durable acceptance,
 // including its recipient's canonical ID (CanonicalID).
 func ValidatePublication(in Publication) (Publication, error) {
-	w, err := ValidateWithdrawal(Withdrawal{RecipientID: in.RecipientID, ID: in.ID, Revision: in.Revision})
+	w, err := ValidateWithdrawal(Withdrawal{RecipientID: in.RecipientID, ID: in.ID})
 	if err != nil {
 		return in, err
 	}
@@ -60,22 +61,23 @@ func ValidatePublication(in Publication) (Publication, error) {
 	return in, nil
 }
 
-// ValidateWithdrawal checks an exact producer identity and its durable revision
-// and returns it with the recipient's canonical ID.
+// ValidateWithdrawal checks an exact producer identity and returns it with the
+// recipient's canonical ID.
 func ValidateWithdrawal(in Withdrawal) (Withdrawal, error) {
 	id, err := CanonicalID(in.RecipientID)
 	if err != nil {
 		return in, err
 	}
-	if !validText(in.ID) || in.Revision < 1 {
-		return in, fmt.Errorf("%w: exact ID and positive revision required", ErrInvalid)
+	if !validText(in.ID) {
+		return in, fmt.Errorf("%w: exact ID required", ErrInvalid)
 	}
 	in.RecipientID = id
 	return in, nil
 }
 
-// Publications validates a producer's batch and returns it as unbound
-// mutations: Producer.Bind stamps the origin scope and visibility.
+// Publications validates a producer's batch and returns it as unbound,
+// unnumbered mutations: the publisher numbers them, and Producer.Bind stamps
+// the origin scope and visibility.
 func Publications(batch []Publication) ([]Mutation, error) {
 	if len(batch) > MaxMutations {
 		return nil, fmt.Errorf("%w: at most %d publications", ErrInvalid, MaxMutations)
@@ -87,7 +89,10 @@ func Publications(batch []Publication) ([]Mutation, error) {
 			return nil, err
 		}
 		out[i] = Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: item.RecipientID}, Origin: Origin{ID: item.ID},
-			Kind: item.Kind, Data: item.Data, CreatedAt: item.CreatedAt, ActionRequested: item.ActionRequested, Severity: item.Severity}, Revision: item.Revision}
+			Kind: item.Kind, Data: item.Data, CreatedAt: item.CreatedAt, ActionRequested: item.ActionRequested, Severity: item.Severity}}
+	}
+	if err := distinct(out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -103,9 +108,25 @@ func Withdrawals(batch []Withdrawal) ([]Mutation, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[i] = Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: item.RecipientID}, Origin: Origin{ID: item.ID}}, Revision: item.Revision, Withdrawn: true}
+		out[i] = Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: item.RecipientID}, Origin: Origin{ID: item.ID}}, Withdrawn: true}
+	}
+	if err := distinct(out); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// distinct refuses a batch that names one notice twice: each gets one version.
+func distinct(batch []Mutation) error {
+	seen := make(map[[2]string]bool, len(batch))
+	for _, m := range batch {
+		key := [2]string{m.Recipient.ID, m.Origin.ID}
+		if seen[key] {
+			return fmt.Errorf("%w: notice %q named twice in one batch", ErrInvalid, m.Origin.ID)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 // OneTx returns the transaction a Publisher call joins: nil to open its own,

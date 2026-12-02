@@ -26,6 +26,10 @@ type Config struct {
 	// Directory reports recipients' account state when a batch is applied. Nil
 	// treats every recipient as active; erasure is always enforced.
 	Directory notify.Directory
+	// QuietUpdates keeps a notice's read state when a newer publication
+	// replaces its content. By default the update marks it unread again, in
+	// case its recipient missed the change. Neither makes a new notification.
+	QuietUpdates bool
 }
 
 // Store retains notices and actionable items. Scope and recipients are data
@@ -34,6 +38,7 @@ type Store struct {
 	pool                           *pgxpool.Pool
 	scope, appID                   string
 	directory                      notify.Directory
+	quietUpdates                   bool
 	table, recipients, appErasures string
 }
 
@@ -46,7 +51,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
 		return nil, fmt.Errorf("%w: pool and scope required", notify.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory,
+	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 

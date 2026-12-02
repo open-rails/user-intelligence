@@ -74,8 +74,8 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 		t.Fatal(err)
 	}
 	got = singleItem(t, s, in.Recipient, true)
-	if got.ReadAt == nil || got.DismissedAt == nil || got.Status != notify.StatusOpen || got.ProducerRevision != 11 {
-		t.Fatalf("update reset read/archive state: %+v", got)
+	if got.ReadAt != nil || got.DismissedAt == nil || got.Status != notify.StatusOpen || got.ProducerRevision != 11 {
+		t.Fatalf("an update must be unread again and stay archived: %+v", got)
 	}
 	before := got.Revision
 	stale := mutation(in.Origin.ID, 9, false)
@@ -122,6 +122,66 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	got = singleItem(t, s, in.Recipient, false)
 	if got.ID != first.ID || got.ProducerRevision != 13 || got.ReadAt != nil || got.DismissedAt != nil || got.Withdrawn {
 		t.Fatalf("newer reopen not visible and unread: %+v", got)
+	}
+}
+
+// A notice is current state: a newer version with other content updates it,
+// unread again unless the host keeps updates quiet; the same state again only
+// moves the version fence.
+func TestUpdatesAndUnchangedState(t *testing.T) {
+	s, pool, schema := database(t)
+	ctx := t.Context()
+	quiet, err := New(pool, Config{Schema: schema, Scope: "quiet-tenant", QuietUpdates: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		store *Store
+		read  bool
+	}{{"default", s, false}, {"quiet", quiet, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			in := mutation("retrying:"+c.name, 1, false)
+			in.Data = []byte(`{"retries_left":3}`)
+			if err := c.store.Apply(ctx, []notify.Mutation{in}); err != nil {
+				t.Fatal(err)
+			}
+			n := singleItem(t, c.store, in.Recipient, false)
+			read, err := c.store.SetRead(ctx, in.Recipient, n.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Revision, in.Data = 2, []byte(`{"retries_left":2}`)
+			if err := c.store.Apply(ctx, []notify.Mutation{in}); err != nil {
+				t.Fatal(err)
+			}
+			got := singleItem(t, c.store, in.Recipient, false)
+			if got.ID != n.ID || string(got.Data) != `{"retries_left": 2}` || (got.ReadAt != nil) != c.read || got.Revision != read.Revision+1 {
+				t.Fatalf("update: %+v", got)
+			}
+			if _, err := c.store.SetRead(ctx, in.Recipient, n.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			before := singleItem(t, c.store, in.Recipient, false)
+			in.Revision, in.Data = 3, []byte(`{ "retries_left": 2 }`)
+			if err := c.store.Apply(ctx, []notify.Mutation{in}); err != nil {
+				t.Fatal(err)
+			}
+			got = singleItem(t, c.store, in.Recipient, false)
+			if got.ProducerRevision != 3 || got.Revision != before.Revision || got.ReadAt == nil || !got.UpdatedAt.Equal(before.UpdatedAt) {
+				t.Fatalf("an unchanged state changed the notice: %+v", got)
+			}
+			if err := c.store.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 4, true)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.store.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 5, true)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.store.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 3, false)}); err != nil {
+				t.Fatal(err)
+			}
+			noItems(t, c.store, in.Recipient)
+		})
 	}
 }
 

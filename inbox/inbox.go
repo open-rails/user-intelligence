@@ -72,7 +72,11 @@ type Config struct {
 	// Directory reports which users exist (notify.Directory). Nil treats every
 	// recipient as active.
 	Directory notify.Directory
-	Producers []Producer
+	// QuietUpdates keeps a notice read when a publication updates its content.
+	// By default an update marks it unread again. Either way it stays one
+	// notification.
+	QuietUpdates bool
+	Producers    []Producer
 	// Logger records server failures; nil is slog.Default().
 	Logger *slog.Logger
 }
@@ -133,7 +137,7 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 // Store is scope's inbox as this deployment shows it: the host's server-side
 // reads, read and dismissal changes, workflow transitions and erasure.
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
-	return postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory})
+	return postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates})
 }
 
 // Feedback is scope's customer feedback: the host's server-side Record (an
