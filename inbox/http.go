@@ -1,0 +1,296 @@
+package inbox
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/open-rails/user-intelligence/notify"
+	"github.com/open-rails/user-intelligence/notify/postgres"
+)
+
+// Notification is one item as its recipient sees it.
+type Notification struct {
+	ID     string          `json:"id"`
+	Kind   string          `json:"kind"`
+	Data   json.RawMessage `json:"data"`
+	Origin Origin          `json:"origin"`
+	// Severity is the producer's own label; empty when it gave none.
+	Severity string `json:"severity"`
+	// Status is "" for a notice, else the work item's workflow state.
+	Status          notify.Status `json:"status"`
+	ActionRequested bool          `json:"action_requested"`
+	CreatedAt       time.Time     `json:"created_at"`
+	UpdatedAt       time.Time     `json:"updated_at"`
+	ReadAt          *time.Time    `json:"read_at"`
+	DismissedAt     *time.Time    `json:"dismissed_at"`
+	ResolvedAt      *time.Time    `json:"resolved_at"`
+}
+
+// Origin is the producer system, scope and ID a notification came from.
+type Origin struct {
+	System string `json:"system"`
+	Scope  string `json:"scope"`
+	ID     string `json:"id"`
+}
+
+// Page is one newest-first page; NextCursor is "" at the end.
+type Page struct {
+	Items      []Notification `json:"items"`
+	NextCursor string         `json:"next_cursor"`
+}
+
+// Wire is the recipient's view of a stored item.
+func Wire(n notify.Item) Notification {
+	return Notification{ID: n.ID, Kind: n.Kind, Data: n.Data, Origin: Origin{System: n.Origin.System, Scope: n.Origin.Scope, ID: n.Origin.ID},
+		Severity: n.Severity, Status: n.Status, ActionRequested: n.ActionRequested, CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt,
+		ReadAt: n.ReadAt, DismissedAt: n.DismissedAt, ResolvedAt: n.ResolvedAt}
+}
+
+// Error codes on the wire: {"error":{"code":…,"message":…}}.
+const (
+	CodeUnauthenticated = "unauthenticated"
+	CodeForbidden       = "forbidden"
+	CodeNotFound        = "not_found"
+	CodeInvalidRequest  = "invalid_request"
+	CodeConflict        = "conflict"
+	CodeTooLarge        = "payload_too_large"
+	CodeUnsupported     = "unsupported_media_type"
+	CodeInternal        = "internal_error"
+)
+
+// Handler serves the inbox's routes relative to where the host mounts it
+// (http.StripPrefix):
+//
+//	GET            /me/notifications                  ?limit=&cursor=&unread=&dismissed=
+//	GET            /me/notifications/{id}
+//	PUT | DELETE   /me/notifications/{id}/read
+//	PUT | DELETE   /me/notifications/{id}/dismiss
+//	POST           /notifications/{producer}          a remote producer's batch
+//
+// The /me routes act on the signed-in user only. identify must not be nil.
+func (in *Inbox) Handler(identify Identify) http.Handler {
+	if identify == nil {
+		panic("inbox: Handler needs an Identify function")
+	}
+	h := &handler{inbox: in, identify: identify}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /me/notifications", h.list)
+	mux.HandleFunc("GET /me/notifications/{id}", h.get)
+	mux.HandleFunc("PUT /me/notifications/{id}/read", h.mark(true, false))
+	mux.HandleFunc("DELETE /me/notifications/{id}/read", h.mark(false, false))
+	mux.HandleFunc("PUT /me/notifications/{id}/dismiss", h.mark(true, true))
+	mux.HandleFunc("DELETE /me/notifications/{id}/dismiss", h.mark(false, true))
+	mux.HandleFunc("POST /notifications/{producer}", h.publish)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, http.StatusNotFound, CodeNotFound, "no such route")
+	})
+	return mux
+}
+
+type handler struct {
+	inbox    *Inbox
+	identify Identify
+}
+
+// viewer answers 401 or 500 itself when it returns false.
+func (h *handler) viewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) {
+	v, err := h.identify(r)
+	switch {
+	case errors.Is(err, ErrUnauthenticated):
+		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+		return v, false
+	case err != nil:
+		h.internal(w, r, "identify", err)
+		return v, false
+	case v.Scope == "":
+		h.internal(w, r, "identify", errors.New("viewer has no scope"))
+		return v, false
+	}
+	return v, true
+}
+
+// user resolves the signed-in user's inbox.
+func (h *handler) user(w http.ResponseWriter, r *http.Request) (*postgres.Store, notify.Recipient, bool) {
+	v, ok := h.viewer(w, r)
+	if !ok {
+		return nil, notify.Recipient{}, false
+	}
+	if v.UserID == "" {
+		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+		return nil, notify.Recipient{}, false
+	}
+	id, err := notify.CanonicalID(v.UserID)
+	if err != nil {
+		h.internal(w, r, "identify", err)
+		return nil, notify.Recipient{}, false
+	}
+	store, err := h.inbox.Store(v.Scope)
+	if err != nil {
+		h.internal(w, r, "store", err)
+		return nil, notify.Recipient{}, false
+	}
+	return store, notify.User(id), true
+}
+
+func (h *handler) list(w http.ResponseWriter, r *http.Request) {
+	store, me, ok := h.user(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	o := notify.ListOptions{Cursor: q.Get("cursor")}
+	var err error
+	if v := q.Get("limit"); v != "" {
+		if o.Limit, err = strconv.Atoi(v); err != nil || o.Limit < 1 || o.Limit > 100 {
+			reply(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
+			return
+		}
+	}
+	for name, field := range map[string]*bool{"unread": &o.UnreadOnly, "dismissed": &o.Dismissed} {
+		if v := q.Get(name); v != "" {
+			if *field, err = strconv.ParseBool(v); err != nil {
+				reply(w, http.StatusBadRequest, CodeInvalidRequest, name+" must be true or false")
+				return
+			}
+		}
+	}
+	page, err := store.List(r.Context(), me, o)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	out := Page{Items: make([]Notification, len(page.Items)), NextCursor: page.NextCursor}
+	for i, n := range page.Items {
+		out.Items[i] = Wire(n)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *handler) get(w http.ResponseWriter, r *http.Request) {
+	store, me, ok := h.user(w, r)
+	if !ok {
+		return
+	}
+	n, err := store.Get(r.Context(), me, r.PathValue("id"))
+	h.item(w, r, n, err)
+}
+
+func (h *handler) mark(on, dismiss bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		store, me, ok := h.user(w, r)
+		if !ok {
+			return
+		}
+		change := store.SetRead
+		if dismiss {
+			change = store.SetDismissed
+		}
+		n, err := change(r.Context(), me, r.PathValue("id"), on)
+		h.item(w, r, n, err)
+	}
+}
+
+func (h *handler) item(w http.ResponseWriter, r *http.Request, n notify.Item, err error) {
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, Wire(n))
+}
+
+// publish receives a remote producer's batch (river.Remote).
+func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("producer")
+	v, ok := h.producer(w, r, name)
+	if !ok {
+		return
+	}
+	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
+		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
+		return
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
+	dec.DisallowUnknownFields()
+	var in struct {
+		Mutations []notify.Mutation `json:"mutations"`
+	}
+	err := dec.Decode(&in)
+	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
+		err = errors.New("one JSON object expected")
+	}
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
+		return
+	} else if err != nil {
+		reply(w, http.StatusBadRequest, CodeInvalidRequest, "body must be {\"mutations\": [...]}")
+		return
+	}
+	// A large body can outlive the credential that started sending it.
+	if _, ok := h.producer(w, r, name); !ok {
+		return
+	}
+	if err := h.inbox.Apply(r.Context(), v.Scope, name, in.Mutations); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// producer admits a caller holding the declared producer's permission.
+func (h *handler) producer(w http.ResponseWriter, r *http.Request, name string) (Viewer, bool) {
+	v, ok := h.viewer(w, r)
+	if !ok {
+		return v, false
+	}
+	p, declared := h.inbox.producers[name]
+	if !declared || p.Permission == "" || !slices.Contains(v.Permissions, p.Permission) {
+		reply(w, http.StatusForbidden, CodeForbidden, "not a publisher of this producer")
+		return v, false
+	}
+	return v, true
+}
+
+func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, notify.ErrNotFound):
+		reply(w, http.StatusNotFound, CodeNotFound, "no such notification")
+	case errors.Is(err, notify.ErrInvalid):
+		reply(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	case errors.Is(err, notify.ErrConflict):
+		reply(w, http.StatusConflict, CodeConflict, err.Error())
+	default:
+		h.internal(w, r, "inbox", err)
+	}
+}
+
+func (h *handler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
+	h.inbox.log.ErrorContext(r.Context(), "inbox request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
+	reply(w, http.StatusInternalServerError, CodeInternal, "the inbox failed")
+}
+
+func reply(w http.ResponseWriter, status int, code, message string) {
+	type body struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	writeJSON(w, status, struct {
+		Error body `json:"error"`
+	}{body{code, message}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	// Producers' HTML stays as sent: escaping would inflate it six-fold.
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}

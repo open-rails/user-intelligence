@@ -5,6 +5,10 @@ import "fmt"
 // MaxMutations bounds one atomic publication/withdrawal batch.
 const MaxMutations = 100
 
+// MaxBatchBytes bounds one encoded batch on the wire: MaxMutations payloads of
+// 64 KiB each, with room for their envelopes.
+const MaxBatchBytes = 8 << 20
+
 // Mutation is the current state of one exact producer identity. The producer
 // durably assigns Revision before delivery; transport retries reuse it. A newer
 // publication replaces the payload, while Withdrawn hides the item even if it

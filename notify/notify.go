@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -30,6 +31,11 @@ const (
 type Recipient struct {
 	Audience Audience `json:"audience"`
 	ID       string   `json:"id"`
+}
+
+// User is the recipient for a user's ID.
+func User(id string) Recipient {
+	return Recipient{Audience: AudienceUser, ID: id}
 }
 
 // Origin preserves a producer's deployment, namespace and stable item ID.
@@ -252,6 +258,14 @@ func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
 		}
 	}
 	return out, nil
+}
+
+var producerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+// ValidProducerName reports whether name can name a producer in a receiving
+// inbox: 1-64 of a-z, 0-9, '-' and '_', starting with a letter.
+func ValidProducerName(name string) bool {
+	return producerName.MatchString(name)
 }
 
 // RecipientState is a recipient's account state in the host's identity system.

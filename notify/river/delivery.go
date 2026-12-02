@@ -143,8 +143,6 @@ WHERE kind=$1 AND args->'mutations' @> $3::jsonb`, Kind, id, string(match))
 	return err
 }
 
-const requestLimit = 8 << 20
-
 // EncodeBatch encodes the bounded mutation payload used by HTTP destinations.
 func EncodeBatch(changes []notify.Mutation) ([]byte, error) {
 	if len(changes) > notify.MaxMutations {
@@ -159,7 +157,7 @@ func EncodeBatch(changes []notify.Mutation) ([]byte, error) {
 	}{changes}); err != nil {
 		return nil, err
 	}
-	if body.Len() > requestLimit {
+	if body.Len() > notify.MaxBatchBytes {
 		return nil, fmt.Errorf("%w: notification batch exceeds request bound", notify.ErrInvalid)
 	}
 	return body.Bytes(), nil
@@ -171,52 +169,25 @@ type publisher struct {
 }
 
 func (p *publisher) Publish(ctx context.Context, batch []notify.Publication, tx ...pgx.Tx) error {
-	if len(batch) > notify.MaxMutations {
-		return fmt.Errorf("%w: too many notification publications", notify.ErrInvalid)
-	}
-	changes := make([]notify.Mutation, len(batch))
-	for i, item := range batch {
-		item, err := notify.ValidatePublication(item)
-		if err != nil {
-			return err
-		}
-		changes[i] = notify.Mutation{
-			Input: notify.Input{
-				Recipient: notify.Recipient{Audience: notify.AudienceUser, ID: item.RecipientID},
-				Origin:    notify.Origin{ID: item.ID},
-				Kind:      item.Kind, Data: item.Data, CreatedAt: item.CreatedAt,
-				ActionRequested: item.ActionRequested, Severity: item.Severity,
-			},
-			Revision: item.Revision,
-		}
+	changes, err := notify.Publications(batch)
+	if err != nil {
+		return err
 	}
 	return p.accept(ctx, changes, tx)
 }
 
 func (p *publisher) Withdraw(ctx context.Context, batch []notify.Withdrawal, tx ...pgx.Tx) error {
-	if len(batch) > notify.MaxMutations {
-		return fmt.Errorf("%w: too many notification withdrawals", notify.ErrInvalid)
-	}
-	changes := make([]notify.Mutation, len(batch))
-	for i, item := range batch {
-		item, err := notify.ValidateWithdrawal(item)
-		if err != nil {
-			return err
-		}
-		changes[i] = notify.Mutation{
-			Input: notify.Input{
-				Recipient: notify.Recipient{Audience: notify.AudienceUser, ID: item.RecipientID},
-				Origin:    notify.Origin{ID: item.ID},
-			},
-			Revision: item.Revision, Withdrawn: true,
-		}
+	changes, err := notify.Withdrawals(batch)
+	if err != nil {
+		return err
 	}
 	return p.accept(ctx, changes, tx)
 }
 
-func (p *publisher) accept(ctx context.Context, changes []notify.Mutation, tx []pgx.Tx) error {
-	if len(tx) > 1 || len(tx) == 1 && tx[0] == nil {
-		return fmt.Errorf("%w: omit transaction or provide exactly one non-nil transaction", notify.ErrInvalid)
+func (p *publisher) accept(ctx context.Context, changes []notify.Mutation, transactions []pgx.Tx) error {
+	tx, err := notify.OneTx(transactions)
+	if err != nil {
+		return err
 	}
 	if _, err := EncodeBatch(changes); err != nil {
 		return err
@@ -229,10 +200,10 @@ func (p *publisher) accept(ctx context.Context, changes []notify.Mutation, tx []
 			&riverqueue.InsertOpts{Queue: Queue})
 		return err
 	}
-	if len(tx) == 0 {
+	if tx == nil {
 		return pgx.BeginFunc(ctx, p.delivery.pool, enqueue)
 	}
-	return pgx.BeginFunc(ctx, tx[0], enqueue)
+	return pgx.BeginFunc(ctx, tx, enqueue)
 }
 
 type deliveryWorker struct {
