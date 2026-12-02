@@ -1,0 +1,37 @@
+package notify
+
+import "fmt"
+
+// MaxMutations bounds one atomic publication/withdrawal batch.
+const MaxMutations = 100
+
+// Mutation is the current state of one exact producer identity. The producer
+// durably assigns Revision before delivery; transport retries reuse it. A newer
+// publication replaces the payload, while Withdrawn hides the item even if it
+// has not arrived yet. Neither IDs nor withdrawals interpret wildcards.
+type Mutation struct {
+	Input
+	Revision  int64 `json:"revision"`
+	Withdrawn bool  `json:"withdrawn,omitempty"`
+}
+
+// ValidateMutation validates and normalizes one bound producer mutation.
+// Withdrawal needs only recipient, origin and visibility; payload fields are
+// dropped.
+func ValidateMutation(in Mutation) (Mutation, error) {
+	if in.Revision < 1 {
+		return in, fmt.Errorf("%w: positive producer revision required", ErrInvalid)
+	}
+	if !in.Withdrawn {
+		var err error
+		in.Input, err = validate(in.Input)
+		return in, err
+	}
+	identity, err := validateIdentity(in.Input)
+	if err != nil {
+		return in, err
+	}
+	in.Input = Input{Recipient: identity.Recipient, Origin: Origin{System: identity.Origin.System,
+		Scope: identity.Origin.Scope, ID: identity.Origin.ID}, Visibility: identity.Visibility, AppID: identity.AppID}
+	return in, nil
+}

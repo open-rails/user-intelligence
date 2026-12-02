@@ -1,0 +1,225 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/open-rails/user-intelligence/notify"
+)
+
+// Apply atomically applies a bound batch of up to notify.MaxMutations exact
+// identities in a new transaction. See ApplyTx.
+func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
+	if len(mutations) == 0 {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return s.apply(ctx, tx, mutations)
+	})
+}
+
+// ApplyTx applies a bound batch (notify.Producer.Bind) in the caller's
+// transaction. Users the Directory omits receive nothing, deleted ones receive
+// only withdrawals, and erased recipients (account or app) are dropped, so one
+// gone recipient never blocks the rest of the batch. An invalid mutation or a
+// conflicting revision refuses the whole batch (ErrInvalid, ErrConflict); an
+// unbound batch or one outside the store's app is notify.ErrMisconfigured. Its
+// savepoint keeps the batch atomic even if the caller handles an error and
+// commits other work.
+func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
+	if len(mutations) == 0 {
+		return nil
+	}
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
+	}
+	return pgx.BeginFunc(ctx, tx, func(batch pgx.Tx) error {
+		return s.apply(ctx, batch, mutations)
+	})
+}
+
+func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
+	if len(mutations) > notify.MaxMutations {
+		return fmt.Errorf("%w: at most %d mutations", notify.ErrInvalid, notify.MaxMutations)
+	}
+	batch := make([]notify.Mutation, len(mutations))
+	recipients := make([]notify.Recipient, len(mutations))
+	for i, in := range mutations {
+		// The publisher leaves these to the receiver; their absence means the
+		// host skipped Producer.Bind, which no retry of the batch can fix.
+		if in.Origin.System == "" || in.Origin.Scope == "" || in.Visibility == "" {
+			return fmt.Errorf("%w: batch not bound to a producer", notify.ErrMisconfigured)
+		}
+		var err error
+		if batch[i], err = notify.ValidateMutation(in); err != nil {
+			return err
+		}
+		if !s.visible(batch[i].Input) {
+			return fmt.Errorf("%w: producer app %q outside the store's app %q", notify.ErrMisconfigured, batch[i].AppID, s.appID)
+		}
+		recipients[i] = batch[i].Recipient
+	}
+	// Every batch locks recipients in the same order, independently of the
+	// producer's input order. These locks also fence concurrent erasure.
+	locked, err := canonical(recipients)
+	if err != nil {
+		return err
+	}
+	if s.directory != nil {
+		users := slices.DeleteFunc(slices.Clone(locked), func(r notify.Recipient) bool { return r.Audience != notify.AudienceUser })
+		states, err := s.directory(ctx, tx, users)
+		if err != nil {
+			return err
+		}
+		batch = slices.DeleteFunc(batch, func(m notify.Mutation) bool {
+			if m.Recipient.Audience != notify.AudienceUser {
+				return false
+			}
+			switch states[m.Recipient] {
+			case notify.RecipientActive:
+				return false
+			case notify.RecipientDeleted:
+				return !m.Withdrawn
+			}
+			return true
+		})
+		locked = slices.DeleteFunc(locked, func(r notify.Recipient) bool {
+			return !slices.ContainsFunc(batch, func(m notify.Mutation) bool { return m.Recipient == r })
+		})
+	}
+	gone := map[notify.Recipient]bool{}
+	for _, r := range locked {
+		if gone[r], err = s.lock(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	fences, err := s.appFences(ctx, tx, locked)
+	if err != nil {
+		return err
+	}
+	for _, in := range batch {
+		if gone[in.Recipient] || in.Visibility == notify.VisibilityApp && fences[appFence{in.Recipient, in.AppID}] {
+			continue
+		}
+		if err := s.applyOne(ctx, tx, in); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type appFence struct {
+	notify.Recipient
+	AppID string
+}
+
+// appFences reads the app erasures of locked recipients.
+func (s *Store) appFences(ctx context.Context, tx pgx.Tx, locked []notify.Recipient) (map[appFence]bool, error) {
+	fences := map[appFence]bool{}
+	if len(locked) == 0 {
+		return fences, nil
+	}
+	audiences, ids := make([]string, len(locked)), make([]string, len(locked))
+	for i, r := range locked {
+		audiences[i], ids[i] = string(r.Audience), r.ID
+	}
+	rows, err := tx.Query(ctx, `SELECT audience,recipient,app_id FROM `+s.appErasures+` WHERE scope=$1 AND (audience,recipient) IN (SELECT * FROM unnest($2::text[],$3::uuid[]))`, s.scope, audiences, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var f appFence
+		if err := rows.Scan(&f.Audience, &f.ID, &f.AppID); err != nil {
+			return nil, err
+		}
+		fences[f] = true
+	}
+	return fences, rows.Err()
+}
+
+func mutationHash(in notify.Mutation) ([]byte, error) {
+	if len(in.Data) > 0 {
+		// Canonicalize object-key order without converting exact JSON numbers
+		// to float64. A retry can have different insignificant JSON whitespace.
+		decoder := json.NewDecoder(bytes.NewReader(in.Data))
+		decoder.UseNumber()
+		var data any
+		if err := decoder.Decode(&data); err != nil {
+			return nil, err
+		}
+		var err error
+		in.Data, err = json.Marshal(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(b)
+	return digest[:], nil
+}
+
+func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) error {
+	digest, err := mutationHash(in)
+	if err != nil {
+		return err
+	}
+	key := []any{s.scope, in.Recipient.Audience, in.Recipient.ID, in.Origin.System, in.Origin.Scope, in.Origin.ID}
+	const identity = `scope=$1 AND audience=$2 AND recipient=$3 AND source=$4 AND source_scope=$5 AND source_id=$6`
+	var revision int64
+	var previousHash []byte
+	var visibility notify.Visibility
+	var appID string
+	err = tx.QueryRow(ctx, `SELECT producer_revision,producer_hash,visibility,app_id FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).Scan(&revision, &previousHash, &visibility, &appID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		if visibility != in.Visibility || appID != in.AppID {
+			return fmt.Errorf("%w: origin visibility differs", notify.ErrConflict)
+		}
+		if revision > in.Revision {
+			return nil
+		}
+		if revision == in.Revision {
+			if bytes.Equal(previousHash, digest) {
+				return nil
+			}
+			return fmt.Errorf("%w: producer revision has different content", notify.ErrConflict)
+		}
+		if in.Withdrawn {
+			// The tombstone keeps only the revision fence, never the content.
+			_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
+kind='',data='{}',severity='',source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
+updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Revision, digest)...)
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,
+kind=$9,data=$10,created_at=$11,status=$12,severity=$13,action_requested=$14,source_subject=$15,
+read_at=CASE WHEN withdrawn THEN NULL ELSE read_at END,
+dismissed_at=CASE WHEN withdrawn THEN NULL ELSE dismissed_at END,
+withdrawn=false,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
+			append(key, in.Revision, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject)...)
+		return err
+	}
+	createdAt, data := in.CreatedAt, in.Data
+	if in.Withdrawn {
+		createdAt, data = time.Now().UTC(), json.RawMessage(`{}`)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
+id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+		append(key, rand.Text(), in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Revision, digest, in.Withdrawn)...)
+	return err
+}

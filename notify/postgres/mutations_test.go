@@ -1,0 +1,340 @@
+package postgres
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/open-rails/user-intelligence/notify"
+)
+
+func mutation(id string, revision int64, withdrawn bool) notify.Mutation {
+	in := input(id)
+	in.Visibility, in.AppID = notify.VisibilityApp, "app-a"
+	return notify.Mutation{Input: in, Revision: revision, Withdrawn: withdrawn}
+}
+
+func singleItem(t *testing.T, s *Store, r notify.Recipient, dismissed bool) notify.Item {
+	t.Helper()
+	page, err := s.List(t.Context(), r, notify.ListOptions{Dismissed: dismissed})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("expected one item, got %+v: %v", page, err)
+	}
+	return page.Items[0]
+}
+
+func noItems(t *testing.T, s *Store, r notify.Recipient) {
+	t.Helper()
+	for _, dismissed := range []bool{false, true} {
+		page, err := s.List(t.Context(), r, notify.ListOptions{Dismissed: dismissed})
+		if err != nil || len(page.Items) != 0 {
+			t.Fatalf("withdrawn item leaked (dismissed=%t): %+v %v", dismissed, page, err)
+		}
+	}
+}
+
+func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T) {
+	s, _, _ := database(t)
+	ctx := t.Context()
+	in := mutation("payment-method:expired", 10, false)
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	first := singleItem(t, s, in.Recipient, false)
+	if first.ProducerRevision != 10 || first.Revision != 1 {
+		t.Fatalf("source and inbox revisions conflated: %+v", first)
+	}
+	read, err := s.SetRead(ctx, in.Recipient, first.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := s.Transition(ctx, in.Recipient, first.ID, read.Revision, notify.StatusResolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := s.SetDismissed(ctx, in.Recipient, first.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// JSON key order/whitespace is not a different producer message. The
+	// exact large monetary value must survive canonicalization without floats.
+	in.Data = []byte(`{ "future": { "field": true }, "amount": "9007199254740993" }`)
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	got := singleItem(t, s, in.Recipient, true)
+	if got.ID != first.ID || got.ProducerRevision != 10 || got.Revision != archived.Revision || got.ReadAt == nil || got.DismissedAt == nil || got.Status != resolved.Status {
+		t.Fatalf("replay reset item/workflow state: %+v", got)
+	}
+	in.Revision, in.Data = 11, []byte(`{"amount":9007199254740993,"updated":true}`)
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	got = singleItem(t, s, in.Recipient, true)
+	if got.ReadAt == nil || got.DismissedAt == nil || got.Status != notify.StatusOpen || got.ProducerRevision != 11 {
+		t.Fatalf("update reset read/archive state: %+v", got)
+	}
+	before := got.Revision
+	stale := mutation(in.Origin.ID, 9, false)
+	if err := s.Apply(ctx, []notify.Mutation{stale}); err != nil {
+		t.Fatal(err)
+	}
+	if got = singleItem(t, s, in.Recipient, true); got.Revision != before || got.ProducerRevision != 11 {
+		t.Fatalf("stale delivery replaced current producer state: %+v", got)
+	}
+	conflict := in
+	conflict.Data = []byte(`{"different":true}`)
+	if err := s.Apply(ctx, []notify.Mutation{conflict}); !errors.Is(err, notify.ErrConflict) {
+		t.Fatalf("one producer revision accepted conflicting content: %v", err)
+	}
+	if got = singleItem(t, s, in.Recipient, true); got.Revision != before {
+		t.Fatalf("stale/conflicting delivery changed item: %+v", got)
+	}
+	withdraw := mutation(in.Origin.ID, 12, true)
+	if err := s.Apply(ctx, []notify.Mutation{withdraw}); err != nil {
+		t.Fatal(err)
+	}
+	noItems(t, s, in.Recipient)
+	checks := []struct {
+		name string
+		run  func() error
+	}{
+		{"get", func() error { _, err := s.Get(ctx, in.Recipient, first.ID); return err }},
+		{"read", func() error { _, err := s.SetRead(ctx, in.Recipient, first.ID, false); return err }},
+		{"unarchive", func() error { _, err := s.SetDismissed(ctx, in.Recipient, first.ID, false); return err }},
+		{"transition", func() error {
+			_, err := s.Transition(ctx, in.Recipient, first.ID, before, notify.StatusResolved)
+			return err
+		}},
+	}
+	for _, check := range checks {
+		if err := check.run(); !errors.Is(err, notify.ErrNotFound) {
+			t.Errorf("%s exposed withdrawn item: %v", check.name, err)
+		}
+	}
+	in.Revision = 13
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	got = singleItem(t, s, in.Recipient, false)
+	if got.ID != first.ID || got.ProducerRevision != 13 || got.ReadAt != nil || got.DismissedAt != nil || got.Withdrawn {
+		t.Fatalf("newer reopen not visible and unread: %+v", got)
+	}
+}
+
+func TestWithdrawalKeepsNoContent(t *testing.T) {
+	s, pool, _ := database(t)
+	ctx := t.Context()
+	in := mutation("comment.reply:deleted", 1, false)
+	in.Severity, in.Origin.Subject = "warning", "source-author"
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	n := singleItem(t, s, in.Recipient, false)
+	if _, err := s.SetRead(ctx, in.Recipient, n.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetDismissed(ctx, in.Recipient, n.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Transition(ctx, in.Recipient, n.ID, n.Revision+2, notify.StatusResolved); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 2, true)}); err != nil {
+		t.Fatal(err)
+	}
+	var kind, data, severity, subject, status string
+	var actionRequested, withdrawn bool
+	var readAt, dismissedAt, resolvedAt *time.Time
+	var revision int64
+	if err := pool.QueryRow(ctx, `SELECT kind,data::text,severity,source_subject,status,action_requested,read_at,dismissed_at,resolved_at,withdrawn,producer_revision FROM `+s.table+` WHERE id=$1`, n.ID).
+		Scan(&kind, &data, &severity, &subject, &status, &actionRequested, &readAt, &dismissedAt, &resolvedAt, &withdrawn, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "" || data != "{}" || severity != "" || subject != "" || status != "" || actionRequested || readAt != nil || dismissedAt != nil || resolvedAt != nil {
+		t.Fatalf("withdrawn tombstone kept content: kind %q data %s severity %q subject %q status %q action %t read %v dismissed %v resolved %v",
+			kind, data, severity, subject, status, actionRequested, readAt, dismissedAt, resolvedAt)
+	}
+	if !withdrawn || revision != 2 {
+		t.Fatalf("tombstone lost its fence: withdrawn %t revision %d", withdrawn, revision)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	noItems(t, s, in.Recipient)
+}
+
+func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
+	s, pool, schema := database(t)
+	ctx := t.Context()
+	withdraw := mutation("comment.reply:B", 2, true)
+	withdraw.Input = notify.Input{Recipient: withdraw.Recipient, Origin: withdraw.Origin, Visibility: withdraw.Visibility, AppID: withdraw.AppID}
+	if err := s.Apply(ctx, []notify.Mutation{withdraw}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{mutation(withdraw.Origin.ID, 1, false)}); err != nil {
+		t.Fatal(err)
+	}
+	noItems(t, s, withdraw.Recipient)
+	if err := s.Apply(ctx, []notify.Mutation{withdraw}); err != nil {
+		t.Fatal(err)
+	}
+	noItems(t, s, withdraw.Recipient)
+	var revision int64
+	var hidden bool
+	if err := pool.QueryRow(ctx, `SELECT producer_revision,withdrawn FROM `+s.table+` WHERE source_id=$1`, withdraw.Origin.ID).Scan(&revision, &hidden); err != nil || revision != 2 || !hidden {
+		t.Fatalf("missing withdrawal marker: %d %t %v", revision, hidden, err)
+	}
+	wrong := mutation(withdraw.Origin.ID, 3, false)
+	wrong.AppID = "app-b"
+	if err := s.Apply(ctx, []notify.Mutation{wrong}); !errors.Is(err, notify.ErrConflict) {
+		t.Fatalf("same key moved to another app: %v", err)
+	}
+	other, err := New(pool, Config{Schema: schema, Scope: "other-tenant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Apply(ctx, []notify.Mutation{mutation(withdraw.Origin.ID, 1, false)}); err != nil {
+		t.Fatal(err)
+	}
+	singleItem(t, other, withdraw.Recipient, false)
+	view, err := New(pool, Config{Schema: schema, Scope: s.scope, AppID: "app-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Apply(ctx, []notify.Mutation{withdraw}); !errors.Is(err, notify.ErrMisconfigured) {
+		t.Fatalf("other app withdrew an app-a notification: %v", err)
+	}
+	if err := s.EraseRecipient(ctx, withdraw.Recipient); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []notify.Mutation{withdraw, mutation(withdraw.Origin.ID, 4, false)} {
+		if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+			t.Fatalf("erased recipient's mutation must be dropped: %v", err)
+		}
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+s.table+` WHERE scope=$1 AND recipient=$2`, s.scope, alice).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("erased recipient kept or regained %d items: %v", rows, err)
+	}
+}
+
+func TestMutationBatchAndCallerTransactionRollback(t *testing.T) {
+	s, pool, schema := database(t)
+	ctx := t.Context()
+	seed := mutation("seed", 1, false)
+	if err := s.Apply(ctx, []notify.Mutation{seed}); err != nil {
+		t.Fatal(err)
+	}
+	conflict := seed
+	conflict.Data = []byte(`{"conflicting":true}`)
+	batch := []notify.Mutation{mutation("first-in-batch", 1, false), conflict}
+	if err := s.Apply(ctx, batch); !errors.Is(err, notify.ErrConflict) {
+		t.Fatalf("conflicting batch accepted: %v", err)
+	}
+	if got := singleItem(t, s, seed.Recipient, false); got.Origin.ID != seed.Origin.ID {
+		t.Fatalf("failed batch partially committed: %+v", got)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE `+pgx.Identifier{schema, "domain_change"}.Sanitize()+`(id integer PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO `+pgx.Identifier{schema, "domain_change"}.Sanitize()+` VALUES(1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyTx(ctx, tx, batch); !errors.Is(err, notify.ErrConflict) {
+		t.Fatalf("conflicting joined batch accepted: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "domain_change"}.Sanitize()).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("batch savepoint aborted caller's other work: %d %v", n, err)
+	}
+	singleItem(t, s, seed.Recipient, false)
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyTx(ctx, tx, []notify.Mutation{mutation("rolled-back-marker", 2, true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{mutation("rolled-back-marker", 1, false)}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.List(ctx, seed.Recipient, notify.ListOptions{})
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("rolled-back withdrawal fenced later publish: %+v %v", page, err)
+	}
+}
+
+func TestConcurrentProducerRevisionsConverge(t *testing.T) {
+	s, _, _ := database(t)
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for revision := int64(1); revision <= 20; revision++ {
+		wg.Go(func() {
+			in := mutation("shared-issue", revision, revision%2 == 1)
+			in.Data = []byte(fmt.Sprintf(`{"revision":%d}`, revision))
+			errs <- s.Apply(ctx, []notify.Mutation{in})
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := singleItem(t, s, input("shared-issue").Recipient, false)
+	if got.ProducerRevision != 20 || string(got.Data) != `{"revision": 20}` {
+		t.Fatalf("concurrent revisions did not converge: %+v", got)
+	}
+}
+
+func TestProducerMutationsCannotCrossAnAppErasure(t *testing.T) {
+	s, pool, _ := database(t)
+	ctx := t.Context()
+	in := mutation("before-erasure", 1, false)
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+s.recipients).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a"); err != nil {
+		t.Fatal(err)
+	}
+	in.Revision = 2
+	if err := s.ApplyTx(ctx, tx, []notify.Mutation{in}); err == nil {
+		t.Fatal("old repeatable-read snapshot recreated erased app item")
+	}
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatalf("fresh delayed mutation to an erased app must be dropped: %v", err)
+	}
+	noItems(t, s, in.Recipient)
+	otherApp := in
+	otherApp.AppID, otherApp.Origin.ID = "app-b", "other-app"
+	if err := s.Apply(ctx, []notify.Mutation{otherApp}); err != nil {
+		t.Fatalf("one app erasure blocked another app: %v", err)
+	}
+	singleItem(t, s, in.Recipient, false)
+}
