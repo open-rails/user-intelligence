@@ -56,17 +56,20 @@ function UnreadProbe({ client }: { client: InboxClient }) {
 
 function Feedback({ client }: { client: InboxClient }) {
   const [submitted, setSubmitted] = useState("")
+  // The probe sits outside the box: <output> is a status role too.
   return (
-    <div data-testid="feedback">
-      <FeedbackBox
-        client={client}
-        prompt="cancellation"
-        subject={{ system: "openrails", type: "subscription", id: "sub_browser" }}
-        messages={{ feedbackLabel: "Why are you canceling?" }}
-        onSubmitted={(answer) => setSubmitted(answer.id)}
-      />
+    <>
+      <div data-testid="feedback">
+        <FeedbackBox
+          client={client}
+          prompt="cancellation"
+          subject={{ system: "openrails", type: "subscription", id: "sub_browser" }}
+          messages={{ feedbackLabel: "Why are you canceling?" }}
+          onSubmitted={(answer) => setSubmitted(answer.id)}
+        />
+      </div>
       <output data-testid="feedback-submitted">{submitted}</output>
-    </div>
+    </>
   )
 }
 
