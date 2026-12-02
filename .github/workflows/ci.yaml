@@ -64,6 +64,53 @@ jobs:
       run: go vet ./...
     - name: test
       run: go test ./... -count=1 -race -p 2
+  ui:
+    name: Inbox UI (browser)
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push'
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: userintel
+          POSTGRES_PASSWORD: userintel
+          POSTGRES_DB: userintel_test
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -U userintel" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      USER_INTELLIGENCE_TEST_URL: postgres://userintel:userintel@localhost:5432/userintel_test?sslmode=disable
+    defaults:
+      run:
+        working-directory: sdk/ui
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: pnpm/action-setup@v4
+      with:
+        package_json_file: sdk/ui/package.json
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: pnpm
+        cache-dependency-path: sdk/ui/pnpm-lock.yaml
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+    - run: pnpm install --frozen-lockfile --ignore-scripts
+    - name: typecheck, lint, build
+      run: pnpm check
+    - run: pnpm exec playwright install --with-deps chromium
+    - name: browser tests
+      run: pnpm test
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: playwright-results
+        path: sdk/ui/test-results
+        retention-days: 7
 permissions:
   contents: read
 concurrency:

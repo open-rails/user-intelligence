@@ -2,6 +2,9 @@ module github.com/open-rails/user-intelligence
 
 go 1.26.6
 
+// The UI package's installed dependencies are not part of the module.
+ignore ./sdk/ui/node_modules
+
 require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0

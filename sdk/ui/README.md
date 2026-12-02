@@ -1,0 +1,13 @@
+# @openrails/user-intelligence-ui
+
+The User Intelligence customer inbox in the browser: a framework-free client, React hooks and themeable `NotificationInbox` and `NotificationBell` components. It talks to the `inbox` handler a host mounts and needs no auth library: pass the base URL and the host's authenticating `fetch` or headers.
+
+```tsx
+import "@openrails/user-intelligence-ui/styles.css"
+import { createInboxClient, NotificationBell } from "@openrails/user-intelligence-ui"
+
+const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: auth.fetch }), [userId])
+<NotificationBell client={client} appearance={{ theme: "inherit" }} />
+```
+
+Exports, theming and the routes behind them: [the repository README](https://github.com/open-rails/user-intelligence#ui-package).
