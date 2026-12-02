@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
@@ -45,7 +46,8 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// database migrates a disposable inbox schema on the test database.
+// database migrates a disposable inbox and feedback schema on the test
+// database.
 func database(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 	dsn := os.Getenv("USER_INTELLIGENCE_TEST_URL")
@@ -58,6 +60,7 @@ func database(t *testing.T) (*pgxpool.Pool, string) {
 	schema := "crm_inbox_" + strings.ToLower(rand.Text())
 	dropAfter(t, pool, schema)
 	must(t, postgres.Migrate(t.Context(), pool, schema))
+	must(t, feedbackpg.Migrate(t.Context(), pool, schema))
 	return pool, schema
 }
 
