@@ -7,13 +7,13 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // Notification is one item as its recipient sees it.
@@ -71,19 +71,22 @@ type Answer struct {
 const MaxFeedbackBytes = 64 << 10
 
 // Error codes on the wire: {"error":{"code":…,"message":…}}. On the producer
-// route, invalid_request and conflict are the batch's own faults, which
-// river.Remote cancels; malformed_batch (a body it cannot decode, such as a
-// newer sender's field) retries until this receiver understands it.
+// route, invalid_request and conflict are the batch's own faults, which the
+// sender gives up on; it retries every other answer, such as malformed_batch
+// (a body this receiver cannot decode, such as a newer sender's field),
+// invalid_signature and stale_timestamp.
 const (
-	CodeUnauthenticated = "unauthenticated"
-	CodeForbidden       = "forbidden"
-	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = notify.CodeInvalidRequest
-	CodeConflict        = notify.CodeConflict
-	CodeMalformed       = "malformed_batch"
-	CodeTooLarge        = "payload_too_large"
-	CodeUnsupported     = "unsupported_media_type"
-	CodeInternal        = "internal_error"
+	CodeUnauthenticated  = "unauthenticated"
+	CodeForbidden        = "forbidden"
+	CodeNotFound         = "not_found"
+	CodeInvalidRequest   = notify.CodeInvalidRequest
+	CodeConflict         = notify.CodeConflict
+	CodeMalformed        = "malformed_batch"
+	CodeInvalidSignature = "invalid_signature"
+	CodeStaleTimestamp   = "stale_timestamp"
+	CodeTooLarge         = "payload_too_large"
+	CodeUnsupported      = "unsupported_media_type"
+	CodeInternal         = "internal_error"
 )
 
 // Handler serves the inbox's routes relative to where the host mounts it
@@ -94,10 +97,11 @@ const (
 //	PUT | DELETE   /me/notifications/{id}/read
 //	PUT | DELETE   /me/notifications/{id}/dismiss
 //	POST           /me/feedback                       {prompt, subject, text}: one answer
-//	POST           /notifications/{producer}          a remote producer's batch
+//	POST           /notifications/{producer}          a remote producer's signed batch
 //
-// The /me routes act on the signed-in user only. identify runs once per
-// request and must not be nil.
+// The /me routes act on the signed-in user only; identify runs once per such
+// request and must not be nil. The producer route authenticates by the
+// producer's Standard Webhooks signature (Producer.Webhook), never identify.
 //
 // The handler does no rate limiting, CORS or CSRF protection of its own: mount
 // it behind the host's. A per-user limiter in the spirit of AuthKit's former
@@ -289,18 +293,16 @@ func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, Answer{ID: a.ID, Prompt: a.Prompt, Subject: a.Subject, Text: a.Text, CreatedAt: a.CreatedAt})
 }
 
-// publish receives a remote producer's batch (river.Remote). Only the batch's
-// own faults answer 4xx with a code river.Remote cancels on; anything the
-// host or the network caused answers so the sender retries.
+// publish receives a remote producer's signed batch (webhook.NewPublisher).
+// Only the batch's own faults answer 4xx with a code the sender gives up on;
+// anything the host or the network caused answers so the sender retries. A
+// redelivery is applied again and changes nothing: each notice ignores a
+// sequence at or below its own.
 func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("producer")
-	v, ok := h.viewer(w, r)
+	remote, ok := h.inbox.remotes[name]
 	if !ok {
-		return
-	}
-	p, declared := h.inbox.producers[name]
-	if !declared || p.Permission == "" || !slices.Contains(v.Permissions, p.Permission) {
-		reply(w, http.StatusForbidden, CodeForbidden, "not a publisher of this producer")
+		reply(w, http.StatusForbidden, CodeForbidden, "not a remote producer")
 		return
 	}
 	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
@@ -314,6 +316,13 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		// A host body cap below the bound, or an upload that failed midway.
 		h.internal(w, r, "read batch", err)
+		return
+	}
+	if _, err := webhook.Verify(r.Header, raw, time.Now(), remote.secrets...); errors.Is(err, webhook.ErrTimestamp) {
+		reply(w, http.StatusUnauthorized, CodeStaleTimestamp, err.Error())
+		return
+	} else if err != nil {
+		reply(w, http.StatusUnauthorized, CodeInvalidSignature, "no valid signature")
 		return
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -331,7 +340,7 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, CodeMalformed, "body must be {\"mutations\": [...]}")
 		return
 	}
-	if err := h.inbox.Apply(r.Context(), v.Scope, name, in.Mutations); err != nil {
+	if err := h.inbox.Apply(r.Context(), remote.scope, name, in.Mutations); err != nil {
 		h.fail(w, r, err)
 		return
 	}

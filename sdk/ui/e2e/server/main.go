@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,6 +81,8 @@ func main() {
 		return inbox.Viewer{Scope: scope, UserID: user}, nil
 	}
 
+	// The fixture's producer orders its changes by one counter.
+	var sequences atomic.Int64
 	mux := http.NewServeMux()
 	mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 	mux.HandleFunc("POST /__fixture/notification", func(w http.ResponseWriter, r *http.Request) {
@@ -92,10 +95,11 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		sequence := sequences.Add(1)
 		if n.Withdrawn {
-			err = publisher.Withdraw(r.Context(), []notify.Withdrawal{{RecipientID: n.UserID, ID: n.ID}})
+			err = publisher.Withdraw(r.Context(), []notify.Withdrawal{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence}})
 		} else {
-			err = publisher.Publish(r.Context(), []notify.Publication{{RecipientID: n.UserID, ID: n.ID,
+			err = publisher.Publish(r.Context(), []notify.Publication{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence,
 				Kind: "export.ready", Data: n.Data, CreatedAt: time.Unix(1700000000, 0)}})
 		}
 		if err != nil {

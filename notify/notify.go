@@ -109,15 +109,16 @@ type Item struct {
 	ResolvedAt  *time.Time `json:"resolved_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 	Revision    int64      `json:"revision"`
-	// ProducerRevision orders source mutations independently of inbox changes.
-	ProducerRevision int64 `json:"producer_revision,omitempty"`
+	// ProducerSequence is the producer's sequence of the change applied last,
+	// independent of the inbox's own Revision.
+	ProducerSequence int64 `json:"producer_sequence,omitempty"`
 	// Withdrawn items are retained only to reject delayed producer mutations.
 	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // A receiving inbox answers a batch's own faults with these error codes
 // ({"error":{"code":…}}): 400 CodeInvalidRequest is ErrInvalid and 409
-// CodeConflict is ErrConflict. A remote transport cancels on them alone.
+// CodeConflict is ErrConflict. A sender gives up on them alone.
 const (
 	CodeInvalidRequest = "invalid_request"
 	CodeConflict       = "conflict"
@@ -130,7 +131,7 @@ var (
 	ErrConflict        = errors.New("notify: item changed")
 	ErrRecipientErased = errors.New("notify: recipient erased")
 	// ErrMisconfigured is the receiver's own configuration fault, not the
-	// batch's: delivery retries it until the host is fixed.
+	// batch's: the sender retries it until the host is fixed.
 	ErrMisconfigured = errors.New("notify: receiver misconfigured")
 )
 
@@ -242,7 +243,7 @@ func validText(v string) bool {
 // Producer is a publisher's namespace and visibility as the receiving host
 // authenticated it, never as a batch claims. An origin's visibility never
 // changes: a stored item keeps its own, and a mutation with another is a
-// conflict that cancels its job. Give a producer whose visibility changes a new
+// conflict the sender gives up on. Give a producer whose visibility changes a new
 // origin scope.
 type Producer struct {
 	Origin     OriginScope

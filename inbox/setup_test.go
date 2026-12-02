@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 const (
@@ -26,14 +28,14 @@ const (
 	bob   = "8ef39e53-19fe-4438-a152-31ef7471fa1d"
 	carol = "c3a0d6b1-0f4e-4a7b-8c2d-9e1f0a3b5c7d"
 	dave  = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
-
-	publishComments = "inbox:publish:comments"
 )
 
 var (
-	// comments is app-visible and may publish remotely.
+	// commentsSecret signs the comments producer's deliveries.
+	commentsSecret = webhook.NewSecret()
+	// comments is app-visible and may publish remotely, into tenant-a.
 	comments = inbox.Producer{Name: "comments", Origin: notify.OriginScope{System: "comments", Scope: "site"},
-		Visibility: notify.VisibilityApp, Permission: publishComments}
+		Visibility: notify.VisibilityApp, Webhook: &inbox.Webhook{Scope: "tenant-a", Secrets: []string{commentsSecret}}}
 	// billing is tenant-visible and in-process only.
 	billing = inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "billing", Scope: "merchant"},
 		Visibility: notify.VisibilityTenant}
@@ -111,13 +113,7 @@ func (s *site) call(method, path, token string, body any) response {
 	s.t.Helper()
 	var reader io.Reader
 	if body != nil {
-		raw, ok := body.([]byte)
-		if !ok {
-			var err error
-			raw, err = json.Marshal(body)
-			must(s.t, err)
-		}
-		reader = bytes.NewReader(raw)
+		reader = bytes.NewReader(encode(s.t, body))
 	}
 	req, err := http.NewRequestWithContext(s.t.Context(), method, s.url+path, reader)
 	must(s.t, err)
@@ -127,12 +123,43 @@ func (s *site) call(method, path, token string, body any) response {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	return s.do(req)
+}
+
+// deliver posts a batch to a producer route as a remote producer would,
+// signed with secret at time at; an empty secret sends it unsigned.
+func (s *site) deliver(producer, secret string, at time.Time, body any) response {
+	s.t.Helper()
+	raw := encode(s.t, body)
+	req, err := http.NewRequestWithContext(s.t.Context(), "POST", s.url+"/notifications/"+producer, bytes.NewReader(raw))
+	must(s.t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if secret != "" {
+		key, err := webhook.ParseSecret(secret)
+		must(s.t, err)
+		webhook.Sign(req.Header, key, "msg_"+rand.Text(), at, raw)
+	}
+	return s.do(req)
+}
+
+func (s *site) do(req *http.Request) response {
+	s.t.Helper()
 	res, err := http.DefaultClient.Do(req)
 	must(s.t, err)
 	defer res.Body.Close()
 	raw, err := io.ReadAll(res.Body)
 	must(s.t, err)
 	return response{status: res.StatusCode, body: raw}
+}
+
+func encode(t *testing.T, body any) []byte {
+	t.Helper()
+	if raw, ok := body.([]byte); ok {
+		return raw
+	}
+	raw, err := json.Marshal(body)
+	must(t, err)
+	return raw
 }
 
 // want checks the status and, for an error, its wire code.
@@ -174,13 +201,18 @@ func (s *site) publisher(scope, producer string) notify.Publisher {
 	return p
 }
 
+// sequence is the tests' producer clock: every change is newer than the last.
+var sequence atomic.Int64
+
+func next() int64 { return sequence.Add(1) }
+
 func notice(recipient, id string) notify.Publication {
-	return notify.Publication{RecipientID: recipient, ID: id, Kind: "comment.reply",
+	return notify.Publication{RecipientID: recipient, ID: id, Sequence: next(), Kind: "comment.reply",
 		Data: json.RawMessage(`{"title":"` + id + `"}`), CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 }
 
 func withdrawal(recipient, id string) notify.Withdrawal {
-	return notify.Withdrawal{RecipientID: recipient, ID: id}
+	return notify.Withdrawal{RecipientID: recipient, ID: id, Sequence: next()}
 }
 
 func publish(t *testing.T, p notify.Publisher, batch ...notify.Publication) {

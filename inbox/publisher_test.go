@@ -110,11 +110,12 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	}
 }
 
-// An in-process producer only publishes and withdraws; the store numbers each
-// version under the notice's lock. An update replaces the notice in place and
-// marks it unread unless the host keeps updates quiet. A withdrawal, even of a
-// notice never published, hides it until a new publication shows it again.
-func TestInProcessPublisherNumbersVersions(t *testing.T) {
+// An in-process producer's changes are ordered by its sequences, as remote
+// ones are. An update replaces the notice in place and marks it unread unless
+// the host keeps updates quiet. A withdrawal, even of a notice never
+// published, hides it until a newer publication shows it again; an equal or
+// older one changes nothing.
+func TestInProcessPublisherOrdersBySequence(t *testing.T) {
 	pool, schema := database(t)
 	retrying := func(left int) notify.Publication {
 		n := notice(alice, "subscription:7:payment_method_failed")
@@ -138,7 +139,9 @@ func TestInProcessPublisherNumbersVersions(t *testing.T) {
 			if len(got) != 1 || got[0].ID != first.ID || string(got[0].Data) != `{"retries_left":2}` || (got[0].ReadAt == nil) == c.quiet {
 				t.Fatalf("update (quiet %t): %+v", c.quiet, got)
 			}
+			stale := retrying(1)
 			withdraw(t, sink, withdrawal(alice, first.Origin.ID), withdrawal(alice, "never-published"))
+			publish(t, sink, stale)
 			if got := s.list("alice", ""); len(got.Items) != 0 {
 				t.Fatalf("withdrawn notices listed: %v", ids(got))
 			}

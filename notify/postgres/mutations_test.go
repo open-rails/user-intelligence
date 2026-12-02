@@ -11,10 +11,10 @@ import (
 	"github.com/open-rails/user-intelligence/notify"
 )
 
-func mutation(id string, revision int64, withdrawn bool) notify.Mutation {
+func mutation(id string, sequence int64, withdrawn bool) notify.Mutation {
 	in := input(id)
 	in.Visibility, in.AppID = notify.VisibilityApp, "app-a"
-	return notify.Mutation{Input: in, Revision: revision, Withdrawn: withdrawn}
+	return notify.Mutation{Input: in, Sequence: sequence, Withdrawn: withdrawn}
 }
 
 func singleItem(t *testing.T, s *Store, r notify.Recipient, dismissed bool) notify.Item {
@@ -44,8 +44,8 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 		t.Fatal(err)
 	}
 	first := singleItem(t, s, in.Recipient, false)
-	if first.ProducerRevision != 10 || first.Revision != 1 {
-		t.Fatalf("source and inbox revisions conflated: %+v", first)
+	if first.ProducerSequence != 10 || first.Revision != 1 {
+		t.Fatalf("producer sequence and inbox revision conflated: %+v", first)
 	}
 	read, err := s.SetRead(ctx, in.Recipient, first.ID, true)
 	if err != nil {
@@ -66,15 +66,15 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 		t.Fatal(err)
 	}
 	got := singleItem(t, s, in.Recipient, true)
-	if got.ID != first.ID || got.ProducerRevision != 10 || got.Revision != archived.Revision || got.ReadAt == nil || got.DismissedAt == nil || got.Status != resolved.Status {
+	if got.ID != first.ID || got.ProducerSequence != 10 || got.Revision != archived.Revision || got.ReadAt == nil || got.DismissedAt == nil || got.Status != resolved.Status {
 		t.Fatalf("replay reset item/workflow state: %+v", got)
 	}
-	in.Revision, in.Data = 11, []byte(`{"amount":9007199254740993,"updated":true}`)
+	in.Sequence, in.Data = 11, []byte(`{"amount":9007199254740993,"updated":true}`)
 	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
 		t.Fatal(err)
 	}
 	got = singleItem(t, s, in.Recipient, true)
-	if got.ReadAt != nil || got.DismissedAt == nil || got.Status != notify.StatusOpen || got.ProducerRevision != 11 {
+	if got.ReadAt != nil || got.DismissedAt == nil || got.Status != notify.StatusOpen || got.ProducerSequence != 11 {
 		t.Fatalf("an update must be unread again and stay archived: %+v", got)
 	}
 	before := got.Revision
@@ -82,16 +82,16 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	if err := s.Apply(ctx, []notify.Mutation{stale}); err != nil {
 		t.Fatal(err)
 	}
-	if got = singleItem(t, s, in.Recipient, true); got.Revision != before || got.ProducerRevision != 11 {
+	if got = singleItem(t, s, in.Recipient, true); got.Revision != before || got.ProducerSequence != 11 {
 		t.Fatalf("stale delivery replaced current producer state: %+v", got)
 	}
-	conflict := in
-	conflict.Data = []byte(`{"different":true}`)
-	if err := s.Apply(ctx, []notify.Mutation{conflict}); !errors.Is(err, notify.ErrConflict) {
-		t.Fatalf("one producer revision accepted conflicting content: %v", err)
+	equal := in
+	equal.Data = []byte(`{"different":true}`)
+	if err := s.Apply(ctx, []notify.Mutation{equal}); err != nil {
+		t.Fatal(err)
 	}
-	if got = singleItem(t, s, in.Recipient, true); got.Revision != before {
-		t.Fatalf("stale/conflicting delivery changed item: %+v", got)
+	if got = singleItem(t, s, in.Recipient, true); got.Revision != before || string(got.Data) != `{"amount": 9007199254740993, "updated": true}` {
+		t.Fatalf("an equal sequence changed the item: %+v", got)
 	}
 	withdraw := mutation(in.Origin.ID, 12, true)
 	if err := s.Apply(ctx, []notify.Mutation{withdraw}); err != nil {
@@ -115,19 +115,19 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 			t.Errorf("%s exposed withdrawn item: %v", check.name, err)
 		}
 	}
-	in.Revision = 13
+	in.Sequence = 13
 	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
 		t.Fatal(err)
 	}
 	got = singleItem(t, s, in.Recipient, false)
-	if got.ID != first.ID || got.ProducerRevision != 13 || got.ReadAt != nil || got.DismissedAt != nil || got.Withdrawn {
+	if got.ID != first.ID || got.ProducerSequence != 13 || got.ReadAt != nil || got.DismissedAt != nil || got.Withdrawn {
 		t.Fatalf("newer reopen not visible and unread: %+v", got)
 	}
 }
 
-// A notice is current state: a newer version with other content updates it,
+// A notice is current state: a newer sequence with other content updates it,
 // unread again unless the host keeps updates quiet; the same state again only
-// moves the version fence.
+// moves the sequence fence.
 func TestUpdatesAndUnchangedState(t *testing.T) {
 	s, pool, schema := database(t)
 	ctx := t.Context()
@@ -151,7 +151,7 @@ func TestUpdatesAndUnchangedState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			in.Revision, in.Data = 2, []byte(`{"retries_left":2}`)
+			in.Sequence, in.Data = 2, []byte(`{"retries_left":2}`)
 			if err := c.store.Apply(ctx, []notify.Mutation{in}); err != nil {
 				t.Fatal(err)
 			}
@@ -163,12 +163,12 @@ func TestUpdatesAndUnchangedState(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := singleItem(t, c.store, in.Recipient, false)
-			in.Revision, in.Data = 3, []byte(`{ "retries_left": 2 }`)
+			in.Sequence, in.Data = 3, []byte(`{ "retries_left": 2 }`)
 			if err := c.store.Apply(ctx, []notify.Mutation{in}); err != nil {
 				t.Fatal(err)
 			}
 			got = singleItem(t, c.store, in.Recipient, false)
-			if got.ProducerRevision != 3 || got.Revision != before.Revision || got.ReadAt == nil || !got.UpdatedAt.Equal(before.UpdatedAt) {
+			if got.ProducerSequence != 3 || got.Revision != before.Revision || got.ReadAt == nil || !got.UpdatedAt.Equal(before.UpdatedAt) {
 				t.Fatalf("an unchanged state changed the notice: %+v", got)
 			}
 			if err := c.store.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 4, true)}); err != nil {
@@ -209,17 +209,17 @@ func TestWithdrawalKeepsNoContent(t *testing.T) {
 	var kind, data, severity, subject, status string
 	var actionRequested, withdrawn bool
 	var readAt, dismissedAt, resolvedAt *time.Time
-	var revision int64
+	var sequence int64
 	if err := pool.QueryRow(ctx, `SELECT kind,data::text,severity,source_subject,status,action_requested,read_at,dismissed_at,resolved_at,withdrawn,producer_revision FROM `+s.table+` WHERE id=$1`, n.ID).
-		Scan(&kind, &data, &severity, &subject, &status, &actionRequested, &readAt, &dismissedAt, &resolvedAt, &withdrawn, &revision); err != nil {
+		Scan(&kind, &data, &severity, &subject, &status, &actionRequested, &readAt, &dismissedAt, &resolvedAt, &withdrawn, &sequence); err != nil {
 		t.Fatal(err)
 	}
 	if kind != "" || data != "{}" || severity != "" || subject != "" || status != "" || actionRequested || readAt != nil || dismissedAt != nil || resolvedAt != nil {
 		t.Fatalf("withdrawn tombstone kept content: kind %q data %s severity %q subject %q status %q action %t read %v dismissed %v resolved %v",
 			kind, data, severity, subject, status, actionRequested, readAt, dismissedAt, resolvedAt)
 	}
-	if !withdrawn || revision != 2 {
-		t.Fatalf("tombstone lost its fence: withdrawn %t revision %d", withdrawn, revision)
+	if !withdrawn || sequence != 2 {
+		t.Fatalf("tombstone lost its sequence: withdrawn %t sequence %d", withdrawn, sequence)
 	}
 	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
 		t.Fatal(err)
@@ -243,10 +243,10 @@ func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	noItems(t, s, withdraw.Recipient)
-	var revision int64
+	var sequence int64
 	var hidden bool
-	if err := pool.QueryRow(ctx, `SELECT producer_revision,withdrawn FROM `+s.table+` WHERE source_id=$1`, withdraw.Origin.ID).Scan(&revision, &hidden); err != nil || revision != 2 || !hidden {
-		t.Fatalf("missing withdrawal marker: %d %t %v", revision, hidden, err)
+	if err := pool.QueryRow(ctx, `SELECT producer_revision,withdrawn FROM `+s.table+` WHERE source_id=$1`, withdraw.Origin.ID).Scan(&sequence, &hidden); err != nil || sequence != 2 || !hidden {
+		t.Fatalf("missing withdrawal marker: %d %t %v", sequence, hidden, err)
 	}
 	wrong := mutation(withdraw.Origin.ID, 3, false)
 	wrong.AppID = "app-b"
@@ -290,7 +290,7 @@ func TestMutationBatchAndCallerTransactionRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	conflict := seed
-	conflict.Data = []byte(`{"conflicting":true}`)
+	conflict.Sequence, conflict.AppID = 2, "app-b"
 	batch := []notify.Mutation{mutation("first-in-batch", 1, false), conflict}
 	if err := s.Apply(ctx, batch); !errors.Is(err, notify.ErrConflict) {
 		t.Fatalf("conflicting batch accepted: %v", err)
@@ -339,15 +339,15 @@ func TestMutationBatchAndCallerTransactionRollback(t *testing.T) {
 	}
 }
 
-func TestConcurrentProducerRevisionsConverge(t *testing.T) {
+func TestConcurrentSequencesConverge(t *testing.T) {
 	s, _, _ := database(t)
 	ctx := t.Context()
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
-	for revision := int64(1); revision <= 20; revision++ {
+	for sequence := int64(1); sequence <= 20; sequence++ {
 		wg.Go(func() {
-			in := mutation("shared-issue", revision, revision%2 == 1)
-			in.Data = []byte(fmt.Sprintf(`{"revision":%d}`, revision))
+			in := mutation("shared-issue", sequence, sequence%2 == 1)
+			in.Data = []byte(fmt.Sprintf(`{"sequence":%d}`, sequence))
 			errs <- s.Apply(ctx, []notify.Mutation{in})
 		})
 	}
@@ -359,8 +359,8 @@ func TestConcurrentProducerRevisionsConverge(t *testing.T) {
 		}
 	}
 	got := singleItem(t, s, input("shared-issue").Recipient, false)
-	if got.ProducerRevision != 20 || string(got.Data) != `{"revision": 20}` {
-		t.Fatalf("concurrent revisions did not converge: %+v", got)
+	if got.ProducerSequence != 20 || string(got.Data) != `{"sequence": 20}` {
+		t.Fatalf("concurrent sequences did not converge: %+v", got)
 	}
 }
 
@@ -383,7 +383,7 @@ func TestProducerMutationsCannotCrossAnAppErasure(t *testing.T) {
 	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a"); err != nil {
 		t.Fatal(err)
 	}
-	in.Revision = 2
+	in.Sequence = 2
 	if err := s.ApplyTx(ctx, tx, []notify.Mutation{in}); err == nil {
 		t.Fatal("old repeatable-read snapshot recreated erased app item")
 	}

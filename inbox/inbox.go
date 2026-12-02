@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // Viewer is who a request is, as the host's authentication proved it.
@@ -30,9 +30,6 @@ type Viewer struct {
 	// client's delegated token: those never read or change a user's inbox or
 	// answer for them.
 	UserID string
-	// Permissions are grants the caller holds in Scope, never in another
-	// tenant: a remote producer's Permission.
-	Permissions []string
 }
 
 // Identify is the host's authentication. It returns an error wrapping
@@ -54,9 +51,22 @@ type Producer struct {
 	// Visibility is notify.VisibilityTenant (every app of the tenant) or
 	// notify.VisibilityApp (this deployment's app, Config.AppID).
 	Visibility notify.Visibility
-	// Permission admits remote publication (POST /notifications/{Name}) by a
-	// caller whose Viewer holds it. Empty means in-process only.
-	Permission string
+	// Webhook admits its batches over HTTP (POST /notifications/{Name}),
+	// signed per Standard Webhooks. Nil means in-process only.
+	Webhook *Webhook
+}
+
+// Webhook is a remote producer's admission: the scope its batches apply in and
+// the secrets that may sign them (webhook.ParseSecret). List the new secret
+// beside the old while rotating.
+type Webhook struct {
+	Scope   string
+	Secrets []string
+}
+
+type remote struct {
+	scope   string
+	secrets []webhook.Secret
 }
 
 // Config is the host's inbox.
@@ -85,6 +95,7 @@ type Config struct {
 type Inbox struct {
 	cfg       Config
 	producers map[string]Producer
+	remotes   map[string]remote
 	log       *slog.Logger
 }
 
@@ -97,7 +108,7 @@ func New(cfg Config) (*Inbox, error) {
 	if _, err := postgres.New(cfg.Pool, postgres.Config{Schema: cfg.Schema, Scope: "inbox", AppID: cfg.AppID}); err != nil {
 		return nil, fmt.Errorf("inbox: %w", err)
 	}
-	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), log: cfg.Logger}
+	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), remotes: map[string]remote{}, log: cfg.Logger}
 	if in.log == nil {
 		in.log = slog.Default()
 	}
@@ -109,8 +120,12 @@ func New(cfg Config) (*Inbox, error) {
 		if _, ok := in.producers[p.Name]; ok {
 			return nil, fmt.Errorf("inbox: producer %q is declared twice", p.Name)
 		}
-		if p.Permission != strings.TrimSpace(p.Permission) {
-			return nil, fmt.Errorf("inbox: producer %q permission", p.Name)
+		if p.Webhook != nil {
+			r, err := in.remote(p.Webhook)
+			if err != nil {
+				return nil, fmt.Errorf("inbox: producer %q webhook: %w", p.Name, err)
+			}
+			in.remotes[p.Name] = r
 		}
 		if err := in.binding(p).Validate(); err != nil {
 			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
@@ -124,6 +139,24 @@ func New(cfg Config) (*Inbox, error) {
 		in.producers[p.Name] = p
 	}
 	return in, nil
+}
+
+func (in *Inbox) remote(w *Webhook) (remote, error) {
+	if _, err := in.Store(w.Scope); err != nil {
+		return remote{}, err
+	}
+	if len(w.Secrets) == 0 {
+		return remote{}, errors.New("a signing secret is required")
+	}
+	r := remote{scope: w.Scope}
+	for _, raw := range w.Secrets {
+		secret, err := webhook.ParseSecret(raw)
+		if err != nil {
+			return remote{}, err
+		}
+		r.secrets = append(r.secrets, secret)
+	}
+	return r, nil
 }
 
 func (in *Inbox) binding(p Producer) notify.Producer {
@@ -154,8 +187,7 @@ func (in *Inbox) EraseUser(ctx context.Context, scope, userID string) error {
 
 // EraseUserTx joins the host's account erasure: it deletes the user's inbox,
 // fences delayed publications (postgres.Store.EraseRecipientTx) and blanks the
-// text of their feedback. Queued deliveries live in each producer's database:
-// erase them there too (river.Delivery.EraseRecipientTx).
+// text of their feedback.
 func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	store, err := in.Store(scope)
 	if err != nil {
@@ -185,8 +217,8 @@ func (in *Inbox) Publisher(scope, producer string) (notify.Publisher, error) {
 	return store.Publisher(in.binding(p))
 }
 
-// Apply binds a batch a declared producer delivered and applies it in scope.
-// It is the remote route's receiver and a local river.Transport's body.
+// Apply binds a batch a declared producer delivered and applies it in scope:
+// the producer route's receiver, and a host's own transport's.
 func (in *Inbox) Apply(ctx context.Context, scope, producer string, batch []notify.Mutation) error {
 	p, ok := in.producers[producer]
 	if !ok {

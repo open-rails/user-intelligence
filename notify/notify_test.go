@@ -10,7 +10,7 @@ const alice = "e75c6e8f-7ef2-4489-a2d1-a798eecc8aba"
 
 func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
 	base := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice}, Origin: Origin{System: "app", Scope: "tenant", ID: "event"},
-		Kind: "future.kind", CreatedAt: time.Now(), Visibility: VisibilityTenant}, Revision: 1}
+		Kind: "future.kind", CreatedAt: time.Now(), Visibility: VisibilityTenant}, Sequence: 1}
 	valid, err := ValidateMutation(base)
 	if err != nil || string(valid.Data) != "{}" {
 		t.Fatalf("extensible kind: %+v %v", valid, err)
@@ -25,7 +25,7 @@ func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
 		"no visibility":    func(v *Mutation) { v.Visibility = "" },
 		"app without ID":   func(v *Mutation) { v.Visibility = VisibilityApp },
 		"tenant with app":  func(v *Mutation) { v.AppID = "app" },
-		"zero revision":    func(v *Mutation) { v.Revision = 0 },
+		"zero sequence":    func(v *Mutation) { v.Sequence = 0 },
 		"NUL in data":      func(v *Mutation) { v.Data = []byte(`{"a":["ok",{"b":"x\u0000y"}]}`) },
 		"NUL in a key":     func(v *Mutation) { v.Data = []byte(`{"a\u0000":1}`) },
 	} {
@@ -39,12 +39,12 @@ func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
 	}
 }
 
-func TestWithdrawalUsesOnlyExactIdentityAndProducerRevision(t *testing.T) {
+func TestWithdrawalUsesOnlyExactIdentityAndSequence(t *testing.T) {
 	mutation := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice},
 		Origin: Origin{System: "contentkit", Scope: "app", ID: "comment.reply:B"}, Visibility: VisibilityApp, AppID: "app", Kind: "ignored"},
-		Revision: 2, Withdrawn: true}
+		Sequence: 2, Withdrawn: true}
 	withdrawn, err := ValidateMutation(mutation)
-	if err != nil || withdrawn.Origin != mutation.Origin || withdrawn.Revision != 2 || withdrawn.Kind != "" {
+	if err != nil || withdrawn.Origin != mutation.Origin || withdrawn.Sequence != 2 || withdrawn.Kind != "" {
 		t.Fatalf("withdrawal kept payload or lost identity: %+v %v", withdrawn, err)
 	}
 	mutation.Withdrawn, mutation.Kind = false, ""
@@ -68,8 +68,8 @@ func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			created := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
-			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Kind: "receipt", CreatedAt: created})
-			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue"})
+			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Sequence: 1, Kind: "receipt", CreatedAt: created})
+			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue", Sequence: 1})
 			r, rErr := ValidateRecipient(Recipient{Audience: AudienceUser, ID: test.id})
 			if test.want == "" {
 				if !errors.Is(pubErr, ErrInvalid) || !errors.Is(wErr, ErrInvalid) || !errors.Is(rErr, ErrInvalid) {
@@ -84,33 +84,39 @@ func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
 	}
 }
 
-// Producers name notices, never versions; one batch names each notice once,
-// whatever spelling of its recipient it uses.
-func TestABatchNamesEachNoticeOnce(t *testing.T) {
+// Every change carries its producer's sequence; one batch names each notice
+// once, whatever spelling of its recipient it uses.
+func TestABatchNamesEachNoticeOnceWithItsSequence(t *testing.T) {
 	created := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	upper := "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA"
-	pubs, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created},
-		{RecipientID: alice, ID: "renewal:2", Kind: "payment_failed", CreatedAt: created}})
-	if err != nil || len(pubs) != 2 || pubs[0].Revision != 0 || pubs[1].Withdrawn {
+	pubs, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 7, Kind: "payment_failed", CreatedAt: created},
+		{RecipientID: alice, ID: "renewal:2", Sequence: 8, Kind: "payment_failed", CreatedAt: created}})
+	if err != nil || len(pubs) != 2 || pubs[0].Sequence != 7 || pubs[1].Sequence != 8 || pubs[1].Withdrawn {
 		t.Fatalf("publications: %+v %v", pubs, err)
 	}
-	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created},
-		{RecipientID: upper, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 1, Kind: "payment_failed", CreatedAt: created},
+		{RecipientID: upper, ID: "renewal:1", Sequence: 2, Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("a notice published twice in one batch: %v", err)
 	}
-	ws, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1"}})
-	if err != nil || len(ws) != 1 || !ws[0].Withdrawn || ws[0].Revision != 0 {
+	ws, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1", Sequence: 9}})
+	if err != nil || len(ws) != 1 || !ws[0].Withdrawn || ws[0].Sequence != 9 {
 		t.Fatalf("withdrawals: %+v %v", ws, err)
 	}
-	if _, err := Withdrawals([]Withdrawal{{RecipientID: upper, ID: "renewal:1"}, {RecipientID: alice, ID: "renewal:1"}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Withdrawals([]Withdrawal{{RecipientID: upper, ID: "renewal:1", Sequence: 1}, {RecipientID: alice, ID: "renewal:1", Sequence: 2}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("a notice withdrawn twice in one batch: %v", err)
+	}
+	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a publication without a sequence: %v", err)
+	}
+	if _, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a withdrawal without a sequence: %v", err)
 	}
 }
 
 func TestProducerBindingOwnsNamespace(t *testing.T) {
 	p := Producer{Origin: OriginScope{System: "comments", Scope: "site"}, Visibility: VisibilityApp, AppID: "app-a"}
 	in := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA"},
-		Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Revision: 1}
+		Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Sequence: 1}
 	bound, err := p.Bind([]Mutation{in})
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +146,7 @@ func TestProducerBindingOwnsNamespace(t *testing.T) {
 }
 
 func TestMisconfiguredProducerIsNotABatchFault(t *testing.T) {
-	in := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice}, Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Revision: 1}
+	in := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice}, Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Sequence: 1}
 	for name, p := range map[string]Producer{
 		"no scope":        {Origin: OriginScope{System: "comments"}, Visibility: VisibilityTenant},
 		"no system":       {Origin: OriginScope{Scope: "site"}, Visibility: VisibilityTenant},
