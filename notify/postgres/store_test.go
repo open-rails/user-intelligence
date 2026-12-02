@@ -74,7 +74,7 @@ func input(id string) notify.Input {
 // publish applies in at producer revision 1 and returns the stored item.
 func publish(t *testing.T, s *Store, in notify.Input) notify.Item {
 	t.Helper()
-	if err := s.Apply(t.Context(), []notify.Mutation{{Input: in, Revision: 1}}); err != nil {
+	if err := s.Apply(t.Context(), []notify.Mutation{{Input: in, Sequence: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	n, err := stored(t.Context(), s, in)
@@ -173,7 +173,7 @@ func TestConcurrentApplyAndTransactionRollback(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 12)
 	for range 12 {
-		wg.Go(func() { errs <- s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 1}}) })
+		wg.Go(func() { errs <- s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 1}}) })
 	}
 	wg.Wait()
 	close(errs)
@@ -186,7 +186,7 @@ func TestConcurrentApplyAndTransactionRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: input("rolled-back"), Revision: 1}}); err != nil {
+	if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: input("rolled-back"), Sequence: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Rollback(ctx); err != nil {
@@ -256,14 +256,14 @@ func TestErasureFencesConcurrentAndDelayedPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- s.Apply(ctx, []notify.Mutation{{Input: input("racing"), Revision: 1}}) }()
+	go func() { result <- s.Apply(ctx, []notify.Mutation{{Input: input("racing"), Sequence: 1}}) }()
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = <-result; err != nil {
 		t.Fatalf("racing publication to an erased recipient must be dropped, not refused: %v", err)
 	}
-	if err = s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); err != nil {
+	if err = s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 2}}); err != nil {
 		t.Fatalf("delayed replay: %v", err)
 	}
 	var rows int
@@ -294,7 +294,7 @@ func TestOneErasedRecipientDoesNotBlockTheBatch(t *testing.T) {
 	}
 	tenantWide := input("batch-tenant")
 	tenantWide.Recipient.ID = carol
-	batch := []notify.Mutation{{Input: input("batch"), Revision: 1}, {Input: toBob, Revision: 1}, {Input: appOnly, Revision: 1}, {Input: tenantWide, Revision: 1}}
+	batch := []notify.Mutation{{Input: input("batch"), Sequence: 1}, {Input: toBob, Sequence: 1}, {Input: appOnly, Sequence: 1}, {Input: tenantWide, Sequence: 1}}
 	if err := s.Apply(ctx, batch); err != nil {
 		t.Fatalf("an erased recipient refused the batch: %v", err)
 	}
@@ -346,12 +346,12 @@ func TestDirectoryDropsMissingAndDeletedRecipients(t *testing.T) {
 	toErasedQueue := input("review")
 	toErasedQueue.Recipient = erasedQueue
 	batch := []notify.Mutation{
-		{Input: input("active"), Revision: 1},
-		{Input: deleted, Revision: 2, Withdrawn: true},
-		{Input: fresh, Revision: 1},
-		{Input: missing, Revision: 1},
-		{Input: toQueue, Revision: 1},
-		{Input: toErasedQueue, Revision: 1},
+		{Input: input("active"), Sequence: 1},
+		{Input: deleted, Sequence: 2, Withdrawn: true},
+		{Input: fresh, Sequence: 1},
+		{Input: missing, Sequence: 1},
+		{Input: toQueue, Sequence: 1},
+		{Input: toErasedQueue, Sequence: 1},
 	}
 	batch[0].Recipient.ID = strings.ToUpper(alice)
 	if err := s.Apply(ctx, batch); err != nil {
@@ -401,7 +401,7 @@ func TestOldTransactionSnapshotCannotResurrectErasedRecipient(t *testing.T) {
 			if err = s.EraseRecipient(ctx, in.Recipient); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Revision: 1}}); err == nil {
+			if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Sequence: 1}}); err == nil {
 				t.Fatal("old snapshot published after account erasure")
 			}
 		})

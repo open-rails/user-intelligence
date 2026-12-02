@@ -1,6 +1,6 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback, the notification delivery queue and delivery receipts. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM of a site's customers: their inbox, their feedback and delivery receipts. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
 
 | Package | What it holds |
 | --- | --- |
@@ -9,7 +9,7 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback,
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
-| `notify/river` | Queues publications in the producer's database and delivers them through a `Transport` in the host's River fleet. |
+| `notify/webhook` | Signed HTTP delivery (Standard Webhooks): a producer's `Publisher` for an inbox in another process, and the producer route's verification. |
 | `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
 
@@ -22,7 +22,8 @@ in, err := inbox.New(inbox.Config{
 	Pool: pool, Schema: "crm", AppID: "site-one", Directory: accounts,
 	Producers: []inbox.Producer{
 		{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: merchantID}, Visibility: notify.VisibilityTenant},
-		{Name: "comments", Origin: notify.OriginScope{System: "contentkit", Scope: "site"}, Visibility: notify.VisibilityApp, Permission: "inbox:publish:comments"},
+		{Name: "comments", Origin: notify.OriginScope{System: "contentkit", Scope: "site"}, Visibility: notify.VisibilityApp,
+			Webhook: &inbox.Webhook{Scope: tenantScope, Secrets: []string{commentsSecret}}},
 	},
 })
 identify := func(r *http.Request) (inbox.Viewer, error) {
@@ -30,8 +31,7 @@ identify := func(r *http.Request) (inbox.Viewer, error) {
 	if !ok {
 		return inbox.Viewer{}, inbox.ErrUnauthenticated
 	}
-	// grantsIn: the host's lookup of the credential's grants in this tenant.
-	v := inbox.Viewer{Scope: tenantScope, Permissions: grantsIn(tenantScope, claims)}
+	v := inbox.Viewer{Scope: tenantScope}
 	if claims.IsUser() { // the user's own sign-in, never an API key or personal token
 		v.UserID = claims.UserID
 	}
@@ -47,10 +47,10 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 | `PUT` / `DELETE /me/notifications/{id}/read` | Mark read or unread. |
 | `PUT` / `DELETE /me/notifications/{id}/dismiss` | Archive or restore. |
 | `POST /me/feedback` | The signed-in user's answer, `{prompt, subject, text}`: 201 with `{id, prompt, subject, text, created_at}`. |
-| `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`; its `Viewer` must hold the producer's `Permission`. |
+| `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`, signed with its `Webhook` secret; it applies in the webhook's `Scope`. |
 
-- `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. `Viewer.Permissions` are grants the caller holds in that `Scope`. The `/me` routes act on that user only; another user's notification is 404.
-- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
+- `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. The `/me` routes act on that user only; another user's notification is 404. The producer route never calls `identify`: its signature is its credential.
+- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `invalid_signature`, `stale_timestamp`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
 - Reads show tenant-wide notifications and those of `Config.AppID`. Reading never resolves the work an item describes.
 - The handler does no rate limiting, CORS or CSRF protection: mount it behind the host's own. AuthKit's former inbox budgets are a reference: 120 reads, 120 read or dismiss changes and 300 producer batches a minute per caller; 10 feedback answers a minute per user is ample.
 - Any body cap in front of `POST /notifications/{producer}` must admit `notify.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
@@ -82,43 +82,41 @@ page, err := answers.List(ctx, feedback.ListOptions{Prompt: "cancellation", Sinc
 
 ## Producers and delivery
 
-A notice is current state under a deterministic ID the producer builds, such as `subscription:<id>:payment_method_failed`. The producer publishes the current content whenever it changes and withdraws the notice once the problem is fixed. It keeps no state and never numbers versions: its channel numbers each notice's versions as it accepts them, in commit order, so a delayed older version never undoes a newer one. A batch names each notice once.
+A notice is current state under a deterministic ID the producer builds, such as `subscription:<id>:payment_method_failed`. The producer publishes the current content whenever it changes and withdraws the notice once the problem is fixed. Each change carries the producer's `Sequence` for that notice: positive and strictly increasing in the producer's commit order, such as the time of the fact behind it in microseconds. The inbox applies a change only past the notice's stored sequence, so a delayed or retried older change never undoes a newer one and a replay changes nothing. A batch names each notice once.
 
 - A publication over a shown notice updates it in place and marks it unread again, in case its recipient missed the change; `inbox.Config.QuietUpdates` keeps it read. An update is never a second notification, and the same content published again changes nothing.
-- A withdrawal, even of a notice never published, is kept as a tombstone. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
+- A withdrawal, even of a notice never published, is kept as a tombstone with its sequence. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
 
-A producer on the inbox's database publishes in process, numbered as it applies. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
+The producer retries delivery itself, from its own job queue: every transport is one attempt. An error wrapping `notify.ErrInvalid` or `notify.ErrConflict` is the batch's own fault and no retry fixes it; retry any other, `notify.ErrMisconfigured` (the receiver's configuration fault) included.
+
+A producer on the inbox's database publishes in process. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
 
 ```go
 billing, err := in.Publisher("site", "billing")
 key := "subscription:" + id + ":payment_method_failed"
-err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
-err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: key}}, tx)
+err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
+err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: key, Sequence: later}}, tx)
 ```
 
-A producer elsewhere queues its batches in its own database with `river.NewDelivery`, and `Delivery.RiverJobs` joins the host's River client (`github.com/open-rails/helpers/river`). Each destination is a `river.Transport`: `river.Remote` posts to another process's producer route with a bearer credential, and a local one calls `Inbox.Apply`.
+A producer elsewhere posts to the inbox's producer route with `webhook.NewPublisher`, signed per [Standard Webhooks](https://www.standardwebhooks.com): `webhook-id`, `webhook-timestamp` and `webhook-signature` (HMAC-SHA256 of `id.timestamp.body`). The host declares the producer with a `Webhook`: the scope its batches apply in and its secrets, `whsec_` and the base64 of 24-64 random bytes (`webhook.NewSecret`); list the new secret beside the old while rotating. It joins no transaction.
 
 ```go
-comments, err := river.Remote(river.RemoteConfig{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Token: serviceToken})
-delivery, err := river.NewDelivery(river.Config{Pool: pool, RiverSchema: "river", Schema: "crm", Destinations: map[string]river.Transport{"accounts": comments}, Logger: logger})
-publisher, err := delivery.Publisher("accounts")
+comments, err := webhook.NewPublisher(webhook.Config{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Secret: secret})
+err = comments.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "comment.reply", Data: data, CreatedAt: at}})
 ```
 
-`river.Migrate` installs `notification_versions` in the producer's database (ledger app `crm_notification_versions`): each notice's last version. A version is that database's clock in microseconds, and always past the notice's last one; the notice's row stays locked until the producer's transaction ends. A restored producer database therefore resumes from its clock, past every version numbered before the restore, provided its clock was not set back. `Delivery.EraseRecipientTx` erases a recipient's versions with their queued payloads.
-
-An error wrapping `river.ErrPermanent`, `notify.ErrInvalid` or `notify.ErrConflict` is a fault in the batch and cancels the job. `river.Remote` cancels only on the inbox's own refusals, 400 `invalid_request` and 409 `conflict`; every other answer retries, including a refused credential, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and `notify.ErrMisconfigured`, the receiver's own configuration fault. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
-
-Every node working the queue needs the same destinations, and a destination is drained before it is removed or renamed. Jobs hold recipients' payloads, and River keeps finished ones (by default 24 hours completed or cancelled, 7 days discarded), so keep the host client's retention periods short.
+- The route refuses a signature no secret made (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`); each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
+- Only the inbox's own refusals, 400 `invalid_request` and 409 `conflict`, are final. Every other answer is retried, including a refused signature, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and a 5xx. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
 ## Erasure
 
-`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. Queued payloads live in each producer's database: erase them there too with `Delivery.EraseRecipientTx`. A withdrawal keeps only its revision, not the content.
+`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content.
 
 ## Schema
 
 `notify/postgres.Migrate`, `feedback/postgres.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
 
-A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` and `notify/river.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
+A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
 
 ## UI package
 

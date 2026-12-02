@@ -30,14 +30,14 @@ func TestAppErasurePreservesSharedInboxAndFencesReplay(t *testing.T) {
 	if err != nil || len(page.Items) != len(keep) {
 		t.Fatalf("app erasure crossed inbox: %+v %v", page, err)
 	}
-	if err := s.Apply(ctx, []notify.Mutation{{Input: appA, Revision: 2}}); err != nil {
+	if err := s.Apply(ctx, []notify.Mutation{{Input: appA, Sequence: 2}}); err != nil {
 		t.Fatalf("app replay must be dropped: %v", err)
 	}
 	if _, err := stored(ctx, s, appA); !errors.Is(err, notify.ErrNotFound) {
 		t.Fatalf("app replay recreated erased item: %v", err)
 	}
 	for _, in := range keep {
-		if err := s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); err != nil {
+		if err := s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 2}}); err != nil {
 			t.Fatalf("shared/sibling event fenced: %v", err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestAppErasureRejectsOldSnapshot(t *testing.T) {
 	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Revision: 1}}); err == nil {
+	if err := s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Sequence: 1}}); err == nil {
 		t.Fatal("old snapshot bypassed app erasure")
 	}
 }

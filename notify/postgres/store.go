@@ -63,7 +63,7 @@ const columns = `id,audience,recipient,source,source_scope,source_id,kind,data,c
 
 func scan(row pgx.Row) (notify.Item, error) {
 	var n notify.Item
-	err := row.Scan(&n.ID, &n.Recipient.Audience, &n.Recipient.ID, &n.Origin.System, &n.Origin.Scope, &n.Origin.ID, &n.Kind, &n.Data, &n.CreatedAt, &n.ReadAt, &n.Status, &n.Severity, &n.ResolvedAt, &n.UpdatedAt, &n.Revision, &n.ActionRequested, &n.Origin.Subject, &n.DismissedAt, &n.Visibility, &n.AppID, &n.ProducerRevision, &n.Withdrawn)
+	err := row.Scan(&n.ID, &n.Recipient.Audience, &n.Recipient.ID, &n.Origin.System, &n.Origin.Scope, &n.Origin.ID, &n.Kind, &n.Data, &n.CreatedAt, &n.ReadAt, &n.Status, &n.Severity, &n.ResolvedAt, &n.UpdatedAt, &n.Revision, &n.ActionRequested, &n.Origin.Subject, &n.DismissedAt, &n.Visibility, &n.AppID, &n.ProducerSequence, &n.Withdrawn)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return n, notify.ErrNotFound
 	}
@@ -257,9 +257,7 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 }
 
 // EraseRecipient deletes an inbox and permanently fences delayed publications.
-// This is account erasure, not the operation for dismissing one item. Queued
-// deliveries live in each producer's database: erase them there too
-// (river.Delivery.EraseRecipientTx).
+// This is account erasure, not the operation for dismissing one item.
 func (s *Store) EraseRecipient(ctx context.Context, r notify.Recipient) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return s.EraseRecipientTx(ctx, tx, r) })
 }
