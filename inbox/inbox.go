@@ -1,0 +1,164 @@
+// Package inbox is the customer inbox a host mounts: the HTTP routes over the
+// notify/postgres store, the producers it admits and the host's server-side
+// access. The host's own authentication says who each request is (Identify);
+// this package never authenticates and never imports an auth system.
+package inbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/notify"
+	"github.com/open-rails/user-intelligence/notify/postgres"
+)
+
+// Viewer is who a request is, as the host's authentication proved it.
+type Viewer struct {
+	// Scope is the inbox namespace of the viewer's tenant, such as "site" or
+	// a tenant ID. Every request needs one.
+	Scope string
+	// UserID is the user's stable UUID, set only when the user signed in
+	// themselves. Leave it empty for an API key, a personal access token or a
+	// client's delegated token: those never read or change a user's inbox.
+	UserID string
+	// Permissions are grants the caller holds in Scope, never in another
+	// tenant: a remote producer's Permission.
+	Permissions []string
+}
+
+// Identify is the host's authentication. It returns an error wrapping
+// ErrUnauthenticated for a request without valid credentials (401); any other
+// error answers 500.
+type Identify func(*http.Request) (Viewer, error)
+
+// ErrUnauthenticated is Identify's answer for a request it cannot attribute.
+var ErrUnauthenticated = errors.New("inbox: unauthenticated")
+
+// Producer is one source of notifications the host admits. The binding is
+// fixed here, never by a batch.
+type Producer struct {
+	// Name is its path segment: 1-64 of a-z, 0-9, '-' and '_', starting with
+	// a letter.
+	Name string
+	// Origin is the system and scope its notifications come from.
+	Origin notify.OriginScope
+	// Visibility is notify.VisibilityTenant (every app of the tenant) or
+	// notify.VisibilityApp (this deployment's app, Config.AppID).
+	Visibility notify.Visibility
+	// Permission admits remote publication (POST /notifications/{Name}) by a
+	// caller whose Viewer holds it. Empty means in-process only.
+	Permission string
+}
+
+// Config is the host's inbox.
+type Config struct {
+	// Pool reaches the schema notify/postgres.Migrate prepared.
+	Pool   *pgxpool.Pool
+	Schema string
+	// AppID is this deployment's app. Reads show tenant-wide notifications
+	// and this app's; empty shows every app's and admits no app-visible
+	// producer.
+	AppID string
+	// Directory reports which users exist (notify.Directory). Nil treats every
+	// recipient as active.
+	Directory notify.Directory
+	Producers []Producer
+	// Logger records server failures; nil is slog.Default().
+	Logger *slog.Logger
+}
+
+// Inbox is a configured inbox, safe for concurrent use.
+type Inbox struct {
+	cfg       Config
+	producers map[string]Producer
+	log       *slog.Logger
+}
+
+// New checks cfg. It neither migrates nor opens connections.
+func New(cfg Config) (*Inbox, error) {
+	if cfg.Pool == nil {
+		return nil, errors.New("inbox: a PostgreSQL pool is required")
+	}
+	// A store checks the schema name and app ID; any scope will do.
+	if _, err := postgres.New(cfg.Pool, postgres.Config{Schema: cfg.Schema, Scope: "inbox", AppID: cfg.AppID}); err != nil {
+		return nil, fmt.Errorf("inbox: %w", err)
+	}
+	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), log: cfg.Logger}
+	if in.log == nil {
+		in.log = slog.Default()
+	}
+	origins := map[notify.OriginScope]string{}
+	for _, p := range cfg.Producers {
+		if !notify.ValidProducerName(p.Name) {
+			return nil, fmt.Errorf("inbox: invalid producer name %q", p.Name)
+		}
+		if _, ok := in.producers[p.Name]; ok {
+			return nil, fmt.Errorf("inbox: producer %q is declared twice", p.Name)
+		}
+		if p.Permission != strings.TrimSpace(p.Permission) {
+			return nil, fmt.Errorf("inbox: producer %q permission", p.Name)
+		}
+		if err := in.binding(p).Validate(); err != nil {
+			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
+		}
+		// An item's identity is its origin, not its producer's name: two
+		// producers on one origin could rewrite each other's items.
+		if other, ok := origins[p.Origin]; ok {
+			return nil, fmt.Errorf("inbox: producers %q and %q share an origin", other, p.Name)
+		}
+		origins[p.Origin] = p.Name
+		in.producers[p.Name] = p
+	}
+	return in, nil
+}
+
+func (in *Inbox) binding(p Producer) notify.Producer {
+	b := notify.Producer{Origin: p.Origin, Visibility: p.Visibility}
+	if p.Visibility == notify.VisibilityApp {
+		b.AppID = in.cfg.AppID
+	}
+	return b
+}
+
+// Store is scope's inbox as this deployment shows it: the host's server-side
+// reads, read and dismissal changes, workflow transitions and erasure.
+func (in *Inbox) Store(scope string) (*postgres.Store, error) {
+	return postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory})
+}
+
+// Publisher is a declared producer's in-process channel into scope's inbox,
+// on the inbox's own database (postgres.Store.Publisher).
+func (in *Inbox) Publisher(scope, producer string) (notify.Publisher, error) {
+	p, ok := in.producers[producer]
+	if !ok {
+		return nil, fmt.Errorf("inbox: producer %q is not declared", producer)
+	}
+	store, err := in.Store(scope)
+	if err != nil {
+		return nil, err
+	}
+	return store.Publisher(in.binding(p))
+}
+
+// Apply binds a batch a declared producer delivered and applies it in scope.
+// It is the remote route's receiver and a local river.Transport's body.
+func (in *Inbox) Apply(ctx context.Context, scope, producer string, batch []notify.Mutation) error {
+	p, ok := in.producers[producer]
+	if !ok {
+		return fmt.Errorf("%w: producer %q is not declared", notify.ErrMisconfigured, producer)
+	}
+	bound, err := in.binding(p).Bind(batch)
+	if err != nil {
+		return err
+	}
+	store, err := in.Store(scope)
+	if err != nil {
+		return fmt.Errorf("%w: %w", notify.ErrMisconfigured, err)
+	}
+	return store.Apply(ctx, bound)
+}

@@ -1,0 +1,30 @@
+// English is built in; every other locale is a full copy of this shape.
+export const en = {
+  title: "Notifications",
+  newNotice: "You have a new notification",
+  filter: "Notification filter",
+  all: "All",
+  unread: "Unread",
+  archived: "Archived",
+  refresh: "Refresh notifications",
+  signInHint: "Sign in to see your notifications.",
+  signIn: "Sign in",
+  loadFailed: "Notifications could not be loaded.",
+  tryAgain: "Try again",
+  loading: "Loading notifications…",
+  empty: "No notifications yet.",
+  emptyUnread: "You're all caught up.",
+  loadMore: "Show more",
+  open: "Needs action",
+  resolved: "Resolved",
+  dismissed: "Dismissed",
+  markRead: "Mark read",
+  markUnread: "Mark unread",
+  dismiss: "Dismiss",
+  restore: "Restore to inbox",
+  unreadLabel: "Notifications, unread items",
+  gone: "This notification is no longer available.",
+  actionFailed: "That didn't work. Try again.",
+}
+
+export type InboxMessages = typeof en

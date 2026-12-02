@@ -26,6 +26,8 @@ func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
 		"app without ID":   func(v *Mutation) { v.Visibility = VisibilityApp },
 		"tenant with app":  func(v *Mutation) { v.AppID = "app" },
 		"zero revision":    func(v *Mutation) { v.Revision = 0 },
+		"NUL in data":      func(v *Mutation) { v.Data = []byte(`{"a":["ok",{"b":"x\u0000y"}]}`) },
+		"NUL in a key":     func(v *Mutation) { v.Data = []byte(`{"a\u0000":1}`) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := base

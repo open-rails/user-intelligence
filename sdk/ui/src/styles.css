@@ -1,0 +1,287 @@
+/* @openrails/user-intelligence-ui: every rule is scoped under .uii. Components
+   read only --uii-* tokens; data-uii-theme picks the palette and appearance
+   variables land as inline custom properties that win over these blocks.
+   :where() keeps selectors at one class, so a host's own class overrides them. */
+
+.uii {
+  --uii-background: #ffffff;
+  --uii-foreground: #18181b;
+  --uii-muted: #f4f4f5;
+  --uii-muted-foreground: #71717a;
+  --uii-primary: #18181b;
+  --uii-primary-foreground: #fafafa;
+  --uii-accent: #f4f4f5;
+  --uii-border: #e4e4e7;
+  --uii-ring: #a1a1aa;
+  --uii-destructive: #dc2626;
+  --uii-radius: 0.625rem;
+  color-scheme: light;
+  color: var(--uii-foreground);
+  font-family: var(--uii-font, inherit);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.uii[data-uii-theme="dark"] {
+  --uii-background: #09090b;
+  --uii-foreground: #fafafa;
+  --uii-muted: #27272a;
+  --uii-muted-foreground: #a1a1aa;
+  --uii-primary: #e4e4e7;
+  --uii-primary-foreground: #18181b;
+  --uii-accent: #27272a;
+  --uii-border: rgb(255 255 255 / 0.1);
+  --uii-ring: #71717a;
+  --uii-destructive: #f87171;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  .uii[data-uii-theme="auto"] {
+    --uii-background: #09090b;
+    --uii-foreground: #fafafa;
+    --uii-muted: #27272a;
+    --uii-muted-foreground: #a1a1aa;
+    --uii-primary: #e4e4e7;
+    --uii-primary-foreground: #18181b;
+    --uii-accent: #27272a;
+    --uii-border: rgb(255 255 255 / 0.1);
+    --uii-ring: #71717a;
+    --uii-destructive: #f87171;
+    color-scheme: dark;
+  }
+}
+
+/* The host's shadcn tokens, light or dark by its own .dark class. */
+.uii[data-uii-theme="inherit"] {
+  --uii-background: var(--background);
+  --uii-foreground: var(--foreground);
+  --uii-muted: var(--muted);
+  --uii-muted-foreground: var(--muted-foreground);
+  --uii-primary: var(--primary);
+  --uii-primary-foreground: var(--primary-foreground);
+  --uii-accent: var(--accent);
+  --uii-border: var(--border);
+  --uii-ring: var(--ring);
+  --uii-destructive: var(--destructive);
+  --uii-radius: var(--radius, 0.625rem);
+  color-scheme: inherit;
+}
+
+:where(.uii) *,
+:where(.uii) *::before,
+:where(.uii) *::after {
+  box-sizing: border-box;
+}
+
+:where(.uii) p,
+:where(.uii) h2,
+:where(.uii) ul {
+  margin: 0;
+  padding: 0;
+}
+
+:where(section.uii) {
+  display: grid;
+  gap: 1rem;
+}
+
+:where(.uii) .uii-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+:where(.uii) .uii-title {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+:where(.uii) .uii-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid transparent;
+  border-radius: calc(var(--uii-radius) - 2px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+:where(.uii) .uii-button:hover:not(:disabled) {
+  background: var(--uii-accent);
+}
+
+:where(.uii) .uii-button:focus-visible {
+  outline: 2px solid var(--uii-ring);
+  outline-offset: 2px;
+}
+
+:where(.uii) .uii-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+:where(.uii) .uii-button[aria-pressed="true"] {
+  background: var(--uii-muted);
+}
+
+:where(.uii) .uii-outline {
+  justify-self: start;
+  border-color: var(--uii-border);
+  background: var(--uii-background);
+}
+
+:where(.uii) .uii-icon {
+  position: relative;
+  width: 2rem;
+  padding: 0;
+}
+
+:where(.uii) .uii-bell {
+  width: 2.25rem;
+  min-height: 2.25rem;
+}
+
+:where(.uii) .uii-dot {
+  position: absolute;
+  top: 0.375rem;
+  right: 0.375rem;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background: var(--uii-primary);
+  box-shadow: 0 0 0 2px var(--uii-background);
+}
+
+:where(.uii) .uii-filters {
+  display: flex;
+  gap: 0.25rem;
+}
+
+:where(.uii) .uii-signed-out,
+:where(.uii) .uii-failed {
+  display: grid;
+  justify-items: start;
+  gap: 0.5rem;
+  color: var(--uii-muted-foreground);
+}
+
+:where(.uii) .uii-failed [role="alert"],
+:where(.uii) .uii-error {
+  color: var(--uii-destructive);
+}
+
+:where(.uii) .uii-loading {
+  display: grid;
+  place-items: center;
+  min-height: 8rem;
+}
+
+:where(.uii) .uii-spinner {
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 2px solid var(--uii-border);
+  border-top-color: var(--uii-foreground);
+  border-radius: 9999px;
+  animation: uii-spin 0.8s linear infinite;
+}
+
+@keyframes uii-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+:where(.uii) .uii-empty {
+  padding: 2rem 0;
+  text-align: center;
+  color: var(--uii-muted-foreground);
+}
+
+:where(.uii) .uii-list {
+  display: grid;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--uii-border);
+  border-radius: var(--uii-radius);
+}
+
+:where(.uii) .uii-item {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+:where(.uii) .uii-item + .uii-item {
+  border-top: 1px solid var(--uii-border);
+}
+
+:where(.uii) .uii-item[data-unread="true"] {
+  background: color-mix(in oklab, var(--uii-primary) 5%, transparent);
+}
+
+:where(.uii) .uii-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--uii-muted-foreground);
+}
+
+:where(.uii) .uii-badge {
+  padding: 0 0.5rem;
+  border: 1px solid var(--uii-border);
+  border-radius: 9999px;
+  background: var(--uii-muted);
+  color: var(--uii-foreground);
+  font-weight: 500;
+}
+
+:where(.uii) .uii-badge[data-status="open"] {
+  background: transparent;
+}
+
+:where(.uii) .uii-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+:where(.uii) .uii-message {
+  display: grid;
+  gap: 0.25rem;
+}
+
+:where(.uii) .uii-message-title {
+  font-weight: 500;
+}
+
+:where(.uii) .uii-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.uii.uii-positioner {
+  z-index: 50;
+}
+
+:where(.uii) .uii-popup {
+  max-height: min(80vh, 40rem);
+  width: min(26rem, calc(100vw - 2rem));
+  overflow: auto;
+  padding: 1rem;
+  border: 1px solid var(--uii-border);
+  border-radius: calc(var(--uii-radius) + 4px);
+  background: var(--uii-background);
+  color: var(--uii-foreground);
+  box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  outline: none;
+}

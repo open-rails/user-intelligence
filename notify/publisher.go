@@ -73,3 +73,49 @@ func ValidateWithdrawal(in Withdrawal) (Withdrawal, error) {
 	in.RecipientID = id
 	return in, nil
 }
+
+// Publications validates a producer's batch and returns it as unbound
+// mutations: Producer.Bind stamps the origin scope and visibility.
+func Publications(batch []Publication) ([]Mutation, error) {
+	if len(batch) > MaxMutations {
+		return nil, fmt.Errorf("%w: at most %d publications", ErrInvalid, MaxMutations)
+	}
+	out := make([]Mutation, len(batch))
+	for i, item := range batch {
+		item, err := ValidatePublication(item)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: item.RecipientID}, Origin: Origin{ID: item.ID},
+			Kind: item.Kind, Data: item.Data, CreatedAt: item.CreatedAt, ActionRequested: item.ActionRequested, Severity: item.Severity}, Revision: item.Revision}
+	}
+	return out, nil
+}
+
+// Withdrawals is Publications for a batch of withdrawals.
+func Withdrawals(batch []Withdrawal) ([]Mutation, error) {
+	if len(batch) > MaxMutations {
+		return nil, fmt.Errorf("%w: at most %d withdrawals", ErrInvalid, MaxMutations)
+	}
+	out := make([]Mutation, len(batch))
+	for i, item := range batch {
+		item, err := ValidateWithdrawal(item)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: item.RecipientID}, Origin: Origin{ID: item.ID}}, Revision: item.Revision, Withdrawn: true}
+	}
+	return out, nil
+}
+
+// OneTx returns the transaction a Publisher call joins: nil to open its own,
+// or the one non-nil transaction supplied.
+func OneTx(tx []pgx.Tx) (pgx.Tx, error) {
+	if len(tx) > 1 || len(tx) == 1 && tx[0] == nil {
+		return nil, fmt.Errorf("%w: omit the transaction or supply exactly one non-nil transaction", ErrInvalid)
+	}
+	if len(tx) == 0 {
+		return nil, nil
+	}
+	return tx[0], nil
+}
