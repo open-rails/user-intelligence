@@ -82,21 +82,29 @@ page, err := answers.List(ctx, feedback.ListOptions{Prompt: "cancellation", Sinc
 
 ## Producers and delivery
 
-A producer on the inbox's database publishes in process. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
+A notice is current state under a deterministic ID the producer builds, such as `subscription:<id>:payment_method_failed`. The producer publishes the current content whenever it changes and withdraws the notice once the problem is fixed. It keeps no state and never numbers versions: its channel numbers each notice's versions as it accepts them, in commit order, so a delayed older version never undoes a newer one. A batch names each notice once.
+
+- A publication over a shown notice updates it in place and marks it unread again, in case its recipient missed the change; `inbox.Config.QuietUpdates` keeps it read. An update is never a second notification, and the same content published again changes nothing.
+- A withdrawal, even of a notice never published, is kept as a tombstone. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
+
+A producer on the inbox's database publishes in process, numbered as it applies. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
 
 ```go
 billing, err := in.Publisher("site", "billing")
-err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: "invoice:" + id, Revision: rev, Kind: "payment_failed", Data: data, CreatedAt: at}}, tx)
-err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: "invoice:" + id, Revision: rev + 1}}, tx)
+key := "subscription:" + id + ":payment_method_failed"
+err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
+err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: key}}, tx)
 ```
 
 A producer elsewhere queues its batches in its own database with `river.NewDelivery`, and `Delivery.RiverJobs` joins the host's River client (`github.com/open-rails/helpers/river`). Each destination is a `river.Transport`: `river.Remote` posts to another process's producer route with a bearer credential, and a local one calls `Inbox.Apply`.
 
 ```go
 comments, err := river.Remote(river.RemoteConfig{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Token: serviceToken})
-delivery, err := river.NewDelivery(pool, "river", map[string]river.Transport{"accounts": comments}, logger)
+delivery, err := river.NewDelivery(river.Config{Pool: pool, RiverSchema: "river", Schema: "crm", Destinations: map[string]river.Transport{"accounts": comments}, Logger: logger})
 publisher, err := delivery.Publisher("accounts")
 ```
+
+`river.Migrate` installs `notification_versions` in the producer's database (ledger app `crm_notification_versions`): each notice's last version. A version is that database's clock in microseconds, and always past the notice's last one; the notice's row stays locked until the producer's transaction ends. A restored producer database therefore resumes from its clock, past every version numbered before the restore, provided its clock was not set back. `Delivery.EraseRecipientTx` erases a recipient's versions with their queued payloads.
 
 An error wrapping `river.ErrPermanent`, `notify.ErrInvalid` or `notify.ErrConflict` is a fault in the batch and cancels the job. `river.Remote` cancels only on the inbox's own refusals, 400 `invalid_request` and 409 `conflict`; every other answer retries, including a refused credential, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and `notify.ErrMisconfigured`, the receiver's own configuration fault. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
@@ -110,7 +118,7 @@ Every node working the queue needs the same destinations, and a destination is d
 
 `notify/postgres.Migrate`, `feedback/postgres.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
 
-A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
+A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` and `notify/river.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
 
 ## UI package
 

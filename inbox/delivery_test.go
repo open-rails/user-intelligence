@@ -86,14 +86,30 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		must(t, err)
 		return transport
 	}
+	accounts := destination(s.url, "comments")
+	// replaying resends the delivered version with other content, as a sender
+	// that lost its versions would.
+	replaying := func(ctx context.Context, batch []notify.Mutation) error {
+		for i := range batch {
+			if err := pool.QueryRow(ctx, `SELECT producer_revision FROM `+pgx.Identifier{schema, "notifications"}.Sanitize()+` WHERE source_id=$1`,
+				batch[i].Origin.ID).Scan(&batch[i].Revision); err != nil {
+				return err
+			}
+		}
+		return accounts(ctx, batch)
+	}
+	// The producer's versions live beside the inbox here; usually they are in
+	// the producer's own database.
+	must(t, river.Migrate(ctx, pool, schema))
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	delivery, err := river.NewDelivery(pool, riverSchema, map[string]river.Transport{
-		"accounts": destination(s.url, "comments"),
-		"refused":  destination(s.url, "undeclared"),
-		"capped":   destination(capped.URL+"/api/inbox", "comments"),
-		"proxy":    destination(proxy.URL+"/api/inbox", "comments"),
-		"refusing": destination(proxy.URL+"/refusing", "comments"),
-	}, logger)
+	delivery, err := river.NewDelivery(river.Config{Pool: pool, RiverSchema: riverSchema, Schema: schema, Logger: logger, Destinations: map[string]river.Transport{
+		"accounts":  accounts,
+		"replaying": replaying,
+		"refused":   destination(s.url, "undeclared"),
+		"capped":    destination(capped.URL+"/api/inbox", "comments"),
+		"proxy":     destination(proxy.URL+"/api/inbox", "comments"),
+		"refusing":  destination(proxy.URL+"/refusing", "comments"),
+	}})
 	must(t, err)
 	sink, err := delivery.Publisher("accounts")
 	must(t, err)
@@ -105,14 +121,14 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 
 	tx, err := pool.Begin(ctx)
 	must(t, err)
-	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1", 1)}, tx))
+	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1")}, tx))
 	must(t, tx.Rollback(ctx))
 	if n := jobs(); n != 0 {
 		t.Fatalf("a rolled-back publication left %d jobs", n)
 	}
 	tx, err = pool.Begin(ctx)
 	must(t, err)
-	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1", 1)}, tx))
+	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1")}, tx))
 	must(t, tx.Commit(ctx))
 	if got := s.list("alice", ""); len(got.Items) != 0 {
 		t.Fatalf("a queued publication reached the inbox before delivery: %v", ids(got))
@@ -165,7 +181,7 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 	})
 
 	t.Run("a withdrawal delivered remotely disappears", func(t *testing.T) {
-		must(t, sink.Withdraw(ctx, []notify.Withdrawal{withdrawal(alice, "queued:1", 2)}))
+		must(t, sink.Withdraw(ctx, []notify.Withdrawal{withdrawal(alice, "queued:1")}))
 		next(riverqueue.EventKindJobCompleted)
 		if got := s.list("alice", ""); len(got.Items) != 0 {
 			t.Fatalf("withdrawn remotely, still listed: %v", ids(got))
@@ -176,7 +192,7 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		payload := json.RawMessage(`{"html":"` + strings.Repeat("<", 64<<10-len(`{"html":""}`)) + `"}`)
 		large := make([]notify.Publication, notify.MaxMutations)
 		for i := range large {
-			large[i] = notice(alice, fmt.Sprintf("large:%d", i), 1)
+			large[i] = notice(alice, fmt.Sprintf("large:%d", i))
 			large[i].Data = payload
 		}
 		must(t, sink.Publish(ctx, large))
@@ -199,14 +215,15 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 	})
 
 	t.Run("a conflicting batch is cancelled; a refused credential retries", func(t *testing.T) {
-		conflict := notice(alice, "large:0", 1)
-		must(t, sink.Publish(ctx, []notify.Publication{conflict}))
+		replayed, err := delivery.Publisher("replaying")
+		must(t, err)
+		must(t, replayed.Publish(ctx, []notify.Publication{notice(alice, "large:0")}))
 		if job := next(riverqueue.EventKindJobCancelled); !slices.ContainsFunc(job.Errors, func(e rivertype.AttemptError) bool { return strings.Contains(e.Error, "item changed") }) {
 			t.Fatalf("cancelled for %v", job.Errors)
 		}
 		refused, err := delivery.Publisher("refused")
 		must(t, err)
-		must(t, refused.Publish(ctx, []notify.Publication{notice(alice, "refused:1", 1)}))
+		must(t, refused.Publish(ctx, []notify.Publication{notice(alice, "refused:1")}))
 		if job := next(riverqueue.EventKindJobFailed); job.State != rivertype.JobStateRetryable {
 			t.Fatalf("a refused credential left the job %s", job.State)
 		}
@@ -216,7 +233,7 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		// About 1.2 MiB: within the inbox's bound, over the hosts' caps.
 		big := make([]notify.Publication, 20)
 		for i := range big {
-			big[i] = notice(alice, fmt.Sprintf("big:%d", i), 1)
+			big[i] = notice(alice, fmt.Sprintf("big:%d", i))
 			big[i].Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 60<<10) + `"}`)
 		}
 		for _, c := range []struct {
@@ -245,7 +262,7 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		}
 		refusing, err := delivery.Publisher("refusing")
 		must(t, err)
-		must(t, refusing.Publish(ctx, []notify.Publication{notice(alice, "refusing:1", 1)}))
+		must(t, refusing.Publish(ctx, []notify.Publication{notice(alice, "refusing:1")}))
 		next(riverqueue.EventKindJobCancelled)
 	})
 }

@@ -68,8 +68,8 @@ func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			created := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
-			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Revision: 1, Kind: "receipt", CreatedAt: created})
-			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue", Revision: 1})
+			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Kind: "receipt", CreatedAt: created})
+			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue"})
 			r, rErr := ValidateRecipient(Recipient{Audience: AudienceUser, ID: test.id})
 			if test.want == "" {
 				if !errors.Is(pubErr, ErrInvalid) || !errors.Is(wErr, ErrInvalid) || !errors.Is(rErr, ErrInvalid) {
@@ -81,6 +81,29 @@ func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
 				t.Fatalf("%q: publisher %q %v, withdrawal %q %v, store %q %v", test.id, pub.RecipientID, pubErr, w.RecipientID, wErr, r.ID, rErr)
 			}
 		})
+	}
+}
+
+// Producers name notices, never versions; one batch names each notice once,
+// whatever spelling of its recipient it uses.
+func TestABatchNamesEachNoticeOnce(t *testing.T) {
+	created := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	upper := "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA"
+	pubs, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created},
+		{RecipientID: alice, ID: "renewal:2", Kind: "payment_failed", CreatedAt: created}})
+	if err != nil || len(pubs) != 2 || pubs[0].Revision != 0 || pubs[1].Withdrawn {
+		t.Fatalf("publications: %+v %v", pubs, err)
+	}
+	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created},
+		{RecipientID: upper, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a notice published twice in one batch: %v", err)
+	}
+	ws, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1"}})
+	if err != nil || len(ws) != 1 || !ws[0].Withdrawn || ws[0].Revision != 0 {
+		t.Fatalf("withdrawals: %+v %v", ws, err)
+	}
+	if _, err := Withdrawals([]Withdrawal{{RecipientID: upper, ID: "renewal:1"}, {RecipientID: alice, ID: "renewal:1"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a notice withdrawn twice in one batch: %v", err)
 	}
 }
 

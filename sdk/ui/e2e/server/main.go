@@ -85,7 +85,6 @@ func main() {
 	mux.HandleFunc("POST /__fixture/notification", func(w http.ResponseWriter, r *http.Request) {
 		var n struct {
 			UserID, ID string
-			Revision   int64
 			Withdrawn  bool
 			Data       json.RawMessage
 		}
@@ -94,9 +93,9 @@ func main() {
 			return
 		}
 		if n.Withdrawn {
-			err = publisher.Withdraw(r.Context(), []notify.Withdrawal{{RecipientID: n.UserID, ID: n.ID, Revision: n.Revision}})
+			err = publisher.Withdraw(r.Context(), []notify.Withdrawal{{RecipientID: n.UserID, ID: n.ID}})
 		} else {
-			err = publisher.Publish(r.Context(), []notify.Publication{{RecipientID: n.UserID, ID: n.ID, Revision: n.Revision,
+			err = publisher.Publish(r.Context(), []notify.Publication{{RecipientID: n.UserID, ID: n.ID,
 				Kind: "export.ready", Data: n.Data, CreatedAt: time.Unix(1700000000, 0)}})
 		}
 		if err != nil {

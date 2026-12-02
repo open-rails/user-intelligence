@@ -144,7 +144,7 @@ func TestEraseUserBlanksFeedback(t *testing.T) {
 		"bob":   {Scope: "tenant-a", UserID: bob},
 	})
 	sink := s.publisher("tenant-a", "billing")
-	publish(t, sink, notice(alice, "invoice:1", 1), notice(bob, "invoice:2", 1))
+	publish(t, sink, notice(alice, "invoice:1"), notice(bob, "invoice:2"))
 	s.call("POST", "/me/feedback", "alice", cancellation("Too expensive.")).want(t, http.StatusCreated, "")
 	s.call("POST", "/me/feedback", "alice", cancellation("I read less now.")).want(t, http.StatusCreated, "")
 	s.call("POST", "/me/feedback", "bob", cancellation("Found another site.")).want(t, http.StatusCreated, "")
@@ -155,7 +155,7 @@ func TestEraseUserBlanksFeedback(t *testing.T) {
 	if got := s.list("alice", ""); len(got.Items) != 0 {
 		t.Fatalf("alice's inbox after erasure: %v", ids(got))
 	}
-	publish(t, sink, notice(alice, "invoice:3", 1))
+	publish(t, sink, notice(alice, "invoice:3"))
 	if got := s.list("alice", ""); len(got.Items) != 0 {
 		t.Fatalf("a publication after erasure: %v", ids(got))
 	}
