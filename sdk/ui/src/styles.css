@@ -269,6 +269,46 @@
   gap: 0.5rem;
 }
 
+:where(.uii.uii-feedback) {
+  display: grid;
+  gap: 0.5rem;
+}
+
+:where(.uii) .uii-label {
+  font-weight: 500;
+}
+
+:where(.uii) .uii-textarea {
+  width: 100%;
+  min-height: 6rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--uii-border);
+  border-radius: calc(var(--uii-radius) - 2px);
+  background: var(--uii-background);
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+
+:where(.uii) .uii-textarea:focus-visible {
+  outline: 2px solid var(--uii-ring);
+  outline-offset: 2px;
+}
+
+:where(.uii) .uii-primary {
+  justify-self: start;
+  background: var(--uii-primary);
+  color: var(--uii-primary-foreground);
+}
+
+:where(.uii) .uii-primary:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--uii-primary) 90%, transparent);
+}
+
+:where(.uii) [tabindex="-1"]:focus {
+  outline: none;
+}
+
 .uii.uii-positioner {
   z-index: 50;
 }

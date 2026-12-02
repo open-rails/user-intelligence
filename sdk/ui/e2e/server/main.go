@@ -1,6 +1,6 @@
 // Command server is the browser tests' host: the inbox handler on a disposable
 // PostgreSQL schema, a stand-in Identify (a bearer user ID is the signed-in
-// user), a fixture publisher and the built fixture page.
+// user), a fixture publisher, a feedback reader and the built fixture page.
 package main
 
 import (
@@ -19,6 +19,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/feedback"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
@@ -46,9 +48,6 @@ func main() {
 	}
 	defer pool.Close()
 	schema := "crm_browser_" + strings.ToLower(rand.Text())
-	if err := postgres.Migrate(ctx, pool, schema); err != nil {
-		log.Fatal(err)
-	}
 	defer func() {
 		drop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -56,6 +55,12 @@ func main() {
 			log.Print(err)
 		}
 	}()
+	if err := postgres.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
+	if err := feedbackpg.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
 
 	in, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{
 		{Name: "application", Origin: notify.OriginScope{System: "application", Scope: "browser"}, Visibility: notify.VisibilityTenant},
@@ -99,6 +104,18 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /__fixture/feedback", func(w http.ResponseWriter, r *http.Request) {
+		store, err := in.Feedback(scope)
+		if err == nil {
+			var page feedback.Page
+			if page, err = store.List(r.Context(), feedback.ListOptions{CustomerID: r.URL.Query().Get("user"), Limit: 100}); err == nil {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(page.Answers)
+				return
+			}
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	})
 	mux.Handle("/", http.FileServer(http.Dir(*static)))
 

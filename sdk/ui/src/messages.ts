@@ -25,6 +25,12 @@ export const en = {
   unreadLabel: "Notifications, unread items",
   gone: "This notification is no longer available.",
   actionFailed: "That didn't work. Try again.",
+  feedbackLabel: "Your feedback",
+  feedbackSubmit: "Send",
+  feedbackSending: "Sending…",
+  feedbackSent: "Thanks for your feedback.",
+  feedbackFailed: "Your feedback could not be sent. Try again.",
+  feedbackSignIn: "Sign in to send feedback.",
 }
 
 export type InboxMessages = typeof en

@@ -26,4 +26,10 @@ export const es: InboxMessages = {
   unreadLabel: "Notificaciones, elementos sin leer",
   gone: "Esta notificación ya no está disponible.",
   actionFailed: "No funcionó. Inténtalo de nuevo.",
+  feedbackLabel: "Tus comentarios",
+  feedbackSubmit: "Enviar",
+  feedbackSending: "Enviando…",
+  feedbackSent: "Gracias por tus comentarios.",
+  feedbackFailed: "No se pudieron enviar tus comentarios. Inténtalo de nuevo.",
+  feedbackSignIn: "Inicia sesión para enviar comentarios.",
 }

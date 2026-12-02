@@ -26,4 +26,10 @@ export const ko: InboxMessages = {
   unreadLabel: "알림, 읽지 않은 항목 있음",
   gone: "더 이상 사용할 수 없는 알림입니다.",
   actionFailed: "처리하지 못했습니다. 다시 시도하세요.",
+  feedbackLabel: "의견",
+  feedbackSubmit: "보내기",
+  feedbackSending: "보내는 중…",
+  feedbackSent: "의견을 보내 주셔서 감사합니다.",
+  feedbackFailed: "의견을 보내지 못했습니다. 다시 시도하세요.",
+  feedbackSignIn: "의견을 보내려면 로그인하세요.",
 }

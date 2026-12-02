@@ -26,4 +26,10 @@ export const zh: InboxMessages = {
   unreadLabel: "通知，有未读内容",
   gone: "此通知已不可用。",
   actionFailed: "操作未成功，请重试。",
+  feedbackLabel: "你的反馈",
+  feedbackSubmit: "发送",
+  feedbackSending: "正在发送…",
+  feedbackSent: "感谢你的反馈。",
+  feedbackFailed: "无法发送你的反馈，请重试。",
+  feedbackSignIn: "登录后即可发送反馈。",
 }
