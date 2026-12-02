@@ -6,6 +6,22 @@ name: ci
   pull_request: {}
   workflow_dispatch: {}
 jobs:
+  source:
+    name: Source branch
+    if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: master takes this repository's rc/* and release/* only
+      env:
+        HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        [ "$SAME_REPO" = true ] || { echo "master takes branches of this repository only" >&2; exit 1; }
+        case "$HEAD_REF" in
+        rc/*|release/*) ;;
+        *) echo "master takes rc/* and release/* only, not $HEAD_REF" >&2; exit 1 ;;
+        esac
   injection-scan:
     name: Injected Code Scan
     runs-on: ubuntu-latest
