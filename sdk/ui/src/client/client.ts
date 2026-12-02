@@ -1,5 +1,5 @@
 import { InboxError, readInboxError } from "./errors.js"
-import type { NotificationItem, NotificationListOptions, NotificationPage } from "./types.js"
+import type { FeedbackAnswer, FeedbackInput, NotificationItem, NotificationListOptions, NotificationPage } from "./types.js"
 
 export interface InboxClientOptions {
   /** Where the host mounted the inbox handler, such as "/api/inbox" or an absolute URL. */
@@ -17,6 +17,8 @@ export interface InboxClient {
   setRead(id: string, read?: boolean, signal?: AbortSignal): Promise<NotificationItem>
   /** Archives (or restores with false). */
   setDismissed(id: string, dismissed?: boolean, signal?: AbortSignal): Promise<NotificationItem>
+  /** Records the user's answer to a prompt; every call is a new answer. */
+  submitFeedback(feedback: FeedbackInput, signal?: AbortSignal): Promise<FeedbackAnswer>
   /** Calls listener after each change made through this client and on refresh(). */
   subscribe(listener: () => void): () => void
   /** Tells every view on this client to read again. */
@@ -24,8 +26,8 @@ export interface InboxClient {
 }
 
 /**
- * The signed-in user's inbox. A client belongs to one user: make a new one,
- * or call refresh(), when the user signs in, out or switches.
+ * The signed-in user's inbox and feedback. A client belongs to one user: make
+ * a new one, or call refresh(), when the user signs in, out or switches.
  */
 export function createInboxClient(options: InboxClientOptions): InboxClient {
   const base = options.baseUrl.replace(/\/+$/, "")
@@ -35,15 +37,20 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
     for (const listener of listeners) listener()
   }
 
-  const request = async <T>(method: string, path: string, signal?: AbortSignal, query?: URLSearchParams): Promise<T> => {
+  const request = async <T>(
+    method: string,
+    path: string,
+    { signal, query, body }: { signal?: AbortSignal; query?: URLSearchParams; body?: unknown } = {}
+  ): Promise<T> => {
     const extra = typeof options.headers === "function" ? await options.headers() : options.headers
     const headers = new Headers(extra)
     headers.set("Accept", "application/json")
+    if (body !== undefined) headers.set("Content-Type", "application/json")
     const search = query?.toString()
     const url = base + path + (search ? `?${search}` : "")
     let res: Response
     try {
-      res = await send(url, { method, headers, signal })
+      res = await send(url, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) })
     } catch (error) {
       if (signal?.aborted) throw error
       throw new InboxError(0, "network_error", error instanceof Error ? error.message : String(error))
@@ -53,7 +60,7 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
   }
   const item = (id: string) => `/me/notifications/${encodeURIComponent(id)}`
   const change = async (id: string, operation: "read" | "dismiss", on: boolean, signal?: AbortSignal) => {
-    const changed = await request<NotificationItem>(on ? "PUT" : "DELETE", `${item(id)}/${operation}`, signal)
+    const changed = await request<NotificationItem>(on ? "PUT" : "DELETE", `${item(id)}/${operation}`, { signal })
     refresh()
     return changed
   }
@@ -65,11 +72,13 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
       if (o.cursor) query.set("cursor", o.cursor)
       if (o.unread) query.set("unread", "true")
       if (o.dismissed) query.set("dismissed", "true")
-      return request("GET", "/me/notifications", signal, query)
+      return request("GET", "/me/notifications", { signal, query })
     },
-    get: (id, signal) => request("GET", item(id), signal),
+    get: (id, signal) => request("GET", item(id), { signal }),
     setRead: (id, read = true, signal) => change(id, "read", read, signal),
     setDismissed: (id, dismissed = true, signal) => change(id, "dismiss", dismissed, signal),
+    submitFeedback: ({ prompt, subject, text }, signal) =>
+      request("POST", "/me/feedback", { signal, body: { prompt, subject: subject ?? null, text } }),
     subscribe(listener) {
       listeners.add(listener)
       return () => {

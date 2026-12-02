@@ -26,4 +26,10 @@ export const de: InboxMessages = {
   unreadLabel: "Benachrichtigungen, ungelesene Einträge",
   gone: "Diese Benachrichtigung ist nicht mehr verfügbar.",
   actionFailed: "Das hat nicht geklappt. Versuche es erneut.",
+  feedbackLabel: "Dein Feedback",
+  feedbackSubmit: "Senden",
+  feedbackSending: "Wird gesendet…",
+  feedbackSent: "Danke für dein Feedback.",
+  feedbackFailed: "Dein Feedback konnte nicht gesendet werden. Versuche es erneut.",
+  feedbackSignIn: "Melde dich an, um Feedback zu senden.",
 }

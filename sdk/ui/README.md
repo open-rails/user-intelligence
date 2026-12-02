@@ -1,6 +1,6 @@
 # @openrails/user-intelligence-ui
 
-The User Intelligence customer inbox in the browser: a framework-free client, React hooks and themeable `NotificationInbox` and `NotificationBell` components. It talks to the `inbox` handler a host mounts and needs no auth library: pass the base URL and the host's authenticating `fetch` or headers.
+The User Intelligence customer inbox and feedback box in the browser: a framework-free client, React hooks and themeable `NotificationInbox`, `NotificationBell` and `FeedbackBox` components. It talks to the `inbox` handler a host mounts and needs no auth library: pass the base URL and the host's authenticating `fetch` or headers.
 
 ```tsx
 import "@openrails/user-intelligence-ui/styles.css"

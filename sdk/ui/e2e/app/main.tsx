@@ -1,9 +1,10 @@
 // The browser tests' host page. Signing in is a stand-in: the user ID is the
 // bearer credential the fixture server's Identify accepts, kept for the tab.
-import { StrictMode, useMemo, useSyncExternalStore } from "react"
+import { StrictMode, useMemo, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import "../../src/styles.css"
 import {
+  FeedbackBox,
   NotificationBell,
   NotificationInbox,
   createInboxClient,
@@ -53,6 +54,25 @@ function UnreadProbe({ client }: { client: InboxClient }) {
   return <output data-testid="unread-probe">{String(unread)}</output>
 }
 
+function Feedback({ client }: { client: InboxClient }) {
+  const [submitted, setSubmitted] = useState("")
+  // The probe sits outside the box: <output> is a status role too.
+  return (
+    <>
+      <div data-testid="feedback">
+        <FeedbackBox
+          client={client}
+          prompt="cancellation"
+          subject={{ system: "openrails", type: "subscription", id: "sub_browser" }}
+          messages={{ feedbackLabel: "Why are you canceling?" }}
+          onSubmitted={(answer) => setSubmitted(answer.id)}
+        />
+      </div>
+      <output data-testid="feedback-submitted">{submitted}</output>
+    </>
+  )
+}
+
 function App() {
   const current = useSyncExternalStore(session.subscribe, session.get)
   // One client per signed-in user.
@@ -70,6 +90,7 @@ function App() {
       <output data-testid="session-user">{current ?? ""}</output>
       {params.has("notifications") && <Probe client={client} />}
       {params.has("unread-probe") && <UnreadProbe client={client} />}
+      {params.has("feedback") && <Feedback key={current} client={client} />}
       {params.has("notification-widgets") && (
         <>
           <NotificationBell client={client} renderItem={(item) => <p>{item.origin.id}</p>} />

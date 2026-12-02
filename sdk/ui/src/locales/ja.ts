@@ -26,4 +26,10 @@ export const ja: InboxMessages = {
   unreadLabel: "通知、未読あり",
   gone: "この通知はもう利用できません。",
   actionFailed: "操作できませんでした。もう一度お試しください。",
+  feedbackLabel: "ご意見",
+  feedbackSubmit: "送信",
+  feedbackSending: "送信中…",
+  feedbackSent: "ご意見ありがとうございます。",
+  feedbackFailed: "ご意見を送信できませんでした。もう一度お試しください。",
+  feedbackSignIn: "ご意見を送信するにはログインしてください。",
 }

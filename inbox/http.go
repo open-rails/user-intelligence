@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 )
@@ -56,6 +57,19 @@ func Wire(n notify.Item) Notification {
 		ReadAt: n.ReadAt, DismissedAt: n.DismissedAt, ResolvedAt: n.ResolvedAt, Revision: n.Revision}
 }
 
+// Answer is one feedback answer as the customer who gave it sees it.
+type Answer struct {
+	ID        string            `json:"id"`
+	Prompt    string            `json:"prompt"`
+	Subject   *feedback.Subject `json:"subject"`
+	Text      string            `json:"text"`
+	CreatedAt time.Time         `json:"created_at"`
+}
+
+// MaxFeedbackBytes bounds a feedback request body: the longest answer
+// (feedback.MaxTextLength) with every character JSON-escaped, and the rest.
+const MaxFeedbackBytes = 64 << 10
+
 // Error codes on the wire: {"error":{"code":…,"message":…}}. On the producer
 // route, invalid_request and conflict are the batch's own faults, which
 // river.Remote cancels; malformed_batch (a body it cannot decode, such as a
@@ -79,6 +93,7 @@ const (
 //	GET            /me/notifications/{id}
 //	PUT | DELETE   /me/notifications/{id}/read
 //	PUT | DELETE   /me/notifications/{id}/dismiss
+//	POST           /me/feedback                       {prompt, subject, text}: one answer
 //	POST           /notifications/{producer}          a remote producer's batch
 //
 // The /me routes act on the signed-in user only. identify runs once per
@@ -86,9 +101,10 @@ const (
 //
 // The handler does no rate limiting, CORS or CSRF protection of its own: mount
 // it behind the host's. A per-user limiter in the spirit of AuthKit's former
-// inbox budgets is 120 reads, 120 read or dismiss changes and 300 producer
-// batches a minute. Any body cap in front of the producer route must admit
-// notify.MaxBatchBytes; a smaller one answers 500 and the sender retries.
+// inbox budgets is 120 reads, 120 read or dismiss changes, 10 feedback answers
+// and 300 producer batches a minute. Any body cap in front of the producer
+// route must admit notify.MaxBatchBytes; a smaller one answers 500 and the
+// sender retries.
 func (in *Inbox) Handler(identify Identify) http.Handler {
 	if identify == nil {
 		panic("inbox: Handler needs an Identify function")
@@ -101,6 +117,7 @@ func (in *Inbox) Handler(identify Identify) http.Handler {
 	mux.HandleFunc("DELETE /me/notifications/{id}/read", h.mark(false, false))
 	mux.HandleFunc("PUT /me/notifications/{id}/dismiss", h.mark(true, true))
 	mux.HandleFunc("DELETE /me/notifications/{id}/dismiss", h.mark(false, true))
+	mux.HandleFunc("POST /me/feedback", h.answer)
 	mux.HandleFunc("POST /notifications/{producer}", h.publish)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusNotFound, CodeNotFound, "no such route")
@@ -130,22 +147,32 @@ func (h *handler) viewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) 
 	return v, true
 }
 
-// user resolves the signed-in user's inbox.
-func (h *handler) user(w http.ResponseWriter, r *http.Request) (*postgres.Store, notify.Recipient, bool) {
+// me resolves the signed-in user: the viewer's scope and canonical user ID.
+// Any other credential is 401.
+func (h *handler) me(w http.ResponseWriter, r *http.Request) (scope, id string, ok bool) {
 	v, ok := h.viewer(w, r)
 	if !ok {
-		return nil, notify.Recipient{}, false
+		return "", "", false
 	}
 	if v.UserID == "" {
 		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
-		return nil, notify.Recipient{}, false
+		return "", "", false
 	}
 	id, err := notify.CanonicalID(v.UserID)
 	if err != nil {
 		h.internal(w, r, "identify", err)
+		return "", "", false
+	}
+	return v.Scope, id, true
+}
+
+// user resolves the signed-in user's inbox.
+func (h *handler) user(w http.ResponseWriter, r *http.Request) (*postgres.Store, notify.Recipient, bool) {
+	scope, id, ok := h.me(w, r)
+	if !ok {
 		return nil, notify.Recipient{}, false
 	}
-	store, err := h.inbox.Store(v.Scope)
+	store, err := h.inbox.Store(scope)
 	if err != nil {
 		h.internal(w, r, "store", err)
 		return nil, notify.Recipient{}, false
@@ -219,6 +246,49 @@ func (h *handler) item(w http.ResponseWriter, r *http.Request, n notify.Item, er
 	writeJSON(w, http.StatusOK, Wire(n))
 }
 
+// answer records the signed-in user's answer. The subject is their claim,
+// kept as context; nothing checks it.
+func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
+	scope, me, ok := h.me(w, r)
+	if !ok {
+		return
+	}
+	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
+		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxFeedbackBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "feedback exceeds its bound")
+		return
+	} else if err != nil {
+		h.internal(w, r, "read feedback", err)
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var in struct {
+		Prompt  string            `json:"prompt"`
+		Subject *feedback.Subject `json:"subject"`
+		Text    string            `json:"text"`
+	}
+	if err = dec.Decode(&in); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		reply(w, http.StatusBadRequest, CodeInvalidRequest, "body must be {\"prompt\", \"subject\", \"text\"}")
+		return
+	}
+	store, err := h.inbox.Feedback(scope)
+	if err != nil {
+		h.internal(w, r, "feedback store", err)
+		return
+	}
+	a, err := store.Record(r.Context(), feedback.Input{CustomerID: me, Prompt: in.Prompt, Subject: in.Subject, Text: in.Text, Producer: feedback.ProducerCustomer})
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, Answer{ID: a.ID, Prompt: a.Prompt, Subject: a.Subject, Text: a.Text, CreatedAt: a.CreatedAt})
+}
+
 // publish receives a remote producer's batch (river.Remote). Only the batch's
 // own faults answer 4xx with a code river.Remote cancels on; anything the
 // host or the network caused answers so the sender retries.
@@ -272,7 +342,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, notify.ErrNotFound):
 		reply(w, http.StatusNotFound, CodeNotFound, "no such notification")
-	case errors.Is(err, notify.ErrInvalid):
+	case errors.Is(err, notify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 	case errors.Is(err, notify.ErrConflict):
 		reply(w, http.StatusConflict, CodeConflict, err.Error())

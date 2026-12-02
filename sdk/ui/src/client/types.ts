@@ -41,3 +41,31 @@ export interface NotificationListOptions {
   /** The archive instead of the inbox. */
   dismissed?: boolean
 }
+
+/** The longest answer the server records, in characters. */
+export const FEEDBACK_MAX_LENGTH = 5000
+
+/** What an answer is about: an object in another system, such as an OpenRails subscription. */
+export interface FeedbackSubject {
+  system: string
+  type: string
+  id: string
+}
+
+export interface FeedbackInput {
+  /** What asked, such as "cancellation": a-z, 0-9, "-" and "_". */
+  prompt: string
+  /** The user's claim, kept as context; nothing checks it. */
+  subject?: FeedbackSubject | null
+  /** 1 to FEEDBACK_MAX_LENGTH characters; the server trims it. */
+  text: string
+}
+
+/** One recorded answer as its author sees it (inbox.Answer). */
+export interface FeedbackAnswer {
+  id: string
+  prompt: string
+  subject: FeedbackSubject | null
+  text: string
+  created_at: string
+}

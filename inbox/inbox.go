@@ -1,5 +1,6 @@
-// Package inbox is the customer inbox a host mounts: the HTTP routes over the
-// notify/postgres store, the producers it admits and the host's server-side
+// Package inbox is what a host mounts of User Intelligence: the customer
+// inbox's and feedback's HTTP routes over the notify/postgres and
+// feedback/postgres stores, the producers it admits and the host's server-side
 // access. The host's own authentication says who each request is (Identify);
 // this package never authenticates and never imports an auth system.
 package inbox
@@ -12,7 +13,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 )
@@ -24,7 +27,8 @@ type Viewer struct {
 	Scope string
 	// UserID is the user's stable UUID, set only when the user signed in
 	// themselves. Leave it empty for an API key, a personal access token or a
-	// client's delegated token: those never read or change a user's inbox.
+	// client's delegated token: those never read or change a user's inbox or
+	// answer for them.
 	UserID string
 	// Permissions are grants the caller holds in Scope, never in another
 	// tenant: a remote producer's Permission.
@@ -57,7 +61,8 @@ type Producer struct {
 
 // Config is the host's inbox.
 type Config struct {
-	// Pool reaches the schema notify/postgres.Migrate prepared.
+	// Pool reaches the schema notify/postgres.Migrate and
+	// feedback/postgres.Migrate prepared.
 	Pool   *pgxpool.Pool
 	Schema string
 	// AppID is this deployment's app. Reads show tenant-wide notifications
@@ -129,6 +134,37 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 // reads, read and dismissal changes, workflow transitions and erasure.
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 	return postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory})
+}
+
+// Feedback is scope's customer feedback: the host's server-side Record (an
+// importer's answers) and List (staff reads).
+func (in *Inbox) Feedback(scope string) (*feedbackpg.Store, error) {
+	return feedbackpg.New(in.cfg.Pool, feedbackpg.Config{Schema: in.cfg.Schema, Scope: scope})
+}
+
+// EraseUser erases what User Intelligence holds of a user in scope, in a new
+// transaction. See EraseUserTx.
+func (in *Inbox) EraseUser(ctx context.Context, scope, userID string) error {
+	return pgx.BeginFunc(ctx, in.cfg.Pool, func(tx pgx.Tx) error { return in.EraseUserTx(ctx, tx, scope, userID) })
+}
+
+// EraseUserTx joins the host's account erasure: it deletes the user's inbox,
+// fences delayed publications (postgres.Store.EraseRecipientTx) and blanks the
+// text of their feedback. Queued deliveries live in each producer's database:
+// erase them there too (river.Delivery.EraseRecipientTx).
+func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	store, err := in.Store(scope)
+	if err != nil {
+		return err
+	}
+	answers, err := in.Feedback(scope)
+	if err != nil {
+		return err
+	}
+	if err := store.EraseRecipientTx(ctx, tx, notify.User(userID)); err != nil {
+		return err
+	}
+	return answers.EraseCustomerTx(ctx, tx, userID)
 }
 
 // Publisher is a declared producer's in-process channel into scope's inbox,
