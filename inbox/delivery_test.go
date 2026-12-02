@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -56,17 +57,42 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		"service": {Scope: "tenant-a", Permissions: []string{publishComments}},
 	})
 
+	// The same inbox behind a host's 1 MiB body cap.
+	capped := httptest.NewServer(http.MaxBytesHandler(s.handler, 1<<20))
+	t.Cleanup(capped.Close)
+	// Something other than the inbox answering in its place: a proxy that caps
+	// bodies at 1 MiB, one that answers a bare 400, and the inbox's own refusal.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch {
+		case r.ContentLength > 1<<20:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = io.WriteString(w, `{"error":{"code":"body_too_large","message":"request body too large"}}`)
+		case strings.HasPrefix(r.URL.Path, "/refusing/"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":"invalid_request","message":"refused"}}`)
+		default:
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(proxy.Close)
+
 	lost := &lostResponse{}
-	destination := func(producer string) river.Transport {
-		transport, err := river.Remote(river.RemoteConfig{BaseURL: s.url, Producer: producer, HTTPClient: &http.Client{Transport: lost},
+	destination := func(base, producer string) river.Transport {
+		transport, err := river.Remote(river.RemoteConfig{BaseURL: base, Producer: producer, HTTPClient: &http.Client{Transport: lost},
 			Token: func(context.Context) (string, error) { return "service", nil }})
 		must(t, err)
 		return transport
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	delivery, err := river.NewDelivery(pool, riverSchema, map[string]river.Transport{
-		"accounts": destination("comments"),
-		"refused":  destination("undeclared"),
+		"accounts": destination(s.url, "comments"),
+		"refused":  destination(s.url, "undeclared"),
+		"capped":   destination(capped.URL+"/api/inbox", "comments"),
+		"proxy":    destination(proxy.URL+"/api/inbox", "comments"),
+		"refusing": destination(proxy.URL+"/refusing", "comments"),
 	}, logger)
 	must(t, err)
 	sink, err := delivery.Publisher("accounts")
@@ -175,7 +201,7 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 	t.Run("a conflicting batch is cancelled; a refused credential retries", func(t *testing.T) {
 		conflict := notice(alice, "large:0", 1)
 		must(t, sink.Publish(ctx, []notify.Publication{conflict}))
-		if job := next(riverqueue.EventKindJobCancelled); !slices.ContainsFunc(job.Errors, func(e rivertype.AttemptError) bool { return strings.Contains(e.Error, "409") }) {
+		if job := next(riverqueue.EventKindJobCancelled); !slices.ContainsFunc(job.Errors, func(e rivertype.AttemptError) bool { return strings.Contains(e.Error, "item changed") }) {
 			t.Fatalf("cancelled for %v", job.Errors)
 		}
 		refused, err := delivery.Publisher("refused")
@@ -184,5 +210,42 @@ func TestRemoteDeliveryThroughRiver(t *testing.T) {
 		if job := next(riverqueue.EventKindJobFailed); job.State != rivertype.JobStateRetryable {
 			t.Fatalf("a refused credential left the job %s", job.State)
 		}
+	})
+
+	t.Run("only the inbox's own refusals cancel", func(t *testing.T) {
+		// About 1.2 MiB: within the inbox's bound, over the hosts' caps.
+		big := make([]notify.Publication, 20)
+		for i := range big {
+			big[i] = notice(alice, fmt.Sprintf("big:%d", i), 1)
+			big[i].Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 60<<10) + `"}`)
+		}
+		for _, c := range []struct {
+			destination string
+			batch       []notify.Publication
+			answer      string
+		}{
+			{"capped", big, ""},
+			{"proxy", big, "413"},
+			{"proxy", big[:1], "400"},
+		} {
+			p, err := delivery.Publisher(c.destination)
+			must(t, err)
+			must(t, p.Publish(ctx, c.batch))
+			job := next(riverqueue.EventKindJobFailed)
+			if job.State != rivertype.JobStateRetryable || !strings.Contains(job.Errors[len(job.Errors)-1].Error, c.answer) {
+				t.Fatalf("%s (%d notices) left the job %s: %v", c.destination, len(c.batch), job.State, job.Errors)
+			}
+		}
+		store, err := s.inbox.Store("tenant-a")
+		must(t, err)
+		page, err := store.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100})
+		must(t, err)
+		if slices.ContainsFunc(page.Items, func(n notify.Item) bool { return strings.HasPrefix(n.Origin.ID, "big:") }) {
+			t.Fatal("a capped batch reached the inbox")
+		}
+		refusing, err := delivery.Publisher("refusing")
+		must(t, err)
+		must(t, refusing.Publish(ctx, []notify.Publication{notice(alice, "refusing:1", 1)}))
+		next(riverqueue.EventKindJobCancelled)
 	})
 }

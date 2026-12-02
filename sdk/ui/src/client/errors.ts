@@ -6,6 +6,7 @@ export type InboxErrorCode =
   | "invalid_request"
   | "conflict"
   | "payload_too_large"
+  | "malformed_batch"
   | "unsupported_media_type"
   | "internal_error"
   | "network_error"

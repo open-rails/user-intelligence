@@ -24,11 +24,16 @@ in, err := inbox.New(inbox.Config{
 	},
 })
 identify := func(r *http.Request) (inbox.Viewer, error) {
-	s, err := sessions.Verify(r) // the host's own authentication
-	if err != nil {
+	claims, ok := verify.ClaimsFromContext(r.Context()) // the host's own auth; here AuthKit's
+	if !ok {
 		return inbox.Viewer{}, inbox.ErrUnauthenticated
 	}
-	return inbox.Viewer{Scope: "site", UserID: s.UserID, Permissions: s.Permissions}, nil
+	// grantsIn: the host's lookup of the credential's grants in this tenant.
+	v := inbox.Viewer{Scope: tenantScope, Permissions: grantsIn(tenantScope, claims)}
+	if claims.IsUser() { // the user's own sign-in, never an API key or personal token
+		v.UserID = claims.UserID
+	}
+	return v, nil
 }
 mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 ```
@@ -41,16 +46,17 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 | `PUT` / `DELETE /me/notifications/{id}/dismiss` | Archive or restore. |
 | `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`; its `Viewer` must hold the producer's `Permission`. |
 
-- `Viewer.Scope` is the tenant's inbox namespace and `Viewer.UserID` the user's UUID. The `/me` routes act on that user only; another user's notification is 404.
-- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at}`. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
+- `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. `Viewer.Permissions` are grants the caller holds in that `Scope`. The `/me` routes act on that user only; another user's notification is 404.
+- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
 - Reads show tenant-wide notifications and those of `Config.AppID`. Reading never resolves the work an item describes.
-- The handler does no rate limiting and no CORS: mount it behind the host's own.
+- The handler does no rate limiting, CORS or CSRF protection: mount it behind the host's own. AuthKit's former inbox budgets are a reference: 120 reads, 120 read or dismiss changes and 300 producer batches a minute per caller.
+- Any body cap in front of `POST /notifications/{producer}` must admit `notify.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
 - `Inbox.Store(scope)` is the same inbox for the host's server-side reads, read and dismissal changes, workflow transitions and erasure.
 
 ## Identity
 
 - A recipient ID is a UUID. Every spelling is stored in canonical lowercase form (`notify.CanonicalID`), so publisher and store agree.
-- A producer's namespace and visibility are fixed where it is declared (`inbox.Producer`, `notify.Producer.Bind`); a batch cannot choose its own. An origin's visibility never changes; give a producer a new origin scope to change it.
+- A producer's namespace and visibility are fixed where it is declared (`inbox.Producer`, `notify.Producer.Bind`); a batch cannot choose its own. Each producer has an origin of its own (`inbox.New` refuses two on one), since an item's identity is its origin. An origin's visibility never changes; give a producer a new origin scope to change it.
 - `Config.Directory` reports which users exist and which are deleted but restorable. Missing users receive nothing; deleted ones receive only withdrawals, so a restore revives nothing. Operator queues are never looked up.
 - A host that signs customers in with AuthKit passes AuthKit account IDs, implements `Directory` over its accounts and builds the `Viewer` from the verified session.
 
@@ -72,7 +78,7 @@ delivery, err := river.NewDelivery(pool, "river", map[string]river.Transport{"ac
 publisher, err := delivery.Publisher("accounts")
 ```
 
-An error wrapping `river.ErrPermanent`, `notify.ErrInvalid` or `notify.ErrConflict` is a fault in the batch and cancels the job; `river.Remote` reports a 400 or 413 as `ErrInvalid` and a 409 as `ErrConflict`. Any other error retries it, including a refused credential and `notify.ErrMisconfigured`, the receiver's own configuration fault.
+An error wrapping `river.ErrPermanent`, `notify.ErrInvalid` or `notify.ErrConflict` is a fault in the batch and cancels the job. `river.Remote` cancels only on the inbox's own refusals, 400 `invalid_request` and 409 `conflict`; every other answer retries, including a refused credential, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and `notify.ErrMisconfigured`, the receiver's own configuration fault. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
 Every node working the queue needs the same destinations, and a destination is drained before it is removed or renamed. Jobs hold recipients' payloads, and River keeps finished ones (by default 24 hours completed or cancelled, 7 days discarded), so keep the host client's retention periods short.
 
@@ -109,5 +115,6 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 - A client belongs to one user. Make a new one when the user changes, or call `client.refresh()` after signing in; a 401 shows the inbox's sign-in hint and hides the bell.
 - Views read when shown, when the page returns, and after any change made through the client; never on a timer.
+- `data` is the producer's and passes through unescaped: a `renderItem` must never inject its HTML unsanitized.
 - `appearance.theme` is `light`, `dark`, `auto` (the default) or `inherit`, which reads the host's shadcn tokens and `.dark` class. `appearance.variables` sets `--uii-*` tokens.
 - `pnpm check` typechecks, lints and builds; `pnpm test` runs the browser tests against `sdk/ui/e2e/server`, the inbox on a disposable schema in `USER_INTELLIGENCE_TEST_URL`.

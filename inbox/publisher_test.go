@@ -75,6 +75,11 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 		t.Fatalf("publication opened %d more connections", after-before)
 	}
 
+	nul := notice(alice, "nul", 1)
+	nul.Data = json.RawMessage(`{"title":"a\u0000b"}`)
+	if err := sink.Publish(t.Context(), []notify.Publication{nul}); !errors.Is(err, notify.ErrInvalid) {
+		t.Fatalf("U+0000 in data was not refused at publication: %v", err)
+	}
 	var none pgx.Tx
 	if err := sink.Publish(t.Context(), nil, none); !errors.Is(err, notify.ErrInvalid) {
 		t.Fatalf("a nil transaction was accepted: %v", err)

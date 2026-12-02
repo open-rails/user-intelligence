@@ -115,6 +115,14 @@ type Item struct {
 	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
+// A receiving inbox answers a batch's own faults with these error codes
+// ({"error":{"code":…}}): 400 CodeInvalidRequest is ErrInvalid and 409
+// CodeConflict is ErrConflict. A remote transport cancels on them alone.
+const (
+	CodeInvalidRequest = "invalid_request"
+	CodeConflict       = "conflict"
+)
+
 // Errors are stable outcomes of validation, scoped lookup and concurrent edits.
 var (
 	ErrInvalid         = errors.New("notify: invalid input")
@@ -169,12 +177,36 @@ func validateContent(in Input) (Input, error) {
 	if len(in.Data) == 0 {
 		in.Data = json.RawMessage(`{}`)
 	}
-	var object map[string]json.RawMessage
+	var object map[string]any
 	if len(in.Data) > 64<<10 || json.Unmarshal(in.Data, &object) != nil || object == nil {
 		return in, fmt.Errorf("%w: data must be a JSON object up to 64 KiB", ErrInvalid)
 	}
+	// PostgreSQL's jsonb refuses U+0000; refuse it here, not at delivery.
+	if hasNUL(object) {
+		return in, fmt.Errorf("%w: data must not contain U+0000", ErrInvalid)
+	}
 	in.CreatedAt = in.CreatedAt.UTC().Truncate(time.Microsecond)
 	return in, nil
+}
+
+func hasNUL(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.ContainsRune(v, 0)
+	case []any:
+		for _, e := range v {
+			if hasNUL(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, e := range v {
+			if strings.ContainsRune(k, 0) || hasNUL(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validateIdentity(in Input) (Input, error) {

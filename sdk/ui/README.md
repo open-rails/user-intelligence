@@ -10,4 +10,6 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 <NotificationBell client={client} appearance={{ theme: "inherit" }} />
 ```
 
+A notification's `data` is the producer's and passes through unescaped: a `renderItem` must never inject its HTML unsanitized (`dangerouslySetInnerHTML`, `innerHTML`, `href` from data). The default view renders `data.title` and `data.message` as text.
+
 Exports, theming and the routes behind them: [the repository README](https://github.com/open-rails/user-intelligence#ui-package).

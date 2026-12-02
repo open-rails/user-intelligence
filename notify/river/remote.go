@@ -3,6 +3,7 @@ package river
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +29,11 @@ type RemoteConfig struct {
 }
 
 // Remote is a Transport that posts each batch to the receiving inbox's
-// producer route. A 400 or 413 answer is notify.ErrInvalid and a 409
-// notify.ErrConflict, so the job is cancelled; any other failure, a refused
-// credential included, retries.
+// producer route. Only the inbox's own refusals cancel the job: 400 with
+// notify.CodeInvalidRequest is notify.ErrInvalid and 409 with
+// notify.CodeConflict is notify.ErrConflict. Every other answer retries,
+// including a refused credential, a 413 and a proxy's 400: a batch EncodeBatch
+// accepted is within the inbox's bound, so only something in between refuses it.
 func Remote(cfg RemoteConfig) (Transport, error) {
 	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && u.Scheme != "http" {
@@ -71,15 +74,23 @@ func Remote(cfg RemoteConfig) (Transport, error) {
 			return err
 		}
 		defer res.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-		switch res.StatusCode {
-		case http.StatusNoContent:
+		if res.StatusCode == http.StatusNoContent {
 			return nil
-		case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
-			return fmt.Errorf("%w: remote inbox answered HTTP %d", notify.ErrInvalid, res.StatusCode)
-		case http.StatusConflict:
-			return fmt.Errorf("%w: remote inbox answered HTTP %d", notify.ErrConflict, res.StatusCode)
 		}
-		return fmt.Errorf("notify delivery: remote inbox answered HTTP %d", res.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+		var answer struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &answer)
+		switch {
+		case res.StatusCode == http.StatusBadRequest && answer.Error.Code == notify.CodeInvalidRequest:
+			return fmt.Errorf("%w: remote inbox refused the batch: %s", notify.ErrInvalid, answer.Error.Message)
+		case res.StatusCode == http.StatusConflict && answer.Error.Code == notify.CodeConflict:
+			return fmt.Errorf("%w: remote inbox: %s", notify.ErrConflict, answer.Error.Message)
+		}
+		return fmt.Errorf("notify delivery: remote inbox answered HTTP %d %q", res.StatusCode, answer.Error.Code)
 	}, nil
 }

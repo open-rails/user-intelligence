@@ -44,7 +44,7 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 			}
 		}
 	})
-	want := []string{"action_requested", "created_at", "data", "dismissed_at", "id", "kind", "origin", "read_at", "resolved_at", "severity", "status", "updated_at"}
+	want := []string{"action_requested", "created_at", "data", "dismissed_at", "id", "kind", "origin", "read_at", "resolved_at", "revision", "severity", "status", "updated_at"}
 	if !slices.Equal(keys, want) {
 		t.Fatalf("wire fields %v, want %v", keys, want)
 	}
@@ -223,8 +223,10 @@ func TestRemoteProducerRoute(t *testing.T) {
 	s.call("POST", "/notifications/comments", "other", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
 	s.call("POST", "/notifications/billing", "service", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
 	s.call("POST", "/notifications/unknown", "service", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
-	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[],"extra":1}`)).want(t, http.StatusBadRequest, inbox.CodeInvalidRequest)
-	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeInvalidRequest)
+	// A body the receiver cannot decode retries rather than cancels: it may be
+	// a newer sender's field.
+	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[],"extra":1}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
+	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
 	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", notify.MaxBatchBytes) + `"}`)
 	s.call("POST", "/notifications/comments", "service", huge).want(t, http.StatusRequestEntityTooLarge, inbox.CodeTooLarge)
 
@@ -259,6 +261,7 @@ func TestRemoteProducerRoute(t *testing.T) {
 		"not a UUID":       func(m *notify.Mutation) { m.Recipient.ID = "customer-42" },
 		"zero revision":    func(m *notify.Mutation) { m.Revision = 0 },
 		"resolved publish": func(m *notify.Mutation) { m.Status = notify.StatusResolved },
+		"NUL in data":      func(m *notify.Mutation) { m.Data = json.RawMessage(`{"title":"a\u0000b"}`) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := remote(alice, "forged:"+name, 1)
@@ -290,6 +293,12 @@ func TestNewRefusesBadProducers(t *testing.T) {
 	}
 	if _, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, AppID: "app", Producers: []inbox.Producer{comments, comments}}); err == nil {
 		t.Error("a producer declared twice was accepted")
+	}
+	// A second name on billing's origin could withdraw or rewrite its items.
+	impostor := comments
+	impostor.Name, impostor.Origin = "impostor", billing.Origin
+	if _, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, AppID: "app", Producers: []inbox.Producer{billing, impostor}}); err == nil {
+		t.Error("two producers on one origin were accepted")
 	}
 	if _, err := inbox.New(inbox.Config{Pool: pool, Schema: "", Producers: nil}); err == nil {
 		t.Error("an empty schema was accepted")

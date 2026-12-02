@@ -23,6 +23,8 @@ export interface NotificationItem {
   read_at: string | null
   dismissed_at: string | null
   resolved_at: string | null
+  /** Changes with every change to the item: the version a host's action names. */
+  revision: number
 }
 
 /** A newest-first page; next_cursor is "" at the end. */

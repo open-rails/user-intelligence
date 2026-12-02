@@ -74,9 +74,10 @@ func dropAfter(t *testing.T, pool *pgxpool.Pool, schema string) {
 // site is an inbox a host mounted at /api/inbox. Its Identify is a stand-in
 // for the host's auth: a bearer token names a viewer.
 type site struct {
-	t     *testing.T
-	url   string
-	inbox *inbox.Inbox
+	t       *testing.T
+	url     string
+	inbox   *inbox.Inbox
+	handler http.Handler // the host's mux, the inbox at /api/inbox
 }
 
 func mount(t *testing.T, cfg inbox.Config, viewers map[string]inbox.Viewer) *site {
@@ -95,7 +96,7 @@ func mount(t *testing.T, cfg inbox.Config, viewers map[string]inbox.Viewer) *sit
 	mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return &site{t: t, url: srv.URL + "/api/inbox", inbox: in}
+	return &site{t: t, url: srv.URL + "/api/inbox", inbox: in, handler: mux}
 }
 
 type response struct {

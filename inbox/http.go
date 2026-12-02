@@ -1,6 +1,7 @@
 package inbox
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -30,6 +31,9 @@ type Notification struct {
 	ReadAt          *time.Time    `json:"read_at"`
 	DismissedAt     *time.Time    `json:"dismissed_at"`
 	ResolvedAt      *time.Time    `json:"resolved_at"`
+	// Revision changes with every change to the item; Store.Transition takes
+	// it, so an action applies to the version its user saw.
+	Revision int64 `json:"revision"`
 }
 
 // Origin is the producer system, scope and ID a notification came from.
@@ -49,16 +53,20 @@ type Page struct {
 func Wire(n notify.Item) Notification {
 	return Notification{ID: n.ID, Kind: n.Kind, Data: n.Data, Origin: Origin{System: n.Origin.System, Scope: n.Origin.Scope, ID: n.Origin.ID},
 		Severity: n.Severity, Status: n.Status, ActionRequested: n.ActionRequested, CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt,
-		ReadAt: n.ReadAt, DismissedAt: n.DismissedAt, ResolvedAt: n.ResolvedAt}
+		ReadAt: n.ReadAt, DismissedAt: n.DismissedAt, ResolvedAt: n.ResolvedAt, Revision: n.Revision}
 }
 
-// Error codes on the wire: {"error":{"code":…,"message":…}}.
+// Error codes on the wire: {"error":{"code":…,"message":…}}. On the producer
+// route, invalid_request and conflict are the batch's own faults, which
+// river.Remote cancels; malformed_batch (a body it cannot decode, such as a
+// newer sender's field) retries until this receiver understands it.
 const (
 	CodeUnauthenticated = "unauthenticated"
 	CodeForbidden       = "forbidden"
 	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = "invalid_request"
-	CodeConflict        = "conflict"
+	CodeInvalidRequest  = notify.CodeInvalidRequest
+	CodeConflict        = notify.CodeConflict
+	CodeMalformed       = "malformed_batch"
 	CodeTooLarge        = "payload_too_large"
 	CodeUnsupported     = "unsupported_media_type"
 	CodeInternal        = "internal_error"
@@ -73,7 +81,14 @@ const (
 //	PUT | DELETE   /me/notifications/{id}/dismiss
 //	POST           /notifications/{producer}          a remote producer's batch
 //
-// The /me routes act on the signed-in user only. identify must not be nil.
+// The /me routes act on the signed-in user only. identify runs once per
+// request and must not be nil.
+//
+// The handler does no rate limiting, CORS or CSRF protection of its own: mount
+// it behind the host's. A per-user limiter in the spirit of AuthKit's former
+// inbox budgets is 120 reads, 120 read or dismiss changes and 300 producer
+// batches a minute. Any body cap in front of the producer route must admit
+// notify.MaxBatchBytes; a smaller one answers 500 and the sender retries.
 func (in *Inbox) Handler(identify Identify) http.Handler {
 	if identify == nil {
 		panic("inbox: Handler needs an Identify function")
@@ -204,35 +219,46 @@ func (h *handler) item(w http.ResponseWriter, r *http.Request, n notify.Item, er
 	writeJSON(w, http.StatusOK, Wire(n))
 }
 
-// publish receives a remote producer's batch (river.Remote).
+// publish receives a remote producer's batch (river.Remote). Only the batch's
+// own faults answer 4xx with a code river.Remote cancels on; anything the
+// host or the network caused answers so the sender retries.
 func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("producer")
-	v, ok := h.producer(w, r, name)
+	v, ok := h.viewer(w, r)
 	if !ok {
+		return
+	}
+	p, declared := h.inbox.producers[name]
+	if !declared || p.Permission == "" || !slices.Contains(v.Permissions, p.Permission) {
+		reply(w, http.StatusForbidden, CodeForbidden, "not a publisher of this producer")
 		return
 	}
 	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
 		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
 		return
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == notify.MaxBatchBytes {
+		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
+		return
+	} else if err != nil {
+		// A host body cap below the bound, or an upload that failed midway.
+		h.internal(w, r, "read batch", err)
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var in struct {
 		Mutations []notify.Mutation `json:"mutations"`
 	}
-	err := dec.Decode(&in)
+	err = dec.Decode(&in)
 	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
 		err = errors.New("one JSON object expected")
 	}
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
-		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
-		return
-	} else if err != nil {
-		reply(w, http.StatusBadRequest, CodeInvalidRequest, "body must be {\"mutations\": [...]}")
-		return
-	}
-	// A large body can outlive the credential that started sending it.
-	if _, ok := h.producer(w, r, name); !ok {
+	if err != nil {
+		// Not invalid_request: a newer sender's field must wait for this
+		// receiver's upgrade, not cancel its batch.
+		reply(w, http.StatusBadRequest, CodeMalformed, "body must be {\"mutations\": [...]}")
 		return
 	}
 	if err := h.inbox.Apply(r.Context(), v.Scope, name, in.Mutations); err != nil {
@@ -240,20 +266,6 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// producer admits a caller holding the declared producer's permission.
-func (h *handler) producer(w http.ResponseWriter, r *http.Request, name string) (Viewer, bool) {
-	v, ok := h.viewer(w, r)
-	if !ok {
-		return v, false
-	}
-	p, declared := h.inbox.producers[name]
-	if !declared || p.Permission == "" || !slices.Contains(v.Permissions, p.Permission) {
-		reply(w, http.StatusForbidden, CodeForbidden, "not a publisher of this producer")
-		return v, false
-	}
-	return v, true
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {

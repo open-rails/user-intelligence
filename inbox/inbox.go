@@ -22,11 +22,12 @@ type Viewer struct {
 	// Scope is the inbox namespace of the viewer's tenant, such as "site" or
 	// a tenant ID. Every request needs one.
 	Scope string
-	// UserID is the signed-in user's stable UUID. It is empty for a caller
-	// that is not a user, such as a producer's service credential.
+	// UserID is the user's stable UUID, set only when the user signed in
+	// themselves. Leave it empty for an API key, a personal access token or a
+	// client's delegated token: those never read or change a user's inbox.
 	UserID string
-	// Permissions are the caller's grants the inbox checks: a remote
-	// producer's Permission.
+	// Permissions are grants the caller holds in Scope, never in another
+	// tenant: a remote producer's Permission.
 	Permissions []string
 }
 
@@ -91,6 +92,7 @@ func New(cfg Config) (*Inbox, error) {
 	if in.log == nil {
 		in.log = slog.Default()
 	}
+	origins := map[notify.OriginScope]string{}
 	for _, p := range cfg.Producers {
 		if !notify.ValidProducerName(p.Name) {
 			return nil, fmt.Errorf("inbox: invalid producer name %q", p.Name)
@@ -104,6 +106,12 @@ func New(cfg Config) (*Inbox, error) {
 		if err := in.binding(p).Validate(); err != nil {
 			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
 		}
+		// An item's identity is its origin, not its producer's name: two
+		// producers on one origin could rewrite each other's items.
+		if other, ok := origins[p.Origin]; ok {
+			return nil, fmt.Errorf("inbox: producers %q and %q share an origin", other, p.Name)
+		}
+		origins[p.Origin] = p.Name
 		in.producers[p.Name] = p
 	}
 	return in, nil
