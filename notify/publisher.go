@@ -6,29 +6,26 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-// Publisher is the producer-facing inbox channel. The host binds its scope,
-// origin and application visibility when constructing the publisher.
-// Each batch accepts at most MaxMutations exact identities. Retries reuse the
-// producer's revision; older revisions never undo a newer publication or
-// withdrawal. Producers do not read the inbox to decide what to publish.
+// Publisher is the producer-facing inbox channel. The receiving host binds the
+// producer's origin and visibility (Producer.Bind). Each batch accepts at most
+// MaxMutations exact identities. Retries reuse the producer's revision; older
+// revisions never undo a newer publication or withdrawal. Producers do not read
+// the inbox to decide what to publish.
 //
 // Omit tx to durably accept the batch in a new transaction. Supplying one
-// non-nil transaction joins the batch to the producer's database mutation.
-// The host must use the inbox database for a local publisher, or the configured
-// source database for a remote publisher; other databases are unsupported.
-// Remote publishers enqueue delivery in their source database in both cases;
-// successful acceptance does not require the destination to be online.
+// non-nil transaction from the publisher's source database joins the batch to
+// the producer's own change. Acceptance does not require the destination to be
+// online.
 type Publisher interface {
 	Publish(context.Context, []Publication, ...pgx.Tx) error
 	Withdraw(context.Context, []Withdrawal, ...pgx.Tx) error
 }
 
 // Publication describes one user's current notification. ID is the exact
-// deterministic producer ID, not a receipt ID or a wildcard pattern.
+// deterministic producer ID, not an inbox item ID or a wildcard pattern.
 type Publication struct {
 	RecipientID     string
 	ID              string
@@ -48,30 +45,31 @@ type Withdrawal struct {
 	Revision    int64
 }
 
-// ValidatePublication normalizes content before durable acceptance. The bound
-// publisher supplies origin and visibility. Recipient IDs are scoped to the
-// host and preserve their exact spelling.
+// ValidatePublication normalizes a publication before durable acceptance,
+// including its recipient's canonical ID (CanonicalID).
 func ValidatePublication(in Publication) (Publication, error) {
-	if err := ValidateWithdrawal(Withdrawal{RecipientID: in.RecipientID, ID: in.ID, Revision: in.Revision}); err != nil {
+	w, err := ValidateWithdrawal(Withdrawal{RecipientID: in.RecipientID, ID: in.ID, Revision: in.Revision})
+	if err != nil {
 		return in, err
 	}
 	content, err := validateContent(Input{Kind: in.Kind, Data: in.Data, CreatedAt: in.CreatedAt, ActionRequested: in.ActionRequested, Severity: in.Severity})
 	if err != nil {
 		return in, err
 	}
-	in.Data = content.Data
-	in.CreatedAt = content.CreatedAt.UTC().Truncate(time.Microsecond)
+	in.RecipientID, in.Data, in.CreatedAt = w.RecipientID, content.Data, content.CreatedAt
 	return in, nil
 }
 
-// ValidateWithdrawal checks an exact producer identity and its durable revision.
-func ValidateWithdrawal(in Withdrawal) error {
-	id, err := uuid.Parse(in.RecipientID)
-	if err == nil && (id == uuid.Nil || id.String() != in.RecipientID) {
-		return fmt.Errorf("%w: use the canonical spelling of a nonzero UUID recipient", ErrInvalid)
+// ValidateWithdrawal checks an exact producer identity and its durable revision
+// and returns it with the recipient's canonical ID.
+func ValidateWithdrawal(in Withdrawal) (Withdrawal, error) {
+	id, err := CanonicalID(in.RecipientID)
+	if err != nil {
+		return in, err
 	}
-	if !validText(in.RecipientID) || !validText(in.ID) || in.Revision < 1 {
-		return fmt.Errorf("%w: recipient ID, exact ID and positive revision required", ErrInvalid)
+	if !validText(in.ID) || in.Revision < 1 {
+		return in, fmt.Errorf("%w: exact ID and positive revision required", ErrInvalid)
 	}
-	return nil
+	in.RecipientID = id
+	return in, nil
 }

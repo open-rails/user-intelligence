@@ -12,46 +12,55 @@ func TestAppErasurePreservesSharedInboxAndFencesReplay(t *testing.T) {
 	s, pool, _ := database(t)
 	ctx := t.Context()
 	base := input("unused")
-	native := notify.OriginScope{System: "contentkit", Scope: "a"}
-	makeInput := func(id string, v notify.Visibility, app, sourceScope string) notify.Input {
+	makeInput := func(id string, v notify.Visibility, app string) notify.Input {
 		in := base
-		in.Origin = notify.Origin{System: "contentkit", Scope: sourceScope, ID: id}
+		in.Origin = notify.Origin{System: "contentkit", Scope: "site", ID: id}
 		in.Visibility, in.AppID = v, app
 		return in
 	}
-	appA, legacyA := makeInput("a", notify.VisibilityApp, "app-a", "a"), makeInput("legacy-a", "", "", "a")
-	keep := []notify.Input{makeInput("b", notify.VisibilityApp, "app-b", "b"), makeInput("legacy-b", "", "", "b"), makeInput("tenant", notify.VisibilityTenant, "", "a"), input("billing")}
-	for _, in := range append([]notify.Input{appA, legacyA}, keep...) {
-		if _, err := s.Publish(ctx, in); err != nil {
-			t.Fatal(err)
-		}
+	appA := makeInput("a", notify.VisibilityApp, "app-a")
+	keep := []notify.Input{makeInput("b", notify.VisibilityApp, "app-b"), makeInput("tenant", notify.VisibilityTenant, ""), input("billing")}
+	for _, in := range append([]notify.Input{appA}, keep...) {
+		publish(t, s, in)
 	}
-	if err := s.EraseAppRecipient(ctx, base.Recipient, "app-a", native); err != nil {
+	if err := s.EraseAppRecipient(ctx, base.Recipient, "app-a"); err != nil {
 		t.Fatal(err)
 	}
 	page, err := s.List(ctx, base.Recipient, notify.ListOptions{})
 	if err != nil || len(page.Items) != len(keep) {
 		t.Fatalf("app erasure crossed inbox: %+v %v", page, err)
 	}
-	for _, in := range []notify.Input{appA, legacyA} {
-		if _, err := s.Publish(ctx, in); !errors.Is(err, notify.ErrRecipientErased) {
-			t.Fatalf("app replay returned %v", err)
-		}
+	if err := s.Apply(ctx, []notify.Mutation{{Input: appA, Revision: 2}}); err != nil {
+		t.Fatalf("app replay must be dropped: %v", err)
+	}
+	if _, err := stored(ctx, s, appA); !errors.Is(err, notify.ErrNotFound) {
+		t.Fatalf("app replay recreated erased item: %v", err)
 	}
 	for _, in := range keep {
-		if _, err := s.Publish(ctx, in); err != nil {
+		if err := s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); err != nil {
 			t.Fatalf("shared/sibling event fenced: %v", err)
 		}
 	}
-	// This bypasses the new Go guard, like an older publisher. The database
-	// trigger must still reject the deleted app's event.
-	_, err = pool.Exec(ctx, `INSERT INTO `+s.table+`(scope,id,audience,recipient,source,source_scope,source_id,kind,data,created_at) VALUES($1,'raw','user','alice','contentkit','a','raw','test','{}',now())`, s.scope)
-	if err == nil {
-		t.Fatal("older publisher recreated erased app notice")
+	page, err = s.List(ctx, base.Recipient, notify.ListOptions{})
+	if err != nil || len(page.Items) != len(keep) {
+		t.Fatalf("shared/sibling items after replay: %+v %v", page, err)
 	}
 	var globallyErased bool
-	if err := pool.QueryRow(ctx, `SELECT erased_at IS NOT NULL FROM `+s.recipients+` WHERE scope=$1 AND audience='user' AND recipient='alice'`, s.scope).Scan(&globallyErased); err != nil || globallyErased {
+	if err := pool.QueryRow(ctx, `SELECT erased_at IS NOT NULL FROM `+s.recipients+` WHERE scope=$1 AND audience='user' AND recipient=$2`, s.scope, alice).Scan(&globallyErased); err != nil || globallyErased {
 		t.Fatalf("app erasure became account erasure: %v %v", globallyErased, err)
+	}
+	if err := s.EraseRecipient(ctx, notify.Recipient{Audience: notify.AudienceUser, ID: bob}); err != nil {
+		t.Fatal(err)
+	}
+	erased, err := s.AppErasedRecipients(ctx, notify.AudienceUser, "app-a", "", 10)
+	if err != nil || len(erased) != 2 || erased[0].ID != alice || erased[1].ID != bob {
+		t.Fatalf("erasure fences for app-a: %+v %v", erased, err)
+	}
+	if erased, err = s.AppErasedRecipients(ctx, notify.AudienceUser, "app-b", "", 10); err != nil || len(erased) != 1 || erased[0].ID != bob {
+		t.Fatalf("erasure fences for app-b: %+v %v", erased, err)
+	}
+	if erased, err = s.AppErasedRecipients(ctx, notify.AudienceUser, "app-a", alice, 10); err != nil || len(erased) != 1 || erased[0].ID != bob {
+		t.Fatalf("erasure fences after alice: %+v %v", erased, err)
 	}
 }
 
@@ -60,9 +69,7 @@ func TestAppErasureRejectsOldSnapshot(t *testing.T) {
 	ctx := t.Context()
 	in := input("old-snapshot")
 	in.Visibility, in.AppID = notify.VisibilityApp, "app-a"
-	if _, err := s.Publish(ctx, input("seed")); err != nil {
-		t.Fatal(err)
-	}
+	publish(t, s, input("seed"))
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		t.Fatal(err)
@@ -72,10 +79,10 @@ func TestAppErasureRejectsOldSnapshot(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+s.table).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a", notify.OriginScope{}); err != nil {
+	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.PublishTx(ctx, tx, in); err == nil {
+	if err := s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Revision: 1}}); err == nil {
 		t.Fatal("old snapshot bypassed app erasure")
 	}
 }

@@ -11,33 +11,29 @@ import (
 func TestAuthorizedRecipientsAreFilteredBeforePagination(t *testing.T) {
 	s, pool, schema := database(t)
 	ctx := t.Context()
-	alice := input("first").Recipient
-	bob := notify.Recipient{Audience: notify.AudienceUser, ID: "bob"}
-	unlinked := notify.Recipient{Audience: notify.AudienceUser, ID: "unlinked"}
+	a := input("first").Recipient
+	b := notify.Recipient{Audience: notify.AudienceUser, ID: bob}
+	other := notify.Recipient{Audience: notify.AudienceUser, ID: unlinked}
 	var items []notify.Item
-	for i, r := range []notify.Recipient{alice, bob, unlinked, unlinked, unlinked} {
+	for i, r := range []notify.Recipient{a, b, other, other, other} {
 		in := input(time.Duration(i).String())
 		in.Recipient = r
 		in.CreatedAt = in.CreatedAt.Add(time.Duration(i) * time.Minute)
-		n, err := s.Publish(ctx, in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		items = append(items, n)
+		items = append(items, publish(t, s, in))
 	}
-	allowed := []notify.Recipient{alice, bob}
+	allowed := []notify.Recipient{a, b}
 	page, err := s.ListRecipients(ctx, allowed, notify.ListOptions{Limit: 1})
 	if err != nil || len(page.Items) != 1 || page.Items[0].ID != items[1].ID || page.NextCursor == "" {
 		t.Fatalf("authorized first page: %+v, %v", page, err)
 	}
-	next, err := s.ListRecipients(ctx, []notify.Recipient{bob, alice, bob}, notify.ListOptions{Limit: 1, Cursor: page.NextCursor})
+	next, err := s.ListRecipients(ctx, []notify.Recipient{b, a, b}, notify.ListOptions{Limit: 1, Cursor: page.NextCursor})
 	if err != nil || len(next.Items) != 1 || next.Items[0].ID != items[0].ID || next.NextCursor != "" {
 		t.Fatalf("normalized authorization page: %+v, %v", next, err)
 	}
-	if _, err = s.ListRecipients(ctx, []notify.Recipient{alice}, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.ListRecipients(ctx, []notify.Recipient{a}, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
 		t.Fatalf("changed authorization accepted old cursor: %v", err)
 	}
-	other, err := New(pool, Config{Schema: schema, Scope: "other"})
+	foreign, err := New(pool, Config{Schema: schema, Scope: "other"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,10 +42,10 @@ func TestAuthorizedRecipientsAreFilteredBeforePagination(t *testing.T) {
 		store      *Store
 		recipients []notify.Recipient
 	}{
-		{"unlinked", s, []notify.Recipient{alice}},
+		{"unlinked", s, []notify.Recipient{a}},
 		{"empty", s, nil},
-		{"audience", s, []notify.Recipient{{Audience: notify.AudienceOperator, ID: bob.ID}}},
-		{"scope", other, allowed},
+		{"audience", s, []notify.Recipient{{Audience: notify.AudienceOperator, ID: bob}}},
+		{"scope", foreign, allowed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := tc.store.GetRecipients(ctx, tc.recipients, items[1].ID); !errors.Is(err, notify.ErrNotFound) {
@@ -72,12 +68,9 @@ func TestAuthorizedRecipientsAreFilteredBeforePagination(t *testing.T) {
 func TestArchiveReadAndWorkflowHaveIndependentState(t *testing.T) {
 	s, _, _ := database(t)
 	ctx := t.Context()
-	in := input("receipt")
+	in := input("item")
 	in.Origin.Subject = "source-customer"
-	n, err := s.Publish(ctx, in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	n := publish(t, s, in)
 	archived, err := s.SetDismissed(ctx, in.Recipient, n.ID, true)
 	if err != nil {
 		t.Fatal(err)
@@ -105,11 +98,9 @@ func TestArchiveReadAndWorkflowHaveIndependentState(t *testing.T) {
 	if err != nil || retry.Revision != read.Revision || !retry.ReadAt.Equal(*read.ReadAt) {
 		t.Fatalf("read retry: %+v %v", retry, err)
 	}
-	in.Origin.Subject = "changed-source-customer"
-	in.Data = []byte(`{"changed":true}`)
-	replay, err := s.Publish(ctx, in)
-	if err != nil || replay.ID != n.ID || replay.Revision != read.Revision || replay.ReadAt == nil || replay.DismissedAt == nil || replay.Origin.Subject != "source-customer" {
-		t.Fatalf("replay changed receipt: %+v %v", replay, err)
+	replay := publish(t, s, in)
+	if replay.ID != n.ID || replay.Revision != read.Revision || replay.ReadAt == nil || replay.DismissedAt == nil || replay.Origin.Subject != "source-customer" {
+		t.Fatalf("replay changed item: %+v", replay)
 	}
 	resolved, err := s.Transition(ctx, in.Recipient, n.ID, read.Revision, notify.StatusResolved)
 	if err != nil || resolved.DismissedAt == nil || resolved.ReadAt == nil {

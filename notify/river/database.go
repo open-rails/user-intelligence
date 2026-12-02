@@ -16,7 +16,7 @@ import (
 // can share a database, and equal connection settings can resolve elsewhere.
 func requireSameDatabase(ctx context.Context, producer, worker *pgxpool.Pool) (err error) {
 	if ctx == nil {
-		return errors.New("notify delivery: River database identity requires a context")
+		return errors.New("notify delivery: database identity check requires a context")
 	}
 	if err := ctx.Err(); err != nil {
 		return err

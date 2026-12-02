@@ -1,9 +1,6 @@
 package notify
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 // MaxMutations bounds one atomic publication/withdrawal batch.
 const MaxMutations = 100
@@ -18,22 +15,23 @@ type Mutation struct {
 	Withdrawn bool  `json:"withdrawn,omitempty"`
 }
 
-// ValidateMutation validates and normalizes one producer mutation. Withdrawal
-// needs only recipient, origin and visibility; payload fields are ignored.
+// ValidateMutation validates and normalizes one bound producer mutation.
+// Withdrawal needs only recipient, origin and visibility; payload fields are
+// dropped.
 func ValidateMutation(in Mutation) (Mutation, error) {
 	if in.Revision < 1 {
 		return in, fmt.Errorf("%w: positive producer revision required", ErrInvalid)
 	}
 	if !in.Withdrawn {
 		var err error
-		in.Input, err = Validate(in.Input)
-		in.CreatedAt = in.CreatedAt.UTC().Truncate(time.Microsecond)
+		in.Input, err = validate(in.Input)
 		return in, err
 	}
-	if err := validateIdentity(in.Input); err != nil {
+	identity, err := validateIdentity(in.Input)
+	if err != nil {
 		return in, err
 	}
-	in.Input = Input{Recipient: in.Recipient, Origin: Origin{System: in.Origin.System,
-		Scope: in.Origin.Scope, ID: in.Origin.ID}, Visibility: in.Visibility, AppID: in.AppID}
+	in.Input = Input{Recipient: identity.Recipient, Origin: Origin{System: identity.Origin.System,
+		Scope: identity.Origin.Scope, ID: identity.Origin.ID}, Visibility: identity.Visibility, AppID: identity.AppID}
 	return in, nil
 }

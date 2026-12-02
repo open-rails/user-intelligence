@@ -1,4 +1,5 @@
-// Package river queues source-side notification delivery in a host's River fleet.
+// Package river queues notification delivery in the producer's database and
+// works it in the host's River fleet.
 package river
 
 import (
@@ -18,11 +19,22 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 )
 
-// Queue is the persistent queue name for notification delivery jobs.
-const Queue = "authkit_notifications"
+const (
+	// Queue is the River queue of delivery jobs.
+	Queue = "crm_notifications"
+	// Kind is the River job kind of one queued batch.
+	Kind = "crm_notification_delivery"
+)
 
-// Transport delivers a batch to one host-configured destination. It runs in
-// the worker. The host supplies destination authentication and credentials.
+// ErrPermanent marks a transport failure no retry can fix, such as a refused
+// credential or a rejected batch. Wrap it to cancel the job.
+var ErrPermanent = errors.New("notify delivery: permanent failure")
+
+// Transport delivers a batch to one host-configured destination: a local
+// store (Producer.Bind, then Store.ApplyTx) or a remote receiver. It runs in
+// the worker; the host supplies destination credentials. An error wrapping
+// ErrPermanent, notify.ErrInvalid or notify.ErrConflict cancels the job; any
+// other error retries it with River's backoff.
 type Transport func(context.Context, []notify.Mutation) error
 
 // Delivery queues batches in the source database and contributes their worker
@@ -73,11 +85,12 @@ type deliveryArgs struct {
 	Mutations   []notify.Mutation `json:"mutations"`
 }
 
-func (deliveryArgs) Kind() string { return "authkit_notification_delivery" }
+func (deliveryArgs) Kind() string { return Kind }
 
-// RiverJobs verifies that the worker can read the source's committed jobs.
+// RiverJobs registers the worker and verifies that the fleet's pool reaches
+// the source database, so it sees the committed jobs.
 func (d *Delivery) RiverJobs() riverkit.Contribution {
-	return riverkit.NewContribution("authkit-notification-delivery", func(_ context.Context, cfg *riverqueue.Config) error {
+	return riverkit.NewContribution("crm-notification-delivery", func(_ context.Context, cfg *riverqueue.Config) error {
 		if cfg.Schema != d.schema {
 			return errors.New("notify delivery: River schema mismatch")
 		}
@@ -148,7 +161,8 @@ func (p *publisher) Withdraw(ctx context.Context, batch []notify.Withdrawal, tx 
 	}
 	changes := make([]notify.Mutation, len(batch))
 	for i, item := range batch {
-		if err := notify.ValidateWithdrawal(item); err != nil {
+		item, err := notify.ValidateWithdrawal(item)
+		if err != nil {
 			return err
 		}
 		changes[i] = notify.Mutation{
@@ -174,7 +188,7 @@ func (p *publisher) accept(ctx context.Context, changes []notify.Mutation, tx []
 	}
 	enqueue := func(batch pgx.Tx) error {
 		_, err := p.delivery.producer.InsertTx(ctx, batch, deliveryArgs{Destination: p.destination, Mutations: changes},
-			&riverqueue.InsertOpts{Queue: Queue, MaxAttempts: 100})
+			&riverqueue.InsertOpts{Queue: Queue})
 		return err
 	}
 	if len(tx) == 0 {
@@ -193,13 +207,19 @@ func (*deliveryWorker) Timeout(*riverqueue.Job[deliveryArgs]) time.Duration { re
 func (w *deliveryWorker) Work(ctx context.Context, job *riverqueue.Job[deliveryArgs]) error {
 	deliver, ok := w.delivery.targets[job.Args.Destination]
 	if !ok {
-		return fmt.Errorf("notify delivery: destination %q is not configured", job.Args.Destination)
+		// A node from before a deploy that added the destination retries it
+		// until a newer node takes the job.
+		return fmt.Errorf("notify delivery: destination %q is not configured on this node", job.Args.Destination)
+	}
+	if len(job.Args.Mutations) > notify.MaxMutations {
+		return riverqueue.JobCancel(fmt.Errorf("%w: too many notification mutations", notify.ErrInvalid))
 	}
 	if len(job.Args.Mutations) == 0 {
 		return nil
 	}
-	if len(job.Args.Mutations) > notify.MaxMutations {
-		return fmt.Errorf("%w: too many notification mutations", notify.ErrInvalid)
+	err := deliver(ctx, job.Args.Mutations)
+	if errors.Is(err, ErrPermanent) || errors.Is(err, notify.ErrInvalid) || errors.Is(err, notify.ErrConflict) {
+		return riverqueue.JobCancel(err)
 	}
-	return deliver(ctx, job.Args.Mutations)
+	return err
 }

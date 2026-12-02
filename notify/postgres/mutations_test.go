@@ -20,7 +20,7 @@ func singleItem(t *testing.T, s *Store, r notify.Recipient, dismissed bool) noti
 	t.Helper()
 	page, err := s.List(t.Context(), r, notify.ListOptions{Dismissed: dismissed})
 	if err != nil || len(page.Items) != 1 {
-		t.Fatalf("expected one receipt, got %+v: %v", page, err)
+		t.Fatalf("expected one item, got %+v: %v", page, err)
 	}
 	return page.Items[0]
 }
@@ -30,7 +30,7 @@ func noItems(t *testing.T, s *Store, r notify.Recipient) {
 	for _, dismissed := range []bool{false, true} {
 		page, err := s.List(t.Context(), r, notify.ListOptions{Dismissed: dismissed})
 		if err != nil || len(page.Items) != 0 {
-			t.Fatalf("withdrawn receipt leaked (dismissed=%t): %+v %v", dismissed, page, err)
+			t.Fatalf("withdrawn item leaked (dismissed=%t): %+v %v", dismissed, page, err)
 		}
 	}
 }
@@ -44,7 +44,7 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	}
 	first := singleItem(t, s, in.Recipient, false)
 	if first.ProducerRevision != 10 || first.Revision != 1 {
-		t.Fatalf("source and receipt revisions conflated: %+v", first)
+		t.Fatalf("source and inbox revisions conflated: %+v", first)
 	}
 	read, err := s.SetRead(ctx, in.Recipient, first.ID, true)
 	if err != nil {
@@ -66,7 +66,7 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	}
 	got := singleItem(t, s, in.Recipient, true)
 	if got.ID != first.ID || got.ProducerRevision != 10 || got.Revision != archived.Revision || got.ReadAt == nil || got.DismissedAt == nil || got.Status != resolved.Status {
-		t.Fatalf("replay reset receipt/workflow state: %+v", got)
+		t.Fatalf("replay reset item/workflow state: %+v", got)
 	}
 	in.Revision, in.Data = 11, []byte(`{"amount":9007199254740993,"updated":true}`)
 	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
@@ -90,7 +90,7 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 		t.Fatalf("one producer revision accepted conflicting content: %v", err)
 	}
 	if got = singleItem(t, s, in.Recipient, true); got.Revision != before {
-		t.Fatalf("stale/conflicting delivery changed receipt: %+v", got)
+		t.Fatalf("stale/conflicting delivery changed item: %+v", got)
 	}
 	withdraw := mutation(in.Origin.ID, 12, true)
 	if err := s.Apply(ctx, []notify.Mutation{withdraw}); err != nil {
@@ -111,13 +111,9 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	}
 	for _, check := range checks {
 		if err := check.run(); !errors.Is(err, notify.ErrNotFound) {
-			t.Errorf("%s exposed withdrawn receipt: %v", check.name, err)
+			t.Errorf("%s exposed withdrawn item: %v", check.name, err)
 		}
 	}
-	if legacy, err := s.Publish(ctx, in.Input); err != nil || !legacy.Withdrawn {
-		t.Fatalf("legacy publication reopened withdrawn receipt: %+v %v", legacy, err)
-	}
-	noItems(t, s, in.Recipient)
 	in.Revision = 13
 	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
 		t.Fatal(err)
@@ -162,7 +158,7 @@ func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	singleItem(t, other, withdraw.Recipient, false)
-	view, err := New(pool, Config{Schema: schema, Scope: s.scope, AppView: &notify.AppView{AppID: "app-b"}})
+	view, err := New(pool, Config{Schema: schema, Scope: s.scope, AppID: "app-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,9 +169,13 @@ func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, in := range []notify.Mutation{withdraw, mutation(withdraw.Origin.ID, 4, false)} {
-		if err := s.Apply(ctx, []notify.Mutation{in}); !errors.Is(err, notify.ErrRecipientErased) {
-			t.Fatalf("erased recipient accepted mutation: %v", err)
+		if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+			t.Fatalf("erased recipient's mutation must be dropped: %v", err)
 		}
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+s.table+` WHERE scope=$1 AND recipient=$2`, s.scope, alice).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("erased recipient kept or regained %d items: %v", rows, err)
 	}
 }
 
@@ -277,15 +277,15 @@ func TestProducerMutationsCannotCrossAnAppErasure(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+s.recipients).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a", notify.OriginScope{}); err != nil {
+	if err := s.EraseAppRecipient(ctx, in.Recipient, "app-a"); err != nil {
 		t.Fatal(err)
 	}
 	in.Revision = 2
 	if err := s.ApplyTx(ctx, tx, []notify.Mutation{in}); err == nil {
-		t.Fatal("old repeatable-read snapshot recreated erased app receipt")
+		t.Fatal("old repeatable-read snapshot recreated erased app item")
 	}
-	if err := s.Apply(ctx, []notify.Mutation{in}); !errors.Is(err, notify.ErrRecipientErased) {
-		t.Fatalf("fresh delayed mutation recreated erased app receipt: %v", err)
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatalf("fresh delayed mutation to an erased app must be dropped: %v", err)
 	}
 	noItems(t, s, in.Recipient)
 	otherApp := in

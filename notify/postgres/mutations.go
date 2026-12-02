@@ -8,13 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
-// Apply atomically applies up to notify.MaxMutations exact identities.
+// Apply atomically applies a bound batch of up to notify.MaxMutations exact
+// identities in a new transaction. See ApplyTx.
 func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
@@ -24,8 +26,12 @@ func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 	})
 }
 
-// ApplyTx joins the caller's transaction. Its savepoint makes the whole batch
-// atomic even if the caller handles an error and commits other work in tx.
+// ApplyTx applies a bound batch (notify.Producer.Bind) in the caller's
+// transaction. Recipients the Directory omits receive nothing, deleted ones
+// receive only withdrawals, and erased ones (account or app) are dropped, so
+// one gone recipient never blocks the rest of the batch. An invalid mutation
+// or a conflicting revision refuses the whole batch. Its savepoint keeps the
+// batch atomic even if the caller handles an error and commits other work.
 func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
@@ -46,41 +52,87 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 	recipients := make([]notify.Recipient, len(mutations))
 	for i, in := range mutations {
 		var err error
-		batch[i], err = notify.ValidateMutation(in)
-		if err != nil {
+		if batch[i], err = notify.ValidateMutation(in); err != nil {
 			return err
 		}
-		if !s.visible(notify.Item{Input: batch[i].Input}) {
+		if !s.visible(batch[i].Input) {
 			return fmt.Errorf("%w: mutation outside app view", notify.ErrInvalid)
 		}
-		recipients[i] = in.Recipient
+		recipients[i] = batch[i].Recipient
 	}
 	// Every batch locks recipients in the same order, independently of the
-	// producer's input order. These locks also fence concurrent account erasure.
-	audiences, ids, _, err := recipientSet(recipients)
+	// producer's input order. These locks also fence concurrent erasure.
+	locked, err := canonical(recipients)
 	if err != nil {
 		return err
 	}
-	for i, id := range ids {
-		erased, err := s.lock(ctx, tx, notify.Recipient{Audience: notify.Audience(audiences[i]), ID: id})
+	if s.directory != nil {
+		states, err := s.directory(ctx, tx, slices.Clone(locked))
 		if err != nil {
 			return err
 		}
-		if erased {
-			return notify.ErrRecipientErased
+		batch = slices.DeleteFunc(batch, func(m notify.Mutation) bool {
+			switch states[m.Recipient] {
+			case notify.RecipientActive:
+				return false
+			case notify.RecipientDeleted:
+				return !m.Withdrawn
+			}
+			return true
+		})
+		locked = slices.DeleteFunc(locked, func(r notify.Recipient) bool {
+			return !slices.ContainsFunc(batch, func(m notify.Mutation) bool { return m.Recipient == r })
+		})
+	}
+	gone := map[notify.Recipient]bool{}
+	for _, r := range locked {
+		if gone[r], err = s.lock(ctx, tx, r); err != nil {
+			return err
 		}
 	}
+	fences, err := s.appFences(ctx, tx, locked)
+	if err != nil {
+		return err
+	}
 	for _, in := range batch {
-		if erased, err := s.appErased(ctx, tx, in.Input); err != nil {
-			return err
-		} else if erased {
-			return notify.ErrRecipientErased
+		if gone[in.Recipient] || in.Visibility == notify.VisibilityApp && fences[appFence{in.Recipient, in.AppID}] {
+			continue
 		}
 		if err := s.applyOne(ctx, tx, in); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+type appFence struct {
+	notify.Recipient
+	AppID string
+}
+
+// appFences reads the app erasures of locked recipients.
+func (s *Store) appFences(ctx context.Context, tx pgx.Tx, locked []notify.Recipient) (map[appFence]bool, error) {
+	fences := map[appFence]bool{}
+	if len(locked) == 0 {
+		return fences, nil
+	}
+	audiences, ids := make([]string, len(locked)), make([]string, len(locked))
+	for i, r := range locked {
+		audiences[i], ids[i] = string(r.Audience), r.ID
+	}
+	rows, err := tx.Query(ctx, `SELECT audience,recipient,app_id FROM `+s.appErasures+` WHERE scope=$1 AND (audience,recipient) IN (SELECT * FROM unnest($2::text[],$3::uuid[]))`, s.scope, audiences, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var f appFence
+		if err := rows.Scan(&f.Audience, &f.ID, &f.AppID); err != nil {
+			return nil, err
+		}
+		fences[f] = true
+	}
+	return fences, rows.Err()
 }
 
 func mutationHash(in notify.Mutation) ([]byte, error) {

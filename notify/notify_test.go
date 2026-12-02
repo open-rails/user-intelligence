@@ -6,19 +6,110 @@ import (
 	"time"
 )
 
+const alice = "e75c6e8f-7ef2-4489-a2d1-a798eecc8aba"
+
 func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
-	base := Input{Recipient: Recipient{Audience: AudienceUser, ID: "user"}, Origin: Origin{System: "app", Scope: "tenant", ID: "event"}, Kind: "future.kind", CreatedAt: time.Now()}
-	valid, err := Validate(base)
+	base := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice}, Origin: Origin{System: "app", Scope: "tenant", ID: "event"},
+		Kind: "future.kind", CreatedAt: time.Now(), Visibility: VisibilityTenant}, Revision: 1}
+	valid, err := ValidateMutation(base)
 	if err != nil || string(valid.Data) != "{}" {
 		t.Fatalf("extensible kind: %+v %v", valid, err)
 	}
-	for name, change := range map[string]func(*Input){"unknown audience": func(v *Input) { v.Recipient.Audience = "all" }, "empty origin": func(v *Input) { v.Origin.Scope = "" }, "NUL": func(v *Input) { v.Origin.ID = "a\x00b" }, "array": func(v *Input) { v.Data = []byte(`[]`) }, "null": func(v *Input) { v.Data = []byte(`null`) }, "resolved publish": func(v *Input) { v.Status = StatusResolved }} {
+	for name, change := range map[string]func(*Mutation){
+		"unknown audience": func(v *Mutation) { v.Recipient.Audience = "all" },
+		"empty origin":     func(v *Mutation) { v.Origin.Scope = "" },
+		"NUL":              func(v *Mutation) { v.Origin.ID = "a\x00b" },
+		"array":            func(v *Mutation) { v.Data = []byte(`[]`) },
+		"null":             func(v *Mutation) { v.Data = []byte(`null`) },
+		"resolved publish": func(v *Mutation) { v.Status = StatusResolved },
+		"no visibility":    func(v *Mutation) { v.Visibility = "" },
+		"app without ID":   func(v *Mutation) { v.Visibility = VisibilityApp },
+		"tenant with app":  func(v *Mutation) { v.AppID = "app" },
+		"zero revision":    func(v *Mutation) { v.Revision = 0 },
+	} {
 		t.Run(name, func(t *testing.T) {
 			v := base
 			change(&v)
-			if _, err := Validate(v); !errors.Is(err, ErrInvalid) {
+			if _, err := ValidateMutation(v); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("invalid input accepted: %v", err)
 			}
 		})
+	}
+}
+
+func TestWithdrawalUsesOnlyExactIdentityAndProducerRevision(t *testing.T) {
+	mutation := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice},
+		Origin: Origin{System: "contentkit", Scope: "app", ID: "comment.reply:B"}, Visibility: VisibilityApp, AppID: "app", Kind: "ignored"},
+		Revision: 2, Withdrawn: true}
+	withdrawn, err := ValidateMutation(mutation)
+	if err != nil || withdrawn.Origin != mutation.Origin || withdrawn.Revision != 2 || withdrawn.Kind != "" {
+		t.Fatalf("withdrawal kept payload or lost identity: %+v %v", withdrawn, err)
+	}
+	mutation.Withdrawn, mutation.Kind = false, ""
+	if _, err := ValidateMutation(mutation); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("active publication accepted without payload metadata: %v", err)
+	}
+}
+
+func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
+	for _, test := range []struct {
+		name, id, want string
+	}{
+		{"canonical", alice, alice},
+		{"uppercase", "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA", alice},
+		{"hyphenless", "e75c6e8f7ef24489a2d1a798eecc8aba", alice},
+		{"braces", "{e75c6e8f-7ef2-4489-a2d1-a798eecc8aba}", alice},
+		{"zero UUID", "00000000-0000-0000-0000-000000000000", ""},
+		{"opaque", "site:customer-42", ""},
+		{"padded", " " + alice, ""},
+		{"empty", "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			created := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
+			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Revision: 1, Kind: "receipt", CreatedAt: created})
+			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue", Revision: 1})
+			r, rErr := ValidateRecipient(Recipient{Audience: AudienceUser, ID: test.id})
+			if test.want == "" {
+				if !errors.Is(pubErr, ErrInvalid) || !errors.Is(wErr, ErrInvalid) || !errors.Is(rErr, ErrInvalid) {
+					t.Fatalf("accepted %q: %v %v %v", test.id, pubErr, wErr, rErr)
+				}
+				return
+			}
+			if pubErr != nil || wErr != nil || rErr != nil || pub.RecipientID != test.want || w.RecipientID != test.want || r.ID != test.want {
+				t.Fatalf("%q: publisher %q %v, withdrawal %q %v, store %q %v", test.id, pub.RecipientID, pubErr, w.RecipientID, wErr, r.ID, rErr)
+			}
+		})
+	}
+}
+
+func TestProducerBindingOwnsNamespace(t *testing.T) {
+	p := Producer{Origin: OriginScope{System: "comments", Scope: "site"}, Visibility: VisibilityApp, AppID: "app-a"}
+	in := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA"},
+		Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Revision: 1}
+	bound, err := p.Bind([]Mutation{in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bound[0]; got.Origin.System != "comments" || got.Origin.Scope != "site" || got.Visibility != VisibilityApp || got.AppID != "app-a" || got.Recipient.ID != alice {
+		t.Fatalf("binding not applied: %+v", got)
+	}
+	for name, change := range map[string]func(*Mutation){
+		"foreign system":   func(m *Mutation) { m.Origin.System = "billing" },
+		"foreign scope":    func(m *Mutation) { m.Origin.Scope = "other" },
+		"wider audience":   func(m *Mutation) { m.Visibility = VisibilityTenant },
+		"other app":        func(m *Mutation) { m.AppID = "app-b" },
+		"operator queue":   func(m *Mutation) { m.Recipient.Audience = AudienceOperator },
+		"opaque recipient": func(m *Mutation) { m.Recipient.ID = "customer-42" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := in
+			change(&m)
+			if _, err := p.Bind([]Mutation{m}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("binding accepted: %v", err)
+			}
+		})
+	}
+	if _, err := p.Bind(make([]Mutation, MaxMutations+1)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("oversized batch: %v", err)
 	}
 }

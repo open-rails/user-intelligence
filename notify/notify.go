@@ -1,7 +1,8 @@
-// Package notify defines CRM inbox data and the scoped producer interface.
-// The host authorizes recipients and producers choose what to publish. Reading
-// a notice and resolving the action it describes are independent operations.
-// Legacy envelopes remain available for durable wire replay.
+// Package notify defines a site's customer inbox: notices and work items that
+// producers publish to the host's users. It is independent of the host's
+// authentication system. The host supplies recipient IDs, binds each producer's
+// namespace and reports account lifecycle; reading a notice and resolving the
+// action it describes are separate operations.
 package notify
 
 import (
@@ -11,6 +12,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // Audience selects an authorization boundary, not a delivery channel.
@@ -41,30 +45,22 @@ type Origin struct {
 	Subject string `json:"subject,omitempty"`
 }
 
-// OriginScope selects all items from one exact producer namespace. It is
-// separate from recipient authorization and never grants access to an account.
+// OriginScope is one exact producer namespace.
 type OriginScope struct {
 	System string `json:"system" yaml:"system"`
 	Scope  string `json:"scope" yaml:"scope"`
 }
 
-// Visibility identifies where a receipt may be presented; Origin remains
-// provenance and replay identity. Empty visibility means an unclassified
-// legacy item, never an implicit tenant-wide grant in an AppView.
+// Visibility identifies where an item may be presented; Origin remains
+// provenance and replay identity. Every item has one.
 type Visibility string
 
 const (
+	// VisibilityTenant items appear in every app of the store's scope.
 	VisibilityTenant Visibility = "tenant"
-	VisibilityApp    Visibility = "app"
+	// VisibilityApp items appear only in the app named by AppID.
+	VisibilityApp Visibility = "app"
 )
-
-// AppView presents tenant-wide receipts and one exact application's receipts.
-// LegacyOrigins is an explicit compatibility allowance for unclassified rows.
-// A nil or empty allowance admits no legacy origins.
-type AppView struct {
-	AppID         string
-	LegacyOrigins []OriginScope
-}
 
 // Status is independent of read state. A general notice has no workflow;
 // actionable items begin open and are explicitly resolved or dismissed.
@@ -79,7 +75,7 @@ const (
 
 // Input is trusted application-authored content. Kind is extensible. Data must
 // contain only fields the recipient may see. CreatedAt is the source time.
-// Publish accepts StatusNotice or StatusOpen; workflow transitions are separate.
+// Publication accepts StatusNotice or StatusOpen; workflow transitions are separate.
 type Input struct {
 	Recipient  Recipient       `json:"recipient"`
 	Origin     Origin          `json:"origin"`
@@ -95,19 +91,19 @@ type Input struct {
 	Severity        string `json:"severity,omitempty"`
 }
 
-// Item is an inbox record or a projection of an existing domain record.
+// Item is an inbox record or a host's projection of a domain record.
 // ReadAt and ResolvedAt describe different operations; neither implies the other.
-// Revision is positive in the durable store and zero for unversioned projections.
+// Revision is positive in the durable store and zero for projections.
 type Item struct {
 	ID string `json:"id"`
 	Input
 	ReadAt *time.Time `json:"read_at"`
-	// DismissedAt archives this recipient's receipt without resolving work.
+	// DismissedAt archives this recipient's item without resolving work.
 	DismissedAt *time.Time `json:"dismissed_at"`
 	ResolvedAt  *time.Time `json:"resolved_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 	Revision    int64      `json:"revision"`
-	// ProducerRevision orders source mutations independently of receipt changes.
+	// ProducerRevision orders source mutations independently of inbox changes.
 	ProducerRevision int64 `json:"producer_revision,omitempty"`
 	// Withdrawn items are retained only to reject delayed producer mutations.
 	Withdrawn bool `json:"withdrawn,omitempty"`
@@ -121,17 +117,31 @@ var (
 	ErrRecipientErased = errors.New("notify: recipient erased")
 )
 
-// ValidateRecipient checks the scope-local identity; it grants no authority.
-func ValidateRecipient(r Recipient) error {
-	if (r.Audience != AudienceUser && r.Audience != AudienceOperator) || !validText(r.ID) {
-		return fmt.Errorf("%w: audience and recipient ID are required", ErrInvalid)
+// CanonicalID returns a recipient ID in its one stored spelling: a nonzero UUID
+// in lowercase hyphenated form. Every spelling uuid.Parse accepts names the
+// same recipient.
+func CanonicalID(id string) (string, error) {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
+		return "", fmt.Errorf("%w: recipient ID must be a nonzero UUID", ErrInvalid)
 	}
-	return nil
+	return u.String(), nil
 }
 
-// Validate checks a publish input and supplies an empty JSON object when omitted.
-func Validate(in Input) (Input, error) {
-	if err := validateIdentity(in); err != nil {
+// ValidateRecipient checks the scope-local identity and returns it with its
+// canonical ID. It grants no authority.
+func ValidateRecipient(r Recipient) (Recipient, error) {
+	if r.Audience != AudienceUser && r.Audience != AudienceOperator {
+		return r, fmt.Errorf("%w: recipient audience", ErrInvalid)
+	}
+	id, err := CanonicalID(r.ID)
+	r.ID = id
+	return r, err
+}
+
+func validate(in Input) (Input, error) {
+	in, err := validateIdentity(in)
+	if err != nil {
 		return in, err
 	}
 	return validateContent(in)
@@ -139,7 +149,7 @@ func Validate(in Input) (Input, error) {
 
 func validateContent(in Input) (Input, error) {
 	if !validText(in.Kind) || len(in.Severity) > 64 || strings.ContainsRune(in.Severity, 0) || in.CreatedAt.IsZero() {
-		return in, fmt.Errorf("%w: origin, kind and created time are required", ErrInvalid)
+		return in, fmt.Errorf("%w: kind and created time are required", ErrInvalid)
 	}
 	if in.Status != StatusNotice && in.Status != StatusOpen {
 		return in, fmt.Errorf("%w: publish status must be notice or open", ErrInvalid)
@@ -154,37 +164,90 @@ func validateContent(in Input) (Input, error) {
 	if len(in.Data) > 64<<10 || json.Unmarshal(in.Data, &object) != nil || object == nil {
 		return in, fmt.Errorf("%w: data must be a JSON object up to 64 KiB", ErrInvalid)
 	}
+	in.CreatedAt = in.CreatedAt.UTC().Truncate(time.Microsecond)
 	return in, nil
 }
 
-func validateIdentity(in Input) error {
-	if err := ValidateRecipient(in.Recipient); err != nil {
-		return err
+func validateIdentity(in Input) (Input, error) {
+	var err error
+	if in.Recipient, err = ValidateRecipient(in.Recipient); err != nil {
+		return in, err
 	}
 	if !validText(in.Origin.System) || !validText(in.Origin.Scope) || !validText(in.Origin.ID) {
-		return fmt.Errorf("%w: origin is required", ErrInvalid)
+		return in, fmt.Errorf("%w: origin is required", ErrInvalid)
 	}
 	if in.Origin.Subject != "" && !validText(in.Origin.Subject) {
-		return fmt.Errorf("%w: source subject", ErrInvalid)
+		return in, fmt.Errorf("%w: source subject", ErrInvalid)
 	}
 	switch in.Visibility {
-	case "", VisibilityTenant:
+	case VisibilityTenant:
 		if in.AppID != "" {
-			return fmt.Errorf("%w: app ID requires app visibility", ErrInvalid)
+			return in, fmt.Errorf("%w: app ID requires app visibility", ErrInvalid)
 		}
 	case VisibilityApp:
 		if !validText(in.AppID) {
-			return fmt.Errorf("%w: app visibility requires app ID", ErrInvalid)
+			return in, fmt.Errorf("%w: app visibility requires app ID", ErrInvalid)
 		}
 	default:
-		return fmt.Errorf("%w: visibility", ErrInvalid)
+		return in, fmt.Errorf("%w: visibility must be tenant or app", ErrInvalid)
 	}
-	return nil
+	return in, nil
 }
 
 func validText(v string) bool {
 	return strings.TrimSpace(v) != "" && len(v) <= 512 && !strings.ContainsRune(v, 0)
 }
+
+// Producer is a publisher's namespace and visibility as the receiving host
+// authenticated it, never as a batch claims.
+type Producer struct {
+	Origin     OriginScope
+	Visibility Visibility
+	AppID      string
+}
+
+// Bind stamps p on a received batch and validates it. A mutation that names
+// another origin, visibility or app, or a recipient other than a user, is
+// refused: a producer cannot choose its namespace or reach operator queues.
+func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
+	if len(batch) > MaxMutations {
+		return nil, fmt.Errorf("%w: at most %d mutations", ErrInvalid, MaxMutations)
+	}
+	out := make([]Mutation, len(batch))
+	for i, m := range batch {
+		if m.Recipient.Audience != AudienceUser ||
+			m.Origin.System != "" && m.Origin.System != p.Origin.System ||
+			m.Origin.Scope != "" && m.Origin.Scope != p.Origin.Scope ||
+			m.Visibility != "" && m.Visibility != p.Visibility ||
+			m.AppID != "" && m.AppID != p.AppID {
+			return nil, fmt.Errorf("%w: mutation outside its producer's binding", ErrInvalid)
+		}
+		m.Origin.System, m.Origin.Scope = p.Origin.System, p.Origin.Scope
+		m.Visibility, m.AppID = p.Visibility, p.AppID
+		var err error
+		if out[i], err = ValidateMutation(m); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// RecipientState is a recipient's account state in the host's identity system.
+type RecipientState uint8
+
+const (
+	// RecipientActive accounts receive publications and withdrawals.
+	RecipientActive RecipientState = iota + 1
+	// RecipientDeleted accounts can still be restored. They receive only
+	// withdrawals, so a restore cannot revive an obsolete notice.
+	RecipientDeleted
+)
+
+// Directory is the host's identity plug-in. It reports the current state of
+// canonical recipients; one it omits does not exist and receives nothing. tx is
+// the receiving transaction, so a host whose accounts share the inbox database
+// reads them consistently. Erasure is recorded in the store, not here.
+type Directory func(ctx context.Context, tx pgx.Tx, recipients []Recipient) (map[Recipient]RecipientState, error)
 
 // ListOptions selects a bounded, newest-first page. Status nil includes notices
 // and work items; a pointer to StatusNotice selects only general notices.
@@ -193,7 +256,7 @@ type ListOptions struct {
 	Cursor     string
 	UnreadOnly bool
 	Status     *Status
-	// Dismissed selects archived receipts instead of the active inbox.
+	// Dismissed selects archived items instead of the active inbox.
 	Dismissed bool
 }
 
