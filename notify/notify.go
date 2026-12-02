@@ -115,6 +115,9 @@ var (
 	ErrNotFound        = errors.New("notify: item not found")
 	ErrConflict        = errors.New("notify: item changed")
 	ErrRecipientErased = errors.New("notify: recipient erased")
+	// ErrMisconfigured is the receiver's own configuration fault, not the
+	// batch's: delivery retries it until the host is fixed.
+	ErrMisconfigured = errors.New("notify: receiver misconfigured")
 )
 
 // CanonicalID returns a recipient ID in its one stored spelling: a nonzero UUID
@@ -199,17 +202,36 @@ func validText(v string) bool {
 }
 
 // Producer is a publisher's namespace and visibility as the receiving host
-// authenticated it, never as a batch claims.
+// authenticated it, never as a batch claims. An origin's visibility never
+// changes: a stored item keeps its own, and a mutation with another is a
+// conflict that cancels its job. Give a producer whose visibility changes a new
+// origin scope.
 type Producer struct {
 	Origin     OriginScope
 	Visibility Visibility
 	AppID      string
 }
 
+// Validate checks the host's binding. Hosts call it at startup; Bind calls it
+// first and reports a failure as ErrMisconfigured, so the batch is retried.
+func (p Producer) Validate() error {
+	if !validText(p.Origin.System) || !validText(p.Origin.Scope) {
+		return fmt.Errorf("%w: producer origin system and scope are required", ErrMisconfigured)
+	}
+	if p.Visibility == VisibilityTenant && p.AppID == "" || p.Visibility == VisibilityApp && validText(p.AppID) {
+		return nil
+	}
+	return fmt.Errorf("%w: producer visibility must be tenant, or app with an app ID", ErrMisconfigured)
+}
+
 // Bind stamps p on a received batch and validates it. A mutation that names
 // another origin, visibility or app, or a recipient other than a user, is
-// refused: a producer cannot choose its namespace or reach operator queues.
+// refused (ErrInvalid): a producer cannot choose its namespace or reach
+// operator queues.
 func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
 	if len(batch) > MaxMutations {
 		return nil, fmt.Errorf("%w: at most %d mutations", ErrInvalid, MaxMutations)
 	}
@@ -244,9 +266,11 @@ const (
 )
 
 // Directory is the host's identity plug-in. It reports the current state of
-// canonical recipients; one it omits does not exist and receives nothing. tx is
-// the receiving transaction, so a host whose accounts share the inbox database
-// reads them consistently. Erasure is recorded in the store, not here.
+// canonical user recipients; one it omits does not exist and receives nothing.
+// It is never asked about operator queues: they are the host's own and always
+// active. tx is the receiving transaction, so a host whose accounts share the
+// inbox database reads them consistently. Erasure, of users and operator queues
+// alike, is recorded in the store, not here.
 type Directory func(ctx context.Context, tx pgx.Tx, recipients []Recipient) (map[Recipient]RecipientState, error)
 
 // ListOptions selects a bounded, newest-first page. Status nil includes notices

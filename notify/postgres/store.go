@@ -252,7 +252,9 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 }
 
 // EraseRecipient deletes an inbox and permanently fences delayed publications.
-// This is account erasure, not the operation for dismissing one item.
+// This is account erasure, not the operation for dismissing one item. Queued
+// deliveries live in each producer's database: erase them there too
+// (river.Delivery.EraseRecipientTx).
 func (s *Store) EraseRecipient(ctx context.Context, r notify.Recipient) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return s.EraseRecipientTx(ctx, tx, r) })
 }

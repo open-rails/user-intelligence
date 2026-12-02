@@ -33,12 +33,23 @@ var ErrPermanent = errors.New("notify delivery: permanent failure")
 // Transport delivers a batch to one host-configured destination: a local
 // store (Producer.Bind, then Store.ApplyTx) or a remote receiver. It runs in
 // the worker; the host supplies destination credentials. An error wrapping
-// ErrPermanent, notify.ErrInvalid or notify.ErrConflict cancels the job; any
-// other error retries it with River's backoff.
+// ErrPermanent, notify.ErrInvalid or notify.ErrConflict is a fault in the batch
+// and cancels the job; any other error, notify.ErrMisconfigured included,
+// retries it with River's backoff.
 type Transport func(context.Context, []notify.Mutation) error
 
 // Delivery queues batches in the source database and contributes their worker
-// to the host fleet. Destination names must remain stable across restarts.
+// to the host fleet.
+//
+//   - Every node working the queue needs the same destinations: one that lacks
+//     a job's destination fails the attempt and the job retries, so a rolling
+//     deploy that adds a destination loses nothing.
+//   - Drain a destination's jobs before removing or renaming it. Otherwise they
+//     retry until River discards them, about three weeks, holding payloads.
+//   - Jobs hold their recipients' payloads. River keeps finished jobs too: by
+//     default completed and cancelled ones for 24 hours and discarded ones for
+//     7 days. Keep those retention periods short in the host's River config,
+//     and erase a recipient here as well as in the inbox (EraseRecipientTx).
 type Delivery struct {
 	pool     *pgxpool.Pool
 	schema   string
@@ -103,6 +114,33 @@ func (d *Delivery) RiverJobs() riverkit.Contribution {
 	}, func(ctx context.Context, b riverkit.Binding) error {
 		return requireSameDatabase(ctx, d.pool, b.Pool)
 	}, func() error { return nil })
+}
+
+// EraseRecipient is EraseRecipientTx in a new transaction on the source pool.
+func (d *Delivery) EraseRecipient(ctx context.Context, recipientID string) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return d.EraseRecipientTx(ctx, tx, recipientID) })
+}
+
+// EraseRecipientTx removes a recipient's mutations from every delivery job in
+// the source database, finished ones included, in the host's erasure
+// transaction on that database. An attempt already running may still deliver
+// them; the inbox drops them once the recipient is erased there.
+func (d *Delivery) EraseRecipientTx(ctx context.Context, tx pgx.Tx, recipientID string) error {
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
+	}
+	id, err := notify.CanonicalID(recipientID)
+	if err != nil {
+		return err
+	}
+	match, err := json.Marshal([]map[string]map[string]string{{"recipient": {"id": id}}})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+pgx.Identifier{d.schema, "river_job"}.Sanitize()+` SET args=jsonb_set(args,'{mutations}',
+coalesce((SELECT jsonb_agg(m ORDER BY i) FROM jsonb_array_elements(args->'mutations') WITH ORDINALITY e(m,i) WHERE m->'recipient'->>'id' IS DISTINCT FROM $2),'[]'))
+WHERE kind=$1 AND args->'mutations' @> $3::jsonb`, Kind, id, string(match))
+	return err
 }
 
 const requestLimit = 8 << 20

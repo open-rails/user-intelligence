@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/user-intelligence/notify"
@@ -124,6 +125,48 @@ func TestProducerReplayWithdrawalAndReopenPreserveReceiptSemantics(t *testing.T)
 	}
 }
 
+func TestWithdrawalKeepsNoContent(t *testing.T) {
+	s, pool, _ := database(t)
+	ctx := t.Context()
+	in := mutation("comment.reply:deleted", 1, false)
+	in.Severity, in.Origin.Subject = "warning", "source-author"
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	n := singleItem(t, s, in.Recipient, false)
+	if _, err := s.SetRead(ctx, in.Recipient, n.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetDismissed(ctx, in.Recipient, n.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Transition(ctx, in.Recipient, n.ID, n.Revision+2, notify.StatusResolved); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{mutation(in.Origin.ID, 2, true)}); err != nil {
+		t.Fatal(err)
+	}
+	var kind, data, severity, subject, status string
+	var actionRequested, withdrawn bool
+	var readAt, dismissedAt, resolvedAt *time.Time
+	var revision int64
+	if err := pool.QueryRow(ctx, `SELECT kind,data::text,severity,source_subject,status,action_requested,read_at,dismissed_at,resolved_at,withdrawn,producer_revision FROM `+s.table+` WHERE id=$1`, n.ID).
+		Scan(&kind, &data, &severity, &subject, &status, &actionRequested, &readAt, &dismissedAt, &resolvedAt, &withdrawn, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "" || data != "{}" || severity != "" || subject != "" || status != "" || actionRequested || readAt != nil || dismissedAt != nil || resolvedAt != nil {
+		t.Fatalf("withdrawn tombstone kept content: kind %q data %s severity %q subject %q status %q action %t read %v dismissed %v resolved %v",
+			kind, data, severity, subject, status, actionRequested, readAt, dismissedAt, resolvedAt)
+	}
+	if !withdrawn || revision != 2 {
+		t.Fatalf("tombstone lost its fence: withdrawn %t revision %d", withdrawn, revision)
+	}
+	if err := s.Apply(ctx, []notify.Mutation{in}); err != nil {
+		t.Fatal(err)
+	}
+	noItems(t, s, in.Recipient)
+}
+
 func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 	s, pool, schema := database(t)
 	ctx := t.Context()
@@ -162,7 +205,7 @@ func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := view.Apply(ctx, []notify.Mutation{withdraw}); !errors.Is(err, notify.ErrInvalid) {
+	if err := view.Apply(ctx, []notify.Mutation{withdraw}); !errors.Is(err, notify.ErrMisconfigured) {
 		t.Fatalf("other app withdrew an app-a notification: %v", err)
 	}
 	if err := s.EraseRecipient(ctx, withdraw.Recipient); err != nil {

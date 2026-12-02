@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -317,6 +318,11 @@ func TestDirectoryDropsMissingAndDeletedRecipients(t *testing.T) {
 	deleted := input("obsolete")
 	deleted.Recipient.ID = bob
 	old := publish(t, base, deleted)
+	queue := notify.Recipient{Audience: notify.AudienceOperator, ID: carol}
+	erasedQueue := notify.Recipient{Audience: notify.AudienceOperator, ID: unlinked}
+	if err := base.EraseRecipient(ctx, erasedQueue); err != nil {
+		t.Fatal(err)
+	}
 	var asked []notify.Recipient
 	s, err := New(pool, Config{Schema: schema, Scope: base.scope, Directory: func(_ context.Context, tx pgx.Tx, rs []notify.Recipient) (map[notify.Recipient]notify.RecipientState, error) {
 		if tx == nil {
@@ -335,18 +341,30 @@ func TestDirectoryDropsMissingAndDeletedRecipients(t *testing.T) {
 	fresh.Recipient.ID = bob
 	missing := input("missing")
 	missing.Recipient.ID = unlinked
+	toQueue := input("review")
+	toQueue.Recipient = queue
+	toErasedQueue := input("review")
+	toErasedQueue.Recipient = erasedQueue
 	batch := []notify.Mutation{
 		{Input: input("active"), Revision: 1},
 		{Input: deleted, Revision: 2, Withdrawn: true},
 		{Input: fresh, Revision: 1},
 		{Input: missing, Revision: 1},
+		{Input: toQueue, Revision: 1},
+		{Input: toErasedQueue, Revision: 1},
 	}
 	batch[0].Recipient.ID = strings.ToUpper(alice)
 	if err := s.Apply(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
-	if len(asked) != 3 || asked[0].ID > asked[1].ID || asked[1].ID > asked[2].ID {
-		t.Fatalf("directory asked for %+v, want three canonical recipients in order", asked)
+	if len(asked) != 3 || asked[0].ID > asked[1].ID || asked[1].ID > asked[2].ID || slices.ContainsFunc(asked, func(r notify.Recipient) bool { return r.Audience != notify.AudienceUser }) {
+		t.Fatalf("directory asked for %+v, want the three canonical users in order", asked)
+	}
+	if _, err := stored(ctx, s, toQueue); err != nil {
+		t.Fatalf("an operator queue the directory does not know was dropped: %v", err)
+	}
+	if _, err := stored(ctx, s, toErasedQueue); !errors.Is(err, notify.ErrNotFound) {
+		t.Fatalf("an erased operator queue received an item: %v", err)
 	}
 	if _, err := stored(ctx, s, input("active")); err != nil {
 		t.Fatalf("active recipient: %v", err)

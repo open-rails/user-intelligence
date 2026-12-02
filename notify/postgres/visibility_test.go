@@ -61,8 +61,13 @@ func TestAppViewSeparatesVisibilityFromOriginAndPreservesSharedItem(t *testing.T
 			t.Fatalf("sibling mutation escaped view: %v", err)
 		}
 	}
-	if err := a.Apply(ctx, []notify.Mutation{{Input: sibling.Input, Revision: 2}}); !errors.Is(err, notify.ErrInvalid) {
-		t.Fatalf("app view wrote a sibling app's item: %v", err)
+	if err := a.Apply(ctx, []notify.Mutation{{Input: sibling.Input, Revision: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, notify.ErrInvalid) {
+		t.Fatalf("app view wrote a sibling app's item, or blamed the batch: %v", err)
+	}
+	unbound := sibling.Input
+	unbound.Origin.System, unbound.Origin.Scope, unbound.Visibility, unbound.AppID = "", "", "", ""
+	if err := all.Apply(ctx, []notify.Mutation{{Input: unbound, Revision: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, notify.ErrInvalid) {
+		t.Fatalf("an unbound batch was blamed on the producer: %v", err)
 	}
 	if _, err := a.SetRead(ctx, user, shared.ID, true); err != nil {
 		t.Fatal(err)

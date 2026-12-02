@@ -27,11 +27,13 @@ func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 }
 
 // ApplyTx applies a bound batch (notify.Producer.Bind) in the caller's
-// transaction. Recipients the Directory omits receive nothing, deleted ones
-// receive only withdrawals, and erased ones (account or app) are dropped, so
-// one gone recipient never blocks the rest of the batch. An invalid mutation
-// or a conflicting revision refuses the whole batch. Its savepoint keeps the
-// batch atomic even if the caller handles an error and commits other work.
+// transaction. Users the Directory omits receive nothing, deleted ones receive
+// only withdrawals, and erased recipients (account or app) are dropped, so one
+// gone recipient never blocks the rest of the batch. An invalid mutation or a
+// conflicting revision refuses the whole batch (ErrInvalid, ErrConflict); an
+// unbound batch or one outside the store's app is notify.ErrMisconfigured. Its
+// savepoint keeps the batch atomic even if the caller handles an error and
+// commits other work.
 func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
@@ -51,12 +53,17 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 	batch := make([]notify.Mutation, len(mutations))
 	recipients := make([]notify.Recipient, len(mutations))
 	for i, in := range mutations {
+		// The publisher leaves these to the receiver; their absence means the
+		// host skipped Producer.Bind, which no retry of the batch can fix.
+		if in.Origin.System == "" || in.Origin.Scope == "" || in.Visibility == "" {
+			return fmt.Errorf("%w: batch not bound to a producer", notify.ErrMisconfigured)
+		}
 		var err error
 		if batch[i], err = notify.ValidateMutation(in); err != nil {
 			return err
 		}
 		if !s.visible(batch[i].Input) {
-			return fmt.Errorf("%w: mutation outside app view", notify.ErrInvalid)
+			return fmt.Errorf("%w: producer app %q outside the store's app %q", notify.ErrMisconfigured, batch[i].AppID, s.appID)
 		}
 		recipients[i] = batch[i].Recipient
 	}
@@ -67,11 +74,15 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 		return err
 	}
 	if s.directory != nil {
-		states, err := s.directory(ctx, tx, slices.Clone(locked))
+		users := slices.DeleteFunc(slices.Clone(locked), func(r notify.Recipient) bool { return r.Audience != notify.AudienceUser })
+		states, err := s.directory(ctx, tx, users)
 		if err != nil {
 			return err
 		}
 		batch = slices.DeleteFunc(batch, func(m notify.Mutation) bool {
+			if m.Recipient.Audience != notify.AudienceUser {
+				return false
+			}
 			switch states[m.Recipient] {
 			case notify.RecipientActive:
 				return false
@@ -188,7 +199,10 @@ func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) err
 			return fmt.Errorf("%w: producer revision has different content", notify.ErrConflict)
 		}
 		if in.Withdrawn {
-			_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Revision, digest)...)
+			// The tombstone keeps only the revision fence, never the content.
+			_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
+kind='',data='{}',severity='',source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
+updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Revision, digest)...)
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,

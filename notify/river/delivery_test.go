@@ -25,11 +25,18 @@ import (
 const (
 	alice = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
 	bob   = "8ef39e53-19fe-4438-a152-31ef7471fa1d"
+	carol = "c3a0d6b1-0f4e-4a7b-8c2d-9e1f0a3b5c7d"
 )
 
-type retrySoon struct{}
+// retryOnce retries a first failure at once and parks later ones for an hour.
+type retryOnce struct{}
 
-func (retrySoon) NextRetry(*rivertype.JobRow) time.Time { return time.Now().Add(10 * time.Millisecond) }
+func (retryOnce) NextRetry(job *rivertype.JobRow) time.Time {
+	if job.Attempt < 2 {
+		return time.Now().Add(10 * time.Millisecond)
+	}
+	return time.Now().Add(time.Hour)
+}
 
 func testPool(t *testing.T, ctx context.Context) (*pgxpool.Pool, string) {
 	t.Helper()
@@ -89,6 +96,12 @@ func TestDeliveryThroughRiver(t *testing.T) {
 		}
 		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return store.ApplyTx(ctx, tx, bound) })
 	}
+	accounts, err := notifypg.New(pool, notifypg.Config{Schema: crmSchema, Scope: "site", Directory: func(_ context.Context, _ pgx.Tx, rs []notify.Recipient) (map[notify.Recipient]notify.RecipientState, error) {
+		return map[notify.Recipient]notify.RecipientState{{Audience: notify.AudienceUser, ID: alice}: notify.RecipientActive}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var flakyCalls, refusedCalls atomic.Int32
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	delivery, err := NewDelivery(pool, riverSchema, map[string]Transport{
@@ -103,11 +116,26 @@ func TestDeliveryThroughRiver(t *testing.T) {
 			refusedCalls.Add(1)
 			return fmt.Errorf("%w: HTTP 403", ErrPermanent)
 		},
+		"malformed": func(context.Context, []notify.Mutation) error {
+			return fmt.Errorf("%w: HTTP 400", notify.ErrInvalid)
+		},
+		"misconfigured": func(ctx context.Context, batch []notify.Mutation) error {
+			// A deploy lost the producer's scope.
+			_, err := notify.Producer{Origin: notify.OriginScope{System: "comments"}, Visibility: notify.VisibilityTenant}.Bind(batch)
+			return err
+		},
+		"directory": func(ctx context.Context, batch []notify.Mutation) error {
+			bound, err := producer.Bind(batch)
+			if err != nil {
+				return err
+			}
+			return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return accounts.ApplyTx(ctx, tx, bound) })
+		},
 	}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := riverkit.New(ctx, pool, &riverqueue.Config{Schema: riverSchema, Logger: logger, RetryPolicy: retrySoon{}}, delivery.RiverJobs())
+	client, err := riverkit.New(ctx, pool, &riverqueue.Config{Schema: riverSchema, Logger: logger, RetryPolicy: retryOnce{}}, delivery.RiverJobs())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +164,22 @@ func TestDeliveryThroughRiver(t *testing.T) {
 	jobs := func() (n int) {
 		t.Helper()
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{riverSchema, "river_job"}.Sanitize()).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	retried := func() *rivertype.JobRow {
+		t.Helper()
+		next(riverqueue.EventKindJobFailed)
+		job := next(riverqueue.EventKindJobFailed)
+		if job.State != rivertype.JobStateRetryable || job.Attempt != 2 {
+			t.Fatalf("job was not left to retry: state %s, attempt %d", job.State, job.Attempt)
+		}
+		return job
+	}
+	mentioning := func(recipient string) (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{riverSchema, "river_job"}.Sanitize()+` WHERE args::text LIKE '%'||$1||'%'`, recipient).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -234,6 +278,77 @@ func TestDeliveryThroughRiver(t *testing.T) {
 		next(riverqueue.EventKindJobCompleted)
 		if got := inbox(alice); len(got) != 1 || got[0].Origin.ID != "reply:2" {
 			t.Fatalf("withdrawal through the queue: %+v", got)
+		}
+	})
+
+	t.Run("a rejected batch cancels", func(t *testing.T) {
+		if err := publisher("malformed").Publish(ctx, []notify.Publication{publication(alice, "reply:4", 1, `{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if job := next(riverqueue.EventKindJobCancelled); job.Attempt != 1 {
+			t.Fatalf("rejected batch was retried: attempt %d", job.Attempt)
+		}
+	})
+
+	t.Run("a misconfigured receiver retries", func(t *testing.T) {
+		if err := publisher("misconfigured").Publish(ctx, []notify.Publication{publication(alice, "reply:5", 1, `{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		retried()
+	})
+
+	var parked *rivertype.JobRow
+	t.Run("a destination this node lacks retries", func(t *testing.T) {
+		newer, err := NewDelivery(pool, riverSchema, map[string]Transport{"archive": local}, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive, err := newer.Publisher("archive")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Publish(ctx, []notify.Publication{publication(alice, "reply:6", 1, `{}`), publication(carol, "reply:6", 1, `{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		parked = retried()
+	})
+
+	t.Run("a directory-backed store delivers", func(t *testing.T) {
+		if err := publisher("directory").Publish(ctx, []notify.Publication{publication(alice, "dir:1", 1, `{}`), publication(carol, "dir:1", 1, `{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		next(riverqueue.EventKindJobCompleted)
+		if got := inbox(alice); len(got) != 2 || got[0].Origin.ID != "dir:1" && got[1].Origin.ID != "dir:1" {
+			t.Fatalf("the directory's active user missed the notice: %+v", got)
+		}
+		if got := inbox(carol); len(got) != 0 {
+			t.Fatalf("a user the directory does not know received %+v", got)
+		}
+	})
+
+	t.Run("erasure purges the queue", func(t *testing.T) {
+		before := jobs()
+		if mentioning(alice) == 0 || parked == nil {
+			t.Fatal("no queued payload to erase")
+		}
+		if err := delivery.EraseRecipient(ctx, strings.ToUpper(alice)); err != nil {
+			t.Fatal(err)
+		}
+		if n := mentioning(alice); n != 0 {
+			t.Fatalf("%d jobs still hold the erased recipient", n)
+		}
+		if n := jobs(); n != before {
+			t.Fatalf("erasure removed jobs: %d of %d left", n, before)
+		}
+		var mutations []notify.Mutation
+		if err := pool.QueryRow(ctx, `SELECT args->'mutations' FROM `+pgx.Identifier{riverSchema, "river_job"}.Sanitize()+` WHERE id=$1`, parked.ID).Scan(&mutations); err != nil {
+			t.Fatal(err)
+		}
+		if len(mutations) != 1 || mutations[0].Recipient.ID != carol {
+			t.Fatalf("a pending job lost other recipients: %+v", mutations)
+		}
+		if mentioning(bob) == 0 {
+			t.Fatal("erasure removed another recipient's finished delivery")
 		}
 	})
 }

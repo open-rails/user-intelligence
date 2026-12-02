@@ -113,3 +113,23 @@ func TestProducerBindingOwnsNamespace(t *testing.T) {
 		t.Fatalf("oversized batch: %v", err)
 	}
 }
+
+func TestMisconfiguredProducerIsNotABatchFault(t *testing.T) {
+	in := Mutation{Input: Input{Recipient: Recipient{Audience: AudienceUser, ID: alice}, Origin: Origin{ID: "reply:1"}, Kind: "comment.reply", CreatedAt: time.Now()}, Revision: 1}
+	for name, p := range map[string]Producer{
+		"no scope":        {Origin: OriginScope{System: "comments"}, Visibility: VisibilityTenant},
+		"no system":       {Origin: OriginScope{Scope: "site"}, Visibility: VisibilityTenant},
+		"no visibility":   {Origin: OriginScope{System: "comments", Scope: "site"}},
+		"app without ID":  {Origin: OriginScope{System: "comments", Scope: "site"}, Visibility: VisibilityApp},
+		"tenant with app": {Origin: OriginScope{System: "comments", Scope: "site"}, Visibility: VisibilityTenant, AppID: "app-a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := p.Validate(); !errors.Is(err, ErrMisconfigured) || errors.Is(err, ErrInvalid) {
+				t.Fatalf("Validate: %v", err)
+			}
+			if _, err := p.Bind([]Mutation{in}); !errors.Is(err, ErrMisconfigured) || errors.Is(err, ErrInvalid) {
+				t.Fatalf("a receiver's configuration fault would cancel the batch: %v", err)
+			}
+		})
+	}
+}
