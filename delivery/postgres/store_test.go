@@ -27,11 +27,18 @@ func TestSchemaV1IsFrozen(t *testing.T) {
 		t.Fatalf("migration 0001 changed (sha256 %s); hosts copied these bytes into their baselines, so add a new migration instead", got)
 	}
 	list, err := chain.Load("crm")
-	if err != nil || len(list) == 0 || list[0].Content != SchemaV1("crm") {
+	check(t, err)
+	v1, err := SchemaV1("crm")
+	if err != nil || len(list) == 0 || list[0].Content != v1 {
 		t.Fatalf("SchemaV1 differs from the migration Migrate runs: %v", err)
 	}
-	if !strings.Contains(SchemaV1(`odd"name`), `"odd""name".delivery_receipts`) {
-		t.Fatal("SchemaV1 did not quote the schema")
+	if odd, err := SchemaV1(`odd"name`); err != nil || !strings.Contains(odd, `"odd""name".delivery_receipts`) {
+		t.Fatalf("SchemaV1 did not quote the schema: %v", err)
+	}
+	for _, bad := range []string{"", " crm", "a\x00b", strings.Repeat("s", 64)} {
+		if _, err := SchemaV1(bad); err == nil {
+			t.Errorf("SchemaV1 accepted schema %q", bad)
+		}
 	}
 }
 
@@ -149,15 +156,36 @@ func TestStatusIsAClosedSet(t *testing.T) {
 	r, err := store.Enqueue(ctx, pool, Delivery{ScopeID: uuid.New(), SubjectID: uuid.New(), SourceID: uuid.New(), Category: "purchase", Channel: "email"})
 	check(t, err)
 	now := time.Now().UTC()
+	claimed := r
+	check(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		for _, address := range []string{"", strings.Repeat("a", 321)} {
+			if _, err := store.Claim(ctx, tx, r, Attempt{Address: address, Now: now, Since: now.Add(-time.Hour), Limit: 1}); err == nil {
+				t.Errorf("claimed with a %d-byte address", len(address))
+			}
+		}
+		got, err := store.Claim(ctx, tx, r, Attempt{Address: "receipt@example.invalid", Now: now, Since: now.Add(-time.Hour), Limit: 1})
+		if err == nil && got != Claimed {
+			t.Fatalf("claim = %v", got)
+		}
+		return err
+	}))
+	claimed.Attempts++
 	for name, v := range map[string]Settlement{
 		"typo":            {Status: "rate-limited", Now: now},
 		"sending":         {Status: Sending, Now: now},
 		"sent without at": {Status: Sent, Now: now},
 		"at without sent": {Status: Failed, SentAt: &now, Now: now},
+		"bad error code":  {Status: Failed, ErrorCode: "SMTP_550", Now: now},
 	} {
-		if ok, err := store.Settle(ctx, pool, r, v); err == nil || ok {
+		if ok, err := store.Settle(ctx, pool, claimed, v); err == nil || ok {
 			t.Errorf("%s settled: %v", name, err)
 		}
+	}
+	if got, err := store.Get(ctx, pool, r.Key); err != nil || got.Status != Sending || got.Attempts != 1 {
+		t.Fatalf("a refused settlement changed the receipt: %+v %v", got, err)
+	}
+	if ok, err := store.Settle(ctx, pool, claimed, Settlement{Status: Failed, ErrorCode: "smtp_550", Now: now}); err != nil || !ok {
+		t.Fatalf("valid settlement: %v %v", ok, err)
 	}
 	for _, status := range Statuses() {
 		_, err := pool.Exec(ctx, "UPDATE "+store.table+" SET status=$2 WHERE id=$1 AND $2 NOT IN ('sending','sent')", r.ID, status)

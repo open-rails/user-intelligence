@@ -3,11 +3,15 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+// errorCode is the table's last_error_code CHECK.
+var errorCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // Claim is the result of claiming an attempt.
 type Claim uint8
@@ -31,6 +35,9 @@ type Attempt struct {
 // may claim a Sending receipt after the host's queue ended the previous
 // attempt. The host settles a Capped receipt in the same transaction.
 func (s Store) Claim(ctx context.Context, tx pgx.Tx, r Receipt, a Attempt) (Claim, error) {
+	if len(a.Address) < 1 || len(a.Address) > 320 {
+		return Stale, fmt.Errorf("delivery receipt: address must be 1-320 bytes")
+	}
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('delivery_receipts:' || "+
 		"$1::text || ':' || $2::uuid::text || ':' || $3::uuid::text, 0))", s.table, r.ScopeID, r.SubjectID); err != nil {
 		return Stale, err
@@ -66,6 +73,9 @@ type Settlement struct {
 func (s Store) Settle(ctx context.Context, q DBTX, r Receipt, v Settlement) (bool, error) {
 	if v.Status == Sending || !slices.Contains(Statuses(), v.Status) || (v.Status == Sent) != (v.SentAt != nil) {
 		return false, fmt.Errorf("delivery receipt: cannot settle as %q", v.Status)
+	}
+	if v.ErrorCode != "" && !errorCode.MatchString(v.ErrorCode) {
+		return false, fmt.Errorf("delivery receipt: error code %q must match %s", v.ErrorCode, errorCode)
 	}
 	tag, err := q.Exec(ctx, "UPDATE "+s.table+" SET status=$4,last_error_code=NULLIF($5,''),sent_at=$6,updated_at=$7 "+
 		"WHERE scope_id=$1 AND id=$2 AND attempts=$3 AND status IN ('queued','sending')",

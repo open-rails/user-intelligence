@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"io/fs"
-	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 )
@@ -50,6 +48,6 @@ func Validate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 // that keeps its own schema baseline instead of running Migrate. Copy it into
 // that baseline verbatim and add foreign keys to your identities beside it.
 // These bytes never change; a later change is a new migration and SchemaV2.
-func SchemaV1(schema string) string {
-	return strings.ReplaceAll(schemaV1, pgmigrate.Placeholder, pgx.Identifier{schema}.Sanitize())
+func SchemaV1(schema string) (string, error) {
+	return pgmigrate.Render(schemaV1, schema)
 }
