@@ -79,30 +79,52 @@ func Sign(h http.Header, s Secret, id string, at time.Time, body []byte) {
 	h.Set(HeaderSignature, s.Signature(id, ts, body))
 }
 
-// Verify checks that one of secrets signed body under h's id and timestamp
-// (any of the header's space-separated signatures), then that the timestamp is
-// within Tolerance of now. It returns the delivery's id.
+// CheckHeaders is what Verify checks before the body: an id, a timestamp
+// within Tolerance of now and at least one well-formed v1 signature. A
+// receiver calls it before reading a body it may then refuse.
+func CheckHeaders(h http.Header, now time.Time) error {
+	_, _, _, err := headers(h, now)
+	return err
+}
+
+// Verify checks h (CheckHeaders), then that one of secrets signed body under
+// its id and timestamp: any of the header's space-separated signatures. It
+// returns the delivery's id.
 func Verify(h http.Header, body []byte, now time.Time, secrets ...Secret) (string, error) {
-	id, raw, signatures := h.Get(HeaderID), h.Get(HeaderTimestamp), h.Get(HeaderSignature)
-	ts, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || !validID(id) || signatures == "" {
-		return "", ErrSignature
+	id, ts, signatures, err := headers(h, now)
+	if err != nil {
+		return "", err
 	}
 	if !signed(id, ts, body, signatures, secrets) {
 		return "", ErrSignature
 	}
-	if d := now.Sub(time.Unix(ts, 0)); d > Tolerance || d < -Tolerance {
-		return "", fmt.Errorf("%w: %s from the receiver's clock", ErrTimestamp, d.Round(time.Second))
-	}
 	return id, nil
 }
 
-func signed(id string, ts int64, body []byte, signatures string, secrets []Secret) bool {
-	for _, entry := range strings.Fields(signatures) {
-		version, sig, ok := strings.Cut(entry, ",")
-		if !ok || version != "v1" {
-			continue
+func headers(h http.Header, now time.Time) (id string, ts int64, signatures []string, err error) {
+	id, raw := h.Get(HeaderID), h.Get(HeaderTimestamp)
+	ts, err = strconv.ParseInt(raw, 10, 64)
+	if err != nil || !validID(id) {
+		return "", 0, nil, ErrSignature
+	}
+	for _, entry := range strings.Fields(h.Get(HeaderSignature)) {
+		if version, sig, ok := strings.Cut(entry, ","); ok && version == "v1" {
+			if got, err := base64.StdEncoding.DecodeString(sig); err == nil && len(got) == sha256.Size {
+				signatures = append(signatures, sig)
+			}
 		}
+	}
+	if len(signatures) == 0 {
+		return "", 0, nil, ErrSignature
+	}
+	if d := now.Sub(time.Unix(ts, 0)); d > Tolerance || d < -Tolerance {
+		return "", 0, nil, fmt.Errorf("%w: %s from the receiver's clock", ErrTimestamp, d.Round(time.Second))
+	}
+	return id, ts, signatures, nil
+}
+
+func signed(id string, ts int64, body []byte, signatures []string, secrets []Secret) bool {
+	for _, sig := range signatures {
 		got, err := base64.StdEncoding.DecodeString(sig)
 		if err != nil {
 			continue
