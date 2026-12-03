@@ -1,8 +1,9 @@
-// Package outbox is User Intelligence's message.Sender
-// (github.com/open-rails/helpers/message): it queues each message, sends it
-// through the direct sender the host configures for its channel, retries, and
-// keeps the record. A sensitive message (a code, a sign-in or reset link) is
-// sent at once and recorded without its address or content.
+// Package outbox is User Intelligence's queue of messages
+// (github.com/open-rails/helpers/message): Outbox.Email and Outbox.SMS are its
+// message.Senders, one per channel. It sends each message through the direct
+// sender the host configures for its channel, retries, and keeps the record.
+// A sensitive message (a code, a sign-in or reset link) is sent at once and
+// recorded without its address or content.
 package outbox
 
 import (
@@ -63,8 +64,6 @@ type Outbox struct {
 	wake  chan struct{}
 }
 
-var _ message.Sender = (*Outbox)(nil)
-
 // New checks cfg. It neither migrates nor connects.
 func New(cfg Config) (*Outbox, error) {
 	name, err := pgmigrate.Identifier(cfg.Schema)
@@ -109,40 +108,57 @@ type content struct {
 	Brand   string           `json:"brand,omitempty"`
 }
 
-type route struct {
-	channel, address string
-	sender           message.Sender
+// channel is one of the outbox's channels as a message.Sender.
+type channel struct {
+	o      *Outbox
+	name   string
+	sender message.Sender
 }
 
-// routes are the channels m reaches: email and SMS, each with an address and
-// a sender.
-func (o *Outbox) routes(m message.Message) []route {
-	var out []route
-	if a := strings.TrimSpace(m.To.Email); a != "" && o.cfg.Email != nil {
-		out = append(out, route{ChannelEmail, a, o.cfg.Email})
+// Email is the outbox's email channel, a message.Sender: it queues each
+// message to To.Email through the email sender, and its CheckHealth is that
+// sender's alone. Nil without an email sender.
+func (o *Outbox) Email() message.Sender { return o.channel(ChannelEmail, o.cfg.Email) }
+
+// SMS is Email for text messages to To.Phone, through the SMS sender.
+func (o *Outbox) SMS() message.Sender { return o.channel(ChannelSMS, o.cfg.SMS) }
+
+func (o *Outbox) channel(name string, sender message.Sender) message.Sender {
+	if sender == nil {
+		return nil
 	}
-	if a := strings.TrimSpace(m.To.Phone); a != "" && o.cfg.SMS != nil {
-		out = append(out, route{ChannelSMS, a, o.cfg.SMS})
-	}
-	return out
+	return &channel{o: o, name: name, sender: sender}
 }
 
-// Send queues m on every channel it reaches and returns once that commits;
+// Send queues m to this channel's address and returns once that commits;
 // Run sends it. A message with an ID is queued once per ID and channel. A
-// sensitive message is sent now instead, on each channel, and Send returns
-// an error only when no channel took it. A message no configured channel
-// reaches is message.ErrNoAddress.
-func (o *Outbox) Send(ctx context.Context, m message.Message) error {
+// sensitive message is sent now instead. A message without this channel's
+// address is message.ErrNoAddress.
+func (c *channel) Send(ctx context.Context, m message.Message) error {
 	if err := m.Validate(); err != nil {
 		return err
 	}
-	routes := o.routes(m)
-	if len(routes) == 0 {
+	to := message.Recipient{UserID: m.To.UserID}
+	if c.name == ChannelEmail {
+		to.Email = strings.TrimSpace(m.To.Email)
+	} else {
+		to.Phone = strings.TrimSpace(m.To.Phone)
+	}
+	if to.Email == "" && to.Phone == "" {
 		return message.ErrNoAddress
 	}
+	m.To = to
 	if m.Sensitive {
-		return o.sendNow(ctx, m, routes)
+		return c.sendNow(ctx, m)
 	}
+	return c.queue(ctx, m, to.Email+to.Phone)
+}
+
+// CheckHealth is this channel's sender's.
+func (c *channel) CheckHealth(ctx context.Context) error { return c.sender.CheckHealth(ctx) }
+
+func (c *channel) queue(ctx context.Context, m message.Message, address string) error {
+	o := c.o
 	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
 		ReplyTo: m.ReplyTo, Brand: m.Brand})
 	if err != nil {
@@ -150,24 +166,15 @@ func (o *Outbox) Send(ctx context.Context, m message.Message) error {
 	}
 	now := o.cfg.Now().UTC()
 	err = pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		var first string
-		for _, r := range routes {
-			var id string
-			err := tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
+		var id string
+		err := tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
 VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-				o.cfg.Scope, text(m.ID), text(m.To.UserID), r.channel, m.Category, r.address, data, now).Scan(&id)
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue // queued before under this ID
-			}
-			if err != nil {
-				return err
-			}
-			if first == "" {
-				first = id
-			}
+			o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, address, data, now).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // queued before under this ID
 		}
-		if first == "" || o.cfg.Notices == nil {
-			return nil
+		if err != nil || o.cfg.Notices == nil {
+			return err
 		}
 		user, err := notify.CanonicalID(m.To.UserID)
 		if err != nil {
@@ -175,7 +182,7 @@ VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,messa
 		}
 		key := m.ID
 		if key == "" {
-			key = first
+			key = id
 		}
 		return o.cfg.Notices.Publish(ctx, []notify.Publication{{RecipientID: user, ID: "message:" + key,
 			Sequence: now.UnixMicro(), Kind: m.Category, Data: data, CreatedAt: now}}, tx)
@@ -194,41 +201,24 @@ VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,messa
 // on the database.
 const recordTimeout = 2 * time.Second
 
-// sendNow sends a sensitive message on each route and records each outcome
-// without address or content.
-func (o *Outbox) sendNow(ctx context.Context, m message.Message, routes []route) error {
-	var errs []error
-	sent := false
-	for _, r := range routes {
-		one := m
-		one.To = message.Recipient{UserID: m.To.UserID}
-		if r.channel == ChannelEmail {
-			one.To.Email = r.address
-		} else {
-			one.To.Phone = r.address
-		}
-		err := r.sender.Send(ctx, one)
-		now := o.cfg.Now().UTC()
-		status, sentAt, reason := "sent", &now, ""
-		if err != nil {
-			errs = append(errs, err)
-			status, sentAt, reason = "failed", nil, outcome(err)
-		} else {
-			sent = true
-		}
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-		_, rerr := o.cfg.Pool.Exec(rctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
+// sendNow sends a sensitive message and records the outcome without
+// address or content.
+func (c *channel) sendNow(ctx context.Context, m message.Message) error {
+	err := c.sender.Send(ctx, m)
+	now := c.o.cfg.Now().UTC()
+	status, sentAt, reason := "sent", &now, ""
+	if err != nil {
+		status, sentAt, reason = "failed", nil, outcome(err)
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
 VALUES ($1,$2,$3,$4,$5,true,$6,1,$7,$8,$9,$9) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
-			o.cfg.Scope, text(m.ID), text(m.To.UserID), r.channel, m.Category, status, text(reason), sentAt, now)
-		cancel()
-		if rerr != nil {
-			o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", r.channel, "status", status, "error", rerr)
-		}
+		c.o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, status, text(reason), sentAt, now)
+	if rerr != nil {
+		c.o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", c.name, "status", status, "error", rerr)
 	}
-	if sent {
-		return nil
-	}
-	return errors.Join(errs...)
+	return err
 }
 
 // outcome is what the record of a sensitive send keeps of its error: the
@@ -242,17 +232,6 @@ func outcome(err error) string {
 		return "no address"
 	}
 	return "failed"
-}
-
-// CheckHealth is nil when every configured sender is healthy.
-func (o *Outbox) CheckHealth(ctx context.Context) error {
-	var errs []error
-	for _, s := range []message.Sender{o.cfg.Email, o.cfg.SMS} {
-		if s != nil {
-			errs = append(errs, s.CheckHealth(ctx))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // text is v, or nil for SQL NULL when it is empty.

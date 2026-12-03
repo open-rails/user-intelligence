@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/message/email"
+	"github.com/open-rails/helpers/message/twilio"
 	"github.com/open-rails/helpers/smtp"
 	"github.com/open-rails/helpers/smtp/smtptest"
 	"github.com/open-rails/user-intelligence/inbox"
@@ -111,8 +115,8 @@ func TestQueuedMessageIsSentOnceAndRecorded(t *testing.T) {
 	pool, schema := database(t)
 	srv, sender := mail(t, smtptest.Options{})
 	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
-	must(t, o.Send(ctx, receipt("ntf_1")))
-	must(t, o.Send(ctx, receipt("ntf_1")))
+	must(t, o.Email().Send(ctx, receipt("ntf_1")))
+	must(t, o.Email().Send(ctx, receipt("ntf_1")))
 	if got := list(t, o); len(got) != 1 || got[0].Status != "queued" {
 		t.Fatalf("queued %+v", got)
 	}
@@ -150,7 +154,7 @@ func TestQueuedMessageKeepsBrandAndReplyTo(t *testing.T) {
 	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
 	m := receipt("ntf_sister")
 	m.Brand, m.ReplyTo = "sister", &message.Address{Name: "Ana Lima", Email: "ana.lima@example.com"}
-	must(t, o.Send(ctx, m))
+	must(t, o.Email().Send(ctx, m))
 	_, err := o.Process(ctx)
 	must(t, err)
 	got := srv.Wait(t, 1, 5*time.Second)[0]
@@ -176,7 +180,7 @@ func TestRetriesRefusalsAndLeases(t *testing.T) {
 	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
 
 	srv.Outage("421 4.3.2 service unavailable")
-	must(t, o.Send(ctx, receipt("ntf_outage")))
+	must(t, o.Email().Send(ctx, receipt("ntf_outage")))
 	_, err := o.Process(ctx)
 	must(t, err)
 	r := list(t, o)[0]
@@ -196,7 +200,7 @@ func TestRetriesRefusalsAndLeases(t *testing.T) {
 
 	gone := receipt("ntf_gone")
 	gone.To.Email = "gone@example.com"
-	must(t, o.Send(ctx, gone))
+	must(t, o.Email().Send(ctx, gone))
 	c.Add(time.Second)
 	_, err = o.Process(ctx)
 	must(t, err)
@@ -204,7 +208,7 @@ func TestRetriesRefusalsAndLeases(t *testing.T) {
 		t.Fatalf("a refused mailbox %+v", r)
 	}
 
-	must(t, o.Send(ctx, receipt("ntf_lease")))
+	must(t, o.Email().Send(ctx, receipt("ntf_lease")))
 	_, err = pool.Exec(ctx, `UPDATE `+pgx.Identifier{schema, "outbox"}.Sanitize()+` SET status='sending',attempts=1,due_at=$1 WHERE message_id='ntf_lease'`, c.Now().Add(5*time.Minute))
 	must(t, err)
 	if n, _ := o.Process(ctx); n != 0 {
@@ -228,7 +232,7 @@ func TestSensitiveIsSentNowAndKeptWithoutContent(t *testing.T) {
 	code := message.Message{To: message.Recipient{UserID: ana, Email: "ana@example.com"}, Category: "authkit.login_code", Title: "Your code",
 		Body: "Enter it to sign in.", Fields: []message.Field{{Label: "Code", Value: "918273", Type: message.FieldCode}},
 		Link: &message.Link{URL: "https://shop.example/verify#token=secret-token"}, Sensitive: true}
-	must(t, o.Send(ctx, code))
+	must(t, o.Email().Send(ctx, code))
 	if got := srv.Wait(t, 1, time.Second)[0]; !strings.Contains(got.Text, "918273") {
 		t.Fatalf("sent:\n%s", got.Text)
 	}
@@ -246,7 +250,7 @@ func TestSensitiveIsSentNowAndKeptWithoutContent(t *testing.T) {
 	must(t, err)
 	broken.Close()
 	down, _ := newOutbox(t, outbox.Config{Pool: broken, Schema: schema, Email: sender})
-	must(t, down.Send(ctx, code))
+	must(t, down.Email().Send(ctx, code))
 	srv.Wait(t, 2, 5*time.Second)
 }
 
@@ -263,7 +267,7 @@ func TestMessageToAUserIsAlsoANotice(t *testing.T) {
 	notices, err := in.Publisher("site", "messages")
 	must(t, err)
 	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender, Notices: notices})
-	must(t, o.Send(ctx, receipt("ntf_notice")))
+	must(t, o.Email().Send(ctx, receipt("ntf_notice")))
 	store, err := in.Store("site")
 	must(t, err)
 	page, err := store.List(ctx, notify.User(ana), notify.ListOptions{Limit: 10})
@@ -281,15 +285,15 @@ func TestErasureAndRetention(t *testing.T) {
 	pool, schema := database(t)
 	_, sender := mail(t, smtptest.Options{})
 	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
-	must(t, o.Send(ctx, receipt("ntf_a")))
+	must(t, o.Email().Send(ctx, receipt("ntf_a")))
 	_, err := o.Process(ctx)
 	must(t, err)
 	stranger := receipt("ntf_b")
 	stranger.To = message.Recipient{Email: "new@example.com"}
-	must(t, o.Send(ctx, stranger))
+	must(t, o.Email().Send(ctx, stranger))
 	queued := receipt("ntf_c")
 	queued.To.UserID = "other"
-	must(t, o.Send(ctx, queued))
+	must(t, o.Email().Send(ctx, queued))
 
 	c.Add(time.Hour)
 	n, err := o.DeleteBefore(ctx, c.Now(), 100)
@@ -306,18 +310,73 @@ func TestErasureAndRetention(t *testing.T) {
 	}
 }
 
-// A message no configured channel reaches is refused before anything is
-// written.
+// A channel sends to its own address: a message without one is refused
+// before anything is written, and a channel the outbox has no sender for is
+// nil.
 func TestNoChannel(t *testing.T) {
 	pool, schema := database(t)
 	_, sender := mail(t, smtptest.Options{})
 	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	if o.SMS() != nil {
+		t.Fatal("an SMS channel without an SMS sender")
+	}
 	m := receipt("ntf_sms")
 	m.To = message.Recipient{UserID: ana, Phone: "+15550100"}
-	if err := o.Send(t.Context(), m); !errors.Is(err, message.ErrNoAddress) {
-		t.Fatalf("no SMS sender: %v", err)
+	if err := o.Email().Send(t.Context(), m); !errors.Is(err, message.ErrNoAddress) {
+		t.Fatalf("a phone to the email channel: %v", err)
 	}
 	if got := list(t, o); len(got) != 0 {
 		t.Fatalf("recorded %+v", got)
 	}
+}
+
+// Twilio down leaves email healthy and sending: each channel's health is its
+// own sender's, though both queue in the one outbox.
+func TestSMSOutageLeavesEmailHealthy(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, mailer := mail(t, smtptest.Options{})
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	t.Cleanup(down.Close)
+	sms, err := twilio.New(twilio.Config{AccountSID: "AC1", AuthToken: "token", MessagingServiceSID: "MG1",
+		Client: &http.Client{Transport: redirect(down.URL)}})
+	must(t, err)
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: mailer, SMS: sms})
+
+	if err := o.SMS().CheckHealth(ctx); err == nil {
+		t.Fatal("the SMS channel is healthy while Twilio is down")
+	}
+	if err := o.Email().CheckHealth(ctx); err != nil {
+		t.Fatalf("the email channel took the SMS channel's health: %v", err)
+	}
+
+	m := receipt("ntf_both")
+	m.To.Phone = "+15550100"
+	must(t, o.Email().Send(ctx, m))
+	must(t, o.SMS().Send(ctx, m))
+	_, err = o.Process(ctx)
+	must(t, err)
+	if got := srv.Wait(t, 1, 5*time.Second)[0]; got.Subject != "Your receipt" {
+		t.Fatalf("sent %q", got.Subject)
+	}
+	status := map[string]string{}
+	for _, r := range list(t, o) {
+		status[r.Channel] = r.Status
+	}
+	if status[outbox.ChannelEmail] != "sent" || status[outbox.ChannelSMS] != "queued" {
+		t.Fatalf("after one pass %v", status)
+	}
+}
+
+// redirect sends every request to the test server at base.
+type redirect string
+
+func (base redirect) RoundTrip(r *http.Request) (*http.Response, error) {
+	u, err := url.Parse(string(base))
+	if err != nil {
+		return nil, err
+	}
+	r = r.Clone(r.Context())
+	r.URL.Scheme, r.URL.Host = u.Scheme, u.Host
+	return http.DefaultTransport.RoundTrip(r)
 }
