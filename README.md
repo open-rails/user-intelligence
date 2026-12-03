@@ -114,14 +114,14 @@ A library that tells a person something (AuthKit's codes, OpenRails' receipts) t
 
 ```go
 server, err := smtp.New(smtp.Config{Host: host, Username: user, Password: pass, From: "Shop <support@shop.example>"})
-mail, err := email.New(email.Config{Transport: server, AppName: "Shop"})
+mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"}})
 notices, err := in.Publisher("site", "messages") // optional: messages to a user also show in the inbox
 out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms, Notices: notices})
 go out.Run(ctx)
 // out is a message.Sender: hand it to any library that takes one
 ```
 
-- `Send` writes one row per channel the message reaches (an email address and an email sender, a phone and an SMS sender; neither is `message.ErrNoAddress`) and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel.
+- `Send` writes one row per channel the message reaches (an email address and an email sender, a phone and an SMS sender; neither is `message.ErrNoAddress`) and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand` and `ReplyTo` included.
 - A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
 - A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
 - `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure); `DeleteBefore` is the host's retention.
