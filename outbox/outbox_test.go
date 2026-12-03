@@ -60,7 +60,8 @@ func mail(t *testing.T, opts smtptest.Options) (*smtptest.Server, *email.Sender)
 	srv := smtptest.Start(t, opts)
 	server, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <support@shop.example>"})
 	must(t, err)
-	sender, err := email.New(email.Config{Transport: server, AppName: "Shop"})
+	sender, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"},
+		Brands: map[string]email.Brand{"sister": {Name: "Sister", Logo: email.Logo{URL: "https://sister.example/logo.png"}}}})
 	must(t, err)
 	return srv, sender
 }
@@ -137,6 +138,27 @@ func TestQueuedMessageIsSentOnceAndRecorded(t *testing.T) {
 	}
 	if len(srv.Messages()) != 1 {
 		t.Fatalf("%d messages sent", len(srv.Messages()))
+	}
+}
+
+// A queued message keeps its brand and Reply-To: the worker mails it in that
+// site's look, with replies addressed to whom it names.
+func TestQueuedMessageKeepsBrandAndReplyTo(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	m := receipt("ntf_sister")
+	m.Brand, m.ReplyTo = "sister", &message.Address{Name: "Ana Lima", Email: "ana.lima@example.com"}
+	must(t, o.Send(ctx, m))
+	_, err := o.Process(ctx)
+	must(t, err)
+	got := srv.Wait(t, 1, 5*time.Second)[0]
+	if reply, err := got.Header.AddressList("Reply-To"); err != nil || len(reply) != 1 || reply[0].Name != "Ana Lima" || reply[0].Address != "ana.lima@example.com" {
+		t.Fatalf("Reply-To %q: %v", got.Header.Get("Reply-To"), err)
+	}
+	if !strings.Contains(got.HTML, `src="https://sister.example/logo.png" alt="Sister"`) {
+		t.Fatalf("not in the sister site's look:\n%s", got.HTML)
 	}
 }
 
