@@ -1,7 +1,7 @@
 // Package inbox is what a host mounts of User Intelligence: the customer
 // inbox's and feedback's HTTP routes over the notify/postgres and
-// feedback/postgres stores, the producers it admits and the host's server-side
-// access. The host's own authentication says who each request is (Identify);
+// feedback/postgres stores, the producers it admits, the notices it also sends
+// through the outbox and the host's server-side access. The host's own authentication says who each request is (Identify);
 // this package never authenticates and never imports an auth system.
 package inbox
 
@@ -14,11 +14,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
 )
 
 // Viewer is who a request is, as the host's authentication proved it.
@@ -55,6 +57,21 @@ type Producer struct {
 	// Webhook admits its batches over HTTP (POST /notifications/{Name}),
 	// signed per Standard Webhooks. Nil means in-process only.
 	Webhook *Webhook
+	// Rules also sends its notices of a kind, by email, SMS or both, when a
+	// publication shows one: first, or again after a withdrawal. An update
+	// sends nothing more, and a kind without a rule stays in the inbox. Keys
+	// are kinds, lowercase dotted words such as "openrails.payment_failed".
+	Rules map[string]Rule
+}
+
+// Rule is how a kind of notice is sent besides the inbox.
+type Rule struct {
+	Email, SMS bool
+	// Marketing sends it only to people who opted in
+	// (postgres.Store.SetMarketing), each email with a one-click unsubscribe
+	// (Config.Unsubscribe). Otherwise the kind is transactional, such as a
+	// receipt or a failed payment, and always sent.
+	Marketing bool
 }
 
 // Webhook is a remote producer's admission: the scope its batches apply in and
@@ -88,16 +105,32 @@ type Config struct {
 	// notification.
 	QuietUpdates bool
 	Producers    []Producer
+	// Outbox sends the notices producers' Rules name, queued in the
+	// transaction that applies them: it is on the inbox's database.
+	Outbox *outbox.Outbox
+	// Contacts are the addresses a notice is sent to; required with Rules.
+	Contacts Contacts
+	// Unsubscribe signs marketing email's one-click unsubscribe links;
+	// required with a marketing email rule.
+	Unsubscribe *Unsubscribe
 	// Logger records server failures; nil is slog.Default().
 	Logger *slog.Logger
 }
 
+// Contacts is the host's address book: the email and phone of each user it
+// finds, keyed by the canonical IDs given. A user it omits, or an address it
+// leaves empty, is not sent to on that channel. tx is the applying
+// transaction, as for Directory.
+type Contacts func(ctx context.Context, tx pgx.Tx, userIDs []string) (map[string]message.Recipient, error)
+
 // Inbox is a configured inbox, safe for concurrent use.
 type Inbox struct {
-	cfg       Config
-	producers map[string]Producer
-	remotes   map[string]remote
-	log       *slog.Logger
+	cfg         Config
+	producers   map[string]Producer
+	remotes     map[string]remote
+	rules       map[notify.OriginScope]map[string]Rule
+	unsubscribe *unsubscriber
+	log         *slog.Logger
 }
 
 // New checks cfg. It neither migrates nor opens connections.
@@ -109,9 +142,16 @@ func New(cfg Config) (*Inbox, error) {
 	if _, err := postgres.New(cfg.Pool, postgres.Config{Schema: cfg.Schema, Scope: "inbox", AppID: cfg.AppID}); err != nil {
 		return nil, fmt.Errorf("inbox: %w", err)
 	}
-	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), remotes: map[string]remote{}, log: cfg.Logger}
+	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), remotes: map[string]remote{},
+		rules: map[notify.OriginScope]map[string]Rule{}, log: cfg.Logger}
 	if in.log == nil {
 		in.log = slog.Default()
+	}
+	if cfg.Unsubscribe != nil {
+		var err error
+		if in.unsubscribe, err = newUnsubscriber(*cfg.Unsubscribe); err != nil {
+			return nil, fmt.Errorf("inbox: %w", err)
+		}
 	}
 	origins := map[notify.OriginScope]string{}
 	for _, p := range cfg.Producers {
@@ -137,6 +177,12 @@ func New(cfg Config) (*Inbox, error) {
 			return nil, fmt.Errorf("inbox: producers %q and %q share an origin", other, p.Name)
 		}
 		origins[p.Origin] = p.Name
+		if err := in.checkRules(p.Rules); err != nil {
+			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
+		}
+		if len(p.Rules) > 0 {
+			in.rules[p.Origin] = p.Rules
+		}
 		in.producers[p.Name] = p
 	}
 	return in, nil
@@ -171,7 +217,11 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 // Store is scope's inbox as this deployment shows it: the host's server-side
 // reads, read and dismissal changes, workflow transitions and erasure.
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
-	return postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates})
+	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
+	if in.cfg.Outbox != nil {
+		cfg.Changed = in.send(scope)
+	}
+	return postgres.New(in.cfg.Pool, cfg)
 }
 
 // Feedback is scope's customer feedback: the host's server-side Record (an

@@ -242,6 +242,14 @@ func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
 	return out, nil
 }
 
+// Consent is a user's marketing opt-in: one flag per person, with when it was
+// last set. Transactional notices ignore it.
+type Consent struct {
+	OptedIn bool
+	// SetAt is when the flag last changed; nil if it never was.
+	SetAt *time.Time
+}
+
 // RecipientState is a recipient's account state in the host's identity system.
 type RecipientState uint8
 

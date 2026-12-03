@@ -89,7 +89,8 @@ RETURNING scope,id::text,message_id,user_id,channel,category,address,content,att
 // a missing sender or the last attempt; else queued again after a backoff.
 func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	m := message.Message{Category: c.category, Title: c.content.Title, Body: c.content.Body, Fields: c.content.Fields,
-		Link: c.content.Link, Locale: c.content.Locale, From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand}
+		Link: c.content.Link, Locale: c.content.Locale, From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand,
+		Unsubscribe: c.content.Unsubscribe}
 	if c.messageID != nil {
 		m.ID = *c.messageID
 	}
