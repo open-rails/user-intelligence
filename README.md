@@ -5,11 +5,10 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback 
 | Package | What it holds |
 | --- | --- |
 | `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits and the host's server-side access. |
-| `notify` | The inbox contract: `Publisher` for producers, `Mutation`, `Producer` binding and the `Directory` identity plug-in. |
+| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
-| `notify/webhook` | Signed HTTP delivery (Standard Webhooks): a producer's `Publisher` for an inbox in another process, and the producer route's verification. |
 | `outbox` | User Intelligence's `message.Sender` (`github.com/open-rails/helpers/message`): queues each message, sends it through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
 | `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
@@ -54,7 +53,7 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 - A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `invalid_signature`, `stale_timestamp`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
 - Reads show tenant-wide notifications and those of `Config.AppID`. Reading never resolves the work an item describes.
 - The handler does no rate limiting, CORS or CSRF protection: mount it behind the host's own. AuthKit's former inbox budgets are a reference: 120 reads, 120 read or dismiss changes and 300 producer batches a minute per caller; 10 feedback answers a minute per user is ample.
-- Any body cap in front of `POST /notifications/{producer}` must admit `notify.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
+- Any body cap in front of `POST /notifications/{producer}` must admit `webhook.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
 - `Inbox.Store(scope)` is the same inbox for the host's server-side reads, read and dismissal changes, workflow transitions and erasure.
 
 ## Customer feedback
@@ -76,7 +75,7 @@ page, err := answers.List(ctx, feedback.ListOptions{Prompt: "cancellation", Sinc
 
 ## Identity
 
-- A recipient ID is a UUID. Every spelling is stored in canonical lowercase form (`notify.CanonicalID`), so publisher and store agree.
+- A recipient ID is a UUID. Every spelling is stored in canonical lowercase form (`helpers/notify.CanonicalID`), so publisher and store agree.
 - A producer's namespace and visibility are fixed where it is declared (`inbox.Producer`, `notify.Producer.Bind`); a batch cannot choose its own. Each producer has an origin of its own (`inbox.New` refuses two on one), since an item's identity is its origin. An origin's visibility never changes; give a producer a new origin scope to change it.
 - `Config.Directory` reports which users exist and which are deleted but restorable. Missing users receive nothing; deleted ones receive only withdrawals, so a restore revives nothing. Operator queues are never looked up.
 - A host that signs customers in with AuthKit passes AuthKit account IDs, implements `Directory` over its accounts and builds the `Viewer` from the verified session.
@@ -88,25 +87,25 @@ A notice is current state under a deterministic ID the producer builds, such as 
 - A publication over a shown notice updates it in place and marks it unread again, in case its recipient missed the change; `inbox.Config.QuietUpdates` keeps it read. An update is never a second notification, and the same content published again changes nothing.
 - A withdrawal, even of a notice never published, is kept as a tombstone with its sequence. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
 
-The producer retries delivery itself, from its own job queue: every transport is one attempt. An error wrapping `notify.ErrInvalid` or `notify.ErrConflict` is the batch's own fault and no retry fixes it; retry any other, `notify.ErrMisconfigured` (the receiver's configuration fault) included.
+The producer contract is Helpers' `notify` (`github.com/open-rails/helpers/notify`, imported below as `hnotify`; its `webhook` package is the signed HTTP transport). The producer retries delivery itself, from its own job queue: every transport is one attempt. An error wrapping `hnotify.ErrInvalid` or `hnotify.ErrConflict` is the batch's own fault and no retry fixes it; retry any other, `notify.ErrMisconfigured` (the receiver's configuration fault) included.
 
 A producer on the inbox's database publishes in process. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
 
 ```go
 billing, err := in.Publisher("site", "billing")
 key := "subscription:" + id + ":payment_method_failed"
-err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
-err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: key, Sequence: later}}, tx)
+err = billing.Publish(ctx, []hnotify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
+err = billing.Withdraw(ctx, []hnotify.Withdrawal{{RecipientID: userID, ID: key, Sequence: later}}, tx)
 ```
 
 A producer elsewhere posts to the inbox's producer route with `webhook.NewPublisher`, signed per [Standard Webhooks](https://www.standardwebhooks.com): `webhook-id`, `webhook-timestamp` and `webhook-signature` (HMAC-SHA256 of `id.timestamp.body`). The host declares the producer with a `Webhook`: the scope its batches apply in and its secrets, `whsec_` and the base64 of 24-64 random bytes (`webhook.NewSecret`); list the new secret beside the old while rotating. It joins no transaction.
 
 ```go
 comments, err := webhook.NewPublisher(webhook.Config{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Secret: secret})
-err = comments.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "comment.reply", Data: data, CreatedAt: at}})
+err = comments.Publish(ctx, []hnotify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "comment.reply", Data: data, CreatedAt: at}})
 ```
 
-- The route refuses missing or malformed signature headers (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`) before it reads the body (`webhook.CheckHeaders`), then a signature no secret made over the body it read, at most `notify.MaxBatchBytes`; each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
+- The route refuses missing or malformed signature headers (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`) before it reads the body (`webhook.CheckHeaders`), then a signature no secret made over the body it read, at most `webhook.MaxBatchBytes`; each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
 - Only the inbox's own refusals, 400 `invalid_request` and 409 `conflict`, are final. Every other answer is retried, including a refused signature, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and a 5xx. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
 ## Sending email and SMS

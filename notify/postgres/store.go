@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -49,7 +50,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
-		return nil, fmt.Errorf("%w: pool and scope required", notify.ErrInvalid)
+		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
 	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
@@ -109,22 +110,22 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 		return out, err
 	}
 	if o.Limit < 0 || o.Limit > 100 {
-		return out, fmt.Errorf("%w: limit must be 0-100", notify.ErrInvalid)
+		return out, fmt.Errorf("%w: limit must be 0-100", hnotify.ErrInvalid)
 	}
 	if o.Limit == 0 {
 		o.Limit = 20
 	}
 	if o.Status != nil && !validStatus(*o.Status) {
-		return out, fmt.Errorf("%w: status", notify.ErrInvalid)
+		return out, fmt.Errorf("%w: status", hnotify.ErrInvalid)
 	}
 	var c cursor
 	if o.Cursor != "" {
 		if len(o.Cursor) > 4096 {
-			return out, fmt.Errorf("%w: cursor", notify.ErrInvalid)
+			return out, fmt.Errorf("%w: cursor", hnotify.ErrInvalid)
 		}
 		b, err := base64.RawURLEncoding.DecodeString(o.Cursor)
 		if err != nil || json.Unmarshal(b, &c) != nil || c.Scope != s.scope || c.Recipients != key || c.AppID != s.appID || c.Unread != o.UnreadOnly || c.Dismissed != o.Dismissed || !sameStatus(c.Status, o.Status) || c.At.IsZero() || c.ID == "" {
-			return out, fmt.Errorf("%w: cursor", notify.ErrInvalid)
+			return out, fmt.Errorf("%w: cursor", hnotify.ErrInvalid)
 		}
 	}
 	if len(ids) == 0 {
@@ -189,7 +190,7 @@ func canonical(in []notify.Recipient) ([]notify.Recipient, error) {
 
 func recipientSet(in []notify.Recipient) ([]string, []string, string, error) {
 	if len(in) > 10000 {
-		return nil, nil, "", fmt.Errorf("%w: at most 10000 authorized recipients", notify.ErrInvalid)
+		return nil, nil, "", fmt.Errorf("%w: at most 10000 authorized recipients", hnotify.ErrInvalid)
 	}
 	rs, err := canonical(in)
 	if err != nil {
@@ -231,7 +232,7 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 		return notify.Item{}, err
 	}
 	if tx == nil || revision < 1 || status == notify.StatusNotice || !validStatus(status) {
-		return notify.Item{}, fmt.Errorf("%w: workflow transition", notify.ErrInvalid)
+		return notify.Item{}, fmt.Errorf("%w: workflow transition", hnotify.ErrInvalid)
 	}
 	erased, err := s.lock(ctx, tx, r)
 	if err != nil {
@@ -245,10 +246,10 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 		return current, err
 	}
 	if current.Revision != revision {
-		return notify.Item{}, notify.ErrConflict
+		return notify.Item{}, hnotify.ErrConflict
 	}
 	if current.Status == notify.StatusNotice {
-		return notify.Item{}, fmt.Errorf("%w: general notice has no workflow", notify.ErrInvalid)
+		return notify.Item{}, fmt.Errorf("%w: general notice has no workflow", hnotify.ErrInvalid)
 	}
 	if current.Status == status {
 		return current, nil
@@ -265,7 +266,7 @@ func (s *Store) EraseRecipient(ctx context.Context, r notify.Recipient) error {
 // EraseRecipientTx joins account erasure in the host's transaction.
 func (s *Store) EraseRecipientTx(ctx context.Context, tx pgx.Tx, r notify.Recipient) error {
 	if tx == nil {
-		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
 	}
 	r, err := notify.ValidateRecipient(r)
 	if err != nil {

@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
-// Apply atomically applies a bound batch of up to notify.MaxMutations exact
+// Apply atomically applies a bound batch of up to hnotify.MaxMutations exact
 // identities in a new transaction. See ApplyTx.
 func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
@@ -40,7 +41,7 @@ func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutat
 		return nil
 	}
 	if tx == nil {
-		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
 	}
 	return pgx.BeginFunc(ctx, tx, func(batch pgx.Tx) error {
 		return s.apply(ctx, batch, mutations)
@@ -48,8 +49,8 @@ func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutat
 }
 
 func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
-	if len(mutations) > notify.MaxMutations {
-		return fmt.Errorf("%w: at most %d mutations", notify.ErrInvalid, notify.MaxMutations)
+	if len(mutations) > hnotify.MaxMutations {
+		return fmt.Errorf("%w: at most %d mutations", hnotify.ErrInvalid, hnotify.MaxMutations)
 	}
 	batch := make([]notify.Mutation, len(mutations))
 	recipients := make([]notify.Recipient, len(mutations))
@@ -205,7 +206,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
 		return err
 	}
 	if visibility != in.Visibility || appID != in.AppID {
-		return fmt.Errorf("%w: origin visibility differs", notify.ErrConflict)
+		return fmt.Errorf("%w: origin visibility differs", hnotify.ErrConflict)
 	}
 	switch {
 	case sequence >= in.Sequence:

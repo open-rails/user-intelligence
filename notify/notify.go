@@ -1,5 +1,6 @@
 // Package notify defines a site's customer inbox: notices and work items that
-// producers publish to the host's users. It is independent of the host's
+// producers publish to the host's users through the producer contract,
+// github.com/open-rails/helpers/notify (hnotify). It is independent of the host's
 // authentication system. The host supplies recipient IDs, binds each producer's
 // namespace and reports account lifecycle; reading a notice and resolving the
 // action it describes are separate operations.
@@ -10,12 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	hnotify "github.com/open-rails/helpers/notify"
 )
 
 // Audience selects an authorization boundary, not a delivery channel.
@@ -116,98 +116,47 @@ type Item struct {
 	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
-// A receiving inbox answers a batch's own faults with these error codes
-// ({"error":{"code":…}}): 400 CodeInvalidRequest is ErrInvalid and 409
-// CodeConflict is ErrConflict. A sender gives up on them alone.
-const (
-	CodeInvalidRequest = "invalid_request"
-	CodeConflict       = "conflict"
-)
-
-// Errors are stable outcomes of validation, scoped lookup and concurrent edits.
+// The inbox's own outcomes. Invalid input and concurrent edits are
+// hnotify.ErrInvalid and hnotify.ErrConflict, the producer contract's.
 var (
-	ErrInvalid         = errors.New("notify: invalid input")
 	ErrNotFound        = errors.New("notify: item not found")
-	ErrConflict        = errors.New("notify: item changed")
 	ErrRecipientErased = errors.New("notify: recipient erased")
 	// ErrMisconfigured is the receiver's own configuration fault, not the
 	// batch's: the sender retries it until the host is fixed.
 	ErrMisconfigured = errors.New("notify: receiver misconfigured")
 )
 
-// CanonicalID returns a recipient ID in its one stored spelling: a nonzero UUID
-// in lowercase hyphenated form. Every spelling uuid.Parse accepts names the
-// same recipient.
-func CanonicalID(id string) (string, error) {
-	u, err := uuid.Parse(id)
-	if err != nil || u == uuid.Nil {
-		return "", fmt.Errorf("%w: recipient ID must be a nonzero UUID", ErrInvalid)
-	}
-	return u.String(), nil
-}
-
 // ValidateRecipient checks the scope-local identity and returns it with its
-// canonical ID. It grants no authority.
+// canonical ID (hnotify.CanonicalID). It grants no authority.
 func ValidateRecipient(r Recipient) (Recipient, error) {
 	if r.Audience != AudienceUser && r.Audience != AudienceOperator {
-		return r, fmt.Errorf("%w: recipient audience", ErrInvalid)
+		return r, fmt.Errorf("%w: recipient audience", hnotify.ErrInvalid)
 	}
-	id, err := CanonicalID(r.ID)
+	id, err := hnotify.CanonicalID(r.ID)
 	r.ID = id
 	return r, err
 }
 
-func validate(in Input) (Input, error) {
+// validate checks a publication's identity and status here and its content
+// by the producer contract's rules (hnotify.ValidatePublication).
+func validate(in Input, sequence int64) (Input, error) {
 	in, err := validateIdentity(in)
 	if err != nil {
 		return in, err
 	}
-	return validateContent(in)
-}
-
-func validateContent(in Input) (Input, error) {
-	if !validText(in.Kind) || len(in.Severity) > 64 || strings.ContainsRune(in.Severity, 0) || in.CreatedAt.IsZero() {
-		return in, fmt.Errorf("%w: kind and created time are required", ErrInvalid)
-	}
 	if in.Status != StatusNotice && in.Status != StatusOpen {
-		return in, fmt.Errorf("%w: publish status must be notice or open", ErrInvalid)
+		return in, fmt.Errorf("%w: publish status must be notice or open", hnotify.ErrInvalid)
 	}
 	if in.Status == StatusOpen {
 		in.ActionRequested = true
 	}
-	if len(in.Data) == 0 {
-		in.Data = json.RawMessage(`{}`)
+	p, err := hnotify.ValidatePublication(hnotify.Publication{RecipientID: in.Recipient.ID, ID: in.Origin.ID, Sequence: sequence,
+		Kind: in.Kind, Data: in.Data, CreatedAt: in.CreatedAt, ActionRequested: in.ActionRequested, Severity: in.Severity})
+	if err != nil {
+		return in, err
 	}
-	var object map[string]any
-	if len(in.Data) > 64<<10 || json.Unmarshal(in.Data, &object) != nil || object == nil {
-		return in, fmt.Errorf("%w: data must be a JSON object up to 64 KiB", ErrInvalid)
-	}
-	// PostgreSQL's jsonb refuses U+0000; refuse it here, not at delivery.
-	if hasNUL(object) {
-		return in, fmt.Errorf("%w: data must not contain U+0000", ErrInvalid)
-	}
-	in.CreatedAt = in.CreatedAt.UTC().Truncate(time.Microsecond)
+	in.Data, in.CreatedAt = p.Data, p.CreatedAt
 	return in, nil
-}
-
-func hasNUL(v any) bool {
-	switch v := v.(type) {
-	case string:
-		return strings.ContainsRune(v, 0)
-	case []any:
-		for _, e := range v {
-			if hasNUL(e) {
-				return true
-			}
-		}
-	case map[string]any:
-		for k, e := range v {
-			if strings.ContainsRune(k, 0) || hasNUL(e) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func validateIdentity(in Input) (Input, error) {
@@ -216,22 +165,22 @@ func validateIdentity(in Input) (Input, error) {
 		return in, err
 	}
 	if !validText(in.Origin.System) || !validText(in.Origin.Scope) || !validText(in.Origin.ID) {
-		return in, fmt.Errorf("%w: origin is required", ErrInvalid)
+		return in, fmt.Errorf("%w: origin is required", hnotify.ErrInvalid)
 	}
 	if in.Origin.Subject != "" && !validText(in.Origin.Subject) {
-		return in, fmt.Errorf("%w: source subject", ErrInvalid)
+		return in, fmt.Errorf("%w: source subject", hnotify.ErrInvalid)
 	}
 	switch in.Visibility {
 	case VisibilityTenant:
 		if in.AppID != "" {
-			return in, fmt.Errorf("%w: app ID requires app visibility", ErrInvalid)
+			return in, fmt.Errorf("%w: app ID requires app visibility", hnotify.ErrInvalid)
 		}
 	case VisibilityApp:
 		if !validText(in.AppID) {
-			return in, fmt.Errorf("%w: app visibility requires app ID", ErrInvalid)
+			return in, fmt.Errorf("%w: app visibility requires app ID", hnotify.ErrInvalid)
 		}
 	default:
-		return in, fmt.Errorf("%w: visibility must be tenant or app", ErrInvalid)
+		return in, fmt.Errorf("%w: visibility must be tenant or app", hnotify.ErrInvalid)
 	}
 	return in, nil
 }
@@ -265,14 +214,14 @@ func (p Producer) Validate() error {
 
 // Bind stamps p on a received batch and validates it. A mutation that names
 // another origin, visibility or app, or a recipient other than a user, is
-// refused (ErrInvalid): a producer cannot choose its namespace or reach
+// refused (hnotify.ErrInvalid): a producer cannot choose its namespace or reach
 // operator queues.
 func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
-	if len(batch) > MaxMutations {
-		return nil, fmt.Errorf("%w: at most %d mutations", ErrInvalid, MaxMutations)
+	if len(batch) > hnotify.MaxMutations {
+		return nil, fmt.Errorf("%w: at most %d mutations", hnotify.ErrInvalid, hnotify.MaxMutations)
 	}
 	out := make([]Mutation, len(batch))
 	for i, m := range batch {
@@ -281,7 +230,7 @@ func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
 			m.Origin.Scope != "" && m.Origin.Scope != p.Origin.Scope ||
 			m.Visibility != "" && m.Visibility != p.Visibility ||
 			m.AppID != "" && m.AppID != p.AppID {
-			return nil, fmt.Errorf("%w: mutation outside its producer's binding", ErrInvalid)
+			return nil, fmt.Errorf("%w: mutation outside its producer's binding", hnotify.ErrInvalid)
 		}
 		m.Origin.System, m.Origin.Scope = p.Origin.System, p.Origin.Scope
 		m.Visibility, m.AppID = p.Visibility, p.AppID
@@ -291,14 +240,6 @@ func (p Producer) Bind(batch []Mutation) ([]Mutation, error) {
 		}
 	}
 	return out, nil
-}
-
-var producerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
-
-// ValidProducerName reports whether name can name a producer in a receiving
-// inbox: 1-64 of a-z, 0-9, '-' and '_', starting with a letter.
-func ValidProducerName(name string) bool {
-	return producerName.MatchString(name)
 }
 
 // RecipientState is a recipient's account state in the host's identity system.

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -117,7 +118,7 @@ func TestReplayReadAndResolutionAreIndependent(t *testing.T) {
 	if resolved.ReadAt == nil || resolved.ResolvedAt == nil {
 		t.Fatalf("missing separate state: %+v", resolved)
 	}
-	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusDismissed); !errors.Is(err, notify.ErrConflict) {
+	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusDismissed); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("stale transition: %v", err)
 	}
 	replay := publish(t, s, in)
@@ -138,7 +139,7 @@ func TestReplayReadAndResolutionAreIndependent(t *testing.T) {
 	if !n.ActionRequested || n.Status != notify.StatusNotice {
 		t.Fatalf("history became open work: %+v", n)
 	}
-	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusResolved); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusResolved); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("general notice gained workflow: %v", err)
 	}
 }
@@ -158,7 +159,7 @@ func TestRecipientSpellingsShareOneInbox(t *testing.T) {
 			t.Fatalf("%s read another inbox: %+v %v", spelling, page, err)
 		}
 	}
-	if _, err := s.List(ctx, notify.Recipient{Audience: notify.AudienceUser, ID: "alice"}, notify.ListOptions{}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err := s.List(ctx, notify.Recipient{Audience: notify.AudienceUser, ID: "alice"}, notify.ListOptions{}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("opaque recipient accepted: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO `+s.recipients+`(scope,audience,recipient) VALUES($1,'user',$2)`, s.scope, strings.ToUpper(alice)); err == nil {
@@ -225,10 +226,10 @@ func TestScopeAudienceRecipientIsolationAndPagination(t *testing.T) {
 	if err != nil || len(next.Items) != 1 || next.Items[0].ID == page.Items[0].ID || next.NextCursor != "" {
 		t.Fatalf("second page: %+v %v", next, err)
 	}
-	if _, err = other.List(ctx, in.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = other.List(ctx, in.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("cross scope cursor: %v", err)
 	}
-	if _, err = s.List(ctx, op.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.List(ctx, op.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("cross audience cursor: %v", err)
 	}
 	if _, err = other.SetRead(ctx, in.Recipient, first.ID, true); !errors.Is(err, notify.ErrNotFound) {
@@ -237,7 +238,7 @@ func TestScopeAudienceRecipientIsolationAndPagination(t *testing.T) {
 	if _, err = s.SetRead(ctx, op.Recipient, first.ID, true); !errors.Is(err, notify.ErrNotFound) {
 		t.Fatalf("foreign audience mutation: %v", err)
 	}
-	if _, err = s.List(ctx, in.Recipient, notify.ListOptions{UnreadOnly: true, Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.List(ctx, in.Recipient, notify.ListOptions{UnreadOnly: true, Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("changed filter cursor: %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -250,7 +251,7 @@ func TestWithdrawalBeforePublishAndImmutableVisibility(t *testing.T) {
 	}
 	wrong := mutation(withdraw.Origin.ID, 3, false)
 	wrong.AppID = "app-b"
-	if err := s.Apply(ctx, []notify.Mutation{wrong}); !errors.Is(err, notify.ErrConflict) {
+	if err := s.Apply(ctx, []notify.Mutation{wrong}); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("same key moved to another app: %v", err)
 	}
 	other, err := New(pool, Config{Schema: schema, Scope: "other-tenant"})
@@ -292,7 +293,7 @@ func TestMutationBatchAndCallerTransactionRollback(t *testing.T) {
 	conflict := seed
 	conflict.Sequence, conflict.AppID = 2, "app-b"
 	batch := []notify.Mutation{mutation("first-in-batch", 1, false), conflict}
-	if err := s.Apply(ctx, batch); !errors.Is(err, notify.ErrConflict) {
+	if err := s.Apply(ctx, batch); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("conflicting batch accepted: %v", err)
 	}
 	if got := singleItem(t, s, seed.Recipient, false); got.Origin.ID != seed.Origin.ID {
@@ -309,7 +310,7 @@ func TestMutationBatchAndCallerTransactionRollback(t *testing.T) {
 	if _, err := tx.Exec(ctx, `INSERT INTO `+pgx.Identifier{schema, "domain_change"}.Sanitize()+` VALUES(1)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyTx(ctx, tx, batch); !errors.Is(err, notify.ErrConflict) {
+	if err := s.ApplyTx(ctx, tx, batch); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("conflicting joined batch accepted: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

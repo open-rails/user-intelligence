@@ -12,9 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
-	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // lostResponse drops a 204 after the receiver committed, while lose is set.
@@ -31,7 +32,7 @@ func (l *lostResponse) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // final reports whether a producer would give up on err rather than retry it.
 func final(err error) bool {
-	return errors.Is(err, notify.ErrInvalid) || errors.Is(err, notify.ErrConflict)
+	return errors.Is(err, hnotify.ErrInvalid) || errors.Is(err, hnotify.ErrConflict)
 }
 
 // A producer in another process publishes through the signed HTTP publisher
@@ -43,14 +44,14 @@ func TestSignedHTTPPublisher(t *testing.T) {
 		map[string]inbox.Viewer{"alice": {Scope: "tenant-a", UserID: alice}})
 	ctx := t.Context()
 	lost := &lostResponse{}
-	publisher := func(base, producer, secret string) notify.Publisher {
+	publisher := func(base, producer, secret string) hnotify.Publisher {
 		t.Helper()
 		p, err := webhook.NewPublisher(webhook.Config{BaseURL: base, Producer: producer, Secret: secret, HTTPClient: &http.Client{Transport: lost}})
 		must(t, err)
 		return p
 	}
 	sink := publisher(s.url, "comments", commentsSecret)
-	retrying := func(left int) notify.Publication {
+	retrying := func(left int) hnotify.Publication {
 		n := notice(alice, "subscription:7:payment_failed")
 		n.Data = json.RawMessage(fmt.Sprintf(`{"retries_left":%d}`, left))
 		return n
@@ -67,7 +68,7 @@ func TestSignedHTTPPublisher(t *testing.T) {
 	t.Run("a retry after a lost response changes nothing", func(t *testing.T) {
 		first := notice(alice, "lost:1")
 		lost.lose.Store(true)
-		if err := sink.Publish(ctx, []notify.Publication{first}); err == nil || final(err) {
+		if err := sink.Publish(ctx, []hnotify.Publication{first}); err == nil || final(err) {
 			t.Fatalf("a lost response: %v", err)
 		}
 		lost.lose.Store(false)
@@ -106,7 +107,7 @@ func TestSignedHTTPPublisher(t *testing.T) {
 		older.Sequence, older.Data = again.Sequence-1, json.RawMessage(`{"retries_left":8}`)
 		publish(t, sink, same)
 		publish(t, sink, older)
-		withdraw(t, sink, notify.Withdrawal{RecipientID: alice, ID: again.ID, Sequence: again.Sequence - 1})
+		withdraw(t, sink, hnotify.Withdrawal{RecipientID: alice, ID: again.ID, Sequence: again.Sequence - 1})
 		if got := only(); got.Revision != read.Revision || got.ReadAt == nil || string(got.Data) != `{"retries_left":2}` {
 			t.Fatalf("an equal or older change applied: %+v", got)
 		}
@@ -122,14 +123,14 @@ func TestSignedHTTPPublisher(t *testing.T) {
 		tx, err := pool.Begin(ctx)
 		must(t, err)
 		defer tx.Rollback(ctx)
-		if err := sink.Publish(ctx, []notify.Publication{notice(alice, "tx")}, tx); !errors.Is(err, notify.ErrInvalid) {
+		if err := sink.Publish(ctx, []hnotify.Publication{notice(alice, "tx")}, tx); !errors.Is(err, hnotify.ErrInvalid) {
 			t.Fatalf("a transaction was accepted: %v", err)
 		}
 	})
 
 	t.Run("the largest batch of HTML arrives whole", func(t *testing.T) {
 		payload := json.RawMessage(`{"html":"` + strings.Repeat("<", 64<<10-len(`{"html":""}`)) + `"}`)
-		large := make([]notify.Publication, notify.MaxMutations)
+		large := make([]hnotify.Publication, hnotify.MaxMutations)
 		for i := range large {
 			large[i] = notice(alice, fmt.Sprintf("large:%d", i))
 			large[i].Data = payload
@@ -139,15 +140,15 @@ func TestSignedHTTPPublisher(t *testing.T) {
 		must(t, err)
 		page, err := store.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100})
 		must(t, err)
-		if len(page.Items) != notify.MaxMutations {
-			t.Fatalf("%d of %d delivered", len(page.Items), notify.MaxMutations)
+		if len(page.Items) != hnotify.MaxMutations {
+			t.Fatalf("%d of %d delivered", len(page.Items), hnotify.MaxMutations)
 		}
-		if err := sink.Publish(ctx, append(large, notice(alice, "one-too-many"))); !errors.Is(err, notify.ErrInvalid) {
+		if err := sink.Publish(ctx, append(large, notice(alice, "one-too-many"))); !errors.Is(err, hnotify.ErrInvalid) {
 			t.Fatalf("an over-bound batch was sent: %v", err)
 		}
 		oversized := notice(alice, "oversized")
 		oversized.Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 64<<10) + `"}`)
-		if err := sink.Publish(ctx, []notify.Publication{oversized}); !errors.Is(err, notify.ErrInvalid) {
+		if err := sink.Publish(ctx, []hnotify.Publication{oversized}); !errors.Is(err, hnotify.ErrInvalid) {
 			t.Fatalf("an over-bound payload was sent: %v", err)
 		}
 	})
@@ -176,15 +177,15 @@ func TestSignedHTTPPublisher(t *testing.T) {
 		}))
 		t.Cleanup(proxy.Close)
 		// About 1.2 MiB: within the inbox's bound, over the hosts' caps.
-		big := make([]notify.Publication, 20)
+		big := make([]hnotify.Publication, 20)
 		for i := range big {
 			big[i] = notice(alice, fmt.Sprintf("big:%d", i))
 			big[i].Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 60<<10) + `"}`)
 		}
 		for _, c := range []struct {
 			name   string
-			sink   notify.Publisher
-			batch  []notify.Publication
+			sink   hnotify.Publisher
+			batch  []hnotify.Publication
 			answer string
 		}{
 			{"a host's body cap", publisher(capped.URL+"/api/inbox", "comments", commentsSecret), big, "500"},
@@ -202,7 +203,7 @@ func TestSignedHTTPPublisher(t *testing.T) {
 			t.Fatal("a refused batch reached the inbox")
 		}
 		refusing := publisher(proxy.URL+"/refusing", "comments", commentsSecret)
-		if err := refusing.Publish(ctx, big[:1]); !errors.Is(err, notify.ErrInvalid) {
+		if err := refusing.Publish(ctx, big[:1]); !errors.Is(err, hnotify.ErrInvalid) {
 			t.Fatalf("the inbox's own refusal: %v", err)
 		}
 	})

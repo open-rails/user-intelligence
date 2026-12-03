@@ -16,11 +16,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
-	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 const (
@@ -194,7 +195,7 @@ func (s *site) list(token, query string) inbox.Page {
 	return decode[inbox.Page](s.t, s.call("GET", "/me/notifications"+query, token, nil).want(s.t, http.StatusOK, ""))
 }
 
-func (s *site) publisher(scope, producer string) notify.Publisher {
+func (s *site) publisher(scope, producer string) hnotify.Publisher {
 	s.t.Helper()
 	p, err := s.inbox.Publisher(scope, producer)
 	must(s.t, err)
@@ -206,21 +207,21 @@ var sequence atomic.Int64
 
 func next() int64 { return sequence.Add(1) }
 
-func notice(recipient, id string) notify.Publication {
-	return notify.Publication{RecipientID: recipient, ID: id, Sequence: next(), Kind: "comment.reply",
+func notice(recipient, id string) hnotify.Publication {
+	return hnotify.Publication{RecipientID: recipient, ID: id, Sequence: next(), Kind: "comment.reply",
 		Data: json.RawMessage(`{"title":"` + id + `"}`), CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 }
 
-func withdrawal(recipient, id string) notify.Withdrawal {
-	return notify.Withdrawal{RecipientID: recipient, ID: id, Sequence: next()}
+func withdrawal(recipient, id string) hnotify.Withdrawal {
+	return hnotify.Withdrawal{RecipientID: recipient, ID: id, Sequence: next()}
 }
 
-func publish(t *testing.T, p notify.Publisher, batch ...notify.Publication) {
+func publish(t *testing.T, p hnotify.Publisher, batch ...hnotify.Publication) {
 	t.Helper()
 	must(t, p.Publish(t.Context(), batch))
 }
 
-func withdraw(t *testing.T, p notify.Publisher, batch ...notify.Withdrawal) {
+func withdraw(t *testing.T, p hnotify.Publisher, batch ...hnotify.Withdrawal) {
 	t.Helper()
 	must(t, p.Withdraw(t.Context(), batch))
 }

@@ -1,16 +1,13 @@
 package notify
 
-import "fmt"
+import (
+	"fmt"
 
-// MaxMutations bounds one atomic publication/withdrawal batch.
-const MaxMutations = 100
-
-// MaxBatchBytes bounds one encoded batch on the wire: MaxMutations payloads of
-// 64 KiB each, with room for their envelopes.
-const MaxBatchBytes = 8 << 20
+	hnotify "github.com/open-rails/helpers/notify"
+)
 
 // Mutation is one change to an exact producer identity's current state.
-// Sequence is the producer's order for that notice (Publication.Sequence);
+// Sequence is the producer's order for that notice (hnotify.Publication.Sequence);
 // retries reuse it. A newer publication replaces the payload, while Withdrawn
 // hides the item even if it has not arrived yet. Neither IDs nor withdrawals
 // interpret wildcards.
@@ -25,11 +22,11 @@ type Mutation struct {
 // dropped.
 func ValidateMutation(in Mutation) (Mutation, error) {
 	if in.Sequence < 1 {
-		return in, fmt.Errorf("%w: positive producer sequence required", ErrInvalid)
+		return in, fmt.Errorf("%w: positive producer sequence required", hnotify.ErrInvalid)
 	}
 	if !in.Withdrawn {
 		var err error
-		in.Input, err = validate(in.Input)
+		in.Input, err = validate(in.Input, in.Sequence)
 		return in, err
 	}
 	identity, err := validateIdentity(in.Input)

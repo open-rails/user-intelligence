@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
@@ -97,9 +98,9 @@ func main() {
 		}
 		sequence := sequences.Add(1)
 		if n.Withdrawn {
-			err = publisher.Withdraw(r.Context(), []notify.Withdrawal{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence}})
+			err = publisher.Withdraw(r.Context(), []hnotify.Withdrawal{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence}})
 		} else {
-			err = publisher.Publish(r.Context(), []notify.Publication{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence,
+			err = publisher.Publish(r.Context(), []hnotify.Publication{{RecipientID: n.UserID, ID: n.ID, Sequence: sequence,
 				Kind: "export.ready", Data: n.Data, CreatedAt: time.Unix(1700000000, 0)}})
 		}
 		if err != nil {

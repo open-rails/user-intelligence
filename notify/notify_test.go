@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	hnotify "github.com/open-rails/helpers/notify"
 )
 
 const alice = "e75c6e8f-7ef2-4489-a2d1-a798eecc8aba"
@@ -32,7 +34,7 @@ func TestValidateAllowsFutureKindsAndRejectsUnsafeShapes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			v := base
 			change(&v)
-			if _, err := ValidateMutation(v); !errors.Is(err, ErrInvalid) {
+			if _, err := ValidateMutation(v); !errors.Is(err, hnotify.ErrInvalid) {
 				t.Fatalf("invalid input accepted: %v", err)
 			}
 		})
@@ -48,39 +50,19 @@ func TestWithdrawalUsesOnlyExactIdentityAndSequence(t *testing.T) {
 		t.Fatalf("withdrawal kept payload or lost identity: %+v %v", withdrawn, err)
 	}
 	mutation.Withdrawn, mutation.Kind = false, ""
-	if _, err := ValidateMutation(mutation); !errors.Is(err, ErrInvalid) {
+	if _, err := ValidateMutation(mutation); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("active publication accepted without payload metadata: %v", err)
 	}
 }
 
+// The store keeps a recipient under the spelling the producer contract gives it.
 func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
-	for _, test := range []struct {
-		name, id, want string
-	}{
-		{"canonical", alice, alice},
-		{"uppercase", "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA", alice},
-		{"hyphenless", "e75c6e8f7ef24489a2d1a798eecc8aba", alice},
-		{"braces", "{e75c6e8f-7ef2-4489-a2d1-a798eecc8aba}", alice},
-		{"zero UUID", "00000000-0000-0000-0000-000000000000", ""},
-		{"opaque", "site:customer-42", ""},
-		{"padded", " " + alice, ""},
-		{"empty", "", ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			created := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
-			pub, pubErr := ValidatePublication(Publication{RecipientID: test.id, ID: "issue", Sequence: 1, Kind: "receipt", CreatedAt: created})
-			w, wErr := ValidateWithdrawal(Withdrawal{RecipientID: test.id, ID: "issue", Sequence: 1})
-			r, rErr := ValidateRecipient(Recipient{Audience: AudienceUser, ID: test.id})
-			if test.want == "" {
-				if !errors.Is(pubErr, ErrInvalid) || !errors.Is(wErr, ErrInvalid) || !errors.Is(rErr, ErrInvalid) {
-					t.Fatalf("accepted %q: %v %v %v", test.id, pubErr, wErr, rErr)
-				}
-				return
-			}
-			if pubErr != nil || wErr != nil || rErr != nil || pub.RecipientID != test.want || w.RecipientID != test.want || r.ID != test.want {
-				t.Fatalf("%q: publisher %q %v, withdrawal %q %v, store %q %v", test.id, pub.RecipientID, pubErr, w.RecipientID, wErr, r.ID, rErr)
-			}
-		})
+	for _, id := range []string{alice, "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA", "{e75c6e8f-7ef2-4489-a2d1-a798eecc8aba}", "00000000-0000-0000-0000-000000000000", "site:customer-42", ""} {
+		want, wantErr := hnotify.CanonicalID(id)
+		r, err := ValidateRecipient(Recipient{Audience: AudienceUser, ID: id})
+		if (err == nil) != (wantErr == nil) || err == nil && r.ID != want || err != nil && !errors.Is(err, hnotify.ErrInvalid) {
+			t.Fatalf("%q: store %q %v, contract %q %v", id, r.ID, err, want, wantErr)
+		}
 	}
 }
 
@@ -89,26 +71,26 @@ func TestOneRecipientIDRuleForPublisherAndStore(t *testing.T) {
 func TestABatchNamesEachNoticeOnceWithItsSequence(t *testing.T) {
 	created := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	upper := "E75C6E8F-7EF2-4489-A2D1-A798EECC8ABA"
-	pubs, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 7, Kind: "payment_failed", CreatedAt: created},
+	pubs, err := Publications([]hnotify.Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 7, Kind: "payment_failed", CreatedAt: created},
 		{RecipientID: alice, ID: "renewal:2", Sequence: 8, Kind: "payment_failed", CreatedAt: created}})
 	if err != nil || len(pubs) != 2 || pubs[0].Sequence != 7 || pubs[1].Sequence != 8 || pubs[1].Withdrawn {
 		t.Fatalf("publications: %+v %v", pubs, err)
 	}
-	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 1, Kind: "payment_failed", CreatedAt: created},
-		{RecipientID: upper, ID: "renewal:1", Sequence: 2, Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Publications([]hnotify.Publication{{RecipientID: alice, ID: "renewal:1", Sequence: 1, Kind: "payment_failed", CreatedAt: created},
+		{RecipientID: upper, ID: "renewal:1", Sequence: 2, Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("a notice published twice in one batch: %v", err)
 	}
-	ws, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1", Sequence: 9}})
+	ws, err := Withdrawals([]hnotify.Withdrawal{{RecipientID: alice, ID: "renewal:1", Sequence: 9}})
 	if err != nil || len(ws) != 1 || !ws[0].Withdrawn || ws[0].Sequence != 9 {
 		t.Fatalf("withdrawals: %+v %v", ws, err)
 	}
-	if _, err := Withdrawals([]Withdrawal{{RecipientID: upper, ID: "renewal:1", Sequence: 1}, {RecipientID: alice, ID: "renewal:1", Sequence: 2}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Withdrawals([]hnotify.Withdrawal{{RecipientID: upper, ID: "renewal:1", Sequence: 1}, {RecipientID: alice, ID: "renewal:1", Sequence: 2}}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("a notice withdrawn twice in one batch: %v", err)
 	}
-	if _, err := Publications([]Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Publications([]hnotify.Publication{{RecipientID: alice, ID: "renewal:1", Kind: "payment_failed", CreatedAt: created}}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("a publication without a sequence: %v", err)
 	}
-	if _, err := Withdrawals([]Withdrawal{{RecipientID: alice, ID: "renewal:1"}}); !errors.Is(err, ErrInvalid) {
+	if _, err := Withdrawals([]hnotify.Withdrawal{{RecipientID: alice, ID: "renewal:1"}}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("a withdrawal without a sequence: %v", err)
 	}
 }
@@ -135,12 +117,12 @@ func TestProducerBindingOwnsNamespace(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := in
 			change(&m)
-			if _, err := p.Bind([]Mutation{m}); !errors.Is(err, ErrInvalid) {
+			if _, err := p.Bind([]Mutation{m}); !errors.Is(err, hnotify.ErrInvalid) {
 				t.Fatalf("binding accepted: %v", err)
 			}
 		})
 	}
-	if _, err := p.Bind(make([]Mutation, MaxMutations+1)); !errors.Is(err, ErrInvalid) {
+	if _, err := p.Bind(make([]Mutation, hnotify.MaxMutations+1)); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("oversized batch: %v", err)
 	}
 }
@@ -155,10 +137,10 @@ func TestMisconfiguredProducerIsNotABatchFault(t *testing.T) {
 		"tenant with app": {Origin: OriginScope{System: "comments", Scope: "site"}, Visibility: VisibilityTenant, AppID: "app-a"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := p.Validate(); !errors.Is(err, ErrMisconfigured) || errors.Is(err, ErrInvalid) {
+			if err := p.Validate(); !errors.Is(err, ErrMisconfigured) || errors.Is(err, hnotify.ErrInvalid) {
 				t.Fatalf("Validate: %v", err)
 			}
-			if _, err := p.Bind([]Mutation{in}); !errors.Is(err, ErrMisconfigured) || errors.Is(err, ErrInvalid) {
+			if _, err := p.Bind([]Mutation{in}); !errors.Is(err, ErrMisconfigured) || errors.Is(err, hnotify.ErrInvalid) {
 				t.Fatalf("a receiver's configuration fault would cancel the batch: %v", err)
 			}
 		})

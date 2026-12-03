@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
-	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // A user reads, marks and dismisses only their own notifications.
@@ -256,7 +256,7 @@ func TestRemoteProducerRoute(t *testing.T) {
 	// a newer sender's field.
 	s.deliver("comments", commentsSecret, now, []byte(`{"mutations":[],"extra":1}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
 	s.deliver("comments", commentsSecret, now, []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
-	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", notify.MaxBatchBytes) + `"}`)
+	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", webhook.MaxBatchBytes) + `"}`)
 	s.deliver("comments", commentsSecret, now, huge).want(t, http.StatusRequestEntityTooLarge, inbox.CodeTooLarge)
 	// The headers are checked before the body is read: an unsigned, malformed
 	// or stale oversized request is refused as such, not read.

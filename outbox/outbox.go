@@ -17,8 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
-	"github.com/open-rails/user-intelligence/notify"
 )
 
 // Channels a row is sent on.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -13,7 +14,7 @@ import (
 // like any other delivery. Omit the transaction to apply in a new one; a
 // supplied transaction must be on this store's database, and a refused batch
 // rolls back only its own savepoint.
-func (s *Store) Publisher(p notify.Producer) (notify.Publisher, error) {
+func (s *Store) Publisher(p notify.Producer) (hnotify.Publisher, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -28,7 +29,7 @@ type publisher struct {
 	producer notify.Producer
 }
 
-func (p *publisher) Publish(ctx context.Context, batch []notify.Publication, tx ...pgx.Tx) error {
+func (p *publisher) Publish(ctx context.Context, batch []hnotify.Publication, tx ...pgx.Tx) error {
 	changes, err := notify.Publications(batch)
 	if err != nil {
 		return err
@@ -36,7 +37,7 @@ func (p *publisher) Publish(ctx context.Context, batch []notify.Publication, tx 
 	return p.apply(ctx, changes, tx)
 }
 
-func (p *publisher) Withdraw(ctx context.Context, batch []notify.Withdrawal, tx ...pgx.Tx) error {
+func (p *publisher) Withdraw(ctx context.Context, batch []hnotify.Withdrawal, tx ...pgx.Tx) error {
 	changes, err := notify.Withdrawals(batch)
 	if err != nil {
 		return err

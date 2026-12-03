@@ -14,10 +14,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
-	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // Viewer is who a request is, as the host's authentication proved it.
@@ -114,7 +115,7 @@ func New(cfg Config) (*Inbox, error) {
 	}
 	origins := map[notify.OriginScope]string{}
 	for _, p := range cfg.Producers {
-		if !notify.ValidProducerName(p.Name) {
+		if !webhook.ValidProducerName(p.Name) {
 			return nil, fmt.Errorf("inbox: invalid producer name %q", p.Name)
 		}
 		if _, ok := in.producers[p.Name]; ok {
@@ -205,7 +206,7 @@ func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 
 // Publisher is a declared producer's in-process channel into scope's inbox,
 // on the inbox's own database (postgres.Store.Publisher).
-func (in *Inbox) Publisher(scope, producer string) (notify.Publisher, error) {
+func (in *Inbox) Publisher(scope, producer string) (hnotify.Publisher, error) {
 	p, ok := in.producers[producer]
 	if !ok {
 		return nil, fmt.Errorf("inbox: producer %q is not declared", producer)

@@ -10,10 +10,11 @@ import (
 	"strconv"
 	"time"
 
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
-	"github.com/open-rails/user-intelligence/notify/webhook"
 )
 
 // Notification is one item as its recipient sees it.
@@ -79,8 +80,8 @@ const (
 	CodeUnauthenticated  = "unauthenticated"
 	CodeForbidden        = "forbidden"
 	CodeNotFound         = "not_found"
-	CodeInvalidRequest   = notify.CodeInvalidRequest
-	CodeConflict         = notify.CodeConflict
+	CodeInvalidRequest   = hnotify.CodeInvalidRequest
+	CodeConflict         = hnotify.CodeConflict
 	CodeMalformed        = "malformed_batch"
 	CodeInvalidSignature = "invalid_signature"
 	CodeStaleTimestamp   = "stale_timestamp"
@@ -107,7 +108,7 @@ const (
 // it behind the host's. A per-user limiter in the spirit of AuthKit's former
 // inbox budgets is 120 reads, 120 read or dismiss changes, 10 feedback answers
 // and 300 producer batches a minute. Any body cap in front of the producer
-// route must admit notify.MaxBatchBytes; a smaller one answers 500 and the
+// route must admit webhook.MaxBatchBytes; a smaller one answers 500 and the
 // sender retries.
 func (in *Inbox) Handler(identify Identify) http.Handler {
 	if identify == nil {
@@ -162,7 +163,7 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) (scope, id string, 
 		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
 		return "", "", false
 	}
-	id, err := notify.CanonicalID(v.UserID)
+	id, err := hnotify.CanonicalID(v.UserID)
 	if err != nil {
 		h.internal(w, r, "identify", err)
 		return "", "", false
@@ -315,8 +316,8 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	if !h.signed(w, webhook.CheckHeaders(r.Header, now)) {
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == notify.MaxBatchBytes {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhook.MaxBatchBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == webhook.MaxBatchBytes {
 		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
 		return
 	} else if err != nil {
@@ -366,9 +367,9 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, notify.ErrNotFound):
 		reply(w, http.StatusNotFound, CodeNotFound, "no such notification")
-	case errors.Is(err, notify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
+	case errors.Is(err, hnotify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
-	case errors.Is(err, notify.ErrConflict):
+	case errors.Is(err, hnotify.ErrConflict):
 		reply(w, http.StatusConflict, CodeConflict, err.Error())
 	default:
 		h.internal(w, r, "inbox", err)
