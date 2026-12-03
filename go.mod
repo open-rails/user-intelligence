@@ -8,7 +8,7 @@ ignore ./sdk/ui/node_modules
 require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/open-rails/helpers v1.26.1-0.20261203232530-2fef6f20244e
+	github.com/open-rails/helpers v1.27.0
 	github.com/open-rails/migratekit v1.13.0
 )
 

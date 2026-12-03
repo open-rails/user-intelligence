@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
@@ -181,7 +182,7 @@ func New(cfg Config) (*Inbox, error) {
 			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
 		}
 		if len(p.Rules) > 0 {
-			in.rules[p.Origin] = p.Rules
+			in.rules[p.Origin] = maps.Clone(p.Rules)
 		}
 		in.producers[p.Name] = p
 	}
