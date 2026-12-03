@@ -106,6 +106,8 @@ type content struct {
 	From    *message.Address `json:"from,omitempty"`
 	ReplyTo *message.Address `json:"reply_to,omitempty"`
 	Brand   string           `json:"brand,omitempty"`
+	// Unsubscribe is a marketing message's one-click unsubscribe.
+	Unsubscribe string `json:"unsubscribe,omitempty"`
 }
 
 // channel is one of the outbox's channels as a message.Sender.
@@ -135,45 +137,42 @@ func (o *Outbox) channel(name string, sender message.Sender) message.Sender {
 // sensitive message is sent now instead. A message without this channel's
 // address is message.ErrNoAddress.
 func (c *channel) Send(ctx context.Context, m message.Message) error {
-	if err := m.Validate(); err != nil {
+	m, err := addressed(c.name, m)
+	if err != nil {
 		return err
 	}
+	if m.Sensitive {
+		return c.sendNow(ctx, m)
+	}
+	return c.queue(ctx, m)
+}
+
+// addressed validates m and keeps only channel's address in its To.
+func addressed(channel string, m message.Message) (message.Message, error) {
+	if err := m.Validate(); err != nil {
+		return m, err
+	}
 	to := message.Recipient{UserID: m.To.UserID}
-	if c.name == ChannelEmail {
+	if channel == ChannelEmail {
 		to.Email = strings.TrimSpace(m.To.Email)
 	} else {
 		to.Phone = strings.TrimSpace(m.To.Phone)
 	}
 	if to.Email == "" && to.Phone == "" {
-		return message.ErrNoAddress
+		return m, message.ErrNoAddress
 	}
 	m.To = to
-	if m.Sensitive {
-		return c.sendNow(ctx, m)
-	}
-	return c.queue(ctx, m, to.Email+to.Phone)
+	return m, nil
 }
 
 // CheckHealth is this channel's sender's.
 func (c *channel) CheckHealth(ctx context.Context) error { return c.sender.CheckHealth(ctx) }
 
-func (c *channel) queue(ctx context.Context, m message.Message, address string) error {
+func (c *channel) queue(ctx context.Context, m message.Message) error {
 	o := c.o
-	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
-		ReplyTo: m.ReplyTo, Brand: m.Brand})
-	if err != nil {
-		return err
-	}
-	now := o.cfg.Now().UTC()
-	err = pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		var id string
-		err := tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
-VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-			o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, address, data, now).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // queued before under this ID
-		}
-		if err != nil || o.cfg.Notices == nil {
+	err := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
+		id, data, err := o.insert(ctx, tx, c.name, m)
+		if id == "" || err != nil || o.cfg.Notices == nil {
 			return err
 		}
 		user, err := notify.CanonicalID(m.To.UserID)
@@ -184,17 +183,79 @@ VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,messa
 		if key == "" {
 			key = id
 		}
+		now := o.cfg.Now().UTC()
 		return o.cfg.Notices.Publish(ctx, []notify.Publication{{RecipientID: user, ID: "message:" + key,
 			Sequence: now.UnixMicro(), Kind: m.Category, Data: data, CreatedAt: now}}, tx)
 	})
 	if err != nil {
 		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
 	}
+	o.poke()
+	return nil
+}
+
+// QueueTx queues m on channel (ChannelEmail or ChannelSMS) in the caller's
+// transaction, on the outbox's database; Run sends it once that commits. A
+// message with an ID is queued once per ID and channel. It never publishes
+// m as a notice. A message without the channel's address is
+// message.ErrNoAddress; a sensitive one, which is never queued, is refused.
+func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message) error {
+	switch {
+	case channel == ChannelEmail && o.cfg.Email == nil, channel == ChannelSMS && o.cfg.SMS == nil:
+		return fmt.Errorf("outbox: no %s sender", channel)
+	case channel != ChannelEmail && channel != ChannelSMS:
+		return fmt.Errorf("outbox: channel %q", channel)
+	case m.Sensitive:
+		return errors.New("outbox: a sensitive message is sent at once, never queued")
+	}
+	m, err := addressed(channel, m)
+	if err != nil {
+		return err
+	}
+	if _, _, err = o.insert(ctx, tx, channel, m); err != nil {
+		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
+	}
+	o.poke()
+	return nil
+}
+
+// insert queues an addressed message on channel and returns its row's ID and
+// content; an empty ID means it was queued before under its message ID.
+func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message) (string, []byte, error) {
+	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
+		ReplyTo: m.ReplyTo, Brand: m.Brand, Unsubscribe: m.Unsubscribe})
+	if err != nil {
+		return "", nil, err
+	}
+	now := o.cfg.Now().UTC()
+	var id string
+	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", data, nil
+	}
+	return id, data, err
+}
+
+// CancelTx deletes, in the caller's transaction, a user's queued messages
+// whose ID starts with prefix. One being sent or already sent stays.
+func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string) error {
+	if strings.TrimSpace(userID) == "" || prefix == "" {
+		return errors.New("outbox: a user and an ID prefix are required")
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status='queued' AND starts_with(message_id,$3)`,
+		o.cfg.Scope, strings.TrimSpace(userID), prefix)
+	return err
+}
+
+// poke wakes Run; a send queued in a transaction not yet committed waits for
+// the next Poll.
+func (o *Outbox) poke() {
 	select {
 	case o.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 // recordTimeout bounds the record of a sensitive send: the send never waits

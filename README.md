@@ -4,7 +4,7 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback 
 
 | Package | What it holds |
 | --- | --- |
-| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits and the host's server-side access. |
+| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS and the host's server-side access. |
 | `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
@@ -48,6 +48,7 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 | `PUT` / `DELETE /me/notifications/{id}/dismiss` | Archive or restore. |
 | `POST /me/feedback` | The signed-in user's answer, `{prompt, subject, text}`: 201 with `{id, prompt, subject, text, created_at}`. |
 | `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`, signed with its `Webhook` secret; it applies in the webhook's `Scope`. |
+| `GET` / `POST /unsubscribe/{token}` | Marketing email's one-click unsubscribe, with `Config.Unsubscribe`: a POST clears the person's marketing flag, a GET shows the form that posts. |
 
 - `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. The `/me` routes act on that user only; another user's notification is 404. The producer route never calls `identify`: its signature is its credential.
 - A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `invalid_signature`, `stale_timestamp`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
@@ -108,6 +109,34 @@ err = comments.Publish(ctx, []hnotify.Publication{{RecipientID: userID, ID: key,
 - The route refuses missing or malformed signature headers (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`) before it reads the body (`webhook.CheckHeaders`), then a signature no secret made over the body it read, at most `webhook.MaxBatchBytes`; each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
 - Only the inbox's own refusals, 400 `invalid_request` and 409 `conflict`, are final. Every other answer is retried, including a refused signature, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and a 5xx. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
+## Sending notices
+
+A producer's `Rules` also send its notices of a kind by email, SMS or both, through the `outbox`, when a publication shows one: its first, or one after a withdrawal. An update sends nothing more (it marks the notice unread again), a replay changes nothing, and a withdrawal deletes the sends still queued. A kind without a rule stays in the inbox.
+
+```go
+out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms})
+in, err := inbox.New(inbox.Config{Pool: pool, Schema: "crm", Directory: accounts, Outbox: out, Contacts: contacts,
+	Unsubscribe: &inbox.Unsubscribe{BaseURL: "https://shop.example/api/inbox", Secrets: []string{unsubscribeSecret}},
+	Producers: []inbox.Producer{{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: merchantID}, Visibility: notify.VisibilityTenant,
+		Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{billingSecret}},
+		Rules: map[string]inbox.Rule{"openrails.payment_failed": {Email: true, SMS: true}, "openrails.offer": {Email: true, Marketing: true}}}},
+})
+go out.Run(ctx)
+```
+
+- A sent notice's `data` holds its words: `{"title", "body", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone. Its kind is the message's category. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. A notice no sender could send, such as one without a title, is refused (`invalid_request`).
+- `Contacts` returns each recipient's email and phone, in the applying transaction; a channel without an address is skipped.
+- The sends commit with the notice, so the outbox is on the inbox's database. They are queued in the outbox's scope under the ID `notice:<item ID>:<sequence>`.
+- Give no rules to the producer the outbox's `Notices` publishes as: its messages are already sent.
+
+### Transactional and marketing
+
+A rule is transactional unless it says `Marketing`: a receipt, a failed payment or ended access always goes out. A marketing notice goes only to people who opted in: one flag per person, `Store.SetMarketing(ctx, userID, optedIn)` and `Store.Marketing(ctx, userID)` (`OptedIn` and when it last changed). Erasure clears it.
+
+- Every marketing email carries a one-click unsubscribe (RFC 8058): the `List-Unsubscribe` and `List-Unsubscribe-Post` headers and a footer link to `{BaseURL}/unsubscribe/{token}`, signed with the first of `Unsubscribe.Secrets` (`webhook.NewSecret`) and never expiring. A POST there clears the flag; a GET shows the person a form that posts, so a link scanner unsubscribes no one. Keep an old secret listed while its links are in mailboxes.
+- A marketing SMS carries no link: Twilio's STOP handling refuses later texts to the number, which the outbox records as a refusal.
+- A marketing send already queued when its person unsubscribes still goes out.
+
 ## Sending email and SMS
 
 A library that tells a person something (AuthKit's codes, OpenRails' receipts) takes a `message.Sender` from `github.com/open-rails/helpers/message` and never imports User Intelligence. A host wires a direct sender (`message/email` over SMTP, `message/twilio`) or this outbox, which sends through them and keeps a record per person.
@@ -122,7 +151,7 @@ go out.Run(ctx)
 ```
 
 - Each channel is its own sender, nil without its direct sender: `Email()` sends to `To.Email`, `SMS()` to `To.Phone` (without it, `message.ErrNoAddress`), and its `CheckHealth` is its direct sender's alone, so an SMS outage never closes a library's email. Both queue in the one outbox.
-- `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand` and `ReplyTo` included.
+- `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand`, `ReplyTo` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
 - A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
 - A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
 - `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure); `DeleteBefore` is the host's retention.
@@ -130,11 +159,11 @@ go out.Run(ctx)
 
 ## Erasure
 
-`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content.
+`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate`, `outbox.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback`, `crm_outbox` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback`, `outbox` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
+`notify/postgres.Migrate`, `feedback/postgres.Migrate`, `outbox.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback`, `crm_outbox` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback`, `outbox` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
 
 A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
 

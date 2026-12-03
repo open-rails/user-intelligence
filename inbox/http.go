@@ -99,10 +99,13 @@ const (
 //	PUT | DELETE   /me/notifications/{id}/dismiss
 //	POST           /me/feedback                       {prompt, subject, text}: one answer
 //	POST           /notifications/{producer}          a remote producer's signed batch
+//	GET | POST     /unsubscribe/{token}               marketing email's one-click unsubscribe (Config.Unsubscribe)
 //
 // The /me routes act on the signed-in user only; identify runs once per such
 // request and must not be nil. The producer route authenticates by the
-// producer's Standard Webhooks signature (Producer.Webhook), never identify.
+// producer's Standard Webhooks signature (Producer.Webhook), never identify;
+// the unsubscribe route by its signed token: a POST clears the marketing flag,
+// a GET shows a person the form that posts.
 //
 // The handler does no rate limiting, CORS or CSRF protection of its own: mount
 // it behind the host's. A per-user limiter in the spirit of AuthKit's former
@@ -124,6 +127,10 @@ func (in *Inbox) Handler(identify Identify) http.Handler {
 	mux.HandleFunc("DELETE /me/notifications/{id}/dismiss", h.mark(false, true))
 	mux.HandleFunc("POST /me/feedback", h.answer)
 	mux.HandleFunc("POST /notifications/{producer}", h.publish)
+	if in.unsubscribe != nil {
+		mux.HandleFunc("GET /unsubscribe/{token}", h.unsubscribeForm)
+		mux.HandleFunc("POST /unsubscribe/{token}", h.unsubscribe)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
