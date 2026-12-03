@@ -99,12 +99,14 @@ func New(cfg Config) (*Outbox, error) {
 // content is what a queued row keeps of its message, and an inbox notice's
 // data.
 type content struct {
-	Title  string           `json:"title"`
-	Body   string           `json:"body,omitempty"`
-	Fields []message.Field  `json:"fields,omitempty"`
-	Link   *message.Link    `json:"link,omitempty"`
-	Locale string           `json:"locale,omitempty"`
-	From   *message.Address `json:"from,omitempty"`
+	Title   string           `json:"title"`
+	Body    string           `json:"body,omitempty"`
+	Fields  []message.Field  `json:"fields,omitempty"`
+	Link    *message.Link    `json:"link,omitempty"`
+	Locale  string           `json:"locale,omitempty"`
+	From    *message.Address `json:"from,omitempty"`
+	ReplyTo *message.Address `json:"reply_to,omitempty"`
+	Brand   string           `json:"brand,omitempty"`
 }
 
 type route struct {
@@ -141,7 +143,8 @@ func (o *Outbox) Send(ctx context.Context, m message.Message) error {
 	if m.Sensitive {
 		return o.sendNow(ctx, m, routes)
 	}
-	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From})
+	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
+		ReplyTo: m.ReplyTo, Brand: m.Brand})
 	if err != nil {
 		return err
 	}
