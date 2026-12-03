@@ -1,0 +1,301 @@
+package outbox_test
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/helpers/message/email"
+	"github.com/open-rails/helpers/smtp"
+	"github.com/open-rails/helpers/smtp/smtptest"
+	"github.com/open-rails/user-intelligence/inbox"
+	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
+)
+
+const ana = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// database migrates a disposable outbox schema on the test database.
+func database(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	dsn := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if dsn == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL outbox tests")
+	}
+	pool, err := pgxpool.New(t.Context(), dsn)
+	must(t, err)
+	schema := "crm_outbox_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		must(t, err)
+	})
+	must(t, outbox.Migrate(t.Context(), pool, schema))
+	must(t, outbox.Validate(t.Context(), pool, schema))
+	return pool, schema
+}
+
+// mail is a real SMTP exchange: helpers' email sender against an in-process
+// server.
+func mail(t *testing.T, opts smtptest.Options) (*smtptest.Server, *email.Sender) {
+	t.Helper()
+	srv := smtptest.Start(t, opts)
+	server, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <support@shop.example>"})
+	must(t, err)
+	sender, err := email.New(email.Config{Transport: server, AppName: "Shop"})
+	must(t, err)
+	return srv, sender
+}
+
+// clock is a test clock the outbox reads.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *clock) Add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func newOutbox(t *testing.T, cfg outbox.Config) (*outbox.Outbox, *clock) {
+	t.Helper()
+	c := &clock{now: time.Now().UTC().Truncate(time.Microsecond)}
+	if cfg.Scope == "" {
+		cfg.Scope = "site"
+	}
+	cfg.Now = c.Now
+	o, err := outbox.New(cfg)
+	must(t, err)
+	return o, c
+}
+
+func receipt(id string) message.Message {
+	return message.Message{ID: id, To: message.Recipient{UserID: ana, Email: "ana@example.com"}, Category: "openrails.receipt",
+		Title: "Your receipt", Body: "Thanks for your order.", Fields: []message.Field{{Label: "Amount", Value: "12.50 USD"}},
+		Link: &message.Link{Label: "View", URL: "https://shop.example/r/1"}}
+}
+
+func list(t *testing.T, o *outbox.Outbox) []outbox.Record {
+	t.Helper()
+	records, err := o.List(t.Context(), outbox.ListOptions{UserID: ana})
+	must(t, err)
+	return records
+}
+
+// A queued message is sent once by the worker, however often it is queued
+// under its ID, and its record keeps what was sent.
+func TestQueuedMessageIsSentOnceAndRecorded(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	must(t, o.Send(ctx, receipt("ntf_1")))
+	must(t, o.Send(ctx, receipt("ntf_1")))
+	if got := list(t, o); len(got) != 1 || got[0].Status != "queued" {
+		t.Fatalf("queued %+v", got)
+	}
+	if len(srv.Messages()) != 0 {
+		t.Fatal("Send delivered a queued message itself")
+	}
+	n, err := o.Process(ctx)
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("claimed %d", n)
+	}
+	if n, err := o.Process(ctx); err != nil || n != 0 {
+		t.Fatalf("a second pass claimed %d: %v", n, err)
+	}
+	got := srv.Wait(t, 1, 5*time.Second)[0]
+	if got.Subject != "Your receipt" || !strings.Contains(got.Text, "Amount: 12.50 USD") {
+		t.Fatalf("sent %q:\n%s", got.Subject, got.Text)
+	}
+	r := list(t, o)[0]
+	if r.Status != "sent" || r.Attempts != 1 || r.SentAt == nil || r.Address != "ana@example.com" || r.Channel != outbox.ChannelEmail ||
+		r.Title != "Your receipt" || r.MessageID != "ntf_1" || r.Sensitive {
+		t.Fatalf("record %+v", r)
+	}
+	if len(srv.Messages()) != 1 {
+		t.Fatalf("%d messages sent", len(srv.Messages()))
+	}
+}
+
+// A provider outage retries after a backoff; a refused mailbox fails at once;
+// a send whose worker died is claimed again when its lease ends.
+func TestRetriesRefusalsAndLeases(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{RefuseRecipient: func(to string) string {
+		if to == "gone@example.com" {
+			return "550 5.1.1 no such user"
+		}
+		return ""
+	}})
+	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+
+	srv.Outage("421 4.3.2 service unavailable")
+	must(t, o.Send(ctx, receipt("ntf_outage")))
+	_, err := o.Process(ctx)
+	must(t, err)
+	r := list(t, o)[0]
+	if r.Status != "queued" || r.Attempts != 1 || r.Error == "" {
+		t.Fatalf("after an outage %+v", r)
+	}
+	srv.Outage("")
+	if n, _ := o.Process(ctx); n != 0 {
+		t.Fatal("a retry ran before its backoff")
+	}
+	c.Add(31 * time.Second)
+	_, err = o.Process(ctx)
+	must(t, err)
+	if r := list(t, o)[0]; r.Status != "sent" || r.Attempts != 2 || r.Error != "" {
+		t.Fatalf("after the retry %+v", r)
+	}
+
+	gone := receipt("ntf_gone")
+	gone.To.Email = "gone@example.com"
+	must(t, o.Send(ctx, gone))
+	c.Add(time.Second)
+	_, err = o.Process(ctx)
+	must(t, err)
+	if r := list(t, o)[0]; r.Status != "failed" || r.Attempts != 1 || !strings.Contains(r.Error, "refused") {
+		t.Fatalf("a refused mailbox %+v", r)
+	}
+
+	must(t, o.Send(ctx, receipt("ntf_lease")))
+	_, err = pool.Exec(ctx, `UPDATE `+pgx.Identifier{schema, "outbox"}.Sanitize()+` SET status='sending',attempts=1,due_at=$1 WHERE message_id='ntf_lease'`, c.Now().Add(5*time.Minute))
+	must(t, err)
+	if n, _ := o.Process(ctx); n != 0 {
+		t.Fatal("a send was claimed inside another worker's lease")
+	}
+	c.Add(5*time.Minute + time.Second)
+	_, err = o.Process(ctx)
+	must(t, err)
+	if r := list(t, o)[0]; r.MessageID != "ntf_lease" || r.Status != "sent" || r.Attempts != 2 {
+		t.Fatalf("after the lease %+v", r)
+	}
+}
+
+// A sensitive message is sent within Send and recorded without its address
+// or content; it is still sent when the record cannot be written.
+func TestSensitiveIsSentNowAndKeptWithoutContent(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	code := message.Message{To: message.Recipient{UserID: ana, Email: "ana@example.com"}, Category: "authkit.login_code", Title: "Your code",
+		Body: "Enter it to sign in.", Fields: []message.Field{{Label: "Code", Value: "918273", Type: message.FieldCode}},
+		Link: &message.Link{URL: "https://shop.example/verify#token=secret-token"}, Sensitive: true}
+	must(t, o.Send(ctx, code))
+	if got := srv.Wait(t, 1, time.Second)[0]; !strings.Contains(got.Text, "918273") {
+		t.Fatalf("sent:\n%s", got.Text)
+	}
+	r := list(t, o)[0]
+	if r.Status != "sent" || !r.Sensitive || r.Category != "authkit.login_code" || r.Address != "" || r.Title != "" || r.Body != "" {
+		t.Fatalf("record %+v", r)
+	}
+	var leaks int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "outbox"}.Sanitize()+` t WHERE t::text LIKE '%918273%' OR t::text LIKE '%secret-token%' OR t::text LIKE '%ana@example.com%'`).Scan(&leaks))
+	if leaks != 0 {
+		t.Fatal("the record holds the code, the link or the address")
+	}
+
+	broken, err := pgxpool.New(ctx, pool.Config().ConnString())
+	must(t, err)
+	broken.Close()
+	down, _ := newOutbox(t, outbox.Config{Pool: broken, Schema: schema, Email: sender})
+	must(t, down.Send(ctx, code))
+	srv.Wait(t, 2, 5*time.Second)
+}
+
+// A non-sensitive message to an inbox user is also an inbox notice,
+// committed with the queued send.
+func TestMessageToAUserIsAlsoANotice(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	must(t, notifypg.Migrate(ctx, pool, schema))
+	_, sender := mail(t, smtptest.Options{})
+	in, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{
+		{Name: "messages", Origin: notify.OriginScope{System: "user-intelligence", Scope: "outbox"}, Visibility: notify.VisibilityTenant}}})
+	must(t, err)
+	notices, err := in.Publisher("site", "messages")
+	must(t, err)
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender, Notices: notices})
+	must(t, o.Send(ctx, receipt("ntf_notice")))
+	store, err := in.Store("site")
+	must(t, err)
+	page, err := store.List(ctx, notify.User(ana), notify.ListOptions{Limit: 10})
+	must(t, err)
+	if len(page.Items) != 1 || page.Items[0].Kind != "openrails.receipt" || !strings.Contains(string(page.Items[0].Data), "Your receipt") ||
+		page.Items[0].Origin.ID != "message:ntf_notice" {
+		t.Fatalf("inbox %+v", page.Items)
+	}
+}
+
+// Erasure removes a user's messages, and an address's; retention removes
+// finished records only.
+func TestErasureAndRetention(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	_, sender := mail(t, smtptest.Options{})
+	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	must(t, o.Send(ctx, receipt("ntf_a")))
+	_, err := o.Process(ctx)
+	must(t, err)
+	stranger := receipt("ntf_b")
+	stranger.To = message.Recipient{Email: "new@example.com"}
+	must(t, o.Send(ctx, stranger))
+	queued := receipt("ntf_c")
+	queued.To.UserID = "other"
+	must(t, o.Send(ctx, queued))
+
+	c.Add(time.Hour)
+	n, err := o.DeleteBefore(ctx, c.Now(), 100)
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("retention deleted %d, want the one sent record", n)
+	}
+	must(t, o.EraseAddress(ctx, "new@example.com"))
+	must(t, o.EraseUser(ctx, "other"))
+	var left int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "outbox"}.Sanitize()).Scan(&left))
+	if left != 0 {
+		t.Fatalf("%d records left", left)
+	}
+}
+
+// A message no configured channel reaches is refused before anything is
+// written.
+func TestNoChannel(t *testing.T) {
+	pool, schema := database(t)
+	_, sender := mail(t, smtptest.Options{})
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	m := receipt("ntf_sms")
+	m.To = message.Recipient{UserID: ana, Phone: "+15550100"}
+	if err := o.Send(t.Context(), m); !errors.Is(err, message.ErrNoAddress) {
+		t.Fatalf("no SMS sender: %v", err)
+	}
+	if got := list(t, o); len(got) != 0 {
+		t.Fatalf("recorded %+v", got)
+	}
+}

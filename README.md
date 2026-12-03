@@ -10,6 +10,7 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback 
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
 | `notify/webhook` | Signed HTTP delivery (Standard Webhooks): a producer's `Publisher` for an inbox in another process, and the producer route's verification. |
+| `outbox` | User Intelligence's `message.Sender` (`github.com/open-rails/helpers/message`): queues each message, sends it through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
 | `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
 
@@ -108,13 +109,32 @@ err = comments.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, 
 - The route refuses missing or malformed signature headers (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`) before it reads the body (`webhook.CheckHeaders`), then a signature no secret made over the body it read, at most `notify.MaxBatchBytes`; each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
 - Only the inbox's own refusals, 400 `invalid_request` and 409 `conflict`, are final. Every other answer is retried, including a refused signature, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and a 5xx. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
+## Sending email and SMS
+
+A library that tells a person something (AuthKit's codes, OpenRails' receipts) takes a `message.Sender` from `github.com/open-rails/helpers/message` and never imports User Intelligence. A host wires a direct sender (`message/email` over SMTP, `message/twilio`) or this outbox, which sends through them and keeps a record per person.
+
+```go
+server, err := smtp.New(smtp.Config{Host: host, Username: user, Password: pass, From: "Shop <support@shop.example>"})
+mail, err := email.New(email.Config{Transport: server, AppName: "Shop"})
+notices, err := in.Publisher("site", "messages") // optional: messages to a user also show in the inbox
+out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms, Notices: notices})
+go out.Run(ctx)
+// out is a message.Sender: hand it to any library that takes one
+```
+
+- `Send` writes one row per channel the message reaches (an email address and an email sender, a phone and an SMS sender; neither is `message.ErrNoAddress`) and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel.
+- A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
+- A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
+- `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure); `DeleteBefore` is the host's retention.
+- With `Notices`, a non-sensitive message to a user whose ID is a UUID is also an inbox notice (`message:<ID>`, kind its category, data its content), committed with the queued send.
+
 ## Erasure
 
 `Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content.
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
+`notify/postgres.Migrate`, `feedback/postgres.Migrate`, `outbox.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback`, `crm_outbox` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback`, `outbox` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
 
 A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
 
