@@ -59,16 +59,20 @@ func noticePrefix(itemID string) string { return "notice:" + itemID + ":" }
 
 // send is the store's Changed hook for scope: in the applying transaction it
 // queues each shown notice a rule names, but one its producer marks livemode
-// false, and cancels the queued sends of each withdrawn one.
+// false, and cancels the queued sends of each withdrawn one. It asks Contacts
+// where each recipient is reached with the notice's origin scope as the
+// tenant (message.Scope), so a host serving several producers' tenants reads
+// each from its own directory.
 func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Change) error {
 	return func(ctx context.Context, tx pgx.Tx, changes []postgres.Change) error {
 		type pending struct {
-			m    message.Message
-			rule Rule
+			m      message.Message
+			rule   Rule
+			tenant string
 		}
 		var sends []pending
-		var users []string
-		seen := map[string]bool{}
+		users := map[string][]string{}
+		seen := map[[2]string]bool{}
 		for _, c := range changes {
 			n := c.Item
 			if c.Withdrawn {
@@ -88,21 +92,26 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if !live || rule.Marketing && !c.Marketing {
 				continue
 			}
-			sends = append(sends, pending{m, rule})
-			if !seen[n.Recipient.ID] {
-				seen[n.Recipient.ID] = true
-				users = append(users, n.Recipient.ID)
+			tenant := n.Origin.Scope
+			sends = append(sends, pending{m, rule, tenant})
+			if key := [2]string{tenant, n.Recipient.ID}; !seen[key] {
+				seen[key] = true
+				users[tenant] = append(users[tenant], n.Recipient.ID)
 			}
 		}
 		if len(sends) == 0 {
 			return nil
 		}
-		book, err := in.cfg.Contacts(ctx, tx, users)
-		if err != nil {
-			return fmt.Errorf("inbox: contacts: %w", err)
+		books := make(map[string]map[string]message.Recipient, len(users))
+		for tenant, ids := range users {
+			book, err := in.cfg.Contacts.Recipients(ctx, message.Scope{Tenant: tenant}, ids)
+			if err != nil {
+				return fmt.Errorf("inbox: contacts: %w", err)
+			}
+			books[tenant] = book
 		}
 		for _, p := range sends {
-			to := book[p.m.To.UserID]
+			to := books[p.tenant][p.m.To.UserID]
 			if p.rule.Email && to.Email != "" {
 				m := p.m
 				m.To.Email = to.Email

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/message/email"
 	hnotify "github.com/open-rails/helpers/notify"
@@ -43,6 +42,25 @@ type sender struct {
 
 func sending(t *testing.T) *sender {
 	t.Helper()
+	addresses := map[string]message.Recipient{alice: {Email: "alice@example.com"}, bob: {Email: "bob@example.com"}}
+	contacts := message.ContactsFunc(func(_ context.Context, scope message.Scope, users []string) (map[string]message.Recipient, error) {
+		found := map[string]message.Recipient{}
+		for _, u := range users {
+			if r, ok := addresses[u]; ok && scope == (message.Scope{Tenant: "merchant-1"}) {
+				found[u] = r
+			}
+		}
+		return found, nil
+	})
+	billing := inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
+		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
+		Rules: map[string]inbox.Rule{paymentFailed: {Email: true}, offer: {Email: true, Marketing: true}}}
+	return sendingWith(t, contacts, billing)
+}
+
+// sendingWith is sending with the host's directory and producers given.
+func sendingWith(t *testing.T, contacts message.Contacts, producers ...inbox.Producer) *sender {
+	t.Helper()
 	pool, schema := database(t)
 	must(t, outbox.Migrate(t.Context(), pool, schema))
 	srv := smtptest.Start(t, smtptest.Options{})
@@ -53,20 +71,7 @@ func sending(t *testing.T) *sender {
 	must(t, err)
 	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: mail})
 	must(t, err)
-	addresses := map[string]message.Recipient{alice: {Email: "alice@example.com"}, bob: {Email: "bob@example.com"}}
-	contacts := func(_ context.Context, _ pgx.Tx, users []string) (map[string]message.Recipient, error) {
-		found := map[string]message.Recipient{}
-		for _, u := range users {
-			if r, ok := addresses[u]; ok {
-				found[u] = r
-			}
-		}
-		return found, nil
-	}
-	billing := inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
-		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
-		Rules: map[string]inbox.Rule{paymentFailed: {Email: true}, offer: {Email: true, Marketing: true}}}
-	s := mount(t, inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{billing}, Outbox: out, Contacts: contacts,
+	s := mount(t, inbox.Config{Pool: pool, Schema: schema, Producers: producers, Outbox: out, Contacts: contacts,
 		Unsubscribe: &inbox.Unsubscribe{BaseURL: unsubscribeAt, Secrets: []string{webhook.NewSecret()}}},
 		map[string]inbox.Viewer{"alice": {Scope: "site", UserID: alice}, "bob": {Scope: "site", UserID: bob}})
 	return &sender{site: s, out: out, mail: srv}
@@ -346,4 +351,51 @@ func TestUnsubscribeClearsTheFlag(t *testing.T) {
 	must(t, err)
 	post(s.url+"/unsubscribe/"+base64.RawURLEncoding.EncodeToString(append(ali, "site"...))+"."+sig).want(t, http.StatusBadRequest, "")
 	post(s.url+"/unsubscribe/"+strings.Repeat("a", 40)).want(t, http.StatusBadRequest, "")
+}
+
+// A host serving two merchants' customers reads each notice's recipient from
+// the directory of the notice's origin: the same person is reached at each
+// merchant's address for that merchant's notices, and one a merchant's
+// directory does not hold is shown the notice but sent nothing.
+func TestEachOriginsNoticesReadItsOwnDirectory(t *testing.T) {
+	directories := map[string]map[string]message.Recipient{
+		"merchant-1": {alice: {Email: "alice@merchant-one.example"}, bob: {Email: "bob@merchant-one.example"}},
+		"merchant-2": {alice: {Email: "alice@merchant-two.example"}},
+	}
+	var asked []message.Scope
+	contacts := message.ContactsFunc(func(_ context.Context, scope message.Scope, users []string) (map[string]message.Recipient, error) {
+		asked = append(asked, scope)
+		found := map[string]message.Recipient{}
+		for _, u := range users {
+			if r, ok := directories[scope.Tenant][u]; ok && scope.Issuer == "" {
+				found[u] = r
+			}
+		}
+		return found, nil
+	})
+	merchant := func(name, scope string) inbox.Producer {
+		return inbox.Producer{Name: name, Origin: notify.OriginScope{System: "openrails", Scope: scope},
+			Visibility: notify.VisibilityTenant, Rules: map[string]inbox.Rule{paymentFailed: {Email: true}}}
+	}
+	s := sendingWith(t, contacts, merchant("one", "merchant-1"), merchant("two", "merchant-2"))
+	publish(t, s.publisher("site", "one"), failed(alice, "subscription:20:payment_failed"))
+	publish(t, s.publisher("site", "two"), failed(alice, "subscription:21:payment_failed"), failed(bob, "subscription:22:payment_failed"))
+	if got := ids(s.list("bob", "")); len(got) != 1 {
+		t.Fatalf("bob's notice from the second merchant is not in the inbox: %v", got)
+	}
+	if n := s.send(); n != 2 {
+		t.Fatalf("claimed %d sends, want alice's two", n)
+	}
+	sent := map[string]bool{}
+	for _, m := range s.mails(2) {
+		sent[m.To[0]] = true
+	}
+	if !sent["alice@merchant-one.example"] || !sent["alice@merchant-two.example"] {
+		t.Fatalf("sent to %v, want alice at each merchant's address", sent)
+	}
+	for _, scope := range asked {
+		if scope.Tenant != "merchant-1" && scope.Tenant != "merchant-2" || scope.Issuer != "" {
+			t.Fatalf("the directory was asked with %+v, not a notice's origin", scope)
+		}
+	}
 }
