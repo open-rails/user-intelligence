@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -21,12 +23,23 @@ const (
 	// firstRetry doubles per attempt, up to maxRetry.
 	firstRetry = 30 * time.Second
 	maxRetry   = 2 * time.Hour
+	// expireBatch bounds one retention DELETE.
+	expireBatch = 1000
+	// expireEvery is the least time between a process's retention passes;
+	// each wait adds up to expireJitter.
+	expireEvery  = time.Hour
+	expireJitter = 15 * time.Minute
 )
 
 // Run sends queued messages until ctx ends: at once after this process
 // queues one, and every Poll for those other processes queue and for
-// retries. Run it in one or more processes; each send is claimed once.
+// retries. Run it in one or more processes; each send is claimed once. It
+// also deletes, in every scope, the sent and failed records past Retain:
+// when it starts, then about hourly.
 func (o *Outbox) Run(ctx context.Context) error {
+	var retention sync.WaitGroup
+	defer retention.Wait()
+	retention.Go(func() { o.retain(ctx) })
 	tick := time.NewTicker(o.cfg.Poll)
 	defer tick.Stop()
 	for {
@@ -125,6 +138,45 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$6,error=$4,updated_at=$5`+where,
 		c.scope, c.id, c.attempts, bounded(err), now, now.Add(backoff(c.attempts)))
 	return err
+}
+
+// retain expires records now, then after every expireEvery plus jitter,
+// until ctx ends.
+func (o *Outbox) retain(ctx context.Context) {
+	for {
+		o.expire(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(expireEvery + rand.N(expireJitter)):
+		}
+	}
+}
+
+// expire deletes the sent and failed records that became final more than
+// Retain ago, a batch at a time until none is left. A final row is never
+// updated, so its updated_at is when it became final. Rows another process
+// is deleting are skipped, so replicas share the work.
+func (o *Outbox) expire(ctx context.Context) {
+	cutoff := o.cfg.Now().UTC().Add(-o.cfg.Retain)
+	var deleted int64
+	for {
+		tag, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE (scope,id) IN (SELECT scope,id FROM `+o.table+`
+WHERE due_at IS NULL AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`, cutoff, expireBatch)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.ErrorContext(ctx, "outbox: expire records", "error", err)
+			}
+			break
+		}
+		deleted += tag.RowsAffected()
+		if tag.RowsAffected() < expireBatch {
+			break
+		}
+	}
+	if deleted > 0 {
+		o.log.InfoContext(ctx, "outbox: deleted expired records", "count", deleted)
+	}
 }
 
 // backoff is the wait after a failed attempt: 30s, doubling to two hours.

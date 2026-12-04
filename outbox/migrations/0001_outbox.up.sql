@@ -1,6 +1,8 @@
 -- The outbox: every message sent through User Intelligence, one row per
 -- channel. A queued row is due work; a final row is the record. A sensitive
 -- message (a code, a sign-in or reset link) keeps neither address nor content.
+-- A final row (sent or failed) is never updated: its updated_at is when it
+-- became final, and retention deletes by it.
 -- {{schema}} is the schema the host names for this library.
 CREATE TABLE {{schema}}.outbox (
     scope text NOT NULL CHECK (octet_length(scope) BETWEEN 1 AND 512),
@@ -28,4 +30,4 @@ CREATE TABLE {{schema}}.outbox (
 CREATE INDEX outbox_due_idx ON {{schema}}.outbox (due_at) WHERE due_at IS NOT NULL;
 CREATE INDEX outbox_user_idx ON {{schema}}.outbox (scope, user_id, created_at DESC, id DESC) WHERE user_id IS NOT NULL;
 CREATE INDEX outbox_address_idx ON {{schema}}.outbox (scope, address) WHERE address IS NOT NULL;
-CREATE INDEX outbox_done_idx ON {{schema}}.outbox (created_at) WHERE due_at IS NULL;
+CREATE INDEX outbox_final_idx ON {{schema}}.outbox (updated_at) WHERE due_at IS NULL;

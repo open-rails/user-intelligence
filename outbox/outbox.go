@@ -50,6 +50,10 @@ type Config struct {
 	// Poll is how often Run looks for sends another process queued or a
 	// retry made due; 0 is five seconds.
 	Poll time.Duration
+	// Retain is how long a sent or failed record is kept; 0 is 90 days. Run
+	// deletes older ones. A queued or sending message is never deleted by
+	// age.
+	Retain time.Duration
 	// Logger records failed sends and records; nil is slog.Default().
 	Logger *slog.Logger
 	// Now is the clock; nil is time.Now.
@@ -84,6 +88,9 @@ func New(cfg Config) (*Outbox, error) {
 	}
 	if cfg.Poll <= 0 {
 		cfg.Poll = 5 * time.Second
+	}
+	if cfg.Retain <= 0 {
+		cfg.Retain = 90 * 24 * time.Hour
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
