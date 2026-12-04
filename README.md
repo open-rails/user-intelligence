@@ -1,6 +1,6 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback and delivery receipts. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM of a site's customers: their inbox, their feedback and the messages sent to them. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
 
 | Package | What it holds |
 | --- | --- |
@@ -10,7 +10,6 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback 
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
 | `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
-| `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
 
 ## Mounting the inbox
@@ -165,9 +164,7 @@ go out.Run(ctx)
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate`, `outbox.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback`, `crm_outbox` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback`, `outbox` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
-
-A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
+`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `outbox.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_outbox`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback` and `outbox`. Applied migrations never change; `Validate` checks a schema without writing.
 
 ## UI package
 
