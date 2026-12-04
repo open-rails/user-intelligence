@@ -124,7 +124,7 @@ in, err := inbox.New(inbox.Config{Pool: pool, Schema: "crm", Directory: accounts
 go out.Run(ctx)
 ```
 
-- A sent notice's `data` holds its words: `{"title", "body", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone. Its kind is the message's category. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. A notice no sender could send, such as one without a title, is refused (`invalid_request`).
+- A sent notice's `data` holds its words: `{"title", "body", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone, but `livemode`: a notice marked `"livemode": false` (OpenRails' notice of a fact on a test PSP) is shown in the inbox and never emailed or texted. Its kind is the message's category. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. A notice no sender could send, such as one without a title, is refused (`invalid_request`).
 - `Contacts` returns each recipient's email and phone, in the applying transaction; a channel without an address is skipped.
 - The sends commit with the notice, so the outbox is on the inbox's database. They are queued in the outbox's scope under the ID `notice:<item ID>:<sequence>`.
 - Give no rules to the producer the outbox's `Notices` publishes as: its messages are already sent.

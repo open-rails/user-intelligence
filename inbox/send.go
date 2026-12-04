@@ -42,22 +42,24 @@ func (in *Inbox) checkRules(rules map[string]Rule) error {
 }
 
 // content is what a sent notice's data holds, besides anything its producer
-// adds for the inbox.
+// adds for the inbox. Livemode false marks a notice of test data (as
+// OpenRails marks a fact on a test PSP): shown, never sent.
 type content struct {
-	Title  string          `json:"title"`
-	Body   string          `json:"body"`
-	Fields []message.Field `json:"fields"`
-	Link   *message.Link   `json:"link"`
-	Locale string          `json:"locale"`
-	Brand  string          `json:"brand"`
+	Title    string          `json:"title"`
+	Body     string          `json:"body"`
+	Fields   []message.Field `json:"fields"`
+	Link     *message.Link   `json:"link"`
+	Locale   string          `json:"locale"`
+	Brand    string          `json:"brand"`
+	Livemode *bool           `json:"livemode"`
 }
 
 // noticePrefix starts the outbox message IDs of a notice's sends.
 func noticePrefix(itemID string) string { return "notice:" + itemID + ":" }
 
 // send is the store's Changed hook for scope: in the applying transaction it
-// queues each shown notice a rule names and cancels the queued sends of each
-// withdrawn one.
+// queues each shown notice a rule names, but one its producer marks livemode
+// false, and cancels the queued sends of each withdrawn one.
 func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Change) error {
 	return func(ctx context.Context, tx pgx.Tx, changes []postgres.Change) error {
 		type pending struct {
@@ -79,11 +81,11 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if !ok {
 				continue
 			}
-			m, err := compose(n)
+			m, live, err := compose(n)
 			if err != nil {
 				return err
 			}
-			if rule.Marketing && !c.Marketing {
+			if !live || rule.Marketing && !c.Marketing {
 				continue
 			}
 			sends = append(sends, pending{m, rule})
@@ -124,19 +126,20 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 }
 
 // compose is the message a shown notice is sent as: its kind the category,
-// its data's title, body, fields, link, locale and brand the words. Content
-// no sender can send is the batch's own fault (hnotify.ErrInvalid).
-func compose(n notify.Item) (message.Message, error) {
+// its data's title, body, fields, link, locale and brand the words; live
+// unless its data says livemode false. Content no sender can send is the
+// batch's own fault (hnotify.ErrInvalid).
+func compose(n notify.Item) (_ message.Message, live bool, _ error) {
 	var c content
 	if err := json.Unmarshal(n.Data, &c); err != nil {
-		return message.Message{}, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
+		return message.Message{}, false, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
 	m := message.Message{ID: noticePrefix(n.ID) + strconv.FormatInt(n.ProducerSequence, 10), To: message.Recipient{UserID: n.Recipient.ID},
 		Category: n.Kind, Title: c.Title, Body: c.Body, Fields: c.Fields, Link: c.Link, Locale: c.Locale, Brand: c.Brand}
 	probe := m
 	probe.To.Email = "probe@example.invalid"
 	if err := probe.Validate(); err != nil {
-		return m, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)
+		return m, false, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
-	return m, nil
+	return m, c.Livemode == nil || *c.Livemode, nil
 }
