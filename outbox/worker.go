@@ -33,9 +33,10 @@ const (
 
 // Run sends queued messages until ctx ends: at once after this process
 // queues one, and every Poll for those other processes queue and for
-// retries. Run it in one or more processes; each send is claimed once. It
-// also deletes, in every scope, the sent and failed records past Retain:
-// when it starts, then about hourly.
+// retries. Run it in one or more processes; each send is claimed once, by a
+// process with a sender for its channel. It also deletes, in every scope,
+// the sent and failed records past Retain: when it starts, then about
+// hourly. Without senders it only deletes.
 func (o *Outbox) Run(ctx context.Context) error {
 	var retention sync.WaitGroup
 	defer retention.Wait()
@@ -68,13 +69,18 @@ type claimed struct {
 	attempts                              int
 }
 
-// Process claims the sends now due, in every scope, sends each through its
-// channel's sender and records the outcome. It returns how many it claimed.
+// Process claims the sends now due on the channels it has a sender for, in
+// every scope, sends each through that sender and records the outcome. It
+// returns how many it claimed. A send on another channel waits for a process
+// with its sender.
 func (o *Outbox) Process(ctx context.Context) (int, error) {
+	if len(o.channels) == 0 {
+		return 0, nil
+	}
 	now := o.cfg.Now().UTC()
 	rows, err := o.cfg.Pool.Query(ctx, `UPDATE `+o.table+` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
-WHERE (scope,id) IN (SELECT scope,id FROM `+o.table+` WHERE due_at<=$1 ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts`, now, now.Add(lease), batch)
+WHERE (scope,id) IN (SELECT scope,id FROM `+o.table+` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
+RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts`, now, now.Add(lease), batch, o.channels)
 	if err != nil {
 		return 0, err
 	}
@@ -98,8 +104,8 @@ RETURNING scope,id::text,message_id,user_id,channel,category,address,content,att
 	return len(sends), nil
 }
 
-// deliver sends one claimed row and settles it: sent; failed on a refusal,
-// a missing sender or the last attempt; else queued again after a backoff.
+// deliver sends one claimed row and settles it: sent; failed on a refusal
+// or the last attempt; else queued again after a backoff.
 func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	m := message.Message{Category: c.category, Title: c.content.Title, Body: c.content.Body, Fields: c.content.Fields,
 		Link: c.content.Link, Locale: c.content.Locale, From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand,
@@ -110,17 +116,13 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	if c.userID != nil {
 		m.To.UserID = *c.userID
 	}
-	var sender message.Sender
-	switch c.channel {
-	case ChannelEmail:
-		sender, m.To.Email = o.cfg.Email, c.address
-	case ChannelSMS:
+	sender := o.cfg.Email
+	if c.channel == ChannelSMS {
 		sender, m.To.Phone = o.cfg.SMS, c.address
+	} else {
+		m.To.Email = c.address
 	}
-	err := errors.New("no sender for this channel")
-	if sender != nil {
-		err = sender.Send(ctx, m)
-	}
+	err := sender.Send(ctx, m)
 	// The outcome is recorded even when ctx ended during the send.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
@@ -130,7 +132,7 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	case err == nil:
 		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='sent',due_at=NULL,sent_at=$4,error=NULL,updated_at=$4`+where, c.scope, c.id, c.attempts, now)
 		return err
-	case sender == nil || message.IsRefused(err) || errors.Is(err, message.ErrNoAddress) || c.attempts >= o.cfg.MaxAttempts:
+	case message.IsRefused(err) || errors.Is(err, message.ErrNoAddress) || c.attempts >= o.cfg.MaxAttempts:
 		o.log.WarnContext(ctx, "outbox: send failed", "category", c.category, "channel", c.channel, "attempts", c.attempts, "error", err)
 		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='failed',due_at=NULL,error=$4,updated_at=$5`+where, c.scope, c.id, c.attempts, bounded(err), now)
 		return err

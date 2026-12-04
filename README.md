@@ -1,6 +1,6 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback and delivery receipts. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM of a site's customers: their inbox, their feedback and the messages sent to them. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
 
 | Package | What it holds |
 | --- | --- |
@@ -10,7 +10,6 @@ User Intelligence is the CRM of a site's customers: their inbox, their feedback 
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
 | `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
-| `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
 
 ## Mounting the inbox
@@ -151,7 +150,8 @@ go out.Run(ctx)
 ```
 
 - Each channel is its own sender, nil without its direct sender: `Email()` sends to `To.Email`, `SMS()` to `To.Phone` (without it, `message.ErrNoAddress`), and its `CheckHealth` is its direct sender's alone, so an SMS outage never closes a library's email. Both queue in the one outbox.
-- `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand`, `ReplyTo` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
+- An outbox needs no sender. Without one it sends nothing (`Email()` and `SMS()` are nil, `QueueTx` refuses) but lists, erases and expires: build it whenever its schema exists, so a host whose mail was removed still erases what was sent before.
+- `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A process claims only the sends on channels it has a sender for; the rest wait for one that has. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand`, `ReplyTo` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
 - A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
 - A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
 - `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure).
@@ -164,9 +164,7 @@ go out.Run(ctx)
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate`, `outbox.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback`, `crm_outbox` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback`, `outbox` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
-
-A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
+`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `outbox.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_outbox`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback` and `outbox`. Applied migrations never change; `Validate` checks a schema without writing.
 
 ## UI package
 
