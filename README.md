@@ -154,7 +154,8 @@ go out.Run(ctx)
 - `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand`, `ReplyTo` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
 - A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
 - A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
-- `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure); `DeleteBefore` is the host's retention.
+- `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure).
+- `Run` deletes the sent and failed records older than `Retain` (90 days), in every scope: when it starts, then about hourly, in batches that replicas share. A queued or sending message is never deleted by age.
 - With `Notices`, a non-sensitive message to a user whose ID is a UUID is also an inbox notice (`message:<ID>`, kind its category, data its content), committed with the queued send; under one ID, its sends on both channels are one notice.
 
 ## Erasure

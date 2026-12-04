@@ -278,13 +278,54 @@ func TestMessageToAUserIsAlsoANotice(t *testing.T) {
 	}
 }
 
-// Erasure removes a user's messages, and an address's; retention removes
-// finished records only.
-func TestErasureAndRetention(t *testing.T) {
+// Run deletes a sent record past Retain as it starts; a newer record and a
+// queued one, however old, are kept.
+func TestRunDeletesRecordsPastRetention(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender, Retain: 10 * time.Second})
+	must(t, o.Email().Send(ctx, receipt("ntf_old")))
+	_, err := o.Process(ctx)
+	must(t, err)
+	srv.Outage("421 4.3.2 service unavailable")
+	must(t, o.Email().Send(ctx, receipt("ntf_queued")))
+	_, err = o.Process(ctx) // retried after 30 seconds
+	must(t, err)
+	srv.Outage("")
+	c.Add(20 * time.Second)
+	must(t, o.Email().Send(ctx, receipt("ntf_fresh")))
+	_, err = o.Process(ctx)
+	must(t, err)
+
+	run, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- o.Run(run) }()
+	status := map[string]string{}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		clear(status)
+		for _, r := range list(t, o) {
+			status[r.MessageID] = r.Status
+		}
+		if _, kept := status["ntf_old"]; !kept || time.Now().After(deadline) {
+			break
+		}
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v", err)
+	}
+	if len(status) != 2 || status["ntf_fresh"] != "sent" || status["ntf_queued"] != "queued" {
+		t.Fatalf("after retention %v, want only ntf_fresh sent and ntf_queued queued", status)
+	}
+}
+
+// Erasure removes a user's messages, queued ones included, and an address's.
+func TestErasure(t *testing.T) {
 	ctx := t.Context()
 	pool, schema := database(t)
 	_, sender := mail(t, smtptest.Options{})
-	o, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
 	must(t, o.Email().Send(ctx, receipt("ntf_a")))
 	_, err := o.Process(ctx)
 	must(t, err)
@@ -295,12 +336,7 @@ func TestErasureAndRetention(t *testing.T) {
 	queued.To.UserID = "other"
 	must(t, o.Email().Send(ctx, queued))
 
-	c.Add(time.Hour)
-	n, err := o.DeleteBefore(ctx, c.Now(), 100)
-	must(t, err)
-	if n != 1 {
-		t.Fatalf("retention deleted %d, want the one sent record", n)
-	}
+	must(t, o.EraseUser(ctx, ana))
 	must(t, o.EraseAddress(ctx, "new@example.com"))
 	must(t, o.EraseUser(ctx, "other"))
 	var left int

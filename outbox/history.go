@@ -93,11 +93,3 @@ func (o *Outbox) EraseAddress(ctx context.Context, address string) error {
 	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address=$2`, o.cfg.Scope, strings.TrimSpace(address))
 	return err
 }
-
-// DeleteBefore deletes up to limit sent or failed records created before
-// cutoff, in every scope, and reports how many: the host's retention.
-func (o *Outbox) DeleteBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
-	tag, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE (scope,id) IN (SELECT scope,id FROM `+o.table+`
-WHERE due_at IS NULL AND created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`, cutoff, limit)
-	return tag.RowsAffected(), err
-}
