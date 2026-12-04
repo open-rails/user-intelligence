@@ -2,267 +2,400 @@ package inbox_test
 
 import (
 	"context"
-	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
-	"net/http/httptest"
-	"slices"
+	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	riverkit "github.com/open-rails/helpers/river"
+	"github.com/google/uuid"
+	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/helpers/message/email"
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
+	"github.com/open-rails/helpers/smtp"
+	"github.com/open-rails/helpers/smtp/smtptest"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
-	"github.com/open-rails/user-intelligence/notify/river"
-	riverqueue "github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
+	"github.com/open-rails/user-intelligence/outbox"
 )
 
-// parked leaves a failed job for an hour, so the test decides when it retries.
-type parked struct{}
+const (
+	paymentFailed = "openrails.payment_failed"
+	offer         = "openrails.offer"
+	unsubscribeAt = "https://shop.example/api/inbox"
+)
 
-func (parked) NextRetry(*rivertype.JobRow) time.Time { return time.Now().Add(time.Hour) }
+// merchantSecret signs the billing producer's deliveries.
+var merchantSecret = webhook.NewSecret()
 
-// lostResponse drops a 204 after the receiver committed, while lose is set.
-type lostResponse struct{ lose atomic.Bool }
-
-func (l *lostResponse) RoundTrip(r *http.Request) (*http.Response, error) {
-	res, err := http.DefaultTransport.RoundTrip(r)
-	if err == nil && res.StatusCode == http.StatusNoContent && l.lose.Load() {
-		res.Body.Close()
-		return nil, errors.New("test: response lost after the receiver committed")
-	}
-	return res, err
+// sender is a site whose billing producer's notices are also sent: a failed
+// payment by email (transactional), an offer by email to those who opted in
+// (marketing). Mail goes through a real SMTP exchange.
+type sender struct {
+	*site
+	out  *outbox.Outbox
+	mail *smtptest.Server
 }
 
-// A producer in another process queues its batches in its own database; River
-// delivers them to the mounted inbox's producer route, surviving rollback, a
-// lost response and its replay.
-func TestRemoteDeliveryThroughRiver(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	pool, schema := database(t)
-	riverSchema := "crm_river_" + strings.ToLower(rand.Text())
-	dropAfter(t, pool, riverSchema)
-	must(t, riverkit.ApplyMigrations(ctx, pool, riverkit.MigrationOptions{Schema: riverSchema}))
-	s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments}}, map[string]inbox.Viewer{
-		"alice":   {Scope: "tenant-a", UserID: alice},
-		"service": {Scope: "tenant-a", Permissions: []string{publishComments}},
-	})
-
-	// The same inbox behind a host's 1 MiB body cap.
-	capped := httptest.NewServer(http.MaxBytesHandler(s.handler, 1<<20))
-	t.Cleanup(capped.Close)
-	// Something other than the inbox answering in its place: a proxy that caps
-	// bodies at 1 MiB, one that answers a bare 400, and the inbox's own refusal.
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		switch {
-		case r.ContentLength > 1<<20:
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			_, _ = io.WriteString(w, `{"error":{"code":"body_too_large","message":"request body too large"}}`)
-		case strings.HasPrefix(r.URL.Path, "/refusing/"):
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":{"code":"invalid_request","message":"refused"}}`)
-		default:
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-		}
-	}))
-	t.Cleanup(proxy.Close)
-
-	lost := &lostResponse{}
-	destination := func(base, producer string) river.Transport {
-		transport, err := river.Remote(river.RemoteConfig{BaseURL: base, Producer: producer, HTTPClient: &http.Client{Transport: lost},
-			Token: func(context.Context) (string, error) { return "service", nil }})
-		must(t, err)
-		return transport
-	}
-	accounts := destination(s.url, "comments")
-	// replaying resends the delivered version with other content, as a sender
-	// that lost its versions would.
-	replaying := func(ctx context.Context, batch []notify.Mutation) error {
-		for i := range batch {
-			if err := pool.QueryRow(ctx, `SELECT producer_revision FROM `+pgx.Identifier{schema, "notifications"}.Sanitize()+` WHERE source_id=$1`,
-				batch[i].Origin.ID).Scan(&batch[i].Revision); err != nil {
-				return err
+func sending(t *testing.T) *sender {
+	t.Helper()
+	addresses := map[string]message.Recipient{alice: {Email: "alice@example.com"}, bob: {Email: "bob@example.com"}}
+	contacts := message.ContactsFunc(func(_ context.Context, scope message.Scope, users []string) (map[string]message.Recipient, error) {
+		found := map[string]message.Recipient{}
+		for _, u := range users {
+			if r, ok := addresses[u]; ok && scope == (message.Scope{Tenant: "merchant-1"}) {
+				found[u] = r
 			}
 		}
-		return accounts(ctx, batch)
+		return found, nil
+	})
+	billing := inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
+		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
+		Rules: map[string]inbox.Rule{paymentFailed: {Email: true}, offer: {Email: true, Marketing: true}}}
+	return sendingWith(t, contacts, billing)
+}
+
+// sendingWith is sending with the host's directory and producers given.
+func sendingWith(t *testing.T, contacts message.Contacts, producers ...inbox.Producer) *sender {
+	t.Helper()
+	pool, schema := database(t)
+	must(t, outbox.Migrate(t.Context(), pool, schema))
+	srv := smtptest.Start(t, smtptest.Options{})
+	server, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <billing@shop.example>"})
+	must(t, err)
+	mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"},
+		Brands: map[string]email.Brand{"merchant-1": {Name: "Merchant One", Logo: email.Logo{URL: "https://merchant-one.example/logo.png"}}}})
+	must(t, err)
+	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: mail})
+	must(t, err)
+	s := mount(t, inbox.Config{Pool: pool, Schema: schema, Producers: producers, Outbox: out, Contacts: contacts,
+		Unsubscribe: &inbox.Unsubscribe{BaseURL: unsubscribeAt, Secrets: []string{webhook.NewSecret()}}},
+		map[string]inbox.Viewer{"alice": {Scope: "site", UserID: alice}, "bob": {Scope: "site", UserID: bob}})
+	return &sender{site: s, out: out, mail: srv}
+}
+
+// send runs the outbox's worker once and returns how many sends it claimed.
+func (s *sender) send() int {
+	s.t.Helper()
+	n, err := s.out.Process(s.t.Context())
+	must(s.t, err)
+	return n
+}
+
+// mails waits for exactly n emails in all.
+func (s *sender) mails(n int) []smtptest.Message {
+	s.t.Helper()
+	if n == 0 {
+		if got := s.mail.Messages(); len(got) != 0 {
+			s.t.Fatalf("%d emails sent, want none: %q", len(got), got[0].Subject)
+		}
+		return nil
 	}
-	// The producer's versions live beside the inbox here; usually they are in
-	// the producer's own database.
-	must(t, river.Migrate(ctx, pool, schema))
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	delivery, err := river.NewDelivery(river.Config{Pool: pool, RiverSchema: riverSchema, Schema: schema, Logger: logger, Destinations: map[string]river.Transport{
-		"accounts":  accounts,
-		"replaying": replaying,
-		"refused":   destination(s.url, "undeclared"),
-		"capped":    destination(capped.URL+"/api/inbox", "comments"),
-		"proxy":     destination(proxy.URL+"/api/inbox", "comments"),
-		"refusing":  destination(proxy.URL+"/refusing", "comments"),
-	}})
+	got := s.mail.Wait(s.t, n, 5*time.Second)
+	if len(got) != n {
+		s.t.Fatalf("%d emails sent, want %d", len(got), n)
+	}
+	return got
+}
+
+func failed(recipient, id string) hnotify.Publication {
+	return hnotify.Publication{RecipientID: recipient, ID: id, Sequence: next(), Kind: paymentFailed, CreatedAt: time.Now(),
+		Data: json.RawMessage(`{"title":"Your payment failed","body":"We could not charge your card.","brand":"merchant-1",
+"fields":[{"key":"amount","label":"Amount","value":"12.50 USD"}],"link":{"label":"Update your card","url":"https://shop.example/billing"}}`)}
+}
+
+func offered(recipient, id string) hnotify.Publication {
+	return hnotify.Publication{RecipientID: recipient, ID: id, Sequence: next(), Kind: offer, CreatedAt: time.Now(),
+		Data: json.RawMessage(`{"title":"Half price this week","body":"Every plan is half price until Sunday."}`)}
+}
+
+// posted is a producer route body, as the signed HTTP publisher sends it.
+func posted(t *testing.T, changes ...hnotify.Publication) map[string]any {
+	t.Helper()
+	ms, err := notify.Publications(changes)
 	must(t, err)
-	sink, err := delivery.Publisher("accounts")
+	return batch(ms...)
+}
+
+// A notice published in process is an inbox entry and an email in the
+// merchant's brand, rendered from its title, body, fields and link. An update
+// marks it unread again but sends nothing more; a kind without a rule stays
+// in the inbox.
+func TestInProcessNoticeIsInboxEntryAndEmail(t *testing.T) {
+	s := sending(t)
+	billing := s.publisher("site", "billing")
+	n := failed(alice, "subscription:1:payment_failed")
+	publish(t, billing, n)
+	if got := ids(s.list("alice", "")); len(got) != 1 || got[0] != n.ID {
+		t.Fatalf("inbox %v", got)
+	}
+	if s.send() != 1 {
+		t.Fatal("the notice was not queued")
+	}
+	got := s.mails(1)[0]
+	if got.To[0] != "alice@example.com" || got.Subject != "Your payment failed" {
+		t.Fatalf("sent %q to %v", got.Subject, got.To)
+	}
+	for _, want := range []string{"We could not charge your card.", "Amount: 12.50 USD", "Update your card: https://shop.example/billing"} {
+		if !strings.Contains(got.Text, want) {
+			t.Fatalf("text lacks %q:\n%s", want, got.Text)
+		}
+	}
+	if !strings.Contains(got.HTML, "https://merchant-one.example/logo.png") {
+		t.Fatalf("not in the merchant's brand:\n%s", got.HTML)
+	}
+	if got.Header.Get("List-Unsubscribe") != "" {
+		t.Fatal("a transactional email carries an unsubscribe")
+	}
+
+	item := s.list("alice", "").Items[0]
+	s.call("PUT", "/me/notifications/"+item.ID+"/read", "alice", nil).want(t, http.StatusOK, "")
+	update := failed(alice, n.ID)
+	update.Data = json.RawMessage(`{"title":"Your payment failed again"}`)
+	publish(t, billing, update)
+	if got := s.list("alice", "").Items[0]; got.ReadAt != nil {
+		t.Fatal("the update left the notice read")
+	}
+	other := notice(alice, "subscription:1:note")
+	other.Kind = "openrails.note"
+	publish(t, billing, other)
+	if s.send() != 0 {
+		t.Fatal("an update or a kind without a rule was sent")
+	}
+	s.mails(1)
+}
+
+// The same over the signed webhook; a replayed batch sends nothing twice, and
+// a batch with a bad signature is refused and sends nothing.
+func TestWebhookNoticeIsInboxEntryAndEmailOnce(t *testing.T) {
+	s := sending(t)
+	body := posted(t, failed(alice, "subscription:2:payment_failed"))
+	s.deliver("billing", merchantSecret, time.Now(), body).want(t, http.StatusNoContent, "")
+	s.deliver("billing", merchantSecret, time.Now(), body).want(t, http.StatusNoContent, "")
+	if got := ids(s.list("alice", "")); len(got) != 1 {
+		t.Fatalf("inbox %v", got)
+	}
+	if n := s.send(); n != 1 {
+		t.Fatalf("claimed %d sends, want one", n)
+	}
+	if got := s.mails(1)[0]; got.To[0] != "alice@example.com" || got.Subject != "Your payment failed" {
+		t.Fatalf("sent %q to %v", got.Subject, got.To)
+	}
+	s.deliver("billing", merchantSecret, time.Now(), body).want(t, http.StatusNoContent, "")
+	if s.send() != 0 {
+		t.Fatal("a replay was queued again")
+	}
+
+	forged := posted(t, failed(bob, "subscription:3:payment_failed"))
+	s.deliver("billing", webhook.NewSecret(), time.Now(), forged).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	s.deliver("billing", "", time.Now(), forged).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	if got := s.list("bob", "").Items; len(got) != 0 || s.send() != 0 {
+		t.Fatalf("a refused batch was applied: %+v", got)
+	}
+	s.mails(1)
+}
+
+// A notice withdrawn before its email went out is never emailed; a new
+// problem under the same notice after it is.
+func TestWithdrawnNoticeIsNotEmailed(t *testing.T) {
+	s := sending(t)
+	billing := s.publisher("site", "billing")
+	n := failed(alice, "subscription:4:payment_failed")
+	publish(t, billing, n)
+	withdraw(t, billing, withdrawal(alice, n.ID))
+	if s.send() != 0 {
+		t.Fatal("a withdrawn notice was sent")
+	}
+	s.mails(0)
+	records, err := s.out.List(t.Context(), outbox.ListOptions{UserID: alice})
 	must(t, err)
-	jobs := func() (n int) {
-		t.Helper()
-		must(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{riverSchema, "river_job"}.Sanitize()).Scan(&n))
+	if len(records) != 0 {
+		t.Fatalf("a withdrawn notice is still queued: %+v", records)
+	}
+	publish(t, billing, failed(alice, n.ID))
+	if s.send() != 1 {
+		t.Fatal("a new problem after the withdrawal was not sent")
+	}
+	s.mails(1)
+}
+
+// A notice its producer marks livemode false, as OpenRails marks a fact on a
+// test PSP, is an inbox entry but is never emailed or texted, in process or
+// over the webhook; one marked live, or unmarked, is sent as its rule says.
+func TestATestModeNoticeIsShownButNeverSent(t *testing.T) {
+	s := sending(t)
+	billing := s.publisher("site", "billing")
+	inTest := func(n hnotify.Publication, live string) hnotify.Publication {
+		var data map[string]any
+		must(t, json.Unmarshal(n.Data, &data))
+		if live != "" {
+			data["livemode"] = live == "true"
+		}
+		raw, err := json.Marshal(data)
+		must(t, err)
+		n.Data = raw
 		return n
 	}
-
-	tx, err := pool.Begin(ctx)
-	must(t, err)
-	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1")}, tx))
-	must(t, tx.Rollback(ctx))
-	if n := jobs(); n != 0 {
-		t.Fatalf("a rolled-back publication left %d jobs", n)
+	test := inTest(failed(alice, "subscription:7:payment_failed"), "false")
+	publish(t, billing, test)
+	s.deliver("billing", merchantSecret, time.Now(), posted(t, inTest(failed(bob, "subscription:8:payment_failed"), "false"))).
+		want(t, http.StatusNoContent, "")
+	if got := ids(s.list("alice", "")); len(got) != 1 || got[0] != test.ID {
+		t.Fatalf("a test notice is not in the inbox: %v", got)
 	}
-	tx, err = pool.Begin(ctx)
+	if got := ids(s.list("bob", "")); len(got) != 1 {
+		t.Fatalf("a test notice over the webhook is not in the inbox: %v", got)
+	}
+	if s.send() != 0 {
+		t.Fatal("a test notice was queued to send")
+	}
+	s.mails(0)
+
+	publish(t, billing, inTest(failed(alice, "subscription:9:payment_failed"), "true"))
+	publish(t, billing, failed(bob, "subscription:10:payment_failed"))
+	if s.send() != 2 {
+		t.Fatal("a live or unmarked notice was not sent")
+	}
+	s.mails(2)
+}
+
+// A marketing notice is emailed only to people who opted in, with a one-click
+// unsubscribe; a transactional one ignores the flag.
+func TestMarketingNeedsOptInAndTransactionalDoesNot(t *testing.T) {
+	s := sending(t)
+	store, err := s.inbox.Store("site")
 	must(t, err)
-	must(t, sink.Publish(ctx, []notify.Publication{notice(alice, "queued:1")}, tx))
-	must(t, tx.Commit(ctx))
-	if got := s.list("alice", ""); len(got.Items) != 0 {
-		t.Fatalf("a queued publication reached the inbox before delivery: %v", ids(got))
+	must(t, store.SetMarketing(t.Context(), bob, true))
+	billing := s.publisher("site", "billing")
+	publish(t, billing, offered(alice, "offer:1"), offered(bob, "offer:1"))
+	if got := ids(s.list("alice", "")); len(got) != 1 {
+		t.Fatalf("alice's inbox %v", got)
+	}
+	if n := s.send(); n != 1 {
+		t.Fatalf("claimed %d sends, want bob's alone", n)
+	}
+	got := s.mails(1)[0]
+	if got.To[0] != "bob@example.com" || got.Subject != "Half price this week" {
+		t.Fatalf("sent %q to %v", got.Subject, got.To)
+	}
+	link := strings.Trim(got.Header.Get("List-Unsubscribe"), "<>")
+	if !strings.HasPrefix(link, unsubscribeAt+"/unsubscribe/") || got.Header.Get("List-Unsubscribe-Post") != "List-Unsubscribe=One-Click" ||
+		!strings.Contains(got.Text, "Unsubscribe: "+link) {
+		t.Fatalf("no one-click unsubscribe: %q\n%s", link, got.Text)
 	}
 
-	client, err := riverkit.New(ctx, pool, &riverqueue.Config{Schema: riverSchema, Logger: logger, RetryPolicy: parked{}}, delivery.RiverJobs())
+	must(t, store.SetMarketing(t.Context(), alice, false))
+	publish(t, billing, failed(alice, "subscription:5:payment_failed"))
+	if s.send() != 1 {
+		t.Fatal("a transactional notice waited for marketing consent")
+	}
+	s.mails(2)
+}
+
+// The unsubscribe header (a mail client's one-click POST) and the footer link
+// (a person's browser) each clear the flag; a link scanner's GET does not,
+// and a forged link is refused.
+func TestUnsubscribeClearsTheFlag(t *testing.T) {
+	s := sending(t)
+	store, err := s.inbox.Store("site")
 	must(t, err)
-	events, unsubscribe := client.Subscribe(riverqueue.EventKindJobCompleted, riverqueue.EventKindJobFailed, riverqueue.EventKindJobCancelled)
-	defer unsubscribe()
-	next := func(want riverqueue.EventKind) *rivertype.JobRow {
+	must(t, store.SetMarketing(t.Context(), bob, true))
+	billing := s.publisher("site", "billing")
+	publish(t, billing, offered(bob, "offer:2"))
+	s.send()
+	link := strings.Trim(s.mails(1)[0].Header.Get("List-Unsubscribe"), "<>")
+	local := s.url + strings.TrimPrefix(link, unsubscribeAt)
+	post := func(target string) response {
 		t.Helper()
-		select {
-		case e := <-events:
-			if e.Kind != want {
-				t.Fatalf("job %d: %s (%v), want %s", e.Job.ID, e.Kind, e.Job.Errors, want)
+		req, err := http.NewRequestWithContext(t.Context(), "POST", target, strings.NewReader(url.Values{"List-Unsubscribe": {"One-Click"}}.Encode()))
+		must(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return s.do(req)
+	}
+	consent := func() notify.Consent {
+		t.Helper()
+		c, err := store.Marketing(t.Context(), bob)
+		must(t, err)
+		return c
+	}
+
+	post(local).want(t, http.StatusOK, "")
+	if c := consent(); c.OptedIn || c.SetAt == nil {
+		t.Fatalf("the header's POST left %+v", c)
+	}
+	publish(t, billing, offered(bob, "offer:3"))
+	if s.send() != 0 {
+		t.Fatal("an offer went to a person who unsubscribed")
+	}
+
+	must(t, store.SetMarketing(t.Context(), bob, true))
+	req, err := http.NewRequestWithContext(t.Context(), "GET", local, nil)
+	must(t, err)
+	page := s.do(req).want(t, http.StatusOK, "")
+	if !consent().OptedIn || !strings.Contains(string(page.body), `method="post"`) {
+		t.Fatalf("a GET unsubscribed, or shows no form: %s", page.body)
+	}
+	post(local).want(t, http.StatusOK, "")
+	if consent().OptedIn {
+		t.Fatal("the link's form left the flag set")
+	}
+
+	// Another signature, and a token naming alice under bob's signature.
+	payload, sig, _ := strings.Cut(strings.TrimPrefix(local, s.url+"/unsubscribe/"), ".")
+	other := map[bool]string{true: "B", false: "A"}[sig[0] == 'A'] + sig[1:]
+	post(s.url+"/unsubscribe/"+payload+"."+other).want(t, http.StatusBadRequest, "")
+	ali, err := uuid.MustParse(alice).MarshalBinary()
+	must(t, err)
+	post(s.url+"/unsubscribe/"+base64.RawURLEncoding.EncodeToString(append(ali, "site"...))+"."+sig).want(t, http.StatusBadRequest, "")
+	post(s.url+"/unsubscribe/"+strings.Repeat("a", 40)).want(t, http.StatusBadRequest, "")
+}
+
+// A host serving two merchants' customers reads each notice's recipient from
+// the directory of the notice's origin: the same person is reached at each
+// merchant's address for that merchant's notices, and one a merchant's
+// directory does not hold is shown the notice but sent nothing.
+func TestEachOriginsNoticesReadItsOwnDirectory(t *testing.T) {
+	directories := map[string]map[string]message.Recipient{
+		"merchant-1": {alice: {Email: "alice@merchant-one.example"}, bob: {Email: "bob@merchant-one.example"}},
+		"merchant-2": {alice: {Email: "alice@merchant-two.example"}},
+	}
+	var asked []message.Scope
+	contacts := message.ContactsFunc(func(_ context.Context, scope message.Scope, users []string) (map[string]message.Recipient, error) {
+		asked = append(asked, scope)
+		found := map[string]message.Recipient{}
+		for _, u := range users {
+			if r, ok := directories[scope.Tenant][u]; ok && scope.Issuer == "" {
+				found[u] = r
 			}
-			return e.Job
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %s", want)
-			return nil
+		}
+		return found, nil
+	})
+	merchant := func(name, scope string) inbox.Producer {
+		return inbox.Producer{Name: name, Origin: notify.OriginScope{System: "openrails", Scope: scope},
+			Visibility: notify.VisibilityTenant, Rules: map[string]inbox.Rule{paymentFailed: {Email: true}}}
+	}
+	s := sendingWith(t, contacts, merchant("one", "merchant-1"), merchant("two", "merchant-2"))
+	publish(t, s.publisher("site", "one"), failed(alice, "subscription:20:payment_failed"))
+	publish(t, s.publisher("site", "two"), failed(alice, "subscription:21:payment_failed"), failed(bob, "subscription:22:payment_failed"))
+	if got := ids(s.list("bob", "")); len(got) != 1 {
+		t.Fatalf("bob's notice from the second merchant is not in the inbox: %v", got)
+	}
+	if n := s.send(); n != 2 {
+		t.Fatalf("claimed %d sends, want alice's two", n)
+	}
+	sent := map[string]bool{}
+	for _, m := range s.mails(2) {
+		sent[m.To[0]] = true
+	}
+	if !sent["alice@merchant-one.example"] || !sent["alice@merchant-two.example"] {
+		t.Fatalf("sent to %v, want alice at each merchant's address", sent)
+	}
+	for _, scope := range asked {
+		if scope.Tenant != "merchant-1" && scope.Tenant != "merchant-2" || scope.Issuer != "" {
+			t.Fatalf("the directory was asked with %+v, not a notice's origin", scope)
 		}
 	}
-	lost.lose.Store(true)
-	must(t, client.Start(ctx))
-	defer func() {
-		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		must(t, client.Stop(stop))
-	}()
-
-	t.Run("a lost response replays without duplicating or resetting", func(t *testing.T) {
-		failed := next(riverqueue.EventKindJobFailed)
-		if failed.State != rivertype.JobStateRetryable {
-			t.Fatalf("lost response left the job %s", failed.State)
-		}
-		got := s.list("alice", "")
-		if len(got.Items) != 1 {
-			t.Fatalf("the receiver did not commit before the response was lost: %v", ids(got))
-		}
-		id := got.Items[0].ID
-		s.call("PUT", "/me/notifications/"+id+"/read", "alice", nil).want(t, http.StatusOK, "")
-		lost.lose.Store(false)
-		_, err := client.JobRetry(ctx, failed.ID)
-		must(t, err)
-		next(riverqueue.EventKindJobCompleted)
-		got = s.list("alice", "")
-		if len(got.Items) != 1 || got.Items[0].ID != id || got.Items[0].ReadAt == nil {
-			t.Fatalf("replay duplicated or reset the notification: %+v", got)
-		}
-	})
-
-	t.Run("a withdrawal delivered remotely disappears", func(t *testing.T) {
-		must(t, sink.Withdraw(ctx, []notify.Withdrawal{withdrawal(alice, "queued:1")}))
-		next(riverqueue.EventKindJobCompleted)
-		if got := s.list("alice", ""); len(got.Items) != 0 {
-			t.Fatalf("withdrawn remotely, still listed: %v", ids(got))
-		}
-	})
-
-	t.Run("the largest batch of HTML arrives whole", func(t *testing.T) {
-		payload := json.RawMessage(`{"html":"` + strings.Repeat("<", 64<<10-len(`{"html":""}`)) + `"}`)
-		large := make([]notify.Publication, notify.MaxMutations)
-		for i := range large {
-			large[i] = notice(alice, fmt.Sprintf("large:%d", i))
-			large[i].Data = payload
-		}
-		must(t, sink.Publish(ctx, large))
-		next(riverqueue.EventKindJobCompleted)
-		store, err := s.inbox.Store("tenant-a")
-		must(t, err)
-		page, err := store.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100})
-		must(t, err)
-		if len(page.Items) != notify.MaxMutations {
-			t.Fatalf("%d of %d delivered", len(page.Items), notify.MaxMutations)
-		}
-		if err := sink.Publish(ctx, append(large, large[0])); !errors.Is(err, notify.ErrInvalid) {
-			t.Fatalf("an over-bound batch was queued: %v", err)
-		}
-		oversized := large[0]
-		oversized.Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 64<<10) + `"}`)
-		if err := sink.Publish(ctx, []notify.Publication{oversized}); !errors.Is(err, notify.ErrInvalid) {
-			t.Fatalf("an over-bound payload was queued: %v", err)
-		}
-	})
-
-	t.Run("a conflicting batch is cancelled; a refused credential retries", func(t *testing.T) {
-		replayed, err := delivery.Publisher("replaying")
-		must(t, err)
-		must(t, replayed.Publish(ctx, []notify.Publication{notice(alice, "large:0")}))
-		if job := next(riverqueue.EventKindJobCancelled); !slices.ContainsFunc(job.Errors, func(e rivertype.AttemptError) bool { return strings.Contains(e.Error, "item changed") }) {
-			t.Fatalf("cancelled for %v", job.Errors)
-		}
-		refused, err := delivery.Publisher("refused")
-		must(t, err)
-		must(t, refused.Publish(ctx, []notify.Publication{notice(alice, "refused:1")}))
-		if job := next(riverqueue.EventKindJobFailed); job.State != rivertype.JobStateRetryable {
-			t.Fatalf("a refused credential left the job %s", job.State)
-		}
-	})
-
-	t.Run("only the inbox's own refusals cancel", func(t *testing.T) {
-		// About 1.2 MiB: within the inbox's bound, over the hosts' caps.
-		big := make([]notify.Publication, 20)
-		for i := range big {
-			big[i] = notice(alice, fmt.Sprintf("big:%d", i))
-			big[i].Data = json.RawMessage(`{"html":"` + strings.Repeat("<", 60<<10) + `"}`)
-		}
-		for _, c := range []struct {
-			destination string
-			batch       []notify.Publication
-			answer      string
-		}{
-			{"capped", big, ""},
-			{"proxy", big, "413"},
-			{"proxy", big[:1], "400"},
-		} {
-			p, err := delivery.Publisher(c.destination)
-			must(t, err)
-			must(t, p.Publish(ctx, c.batch))
-			job := next(riverqueue.EventKindJobFailed)
-			if job.State != rivertype.JobStateRetryable || !strings.Contains(job.Errors[len(job.Errors)-1].Error, c.answer) {
-				t.Fatalf("%s (%d notices) left the job %s: %v", c.destination, len(c.batch), job.State, job.Errors)
-			}
-		}
-		store, err := s.inbox.Store("tenant-a")
-		must(t, err)
-		page, err := store.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100})
-		must(t, err)
-		if slices.ContainsFunc(page.Items, func(n notify.Item) bool { return strings.HasPrefix(n.Origin.ID, "big:") }) {
-			t.Fatal("a capped batch reached the inbox")
-		}
-		refusing, err := delivery.Publisher("refusing")
-		must(t, err)
-		must(t, refusing.Publish(ctx, []notify.Publication{notice(alice, "refusing:1")}))
-		next(riverqueue.EventKindJobCancelled)
-	})
 }

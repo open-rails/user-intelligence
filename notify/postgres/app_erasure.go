@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -18,7 +19,7 @@ func (s *Store) EraseAppRecipient(ctx context.Context, r notify.Recipient, appID
 		return err
 	}
 	if !validName(appID) {
-		return fmt.Errorf("%w: invalid app ID", notify.ErrInvalid)
+		return fmt.Errorf("%w: invalid app ID", hnotify.ErrInvalid)
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := s.lock(ctx, tx, r); err != nil {
@@ -40,14 +41,14 @@ func (s *Store) EraseAppRecipient(ctx context.Context, r notify.Recipient, appID
 // host replays when it restores its own account directory from a backup.
 func (s *Store) AppErasedRecipients(ctx context.Context, audience notify.Audience, appID, after string, limit int) ([]notify.Recipient, error) {
 	if audience != notify.AudienceUser && audience != notify.AudienceOperator {
-		return nil, fmt.Errorf("%w: recipient audience", notify.ErrInvalid)
+		return nil, fmt.Errorf("%w: recipient audience", hnotify.ErrInvalid)
 	}
 	if limit < 1 || limit > 1000 {
-		return nil, fmt.Errorf("%w: erasure page limit must be 1-1000", notify.ErrInvalid)
+		return nil, fmt.Errorf("%w: erasure page limit must be 1-1000", hnotify.ErrInvalid)
 	}
 	var from *string
 	if after != "" {
-		id, err := notify.CanonicalID(after)
+		id, err := hnotify.CanonicalID(after)
 		if err != nil {
 			return nil, err
 		}

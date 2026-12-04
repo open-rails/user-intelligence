@@ -1,16 +1,15 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback, the notification delivery queue and delivery receipts. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM of a site's customers: their inbox, their feedback and the messages sent to them. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
 
 | Package | What it holds |
 | --- | --- |
-| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits and the host's server-side access. |
-| `notify` | The inbox contract: `Publisher` for producers, `Mutation`, `Producer` binding and the `Directory` identity plug-in. |
+| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS and the host's server-side access. |
+| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
-| `notify/river` | Queues publications in the producer's database and delivers them through a `Transport` in the host's River fleet. |
-| `delivery/postgres` | Delivery receipts: one per source message and channel, with its attempts and outcome, written in the host's transaction. |
+| `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
 
 ## Mounting the inbox
@@ -22,7 +21,8 @@ in, err := inbox.New(inbox.Config{
 	Pool: pool, Schema: "crm", AppID: "site-one", Directory: accounts,
 	Producers: []inbox.Producer{
 		{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: merchantID}, Visibility: notify.VisibilityTenant},
-		{Name: "comments", Origin: notify.OriginScope{System: "contentkit", Scope: "site"}, Visibility: notify.VisibilityApp, Permission: "inbox:publish:comments"},
+		{Name: "comments", Origin: notify.OriginScope{System: "contentkit", Scope: "site"}, Visibility: notify.VisibilityApp,
+			Webhook: &inbox.Webhook{Scope: tenantScope, Secrets: []string{commentsSecret}}},
 	},
 })
 identify := func(r *http.Request) (inbox.Viewer, error) {
@@ -30,8 +30,7 @@ identify := func(r *http.Request) (inbox.Viewer, error) {
 	if !ok {
 		return inbox.Viewer{}, inbox.ErrUnauthenticated
 	}
-	// grantsIn: the host's lookup of the credential's grants in this tenant.
-	v := inbox.Viewer{Scope: tenantScope, Permissions: grantsIn(tenantScope, claims)}
+	v := inbox.Viewer{Scope: tenantScope}
 	if claims.IsUser() { // the user's own sign-in, never an API key or personal token
 		v.UserID = claims.UserID
 	}
@@ -47,13 +46,14 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 | `PUT` / `DELETE /me/notifications/{id}/read` | Mark read or unread. |
 | `PUT` / `DELETE /me/notifications/{id}/dismiss` | Archive or restore. |
 | `POST /me/feedback` | The signed-in user's answer, `{prompt, subject, text}`: 201 with `{id, prompt, subject, text, created_at}`. |
-| `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`; its `Viewer` must hold the producer's `Permission`. |
+| `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`, signed with its `Webhook` secret; it applies in the webhook's `Scope`. |
+| `GET` / `POST /unsubscribe/{token}` | Marketing email's one-click unsubscribe, with `Config.Unsubscribe`: a POST clears the person's marketing flag, a GET shows the form that posts. |
 
-- `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. `Viewer.Permissions` are grants the caller holds in that `Scope`. The `/me` routes act on that user only; another user's notification is 404.
-- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
+- `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. The `/me` routes act on that user only; another user's notification is 404. The producer route never calls `identify`: its signature is its credential.
+- A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `invalid_signature`, `stale_timestamp`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
 - Reads show tenant-wide notifications and those of `Config.AppID`. Reading never resolves the work an item describes.
 - The handler does no rate limiting, CORS or CSRF protection: mount it behind the host's own. AuthKit's former inbox budgets are a reference: 120 reads, 120 read or dismiss changes and 300 producer batches a minute per caller; 10 feedback answers a minute per user is ample.
-- Any body cap in front of `POST /notifications/{producer}` must admit `notify.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
+- Any body cap in front of `POST /notifications/{producer}` must admit `webhook.MaxBatchBytes` (8 MiB). A smaller cap answers 500 and the sender retries until it is raised.
 - `Inbox.Store(scope)` is the same inbox for the host's server-side reads, read and dismissal changes, workflow transitions and erasure.
 
 ## Customer feedback
@@ -75,50 +75,96 @@ page, err := answers.List(ctx, feedback.ListOptions{Prompt: "cancellation", Sinc
 
 ## Identity
 
-- A recipient ID is a UUID. Every spelling is stored in canonical lowercase form (`notify.CanonicalID`), so publisher and store agree.
+- A recipient ID is a UUID. Every spelling is stored in canonical lowercase form (`helpers/notify.CanonicalID`), so publisher and store agree.
 - A producer's namespace and visibility are fixed where it is declared (`inbox.Producer`, `notify.Producer.Bind`); a batch cannot choose its own. Each producer has an origin of its own (`inbox.New` refuses two on one), since an item's identity is its origin. An origin's visibility never changes; give a producer a new origin scope to change it.
 - `Config.Directory` reports which users exist and which are deleted but restorable. Missing users receive nothing; deleted ones receive only withdrawals, so a restore revives nothing. Operator queues are never looked up.
 - A host that signs customers in with AuthKit passes AuthKit account IDs, implements `Directory` over its accounts and builds the `Viewer` from the verified session.
 
 ## Producers and delivery
 
-A notice is current state under a deterministic ID the producer builds, such as `subscription:<id>:payment_method_failed`. The producer publishes the current content whenever it changes and withdraws the notice once the problem is fixed. It keeps no state and never numbers versions: its channel numbers each notice's versions as it accepts them, in commit order, so a delayed older version never undoes a newer one. A batch names each notice once.
+A notice is current state under a deterministic ID the producer builds, such as `subscription:<id>:payment_method_failed`. The producer publishes the current content whenever it changes and withdraws the notice once the problem is fixed. Each change carries the producer's `Sequence` for that notice: positive and strictly increasing in the producer's commit order, such as the time of the fact behind it in microseconds. The inbox applies a change only past the notice's stored sequence, so a delayed or retried older change never undoes a newer one and a replay changes nothing. A batch names each notice once.
 
 - A publication over a shown notice updates it in place and marks it unread again, in case its recipient missed the change; `inbox.Config.QuietUpdates` keeps it read. An update is never a second notification, and the same content published again changes nothing.
-- A withdrawal, even of a notice never published, is kept as a tombstone. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
+- A withdrawal, even of a notice never published, is kept as a tombstone with its sequence. An older publication delivered after it stays hidden; a newer one is a new problem and shows again, unread.
 
-A producer on the inbox's database publishes in process, numbered as it applies. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
+The producer contract is Helpers' `notify` (`github.com/open-rails/helpers/notify`, imported below as `hnotify`; its `webhook` package is the signed HTTP transport). The producer retries delivery itself, from its own job queue: every transport is one attempt. An error wrapping `hnotify.ErrInvalid` or `hnotify.ErrConflict` is the batch's own fault and no retry fixes it; retry any other, `notify.ErrMisconfigured` (the receiver's configuration fault) included.
+
+A producer on the inbox's database publishes in process. Supply its transaction to commit the notification with its own change; a refused batch rolls back only its own savepoint.
 
 ```go
 billing, err := in.Publisher("site", "billing")
 key := "subscription:" + id + ":payment_method_failed"
-err = billing.Publish(ctx, []notify.Publication{{RecipientID: userID, ID: key, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
-err = billing.Withdraw(ctx, []notify.Withdrawal{{RecipientID: userID, ID: key}}, tx)
+err = billing.Publish(ctx, []hnotify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "payment_method_failed", Data: data, CreatedAt: failedAt}}, tx)
+err = billing.Withdraw(ctx, []hnotify.Withdrawal{{RecipientID: userID, ID: key, Sequence: later}}, tx)
 ```
 
-A producer elsewhere queues its batches in its own database with `river.NewDelivery`, and `Delivery.RiverJobs` joins the host's River client (`github.com/open-rails/helpers/river`). Each destination is a `river.Transport`: `river.Remote` posts to another process's producer route with a bearer credential, and a local one calls `Inbox.Apply`.
+A producer elsewhere posts to the inbox's producer route with `webhook.NewPublisher`, signed per [Standard Webhooks](https://www.standardwebhooks.com): `webhook-id`, `webhook-timestamp` and `webhook-signature` (HMAC-SHA256 of `id.timestamp.body`). The host declares the producer with a `Webhook`: the scope its batches apply in and its secrets, `whsec_` and the base64 of 24-64 random bytes (`webhook.NewSecret`); list the new secret beside the old while rotating. It joins no transaction.
 
 ```go
-comments, err := river.Remote(river.RemoteConfig{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Token: serviceToken})
-delivery, err := river.NewDelivery(river.Config{Pool: pool, RiverSchema: "river", Schema: "crm", Destinations: map[string]river.Transport{"accounts": comments}, Logger: logger})
-publisher, err := delivery.Publisher("accounts")
+comments, err := webhook.NewPublisher(webhook.Config{BaseURL: "https://accounts.example/api/inbox", Producer: "comments", Secret: secret})
+err = comments.Publish(ctx, []hnotify.Publication{{RecipientID: userID, ID: key, Sequence: seq, Kind: "comment.reply", Data: data, CreatedAt: at}})
 ```
 
-`river.Migrate` installs `notification_versions` in the producer's database (ledger app `crm_notification_versions`): each notice's last version. A version is that database's clock in microseconds, and always past the notice's last one; the notice's row stays locked until the producer's transaction ends. A restored producer database therefore resumes from its clock, past every version numbered before the restore, provided its clock was not set back. `Delivery.EraseRecipientTx` erases a recipient's versions with their queued payloads.
+- The route refuses missing or malformed signature headers (401 `invalid_signature`) and a timestamp more than `webhook.Tolerance` (five minutes) from its clock (401 `stale_timestamp`) before it reads the body (`webhook.CheckHeaders`), then a signature no secret made over the body it read, at most `webhook.MaxBatchBytes`; each attempt is signed anew. A message's `webhook-id` is a digest of its body, so a retry keeps it; the inbox keeps no record of ids, since the sequences already make a redelivery change nothing.
+- Only the inbox's own refusals, 400 `invalid_request` and 409 `conflict`, are final. Every other answer is retried, including a refused signature, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and a 5xx. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
 
-An error wrapping `river.ErrPermanent`, `notify.ErrInvalid` or `notify.ErrConflict` is a fault in the batch and cancels the job. `river.Remote` cancels only on the inbox's own refusals, 400 `invalid_request` and 409 `conflict`; every other answer retries, including a refused credential, a proxy's 400 or 413, a body the receiver cannot decode (`malformed_batch`) and `notify.ErrMisconfigured`, the receiver's own configuration fault. Producers are refused at publication for anything the inbox would refuse, such as U+0000 in `data`.
+## Sending notices
 
-Every node working the queue needs the same destinations, and a destination is drained before it is removed or renamed. Jobs hold recipients' payloads, and River keeps finished ones (by default 24 hours completed or cancelled, 7 days discarded), so keep the host client's retention periods short.
+A producer's `Rules` also send its notices of a kind by email, SMS or both, through the `outbox`, when a publication shows one: its first, or one after a withdrawal. An update sends nothing more (it marks the notice unread again), a replay changes nothing, and a withdrawal deletes the sends still queued. A kind without a rule stays in the inbox.
+
+```go
+out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms})
+in, err := inbox.New(inbox.Config{Pool: pool, Schema: "crm", Directory: accounts, Outbox: out, Contacts: contacts,
+	Unsubscribe: &inbox.Unsubscribe{BaseURL: "https://shop.example/api/inbox", Secrets: []string{unsubscribeSecret}},
+	Producers: []inbox.Producer{{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: merchantID}, Visibility: notify.VisibilityTenant,
+		Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{billingSecret}},
+		Rules: map[string]inbox.Rule{"openrails.payment_failed": {Email: true, SMS: true}, "openrails.offer": {Email: true, Marketing: true}}}},
+})
+go out.Run(ctx)
+```
+
+- A sent notice's `data` holds its words: `{"title", "body", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone, but `livemode`: a notice marked `"livemode": false` (OpenRails' notice of a fact on a test PSP) is shown in the inbox and never emailed or texted. Its kind is the message's category. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. A notice no sender could send, such as one without a title, is refused (`invalid_request`).
+- `Contacts` is the host's directory, a Helpers `message.Contacts` (AuthKit's `Client.Contacts()`): it returns each recipient's email and phone, asked with the notice's origin scope as `message.Scope{Tenant}` so a host serving several merchants reads each from its own directory. It is read outside the applying transaction; a channel without an address is skipped.
+- The sends commit with the notice, so the outbox is on the inbox's database. They are queued in the outbox's scope under the ID `notice:<item ID>:<sequence>`.
+- Give no rules to the producer the outbox's `Notices` publishes as: its messages are already sent.
+
+### Transactional and marketing
+
+A rule is transactional unless it says `Marketing`: a receipt, a failed payment or ended access always goes out. A marketing notice goes only to people who opted in: one flag per person, `Store.SetMarketing(ctx, userID, optedIn)` and `Store.Marketing(ctx, userID)` (`OptedIn` and when it last changed). Erasure clears it.
+
+- Every marketing email carries a one-click unsubscribe (RFC 8058): the `List-Unsubscribe` and `List-Unsubscribe-Post` headers and a footer link to `{BaseURL}/unsubscribe/{token}`, signed with the first of `Unsubscribe.Secrets` (`webhook.NewSecret`) and never expiring. A POST there clears the flag; a GET shows the person a form that posts, so a link scanner unsubscribes no one. Keep an old secret listed while its links are in mailboxes.
+- A marketing SMS carries no link: Twilio's STOP handling refuses later texts to the number, which the outbox records as a refusal.
+- A marketing send already queued when its person unsubscribes still goes out.
+
+## Sending email and SMS
+
+A library that tells a person something (AuthKit's codes, OpenRails' receipts) takes a `message.Sender` from `github.com/open-rails/helpers/message` and never imports User Intelligence. A host wires a direct sender (`message/email` over SMTP, `message/twilio`) or this outbox, which sends through them and keeps a record per person.
+
+```go
+server, err := smtp.New(smtp.Config{Host: host, Username: user, Password: pass, From: "Shop <support@shop.example>"})
+mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"}})
+notices, err := in.Publisher("site", "messages") // optional: messages to a user also show in the inbox
+out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms, Notices: notices})
+go out.Run(ctx)
+// out.Email() and out.SMS() are message.Senders: hand each to a library's email or SMS sender
+```
+
+- Each channel is its own sender, nil without its direct sender: `Email()` sends to `To.Email`, `SMS()` to `To.Phone` (without it, `message.ErrNoAddress`), and its `CheckHealth` is its direct sender's alone, so an SMS outage never closes a library's email. Both queue in the one outbox.
+- An outbox needs no sender. Without one it sends nothing (`Email()` and `SMS()` are nil, `QueueTx` refuses) but lists, erases and expires: build it whenever its schema exists, so a host whose mail was removed still erases what was sent before.
+- `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A process claims only the sends on channels it has a sender for; the rest wait for one that has. A message with an `ID` is queued once per ID and channel. A queued message keeps everything it is sent with, its `Brand`, `ReplyTo` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
+- A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
+- A sensitive message (a code, a sign-in or reset link) is sent within `Send`, never queued, and recorded with its user, category, channel and outcome only: no address, content or provider text. Its record has a two-second deadline and never fails the send.
+- `List` is a user's messages, newest first; `EraseUser` and `EraseAddress` delete them (call them in the host's account erasure).
+- `Run` deletes the sent and failed records older than `Retain` (90 days), in every scope: when it starts, then about hourly, in batches that replicas share. A queued or sending message is never deleted by age.
+- With `Notices`, a non-sensitive message to a user whose ID is a UUID is also an inbox notice (`message:<ID>`, kind its category, data its content), committed with the queued send; under one ID, its sends on both channels are one notice.
 
 ## Erasure
 
-`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. Queued payloads live in each producer's database: erase them there too with `Delivery.EraseRecipientTx`. A withdrawal keeps only its revision, not the content.
+`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications and blanks the text of their feedback, whose rows stay with `erased_at`. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `delivery/postgres.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_delivery_receipts`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients`, `notification_app_erasures`, `feedback` and `delivery_receipts`. Applied migrations never change; `Validate` checks a schema without writing.
-
-A host that keeps its own schema baseline copies the output of `delivery/postgres.SchemaV1(schema)` and `notify/river.SchemaV1(schema)` into it verbatim instead of running `Migrate`. Those bytes never change; a later change is a new migration.
+`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `outbox.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_outbox`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback` and `outbox`. Applied migrations never change; `Validate` checks a schema without writing.
 
 ## UI package
 

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -74,7 +75,7 @@ func input(id string) notify.Input {
 // publish applies in at producer revision 1 and returns the stored item.
 func publish(t *testing.T, s *Store, in notify.Input) notify.Item {
 	t.Helper()
-	if err := s.Apply(t.Context(), []notify.Mutation{{Input: in, Revision: 1}}); err != nil {
+	if err := s.Apply(t.Context(), []notify.Mutation{{Input: in, Sequence: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	n, err := stored(t.Context(), s, in)
@@ -117,7 +118,7 @@ func TestReplayReadAndResolutionAreIndependent(t *testing.T) {
 	if resolved.ReadAt == nil || resolved.ResolvedAt == nil {
 		t.Fatalf("missing separate state: %+v", resolved)
 	}
-	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusDismissed); !errors.Is(err, notify.ErrConflict) {
+	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusDismissed); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("stale transition: %v", err)
 	}
 	replay := publish(t, s, in)
@@ -138,7 +139,7 @@ func TestReplayReadAndResolutionAreIndependent(t *testing.T) {
 	if !n.ActionRequested || n.Status != notify.StatusNotice {
 		t.Fatalf("history became open work: %+v", n)
 	}
-	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusResolved); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.Transition(ctx, in.Recipient, n.ID, n.Revision, notify.StatusResolved); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("general notice gained workflow: %v", err)
 	}
 }
@@ -158,7 +159,7 @@ func TestRecipientSpellingsShareOneInbox(t *testing.T) {
 			t.Fatalf("%s read another inbox: %+v %v", spelling, page, err)
 		}
 	}
-	if _, err := s.List(ctx, notify.Recipient{Audience: notify.AudienceUser, ID: "alice"}, notify.ListOptions{}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err := s.List(ctx, notify.Recipient{Audience: notify.AudienceUser, ID: "alice"}, notify.ListOptions{}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("opaque recipient accepted: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO `+s.recipients+`(scope,audience,recipient) VALUES($1,'user',$2)`, s.scope, strings.ToUpper(alice)); err == nil {
@@ -173,7 +174,7 @@ func TestConcurrentApplyAndTransactionRollback(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 12)
 	for range 12 {
-		wg.Go(func() { errs <- s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 1}}) })
+		wg.Go(func() { errs <- s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 1}}) })
 	}
 	wg.Wait()
 	close(errs)
@@ -186,7 +187,7 @@ func TestConcurrentApplyAndTransactionRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: input("rolled-back"), Revision: 1}}); err != nil {
+	if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: input("rolled-back"), Sequence: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Rollback(ctx); err != nil {
@@ -225,10 +226,10 @@ func TestScopeAudienceRecipientIsolationAndPagination(t *testing.T) {
 	if err != nil || len(next.Items) != 1 || next.Items[0].ID == page.Items[0].ID || next.NextCursor != "" {
 		t.Fatalf("second page: %+v %v", next, err)
 	}
-	if _, err = other.List(ctx, in.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = other.List(ctx, in.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("cross scope cursor: %v", err)
 	}
-	if _, err = s.List(ctx, op.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.List(ctx, op.Recipient, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("cross audience cursor: %v", err)
 	}
 	if _, err = other.SetRead(ctx, in.Recipient, first.ID, true); !errors.Is(err, notify.ErrNotFound) {
@@ -237,7 +238,7 @@ func TestScopeAudienceRecipientIsolationAndPagination(t *testing.T) {
 	if _, err = s.SetRead(ctx, op.Recipient, first.ID, true); !errors.Is(err, notify.ErrNotFound) {
 		t.Fatalf("foreign audience mutation: %v", err)
 	}
-	if _, err = s.List(ctx, in.Recipient, notify.ListOptions{UnreadOnly: true, Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.List(ctx, in.Recipient, notify.ListOptions{UnreadOnly: true, Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("changed filter cursor: %v", err)
 	}
 }
@@ -256,14 +257,14 @@ func TestErasureFencesConcurrentAndDelayedPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- s.Apply(ctx, []notify.Mutation{{Input: input("racing"), Revision: 1}}) }()
+	go func() { result <- s.Apply(ctx, []notify.Mutation{{Input: input("racing"), Sequence: 1}}) }()
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = <-result; err != nil {
 		t.Fatalf("racing publication to an erased recipient must be dropped, not refused: %v", err)
 	}
-	if err = s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); err != nil {
+	if err = s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 2}}); err != nil {
 		t.Fatalf("delayed replay: %v", err)
 	}
 	var rows int
@@ -294,7 +295,7 @@ func TestOneErasedRecipientDoesNotBlockTheBatch(t *testing.T) {
 	}
 	tenantWide := input("batch-tenant")
 	tenantWide.Recipient.ID = carol
-	batch := []notify.Mutation{{Input: input("batch"), Revision: 1}, {Input: toBob, Revision: 1}, {Input: appOnly, Revision: 1}, {Input: tenantWide, Revision: 1}}
+	batch := []notify.Mutation{{Input: input("batch"), Sequence: 1}, {Input: toBob, Sequence: 1}, {Input: appOnly, Sequence: 1}, {Input: tenantWide, Sequence: 1}}
 	if err := s.Apply(ctx, batch); err != nil {
 		t.Fatalf("an erased recipient refused the batch: %v", err)
 	}
@@ -346,12 +347,12 @@ func TestDirectoryDropsMissingAndDeletedRecipients(t *testing.T) {
 	toErasedQueue := input("review")
 	toErasedQueue.Recipient = erasedQueue
 	batch := []notify.Mutation{
-		{Input: input("active"), Revision: 1},
-		{Input: deleted, Revision: 2, Withdrawn: true},
-		{Input: fresh, Revision: 1},
-		{Input: missing, Revision: 1},
-		{Input: toQueue, Revision: 1},
-		{Input: toErasedQueue, Revision: 1},
+		{Input: input("active"), Sequence: 1},
+		{Input: deleted, Sequence: 2, Withdrawn: true},
+		{Input: fresh, Sequence: 1},
+		{Input: missing, Sequence: 1},
+		{Input: toQueue, Sequence: 1},
+		{Input: toErasedQueue, Sequence: 1},
 	}
 	batch[0].Recipient.ID = strings.ToUpper(alice)
 	if err := s.Apply(ctx, batch); err != nil {
@@ -401,7 +402,7 @@ func TestOldTransactionSnapshotCannotResurrectErasedRecipient(t *testing.T) {
 			if err = s.EraseRecipient(ctx, in.Recipient); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Revision: 1}}); err == nil {
+			if err = s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Sequence: 1}}); err == nil {
 				t.Fatal("old snapshot published after account erasure")
 			}
 		})

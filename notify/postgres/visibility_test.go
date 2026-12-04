@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -37,7 +38,7 @@ func TestAppViewSeparatesVisibilityFromOriginAndPreservesSharedItem(t *testing.T
 	if err != nil || len(page.Items) != 1 || page.Items[0].ID != own.ID || page.NextCursor == "" {
 		t.Fatalf("first page %+v %v", page, err)
 	}
-	if _, err := b.List(ctx, user, notify.ListOptions{Limit: 1, Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err := b.List(ctx, user, notify.ListOptions{Limit: 1, Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("cursor crossed app: %v", err)
 	}
 	page, err = a.List(ctx, user, notify.ListOptions{Limit: 100})
@@ -61,12 +62,12 @@ func TestAppViewSeparatesVisibilityFromOriginAndPreservesSharedItem(t *testing.T
 			t.Fatalf("sibling mutation escaped view: %v", err)
 		}
 	}
-	if err := a.Apply(ctx, []notify.Mutation{{Input: sibling.Input, Revision: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, notify.ErrInvalid) {
+	if err := a.Apply(ctx, []notify.Mutation{{Input: sibling.Input, Sequence: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("app view wrote a sibling app's item, or blamed the batch: %v", err)
 	}
 	unbound := sibling.Input
 	unbound.Origin.System, unbound.Origin.Scope, unbound.Visibility, unbound.AppID = "", "", "", ""
-	if err := all.Apply(ctx, []notify.Mutation{{Input: unbound, Revision: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, notify.ErrInvalid) {
+	if err := all.Apply(ctx, []notify.Mutation{{Input: unbound, Sequence: 2}}); !errors.Is(err, notify.ErrMisconfigured) || errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("an unbound batch was blamed on the producer: %v", err)
 	}
 	if _, err := a.SetRead(ctx, user, shared.ID, true); err != nil {
@@ -82,7 +83,7 @@ func TestAppViewSeparatesVisibilityFromOriginAndPreservesSharedItem(t *testing.T
 	if err := b.EraseRecipient(ctx, user); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Apply(ctx, []notify.Mutation{{Input: own.Input, Revision: 2}}); err != nil {
+	if err := a.Apply(ctx, []notify.Mutation{{Input: own.Input, Sequence: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := stored(ctx, a, own.Input); !errors.Is(err, notify.ErrNotFound) {
@@ -101,11 +102,11 @@ func TestExplicitVisibilityIsImmutableOnReplay(t *testing.T) {
 		t.Fatalf("replay %+v", replay)
 	}
 	in.AppID = "b"
-	if err := s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); !errors.Is(err, notify.ErrConflict) {
+	if err := s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 2}}); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("replay changed apps: %v", err)
 	}
 	in.Visibility, in.AppID = notify.VisibilityTenant, ""
-	if err := s.Apply(ctx, []notify.Mutation{{Input: in, Revision: 2}}); !errors.Is(err, notify.ErrConflict) {
+	if err := s.Apply(ctx, []notify.Mutation{{Input: in, Sequence: 2}}); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("replay broadened visibility: %v", err)
 	}
 }

@@ -7,10 +7,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
@@ -71,19 +72,22 @@ type Answer struct {
 const MaxFeedbackBytes = 64 << 10
 
 // Error codes on the wire: {"error":{"code":…,"message":…}}. On the producer
-// route, invalid_request and conflict are the batch's own faults, which
-// river.Remote cancels; malformed_batch (a body it cannot decode, such as a
-// newer sender's field) retries until this receiver understands it.
+// route, invalid_request and conflict are the batch's own faults, which the
+// sender gives up on; it retries every other answer, such as malformed_batch
+// (a body this receiver cannot decode, such as a newer sender's field),
+// invalid_signature and stale_timestamp.
 const (
-	CodeUnauthenticated = "unauthenticated"
-	CodeForbidden       = "forbidden"
-	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = notify.CodeInvalidRequest
-	CodeConflict        = notify.CodeConflict
-	CodeMalformed       = "malformed_batch"
-	CodeTooLarge        = "payload_too_large"
-	CodeUnsupported     = "unsupported_media_type"
-	CodeInternal        = "internal_error"
+	CodeUnauthenticated  = "unauthenticated"
+	CodeForbidden        = "forbidden"
+	CodeNotFound         = "not_found"
+	CodeInvalidRequest   = hnotify.CodeInvalidRequest
+	CodeConflict         = hnotify.CodeConflict
+	CodeMalformed        = "malformed_batch"
+	CodeInvalidSignature = "invalid_signature"
+	CodeStaleTimestamp   = "stale_timestamp"
+	CodeTooLarge         = "payload_too_large"
+	CodeUnsupported      = "unsupported_media_type"
+	CodeInternal         = "internal_error"
 )
 
 // Handler serves the inbox's routes relative to where the host mounts it
@@ -94,16 +98,20 @@ const (
 //	PUT | DELETE   /me/notifications/{id}/read
 //	PUT | DELETE   /me/notifications/{id}/dismiss
 //	POST           /me/feedback                       {prompt, subject, text}: one answer
-//	POST           /notifications/{producer}          a remote producer's batch
+//	POST           /notifications/{producer}          a remote producer's signed batch
+//	GET | POST     /unsubscribe/{token}               marketing email's one-click unsubscribe (Config.Unsubscribe)
 //
-// The /me routes act on the signed-in user only. identify runs once per
-// request and must not be nil.
+// The /me routes act on the signed-in user only; identify runs once per such
+// request and must not be nil. The producer route authenticates by the
+// producer's Standard Webhooks signature (Producer.Webhook), never identify;
+// the unsubscribe route by its signed token: a POST clears the marketing flag,
+// a GET shows a person the form that posts.
 //
 // The handler does no rate limiting, CORS or CSRF protection of its own: mount
 // it behind the host's. A per-user limiter in the spirit of AuthKit's former
 // inbox budgets is 120 reads, 120 read or dismiss changes, 10 feedback answers
 // and 300 producer batches a minute. Any body cap in front of the producer
-// route must admit notify.MaxBatchBytes; a smaller one answers 500 and the
+// route must admit webhook.MaxBatchBytes; a smaller one answers 500 and the
 // sender retries.
 func (in *Inbox) Handler(identify Identify) http.Handler {
 	if identify == nil {
@@ -119,6 +127,10 @@ func (in *Inbox) Handler(identify Identify) http.Handler {
 	mux.HandleFunc("DELETE /me/notifications/{id}/dismiss", h.mark(false, true))
 	mux.HandleFunc("POST /me/feedback", h.answer)
 	mux.HandleFunc("POST /notifications/{producer}", h.publish)
+	if in.unsubscribe != nil {
+		mux.HandleFunc("GET /unsubscribe/{token}", h.unsubscribeForm)
+		mux.HandleFunc("POST /unsubscribe/{token}", h.unsubscribe)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
@@ -158,7 +170,7 @@ func (h *handler) me(w http.ResponseWriter, r *http.Request) (scope, id string, 
 		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
 		return "", "", false
 	}
-	id, err := notify.CanonicalID(v.UserID)
+	id, err := hnotify.CanonicalID(v.UserID)
 	if err != nil {
 		h.internal(w, r, "identify", err)
 		return "", "", false
@@ -289,31 +301,38 @@ func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, Answer{ID: a.ID, Prompt: a.Prompt, Subject: a.Subject, Text: a.Text, CreatedAt: a.CreatedAt})
 }
 
-// publish receives a remote producer's batch (river.Remote). Only the batch's
-// own faults answer 4xx with a code river.Remote cancels on; anything the
-// host or the network caused answers so the sender retries.
+// publish receives a remote producer's signed batch (webhook.NewPublisher).
+// Only the batch's own faults answer 4xx with a code the sender gives up on;
+// anything the host or the network caused answers so the sender retries. A
+// redelivery is applied again and changes nothing: each notice ignores a
+// sequence at or below its own.
 func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("producer")
-	v, ok := h.viewer(w, r)
+	remote, ok := h.inbox.remotes[name]
 	if !ok {
-		return
-	}
-	p, declared := h.inbox.producers[name]
-	if !declared || p.Permission == "" || !slices.Contains(v.Permissions, p.Permission) {
-		reply(w, http.StatusForbidden, CodeForbidden, "not a publisher of this producer")
+		reply(w, http.StatusForbidden, CodeForbidden, "not a remote producer")
 		return
 	}
 	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
 		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, notify.MaxBatchBytes))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == notify.MaxBatchBytes {
+	// Headers first: an unsigned or stale request is refused before its body
+	// is read.
+	now := time.Now()
+	if !h.signed(w, webhook.CheckHeaders(r.Header, now)) {
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhook.MaxBatchBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) && tooLarge.Limit == webhook.MaxBatchBytes {
 		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "batch exceeds its bound")
 		return
 	} else if err != nil {
 		// A host body cap below the bound, or an upload that failed midway.
 		h.internal(w, r, "read batch", err)
+		return
+	}
+	if _, err := webhook.Verify(r.Header, raw, now, remote.secrets...); !h.signed(w, err) {
 		return
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -331,20 +350,33 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, CodeMalformed, "body must be {\"mutations\": [...]}")
 		return
 	}
-	if err := h.inbox.Apply(r.Context(), v.Scope, name, in.Mutations); err != nil {
+	if err := h.inbox.Apply(r.Context(), remote.scope, name, in.Mutations); err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// signed answers a failed signature check itself, reporting whether it passed.
+func (h *handler) signed(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, webhook.ErrTimestamp):
+		reply(w, http.StatusUnauthorized, CodeStaleTimestamp, err.Error())
+	case err != nil:
+		reply(w, http.StatusUnauthorized, CodeInvalidSignature, "no valid signature")
+	default:
+		return true
+	}
+	return false
+}
+
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, notify.ErrNotFound):
 		reply(w, http.StatusNotFound, CodeNotFound, "no such notification")
-	case errors.Is(err, notify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
+	case errors.Is(err, hnotify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
-	case errors.Is(err, notify.ErrConflict):
+	case errors.Is(err, hnotify.ErrConflict):
 		reply(w, http.StatusConflict, CodeConflict, err.Error())
 	default:
 		h.internal(w, r, "inbox", err)

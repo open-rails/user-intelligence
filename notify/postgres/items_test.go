@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -30,7 +31,7 @@ func TestAuthorizedRecipientsAreFilteredBeforePagination(t *testing.T) {
 	if err != nil || len(next.Items) != 1 || next.Items[0].ID != items[0].ID || next.NextCursor != "" {
 		t.Fatalf("normalized authorization page: %+v, %v", next, err)
 	}
-	if _, err = s.ListRecipients(ctx, []notify.Recipient{a}, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, notify.ErrInvalid) {
+	if _, err = s.ListRecipients(ctx, []notify.Recipient{a}, notify.ListOptions{Cursor: page.NextCursor}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("changed authorization accepted old cursor: %v", err)
 	}
 	foreign, err := New(pool, Config{Schema: schema, Scope: "other"})

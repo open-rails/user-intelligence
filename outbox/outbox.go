@@ -1,0 +1,318 @@
+// Package outbox is User Intelligence's queue of messages
+// (github.com/open-rails/helpers/message): Outbox.Email and Outbox.SMS are its
+// message.Senders, one per channel. It sends each message through the direct
+// sender the host configures for its channel, retries, and keeps the record.
+// A sensitive message (a code, a sign-in or reset link) is sent at once and
+// recorded without its address or content.
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/internal/pgmigrate"
+)
+
+// Channels a row is sent on.
+const (
+	ChannelEmail = "email"
+	ChannelSMS   = "sms"
+)
+
+// Config is the host's outbox.
+type Config struct {
+	// Pool reaches the schema Migrate prepared.
+	Pool   *pgxpool.Pool
+	Schema string
+	// Scope is the tenant namespace messages are recorded in, as the inbox's.
+	Scope string
+	// Email and SMS are the direct senders (helpers' message/email and
+	// message/twilio); nil turns the channel off. With neither, the outbox
+	// sends nothing but still lists, erases and expires records.
+	Email message.Sender
+	SMS   message.Sender
+	// Notices, when set, also shows each non-sensitive message to a user in
+	// their inbox: inbox.Inbox.Publisher on this database, so the notice
+	// commits with the queued send. The notice's kind is the category and
+	// its data the content.
+	Notices notify.Publisher
+	// MaxAttempts bounds a queued send's tries; 0 is 10. A refusal ends it
+	// at once.
+	MaxAttempts int
+	// Poll is how often Run looks for sends another process queued or a
+	// retry made due; 0 is five seconds.
+	Poll time.Duration
+	// Retain is how long a sent or failed record is kept; 0 is 90 days. Run
+	// deletes older ones. A queued or sending message is never deleted by
+	// age.
+	Retain time.Duration
+	// Logger records failed sends and records; nil is slog.Default().
+	Logger *slog.Logger
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
+}
+
+// Outbox is a configured outbox, safe for concurrent use.
+type Outbox struct {
+	cfg   Config
+	table string
+	log   *slog.Logger
+	wake  chan struct{}
+	// channels are those with a sender: the only ones Process claims.
+	channels []string
+}
+
+// New checks cfg. It neither migrates nor connects. An outbox without
+// senders erases and expires the records of one that had them.
+func New(cfg Config) (*Outbox, error) {
+	name, err := pgmigrate.Identifier(cfg.Schema)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Pool == nil {
+		return nil, errors.New("outbox: a PostgreSQL pool is required")
+	}
+	if strings.TrimSpace(cfg.Scope) == "" || len(cfg.Scope) > 512 {
+		return nil, errors.New("outbox: a scope is required")
+	}
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = 10
+	}
+	if cfg.Poll <= 0 {
+		cfg.Poll = 5 * time.Second
+	}
+	if cfg.Retain <= 0 {
+		cfg.Retain = 90 * 24 * time.Hour
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	o := &Outbox{cfg: cfg, table: name + ".outbox", log: cfg.Logger, wake: make(chan struct{}, 1)}
+	if o.log == nil {
+		o.log = slog.Default()
+	}
+	if cfg.Email != nil {
+		o.channels = append(o.channels, ChannelEmail)
+	}
+	if cfg.SMS != nil {
+		o.channels = append(o.channels, ChannelSMS)
+	}
+	return o, nil
+}
+
+// content is what a queued row keeps of its message, and an inbox notice's
+// data.
+type content struct {
+	Title   string           `json:"title"`
+	Body    string           `json:"body,omitempty"`
+	Fields  []message.Field  `json:"fields,omitempty"`
+	Link    *message.Link    `json:"link,omitempty"`
+	Locale  string           `json:"locale,omitempty"`
+	From    *message.Address `json:"from,omitempty"`
+	ReplyTo *message.Address `json:"reply_to,omitempty"`
+	Brand   string           `json:"brand,omitempty"`
+	// Unsubscribe is a marketing message's one-click unsubscribe.
+	Unsubscribe string `json:"unsubscribe,omitempty"`
+}
+
+// channel is one of the outbox's channels as a message.Sender.
+type channel struct {
+	o      *Outbox
+	name   string
+	sender message.Sender
+}
+
+// Email is the outbox's email channel, a message.Sender: it queues each
+// message to To.Email through the email sender, and its CheckHealth is that
+// sender's alone. Nil without an email sender.
+func (o *Outbox) Email() message.Sender { return o.channel(ChannelEmail, o.cfg.Email) }
+
+// SMS is Email for text messages to To.Phone, through the SMS sender.
+func (o *Outbox) SMS() message.Sender { return o.channel(ChannelSMS, o.cfg.SMS) }
+
+func (o *Outbox) channel(name string, sender message.Sender) message.Sender {
+	if sender == nil {
+		return nil
+	}
+	return &channel{o: o, name: name, sender: sender}
+}
+
+// Send queues m to this channel's address and returns once that commits;
+// Run sends it. A message with an ID is queued once per ID and channel. A
+// sensitive message is sent now instead. A message without this channel's
+// address is message.ErrNoAddress.
+func (c *channel) Send(ctx context.Context, m message.Message) error {
+	m, err := addressed(c.name, m)
+	if err != nil {
+		return err
+	}
+	if m.Sensitive {
+		return c.sendNow(ctx, m)
+	}
+	return c.queue(ctx, m)
+}
+
+// addressed validates m and keeps only channel's address in its To.
+func addressed(channel string, m message.Message) (message.Message, error) {
+	if err := m.Validate(); err != nil {
+		return m, err
+	}
+	to := message.Recipient{UserID: m.To.UserID}
+	if channel == ChannelEmail {
+		to.Email = strings.TrimSpace(m.To.Email)
+	} else {
+		to.Phone = strings.TrimSpace(m.To.Phone)
+	}
+	if to.Email == "" && to.Phone == "" {
+		return m, message.ErrNoAddress
+	}
+	m.To = to
+	return m, nil
+}
+
+// CheckHealth is this channel's sender's.
+func (c *channel) CheckHealth(ctx context.Context) error { return c.sender.CheckHealth(ctx) }
+
+func (c *channel) queue(ctx context.Context, m message.Message) error {
+	o := c.o
+	err := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
+		id, data, err := o.insert(ctx, tx, c.name, m)
+		if id == "" || err != nil || o.cfg.Notices == nil {
+			return err
+		}
+		user, err := notify.CanonicalID(m.To.UserID)
+		if err != nil {
+			return nil // not an inbox user
+		}
+		key := m.ID
+		if key == "" {
+			key = id
+		}
+		now := o.cfg.Now().UTC()
+		return o.cfg.Notices.Publish(ctx, []notify.Publication{{RecipientID: user, ID: "message:" + key,
+			Sequence: now.UnixMicro(), Kind: m.Category, Data: data, CreatedAt: now}}, tx)
+	})
+	if err != nil {
+		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
+	}
+	o.poke()
+	return nil
+}
+
+// QueueTx queues m on channel (ChannelEmail or ChannelSMS) in the caller's
+// transaction, on the outbox's database; Run sends it once that commits. A
+// message with an ID is queued once per ID and channel. It never publishes
+// m as a notice. A message without the channel's address is
+// message.ErrNoAddress; a sensitive one, which is never queued, is refused.
+func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message) error {
+	switch {
+	case channel == ChannelEmail && o.cfg.Email == nil, channel == ChannelSMS && o.cfg.SMS == nil:
+		return fmt.Errorf("outbox: no %s sender", channel)
+	case channel != ChannelEmail && channel != ChannelSMS:
+		return fmt.Errorf("outbox: channel %q", channel)
+	case m.Sensitive:
+		return errors.New("outbox: a sensitive message is sent at once, never queued")
+	}
+	m, err := addressed(channel, m)
+	if err != nil {
+		return err
+	}
+	if _, _, err = o.insert(ctx, tx, channel, m); err != nil {
+		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
+	}
+	o.poke()
+	return nil
+}
+
+// insert queues an addressed message on channel and returns its row's ID and
+// content; an empty ID means it was queued before under its message ID.
+func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message) (string, []byte, error) {
+	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
+		ReplyTo: m.ReplyTo, Brand: m.Brand, Unsubscribe: m.Unsubscribe})
+	if err != nil {
+		return "", nil, err
+	}
+	now := o.cfg.Now().UTC()
+	var id string
+	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", data, nil
+	}
+	return id, data, err
+}
+
+// CancelTx deletes, in the caller's transaction, a user's queued messages
+// whose ID starts with prefix. One being sent or already sent stays.
+func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string) error {
+	if strings.TrimSpace(userID) == "" || prefix == "" {
+		return errors.New("outbox: a user and an ID prefix are required")
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status='queued' AND starts_with(message_id,$3)`,
+		o.cfg.Scope, strings.TrimSpace(userID), prefix)
+	return err
+}
+
+// poke wakes Run; a send queued in a transaction not yet committed waits for
+// the next Poll.
+func (o *Outbox) poke() {
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
+// recordTimeout bounds the record of a sensitive send: the send never waits
+// on the database.
+const recordTimeout = 2 * time.Second
+
+// sendNow sends a sensitive message and records the outcome without
+// address or content.
+func (c *channel) sendNow(ctx context.Context, m message.Message) error {
+	err := c.sender.Send(ctx, m)
+	now := c.o.cfg.Now().UTC()
+	status, sentAt, reason := "sent", &now, ""
+	if err != nil {
+		status, sentAt, reason = "failed", nil, outcome(err)
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,true,$6,1,$7,$8,$9,$9) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
+		c.o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, status, text(reason), sentAt, now)
+	if rerr != nil {
+		c.o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", c.name, "status", status, "error", rerr)
+	}
+	return err
+}
+
+// outcome is what the record of a sensitive send keeps of its error: the
+// refusal's reason, never the provider's text, which can quote the address.
+func outcome(err error) string {
+	var r *message.Refused
+	if errors.As(err, &r) {
+		return "refused: " + r.Reason
+	}
+	if errors.Is(err, message.ErrNoAddress) {
+		return "no address"
+	}
+	return "failed"
+}
+
+// text is v, or nil for SQL NULL when it is empty.
+func text(v string) *string {
+	if v = strings.TrimSpace(v); v == "" {
+		return nil
+	}
+	return &v
+}

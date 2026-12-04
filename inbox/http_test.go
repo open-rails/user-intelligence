@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -18,7 +19,7 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 	s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments, billing}}, map[string]inbox.Viewer{
 		"alice":   {Scope: "tenant-a", UserID: strings.ToUpper(alice)},
 		"bob":     {Scope: "tenant-a", UserID: bob},
-		"service": {Scope: "tenant-a", Permissions: []string{publishComments}},
+		"service": {Scope: "tenant-a"},
 	})
 	sink := s.publisher("tenant-a", "comments")
 	publish(t, sink, notice(alice, "reply:1"))
@@ -111,20 +112,20 @@ func TestCustomerInboxOverHTTP(t *testing.T) {
 	}
 }
 
-// A withdrawal hides a notification at once. On the producer route, where
-// queued versions arrive in any order, an older delayed version never brings
-// it back, a newer one reopens it unread, and a withdrawal can arrive before
-// its publication.
+// A withdrawal hides a notification at once. Over the producer route, where
+// deliveries arrive in any order, an equal or older sequence is ignored, a
+// newer one reopens the notice unread, and a withdrawal can arrive before its
+// publication.
 func TestWithdrawalDisappears(t *testing.T) {
 	pool, schema := database(t)
 	s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments}},
-		map[string]inbox.Viewer{"alice": {Scope: "tenant-a", UserID: alice}, "service": {Scope: "tenant-a", Permissions: []string{publishComments}}})
+		map[string]inbox.Viewer{"alice": {Scope: "tenant-a", UserID: alice}})
 	deliver := func(m notify.Mutation) {
 		t.Helper()
-		s.call("POST", "/notifications/comments", "service", batch(m)).want(t, http.StatusNoContent, "")
+		s.deliver("comments", commentsSecret, time.Now(), batch(m)).want(t, http.StatusNoContent, "")
 	}
-	withdrawn := func(id string, revision int64) notify.Mutation {
-		return notify.Mutation{Input: notify.Input{Recipient: notify.User(alice), Origin: notify.Origin{ID: id}}, Revision: revision, Withdrawn: true}
+	withdrawn := func(id string, sequence int64) notify.Mutation {
+		return notify.Mutation{Input: notify.Input{Recipient: notify.User(alice), Origin: notify.Origin{ID: id}}, Sequence: sequence, Withdrawn: true}
 	}
 	deliver(remote(alice, "reply:1", 1))
 	id := s.list("alice", "").Items[0].ID
@@ -147,6 +148,14 @@ func TestWithdrawalDisappears(t *testing.T) {
 	got := s.list("alice", "")
 	if len(got.Items) != 1 || got.Items[0].ID != id || got.Items[0].ReadAt != nil {
 		t.Fatalf("a newer publication did not reopen it unread: %+v", got)
+	}
+	s.call("PUT", "/me/notifications/"+id+"/read", "alice", nil).want(t, http.StatusOK, "")
+	same := remote(alice, "reply:1", 3)
+	same.Data = json.RawMessage(`{"title":"other content, same sequence"}`)
+	deliver(same)
+	deliver(withdrawn("reply:1", 3))
+	if got := s.list("alice", ""); len(got.Items) != 1 || got.Items[0].ReadAt == nil || string(got.Items[0].Data) != `{"title":"remote"}` {
+		t.Fatalf("an equal sequence changed the notice: %+v", got)
 	}
 
 	deliver(withdrawn("reply:late", 2))
@@ -207,56 +216,77 @@ func batch(ms ...notify.Mutation) map[string]any {
 	return map[string]any{"mutations": ms}
 }
 
-func remote(recipient, id string, revision int64) notify.Mutation {
+func remote(recipient, id string, sequence int64) notify.Mutation {
 	return notify.Mutation{Input: notify.Input{Recipient: notify.User(recipient), Origin: notify.Origin{ID: id}, Kind: "comment.reply",
-		Data: json.RawMessage(`{"title":"remote"}`), CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}, Revision: revision}
+		Data: json.RawMessage(`{"title":"remote"}`), CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}, Sequence: sequence}
 }
 
-// A remote producer publishes only as the producer its credential admits, in
-// its credential's tenant, within the producer's binding.
+// A remote producer publishes only under its own signature, into the scope its
+// declaration names, within its binding. A stale timestamp is refused, and a
+// redelivery changes nothing.
 func TestRemoteProducerRoute(t *testing.T) {
 	pool, schema := database(t)
 	s := mount(t, inbox.Config{Pool: pool, Schema: schema, AppID: "app-one", Producers: []inbox.Producer{comments, billing}}, map[string]inbox.Viewer{
-		"alice":     {Scope: "tenant-a", UserID: alice},
-		"alice-b":   {Scope: "tenant-b", UserID: alice},
-		"service":   {Scope: "tenant-a", Permissions: []string{publishComments}},
-		"service-b": {Scope: "tenant-b", Permissions: []string{publishComments}},
-		"other":     {Scope: "tenant-a", Permissions: []string{"inbox:publish:other"}},
+		"alice":   {Scope: "tenant-a", UserID: alice},
+		"alice-b": {Scope: "tenant-b", UserID: alice},
+		"service": {Scope: "tenant-b"},
 	})
 	body := batch(remote(alice, "remote:1", 1))
+	now := time.Now()
 
-	s.call("POST", "/notifications/comments", "", body).want(t, http.StatusUnauthorized, inbox.CodeUnauthenticated)
-	s.call("POST", "/notifications/comments", "alice", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
-	s.call("POST", "/notifications/comments", "other", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
-	s.call("POST", "/notifications/billing", "service", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
-	s.call("POST", "/notifications/unknown", "service", body).want(t, http.StatusForbidden, inbox.CodeForbidden)
+	s.deliver("comments", "", now, body).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	// The host's own credential is no signature, and names no tenant here.
+	s.call("POST", "/notifications/comments", "service", body).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	s.deliver("comments", webhook.NewSecret(), now, body).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	s.deliver("comments", commentsSecret, now.Add(-webhook.Tolerance-time.Minute), body).want(t, http.StatusUnauthorized, inbox.CodeStaleTimestamp)
+	s.deliver("comments", commentsSecret, now.Add(webhook.Tolerance+time.Minute), body).want(t, http.StatusUnauthorized, inbox.CodeStaleTimestamp)
+	s.deliver("billing", commentsSecret, now, body).want(t, http.StatusForbidden, inbox.CodeForbidden)
+	s.deliver("unknown", commentsSecret, now, body).want(t, http.StatusForbidden, inbox.CodeForbidden)
+
+	// A body other than the one signed.
+	key, err := webhook.ParseSecret(commentsSecret)
+	must(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(string(encode(t, batch(remote(alice, "forged:body", 1))))))
+	must(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	webhook.Sign(req.Header, key, "msg_tampered", now, encode(t, body))
+	s.do(req).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+
 	// A body the receiver cannot decode retries rather than cancels: it may be
 	// a newer sender's field.
-	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[],"extra":1}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
-	s.call("POST", "/notifications/comments", "service", []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
-	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", notify.MaxBatchBytes) + `"}`)
-	s.call("POST", "/notifications/comments", "service", huge).want(t, http.StatusRequestEntityTooLarge, inbox.CodeTooLarge)
-
-	req, err := http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(`{"mutations":[]}`))
+	s.deliver("comments", commentsSecret, now, []byte(`{"mutations":[],"extra":1}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
+	s.deliver("comments", commentsSecret, now, []byte(`{"mutations":[]}{}`)).want(t, http.StatusBadRequest, inbox.CodeMalformed)
+	huge := []byte(`{"mutations":[],"pad":"` + strings.Repeat("x", webhook.MaxBatchBytes) + `"}`)
+	s.deliver("comments", commentsSecret, now, huge).want(t, http.StatusRequestEntityTooLarge, inbox.CodeTooLarge)
+	// The headers are checked before the body is read: an unsigned, malformed
+	// or stale oversized request is refused as such, not read.
+	s.deliver("comments", "", now, huge).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	s.deliver("comments", commentsSecret, now.Add(-webhook.Tolerance-time.Minute), huge).want(t, http.StatusUnauthorized, inbox.CodeStaleTimestamp)
+	malformed, err := http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(string(huge)))
 	must(t, err)
-	req.Header.Set("Authorization", "Bearer service")
+	malformed.Header.Set("Content-Type", "application/json")
+	webhook.Sign(malformed.Header, key, "msg_malformed", now, huge)
+	malformed.Header.Set(webhook.HeaderSignature, "v1,not-base64!")
+	s.do(malformed).want(t, http.StatusUnauthorized, inbox.CodeInvalidSignature)
+	req, err = http.NewRequestWithContext(t.Context(), "POST", s.url+"/notifications/comments", strings.NewReader(`{"mutations":[]}`))
+	must(t, err)
 	req.Header.Set("Content-Type", "text/plain")
-	res, err := http.DefaultClient.Do(req)
-	must(t, err)
-	res.Body.Close()
-	if res.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("a text/plain batch answered %d", res.StatusCode)
-	}
+	webhook.Sign(req.Header, key, "msg_text", now, []byte(`{"mutations":[]}`))
+	s.do(req).want(t, http.StatusUnsupportedMediaType, inbox.CodeUnsupported)
 
-	s.call("POST", "/notifications/comments", "service", body).want(t, http.StatusNoContent, "")
+	s.deliver("comments", commentsSecret, now, body).want(t, http.StatusNoContent, "")
 	got := s.list("alice", "")
 	if len(got.Items) != 1 || got.Items[0].Origin != (inbox.Origin{System: "comments", Scope: "site", ID: "remote:1"}) {
 		t.Fatalf("remote publication: %+v", got)
 	}
-	// The credential's tenant receives it, never another.
-	s.call("POST", "/notifications/comments", "service-b", batch(remote(alice, "remote:b", 1))).want(t, http.StatusNoContent, "")
-	if a, b := ids(s.list("alice", "")), ids(s.list("alice-b", "")); !slices.Equal(a, []string{"remote:1"}) || !slices.Equal(b, []string{"remote:b"}) {
-		t.Fatalf("tenant a %v, tenant b %v", a, b)
+	if b := s.list("alice-b", ""); len(b.Items) != 0 {
+		t.Fatalf("another tenant received %v", ids(b))
+	}
+	// A redelivery, under any id, changes nothing, even after it was read.
+	read := decode[inbox.Notification](t, s.call("PUT", "/me/notifications/"+got.Items[0].ID+"/read", "alice", nil).want(t, http.StatusOK, ""))
+	s.deliver("comments", commentsSecret, now, body).want(t, http.StatusNoContent, "")
+	if again := s.list("alice", "").Items; len(again) != 1 || again[0].ReadAt == nil || again[0].Revision != read.Revision {
+		t.Fatalf("a redelivery changed the notice: %+v", again)
 	}
 
 	for name, change := range map[string]func(*notify.Mutation){
@@ -266,19 +296,22 @@ func TestRemoteProducerRoute(t *testing.T) {
 		"tenant claim":     func(m *notify.Mutation) { m.Visibility = notify.VisibilityTenant },
 		"operator queue":   func(m *notify.Mutation) { m.Recipient.Audience = notify.AudienceOperator },
 		"not a UUID":       func(m *notify.Mutation) { m.Recipient.ID = "customer-42" },
-		"zero revision":    func(m *notify.Mutation) { m.Revision = 0 },
+		"zero sequence":    func(m *notify.Mutation) { m.Sequence = 0 },
 		"resolved publish": func(m *notify.Mutation) { m.Status = notify.StatusResolved },
 		"NUL in data":      func(m *notify.Mutation) { m.Data = json.RawMessage(`{"title":"a\u0000b"}`) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := remote(alice, "forged:"+name, 1)
 			change(&m)
-			s.call("POST", "/notifications/comments", "service", batch(m)).want(t, http.StatusBadRequest, inbox.CodeInvalidRequest)
+			s.deliver("comments", commentsSecret, now, batch(m)).want(t, http.StatusBadRequest, inbox.CodeInvalidRequest)
 		})
 	}
-	conflict := remote(alice, "remote:1", 1)
-	conflict.Data = json.RawMessage(`{"title":"changed"}`)
-	s.call("POST", "/notifications/comments", "service", batch(conflict)).want(t, http.StatusConflict, inbox.CodeConflict)
+
+	// The same origin redeclared tenant-wide conflicts with its app-visible notice.
+	widened := comments
+	widened.Visibility = notify.VisibilityTenant
+	other := mount(t, inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{widened}}, nil)
+	other.deliver("comments", commentsSecret, now, batch(remote(alice, "remote:1", 2))).want(t, http.StatusConflict, inbox.CodeConflict)
 	if got := ids(s.list("alice", "")); !slices.Equal(got, []string{"remote:1"}) {
 		t.Fatalf("a refused batch changed the inbox: %v", got)
 	}
@@ -292,7 +325,9 @@ func TestNewRefusesBadProducers(t *testing.T) {
 		"no origin":     {Name: "empty", Visibility: notify.VisibilityTenant},
 		"no visibility": {Name: "unbound", Origin: comments.Origin},
 		"app, no app":   comments,
-		"spaced perm":   {Name: "spaced", Origin: comments.Origin, Visibility: notify.VisibilityTenant, Permission: " publish"},
+		"no secret":     {Name: "unsigned", Origin: comments.Origin, Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "tenant-a"}},
+		"short secret":  {Name: "short", Origin: comments.Origin, Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "tenant-a", Secrets: []string{"whsec_c2hvcnQ="}}},
+		"no scope":      {Name: "nowhere", Origin: comments.Origin, Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Secrets: []string{commentsSecret}}},
 	} {
 		if _, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{p}}); err == nil {
 			t.Errorf("%s: accepted %+v", name, p)

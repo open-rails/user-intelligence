@@ -9,7 +9,12 @@ CREATE TABLE {{schema}}.notification_recipients (
     recipient uuid NOT NULL,
     erased_at timestamptz,
     revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
-    PRIMARY KEY (scope, audience, recipient)
+    -- Marketing consent: one opt-in flag per person, with when it last
+    -- changed. Transactional notices ignore it; erasure clears it.
+    marketing boolean NOT NULL DEFAULT false,
+    marketing_set_at timestamptz,
+    PRIMARY KEY (scope, audience, recipient),
+    CONSTRAINT notification_recipients_marketing_check CHECK (NOT marketing OR marketing_set_at IS NOT NULL)
 );
 
 CREATE TABLE {{schema}}.notifications (

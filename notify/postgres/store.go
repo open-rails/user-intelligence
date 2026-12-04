@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -30,6 +31,24 @@ type Config struct {
 	// replaces its content. By default the update marks it unread again, in
 	// case its recipient missed the change. Neither makes a new notification.
 	QuietUpdates bool
+	// Changed, when set, runs in the applying transaction after each batch
+	// that showed or withdrew a notice, such as to send it. Its error refuses
+	// the batch.
+	Changed func(ctx context.Context, tx pgx.Tx, changes []Change) error
+}
+
+// Change is a notice a batch showed anew or withdrew. An update of a shown
+// notice is none: it never alerts again.
+type Change struct {
+	// Item is the notice as stored: its ID, recipient, origin, kind, data and
+	// ProducerSequence. A withdrawal carries the identity alone.
+	Item notify.Item
+	// Withdrawn is a shown notice the batch withdrew. Otherwise the batch
+	// showed the notice: its first publication, or one after a withdrawal.
+	Withdrawn bool
+	// Marketing is whether the recipient opted in to marketing
+	// (Store.SetMarketing), read under the batch's lock.
+	Marketing bool
 }
 
 // Store retains notices and actionable items. Scope and recipients are data
@@ -39,6 +58,7 @@ type Store struct {
 	scope, appID                   string
 	directory                      notify.Directory
 	quietUpdates                   bool
+	changed                        func(context.Context, pgx.Tx, []Change) error
 	table, recipients, appErasures string
 }
 
@@ -49,9 +69,9 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
-		return nil, fmt.Errorf("%w: pool and scope required", notify.ErrInvalid)
+		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates,
+	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, changed: cfg.Changed,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 
@@ -63,22 +83,64 @@ const columns = `id,audience,recipient,source,source_scope,source_id,kind,data,c
 
 func scan(row pgx.Row) (notify.Item, error) {
 	var n notify.Item
-	err := row.Scan(&n.ID, &n.Recipient.Audience, &n.Recipient.ID, &n.Origin.System, &n.Origin.Scope, &n.Origin.ID, &n.Kind, &n.Data, &n.CreatedAt, &n.ReadAt, &n.Status, &n.Severity, &n.ResolvedAt, &n.UpdatedAt, &n.Revision, &n.ActionRequested, &n.Origin.Subject, &n.DismissedAt, &n.Visibility, &n.AppID, &n.ProducerRevision, &n.Withdrawn)
+	err := row.Scan(&n.ID, &n.Recipient.Audience, &n.Recipient.ID, &n.Origin.System, &n.Origin.Scope, &n.Origin.ID, &n.Kind, &n.Data, &n.CreatedAt, &n.ReadAt, &n.Status, &n.Severity, &n.ResolvedAt, &n.UpdatedAt, &n.Revision, &n.ActionRequested, &n.Origin.Subject, &n.DismissedAt, &n.Visibility, &n.AppID, &n.ProducerSequence, &n.Withdrawn)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return n, notify.ErrNotFound
 	}
 	return n, err
 }
 
+// held is a locked recipient's state.
+type held struct{ erased, marketing bool }
+
 // lock takes a real row lock on a canonical recipient, so an older
 // repeatable-read snapshot fails with a serialization error when erasure
 // changed the row after its snapshot. An advisory lock cannot do that.
-func (s *Store) lock(ctx context.Context, tx pgx.Tx, r notify.Recipient) (erased bool, err error) {
+func (s *Store) lock(ctx context.Context, tx pgx.Tx, r notify.Recipient) (h held, err error) {
 	if _, err = tx.Exec(ctx, `INSERT INTO `+s.recipients+`(scope,audience,recipient) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, s.scope, r.Audience, r.ID); err != nil {
-		return false, err
+		return h, err
 	}
-	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&erased)
-	return erased, err
+	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing)
+	return h, err
+}
+
+// SetMarketing records whether a user opted in to marketing notices, and
+// when that last changed. Opting in an erased user is notify.ErrRecipientErased;
+// opting one out does nothing.
+func (s *Store) SetMarketing(ctx context.Context, userID string, optedIn bool) error {
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		h, err := s.lock(ctx, tx, r)
+		switch {
+		case err != nil:
+			return err
+		case h.erased && optedIn:
+			return notify.ErrRecipientErased
+		case h.erased:
+			return nil
+		}
+		_, err = tx.Exec(ctx, `UPDATE `+s.recipients+` SET marketing=$4,marketing_set_at=clock_timestamp()
+WHERE scope=$1 AND audience=$2 AND recipient=$3 AND (marketing<>$4 OR marketing_set_at IS NULL)`, s.scope, r.Audience, r.ID, optedIn)
+		return err
+	})
+}
+
+// Marketing is a user's marketing consent; zero until SetMarketing.
+func (s *Store) Marketing(ctx context.Context, userID string) (notify.Consent, error) {
+	var c notify.Consent
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return c, err
+	}
+	err = s.pool.QueryRow(ctx, `SELECT marketing,marketing_set_at FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+		s.scope, r.Audience, r.ID).Scan(&c.OptedIn, &c.SetAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, nil
+	}
+	return c, err
 }
 
 type cursor struct {
@@ -109,22 +171,22 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 		return out, err
 	}
 	if o.Limit < 0 || o.Limit > 100 {
-		return out, fmt.Errorf("%w: limit must be 0-100", notify.ErrInvalid)
+		return out, fmt.Errorf("%w: limit must be 0-100", hnotify.ErrInvalid)
 	}
 	if o.Limit == 0 {
 		o.Limit = 20
 	}
 	if o.Status != nil && !validStatus(*o.Status) {
-		return out, fmt.Errorf("%w: status", notify.ErrInvalid)
+		return out, fmt.Errorf("%w: status", hnotify.ErrInvalid)
 	}
 	var c cursor
 	if o.Cursor != "" {
 		if len(o.Cursor) > 4096 {
-			return out, fmt.Errorf("%w: cursor", notify.ErrInvalid)
+			return out, fmt.Errorf("%w: cursor", hnotify.ErrInvalid)
 		}
 		b, err := base64.RawURLEncoding.DecodeString(o.Cursor)
 		if err != nil || json.Unmarshal(b, &c) != nil || c.Scope != s.scope || c.Recipients != key || c.AppID != s.appID || c.Unread != o.UnreadOnly || c.Dismissed != o.Dismissed || !sameStatus(c.Status, o.Status) || c.At.IsZero() || c.ID == "" {
-			return out, fmt.Errorf("%w: cursor", notify.ErrInvalid)
+			return out, fmt.Errorf("%w: cursor", hnotify.ErrInvalid)
 		}
 	}
 	if len(ids) == 0 {
@@ -189,7 +251,7 @@ func canonical(in []notify.Recipient) ([]notify.Recipient, error) {
 
 func recipientSet(in []notify.Recipient) ([]string, []string, string, error) {
 	if len(in) > 10000 {
-		return nil, nil, "", fmt.Errorf("%w: at most 10000 authorized recipients", notify.ErrInvalid)
+		return nil, nil, "", fmt.Errorf("%w: at most 10000 authorized recipients", hnotify.ErrInvalid)
 	}
 	rs, err := canonical(in)
 	if err != nil {
@@ -231,13 +293,13 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 		return notify.Item{}, err
 	}
 	if tx == nil || revision < 1 || status == notify.StatusNotice || !validStatus(status) {
-		return notify.Item{}, fmt.Errorf("%w: workflow transition", notify.ErrInvalid)
+		return notify.Item{}, fmt.Errorf("%w: workflow transition", hnotify.ErrInvalid)
 	}
-	erased, err := s.lock(ctx, tx, r)
+	h, err := s.lock(ctx, tx, r)
 	if err != nil {
 		return notify.Item{}, err
 	}
-	if erased {
+	if h.erased {
 		return notify.Item{}, notify.ErrRecipientErased
 	}
 	current, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE scope=$1 AND audience=$2 AND recipient=$3 AND id=$4 `+s.readFilter(5)+` FOR UPDATE`, s.scope, r.Audience, r.ID, id, s.appID))
@@ -245,10 +307,10 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 		return current, err
 	}
 	if current.Revision != revision {
-		return notify.Item{}, notify.ErrConflict
+		return notify.Item{}, hnotify.ErrConflict
 	}
 	if current.Status == notify.StatusNotice {
-		return notify.Item{}, fmt.Errorf("%w: general notice has no workflow", notify.ErrInvalid)
+		return notify.Item{}, fmt.Errorf("%w: general notice has no workflow", hnotify.ErrInvalid)
 	}
 	if current.Status == status {
 		return current, nil
@@ -256,10 +318,9 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 	return scan(tx.QueryRow(ctx, `UPDATE `+s.table+` SET status=$5,resolved_at=CASE WHEN $5='open' THEN NULL ELSE clock_timestamp() END,updated_at=clock_timestamp(),revision=revision+1 WHERE scope=$1 AND audience=$2 AND recipient=$3 AND id=$4 RETURNING `+columns, s.scope, r.Audience, r.ID, id, status))
 }
 
-// EraseRecipient deletes an inbox and permanently fences delayed publications.
-// This is account erasure, not the operation for dismissing one item. Queued
-// deliveries live in each producer's database: erase them there too
-// (river.Delivery.EraseRecipientTx).
+// EraseRecipient deletes an inbox, clears marketing consent and permanently
+// fences delayed publications. This is account erasure, not the operation for
+// dismissing one item.
 func (s *Store) EraseRecipient(ctx context.Context, r notify.Recipient) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return s.EraseRecipientTx(ctx, tx, r) })
 }
@@ -267,7 +328,7 @@ func (s *Store) EraseRecipient(ctx context.Context, r notify.Recipient) error {
 // EraseRecipientTx joins account erasure in the host's transaction.
 func (s *Store) EraseRecipientTx(ctx context.Context, tx pgx.Tx, r notify.Recipient) error {
 	if tx == nil {
-		return fmt.Errorf("%w: transaction required", notify.ErrInvalid)
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
 	}
 	r, err := notify.ValidateRecipient(r)
 	if err != nil {
@@ -276,7 +337,8 @@ func (s *Store) EraseRecipientTx(ctx context.Context, tx pgx.Tx, r notify.Recipi
 	if _, err := s.lock(ctx, tx, r); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()) WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL
+WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `DELETE FROM `+s.table+` WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID)

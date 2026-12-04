@@ -44,7 +44,7 @@ func TestCustomerFeedbackOverHTTP(t *testing.T) {
 		"alice":   {Scope: "tenant-a", UserID: strings.ToUpper(alice)},
 		"alice-b": {Scope: "tenant-b", UserID: alice},
 		"bob":     {Scope: "tenant-a", UserID: bob},
-		"service": {Scope: "tenant-a", Permissions: []string{publishComments}},
+		"service": {Scope: "tenant-a"},
 	})
 
 	s.call("POST", "/me/feedback", "", cancellation("Anonymous.")).want(t, http.StatusUnauthorized, inbox.CodeUnauthenticated)

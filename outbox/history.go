@@ -1,0 +1,95 @@
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/open-rails/helpers/message"
+)
+
+// Record is one message on one channel, as the outbox keeps it. A sensitive
+// one has no Address or content.
+type Record struct {
+	ID        string
+	MessageID string
+	UserID    string
+	Channel   string
+	Category  string
+	Sensitive bool
+	Address   string
+	Title     string
+	Body      string
+	Fields    []message.Field
+	Link      *message.Link
+	// Status is queued, sending, sent or failed.
+	Status   string
+	Attempts int
+	// Error is why the last attempt failed; empty after a send.
+	Error     string
+	SentAt    *time.Time
+	CreatedAt time.Time
+}
+
+// ListOptions select one user's records, newest first.
+type ListOptions struct {
+	UserID string
+	// Before, when set, lists records created before it.
+	Before time.Time
+	// Limit is 1-100; 0 is 20.
+	Limit int
+}
+
+// List is a user's messages in this outbox's scope, newest first.
+func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
+	if strings.TrimSpace(opts.UserID) == "" {
+		return nil, errors.New("outbox: a user ID is required")
+	}
+	if opts.Limit == 0 {
+		opts.Limit = 20
+	}
+	if opts.Limit < 1 || opts.Limit > 100 {
+		return nil, errors.New("outbox: limit is 1-100")
+	}
+	var before *time.Time
+	if !opts.Before.IsZero() {
+		before = &opts.Before
+	}
+	rows, err := o.cfg.Pool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,sensitive,coalesce(address,''),content,
+status,attempts,coalesce(error,''),sent_at,created_at FROM `+o.table+`
+WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,id DESC LIMIT $4`,
+		o.cfg.Scope, strings.TrimSpace(opts.UserID), before, opts.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Record, error) {
+		var r Record
+		var data []byte
+		err := row.Scan(&r.ID, &r.MessageID, &r.UserID, &r.Channel, &r.Category, &r.Sensitive, &r.Address, &data,
+			&r.Status, &r.Attempts, &r.Error, &r.SentAt, &r.CreatedAt)
+		if err == nil && data != nil {
+			var c content
+			if err = json.Unmarshal(data, &c); err == nil {
+				r.Title, r.Body, r.Fields, r.Link = c.Title, c.Body, c.Fields, c.Link
+			}
+		}
+		return r, err
+	})
+}
+
+// EraseUser deletes a user's messages in this outbox's scope, queued ones
+// included. Call it in the host's account erasure.
+func (o *Outbox) EraseUser(ctx context.Context, userID string) error {
+	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, o.cfg.Scope, strings.TrimSpace(userID))
+	return err
+}
+
+// EraseAddress deletes the messages sent to an address in this outbox's
+// scope, such as those sent before the person had an account.
+func (o *Outbox) EraseAddress(ctx context.Context, address string) error {
+	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address=$2`, o.cfg.Scope, strings.TrimSpace(address))
+	return err
+}

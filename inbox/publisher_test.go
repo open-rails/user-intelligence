@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 )
@@ -54,7 +55,7 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	must(t, err)
 	_, err = tx.Exec(t.Context(), `SET LOCAL search_path = pg_catalog`)
 	must(t, err)
-	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:rolled-back")}, tx))
+	must(t, sink.Publish(t.Context(), []hnotify.Publication{notice(alice, "tx:rolled-back")}, tx))
 	var searchPath string
 	must(t, tx.QueryRow(t.Context(), `SELECT current_setting('search_path')`).Scan(&searchPath))
 	if searchPath != "pg_catalog" {
@@ -66,7 +67,7 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	}
 	tx, err = single.Begin(t.Context())
 	must(t, err)
-	must(t, sink.Publish(t.Context(), []notify.Publication{notice(alice, "tx:committed")}, tx))
+	must(t, sink.Publish(t.Context(), []hnotify.Publication{notice(alice, "tx:committed")}, tx))
 	must(t, tx.Commit(t.Context()))
 	publish(t, sink, notice(alice, "implicit"))
 	if got := listed(); !slices.Equal(slices.Sorted(slices.Values(got)), []string{"implicit", "tx:committed"}) {
@@ -78,16 +79,16 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 
 	nul := notice(alice, "nul")
 	nul.Data = json.RawMessage(`{"title":"a\u0000b"}`)
-	if err := sink.Publish(t.Context(), []notify.Publication{nul}); !errors.Is(err, notify.ErrInvalid) {
+	if err := sink.Publish(t.Context(), []hnotify.Publication{nul}); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("U+0000 in data was not refused at publication: %v", err)
 	}
 	var none pgx.Tx
-	if err := sink.Publish(t.Context(), nil, none); !errors.Is(err, notify.ErrInvalid) {
+	if err := sink.Publish(t.Context(), nil, none); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("a nil transaction was accepted: %v", err)
 	}
 	tx, err = single.Begin(t.Context())
 	must(t, err)
-	if err := sink.Withdraw(t.Context(), nil, tx, tx); !errors.Is(err, notify.ErrInvalid) {
+	if err := sink.Withdraw(t.Context(), nil, tx, tx); !errors.Is(err, hnotify.ErrInvalid) {
 		t.Fatalf("two transactions were accepted: %v", err)
 	}
 	// A refused batch rolls back alone; the caller's own work commits. Here
@@ -99,7 +100,7 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	must(t, err)
 	widened, err := redeclared.Publisher("tenant-a", "comments")
 	must(t, err)
-	if err := widened.Publish(t.Context(), []notify.Publication{notice(alice, "tx:partial"), notice(alice, "implicit")}, tx); !errors.Is(err, notify.ErrConflict) {
+	if err := widened.Publish(t.Context(), []hnotify.Publication{notice(alice, "tx:partial"), notice(alice, "implicit")}, tx); !errors.Is(err, hnotify.ErrConflict) {
 		t.Fatalf("a conflicting batch returned %v", err)
 	}
 	must(t, tx.Commit(t.Context()))
@@ -110,13 +111,14 @@ func TestInProcessPublisherJoinsTheCallersTransaction(t *testing.T) {
 	}
 }
 
-// An in-process producer only publishes and withdraws; the store numbers each
-// version under the notice's lock. An update replaces the notice in place and
-// marks it unread unless the host keeps updates quiet. A withdrawal, even of a
-// notice never published, hides it until a new publication shows it again.
-func TestInProcessPublisherNumbersVersions(t *testing.T) {
+// An in-process producer's changes are ordered by its sequences, as remote
+// ones are. An update replaces the notice in place and marks it unread unless
+// the host keeps updates quiet. A withdrawal, even of a notice never
+// published, hides it until a newer publication shows it again; an equal or
+// older one changes nothing.
+func TestInProcessPublisherOrdersBySequence(t *testing.T) {
 	pool, schema := database(t)
-	retrying := func(left int) notify.Publication {
+	retrying := func(left int) hnotify.Publication {
 		n := notice(alice, "subscription:7:payment_method_failed")
 		n.Data = json.RawMessage(fmt.Sprintf(`{"retries_left":%d}`, left))
 		return n
@@ -138,7 +140,9 @@ func TestInProcessPublisherNumbersVersions(t *testing.T) {
 			if len(got) != 1 || got[0].ID != first.ID || string(got[0].Data) != `{"retries_left":2}` || (got[0].ReadAt == nil) == c.quiet {
 				t.Fatalf("update (quiet %t): %+v", c.quiet, got)
 			}
+			stale := retrying(1)
 			withdraw(t, sink, withdrawal(alice, first.Origin.ID), withdrawal(alice, "never-published"))
+			publish(t, sink, stale)
 			if got := s.list("alice", ""); len(got.Items) != 0 {
 				t.Fatalf("withdrawn notices listed: %v", ids(got))
 			}
