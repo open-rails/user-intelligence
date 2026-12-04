@@ -36,7 +36,8 @@ type Config struct {
 	// Scope is the tenant namespace messages are recorded in, as the inbox's.
 	Scope string
 	// Email and SMS are the direct senders (helpers' message/email and
-	// message/twilio); nil turns the channel off.
+	// message/twilio); nil turns the channel off. With neither, the outbox
+	// sends nothing but still lists, erases and expires records.
 	Email message.Sender
 	SMS   message.Sender
 	// Notices, when set, also shows each non-sensitive message to a user in
@@ -66,9 +67,12 @@ type Outbox struct {
 	table string
 	log   *slog.Logger
 	wake  chan struct{}
+	// channels are those with a sender: the only ones Process claims.
+	channels []string
 }
 
-// New checks cfg. It neither migrates nor connects.
+// New checks cfg. It neither migrates nor connects. An outbox without
+// senders erases and expires the records of one that had them.
 func New(cfg Config) (*Outbox, error) {
 	name, err := pgmigrate.Identifier(cfg.Schema)
 	if err != nil {
@@ -79,9 +83,6 @@ func New(cfg Config) (*Outbox, error) {
 	}
 	if strings.TrimSpace(cfg.Scope) == "" || len(cfg.Scope) > 512 {
 		return nil, errors.New("outbox: a scope is required")
-	}
-	if cfg.Email == nil && cfg.SMS == nil {
-		return nil, errors.New("outbox: an email or SMS sender is required")
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 10
@@ -98,6 +99,12 @@ func New(cfg Config) (*Outbox, error) {
 	o := &Outbox{cfg: cfg, table: name + ".outbox", log: cfg.Logger, wake: make(chan struct{}, 1)}
 	if o.log == nil {
 		o.log = slog.Default()
+	}
+	if cfg.Email != nil {
+		o.channels = append(o.channels, ChannelEmail)
+	}
+	if cfg.SMS != nil {
+		o.channels = append(o.channels, ChannelSMS)
 	}
 	return o, nil
 }

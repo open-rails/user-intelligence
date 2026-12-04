@@ -346,6 +346,77 @@ func TestErasure(t *testing.T) {
 	}
 }
 
+// An outbox built without senders, as a host whose mail was removed builds
+// it, erases a person's records and expires old ones, and sends nothing: a
+// send queued while mail was on waits for a process with a sender.
+func TestSenderlessOutboxErasesAndExpires(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	sending, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: sender})
+	stranger := receipt("ntf_stranger")
+	stranger.To = message.Recipient{Email: "new@example.com"}
+	other := receipt("ntf_other")
+	other.To.UserID = "other"
+	for _, m := range []message.Message{receipt("ntf_ana"), stranger, other} {
+		must(t, sending.Email().Send(ctx, m))
+	}
+	_, err := sending.Process(ctx)
+	must(t, err)
+	srv.Wait(t, 3, 5*time.Second)
+	waiting := receipt("ntf_waiting")
+	waiting.To.UserID = "waiting"
+	must(t, sending.Email().Send(ctx, waiting))
+
+	bare, c := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Retain: 10 * time.Second})
+	if bare.Email() != nil || bare.SMS() != nil {
+		t.Fatal("a channel without a sender")
+	}
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx)
+	if err := bare.QueueTx(ctx, tx, outbox.ChannelEmail, receipt("ntf_refused")); err == nil {
+		t.Fatal("queued a send without a sender")
+	}
+	must(t, tx.Rollback(ctx))
+	must(t, bare.EraseUser(ctx, ana))
+	must(t, bare.EraseAddress(ctx, "new@example.com"))
+
+	c.Add(20 * time.Second)
+	if n, err := bare.Process(ctx); err != nil || n != 0 {
+		t.Fatalf("claimed %d without a sender: %v", n, err)
+	}
+	table := pgx.Identifier{schema, "outbox"}.Sanitize()
+	run, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- bare.Run(run) }()
+	left := map[string]string{}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		rows, err := pool.Query(ctx, `SELECT message_id,status||'/'||attempts FROM `+table)
+		must(t, err)
+		clear(left)
+		for rows.Next() {
+			var id, state string
+			must(t, rows.Scan(&id, &state))
+			left[id] = state
+		}
+		must(t, rows.Err())
+		if _, kept := left["ntf_other"]; !kept || time.Now().After(deadline) {
+			break
+		}
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v", err)
+	}
+	if len(left) != 1 || left["ntf_waiting"] != "queued/0" {
+		t.Fatalf("left %v, want only ntf_waiting queued and untried", left)
+	}
+	if n := len(srv.Messages()); n != 3 {
+		t.Fatalf("%d messages sent, want 3", n)
+	}
+}
+
 // A channel sends to its own address: a message without one is refused
 // before anything is written, and a channel the outbox has no sender for is
 // nil.
