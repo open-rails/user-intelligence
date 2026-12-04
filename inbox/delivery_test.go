@@ -217,6 +217,46 @@ func TestWithdrawnNoticeIsNotEmailed(t *testing.T) {
 	s.mails(1)
 }
 
+// A notice its producer marks livemode false, as OpenRails marks a fact on a
+// test PSP, is an inbox entry but is never emailed or texted, in process or
+// over the webhook; one marked live, or unmarked, is sent as its rule says.
+func TestATestModeNoticeIsShownButNeverSent(t *testing.T) {
+	s := sending(t)
+	billing := s.publisher("site", "billing")
+	inTest := func(n hnotify.Publication, live string) hnotify.Publication {
+		var data map[string]any
+		must(t, json.Unmarshal(n.Data, &data))
+		if live != "" {
+			data["livemode"] = live == "true"
+		}
+		raw, err := json.Marshal(data)
+		must(t, err)
+		n.Data = raw
+		return n
+	}
+	test := inTest(failed(alice, "subscription:7:payment_failed"), "false")
+	publish(t, billing, test)
+	s.deliver("billing", merchantSecret, time.Now(), posted(t, inTest(failed(bob, "subscription:8:payment_failed"), "false"))).
+		want(t, http.StatusNoContent, "")
+	if got := ids(s.list("alice", "")); len(got) != 1 || got[0] != test.ID {
+		t.Fatalf("a test notice is not in the inbox: %v", got)
+	}
+	if got := ids(s.list("bob", "")); len(got) != 1 {
+		t.Fatalf("a test notice over the webhook is not in the inbox: %v", got)
+	}
+	if s.send() != 0 {
+		t.Fatal("a test notice was queued to send")
+	}
+	s.mails(0)
+
+	publish(t, billing, inTest(failed(alice, "subscription:9:payment_failed"), "true"))
+	publish(t, billing, failed(bob, "subscription:10:payment_failed"))
+	if s.send() != 2 {
+		t.Fatal("a live or unmarked notice was not sent")
+	}
+	s.mails(2)
+}
+
 // A marketing notice is emailed only to people who opted in, with a one-click
 // unsubscribe; a transactional one ignores the flag.
 func TestMarketingNeedsOptInAndTransactionalDoesNot(t *testing.T) {
