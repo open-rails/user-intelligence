@@ -109,20 +109,15 @@ type Config struct {
 	// Outbox sends the notices producers' Rules name, queued in the
 	// transaction that applies them: it is on the inbox's database.
 	Outbox *outbox.Outbox
-	// Contacts are the addresses a notice is sent to; required with Rules.
-	Contacts Contacts
+	// Contacts is the host's directory (AuthKit's Client.Contacts()): where
+	// a notice is sent. Required with Rules.
+	Contacts message.Contacts
 	// Unsubscribe signs marketing email's one-click unsubscribe links;
 	// required with a marketing email rule.
 	Unsubscribe *Unsubscribe
 	// Logger records server failures; nil is slog.Default().
 	Logger *slog.Logger
 }
-
-// Contacts is the host's address book: the email and phone of each user it
-// finds, keyed by the canonical IDs given. A user it omits, or an address it
-// leaves empty, is not sent to on that channel. tx is the applying
-// transaction, as for Directory.
-type Contacts func(ctx context.Context, tx pgx.Tx, userIDs []string) (map[string]message.Recipient, error)
 
 // Inbox is a configured inbox, safe for concurrent use.
 type Inbox struct {
