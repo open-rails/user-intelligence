@@ -45,6 +45,9 @@ type ListOptions struct {
 
 // List is a user's messages in this outbox's scope, newest first.
 func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
+	if o.cfg.Scope == "" {
+		return nil, errors.New("outbox: a scope is required")
+	}
 	if strings.TrimSpace(opts.UserID) == "" {
 		return nil, errors.New("outbox: a user ID is required")
 	}
@@ -83,13 +86,39 @@ WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORD
 // EraseUser deletes a user's messages in this outbox's scope, queued ones
 // included. Call it in the host's account erasure.
 func (o *Outbox) EraseUser(ctx context.Context, userID string) error {
+	if o.cfg.Scope == "" {
+		return errors.New("outbox: a scope is required")
+	}
+	if strings.TrimSpace(userID) == "" {
+		return errors.New("outbox: a user ID is required")
+	}
 	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, o.cfg.Scope, strings.TrimSpace(userID))
+	return err
+}
+
+// EraseUserTx deletes a user's messages in scope in the caller's transaction,
+// queued ones included, so account erasure removes inbox, feedback and outbox
+// records atomically.
+func (o *Outbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	if tx == nil {
+		return errors.New("outbox: a transaction is required")
+	}
+	if !validScope(scope) {
+		return errors.New("outbox: a scope is required")
+	}
+	if strings.TrimSpace(userID) == "" {
+		return errors.New("outbox: a user ID is required")
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, scope, strings.TrimSpace(userID))
 	return err
 }
 
 // EraseAddress deletes the messages sent to an address in this outbox's
 // scope, such as those sent before the person had an account.
 func (o *Outbox) EraseAddress(ctx context.Context, address string) error {
+	if o.cfg.Scope == "" {
+		return errors.New("outbox: a scope is required")
+	}
 	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address=$2`, o.cfg.Scope, strings.TrimSpace(address))
 	return err
 }

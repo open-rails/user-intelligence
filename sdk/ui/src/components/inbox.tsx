@@ -186,16 +186,48 @@ function Row({
   )
 }
 
-// The default content: data.title and data.message when they are text.
+function text(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v : null
+}
+
+function safeLink(raw: unknown): { href: string; label: string } | null {
+  let rawUrl: string | null = null
+  let rawLabel: string | null = null
+  if (typeof raw === "string") {
+    rawUrl = text(raw)
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>
+    rawUrl = text(record.url)
+    rawLabel = text(record.label)
+  }
+  if (!rawUrl) return null
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return { href: parsed.href, label: rawLabel ?? parsed.href }
+  } catch {
+    return null
+  }
+}
+
+// The default content: data.title, data.body (or legacy data.message), and a
+// safe http(s) data.link when present.
 function Message({ item, t }: { item: NotificationItem; t: InboxMessages }) {
   const data = item.data && typeof item.data === "object" && !Array.isArray(item.data) ? item.data : {}
-  const text = (v: unknown) => (typeof v === "string" && v.trim() ? v : null)
   const title = text(data.title)
-  const message = text(data.message)
+  const body = text(data.body) ?? text(data.message)
+  const link = safeLink(data.link)
   return (
     <div className="uii-message">
       {title && <p className="uii-message-title">{title}</p>}
-      {message ? <p>{message}</p> : !title && <p>{t.newNotice}</p>}
+      {body ? <p>{body}</p> : !title && !link && <p>{t.newNotice}</p>}
+      {link && (
+        <p>
+          <a className="uii-message-link" href={link.href} rel="noopener noreferrer">
+            {link.label}
+          </a>
+        </p>
+      )}
     </div>
   )
 }

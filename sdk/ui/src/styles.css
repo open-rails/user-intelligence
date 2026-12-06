@@ -262,6 +262,13 @@
   font-weight: 500;
 }
 
+:where(.uii) .uii-message-link {
+  color: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 :where(.uii) .uii-actions {
   display: flex;
   flex-wrap: wrap;

@@ -33,7 +33,9 @@ type Config struct {
 	// Pool reaches the schema Migrate prepared.
 	Pool   *pgxpool.Pool
 	Schema string
-	// Scope is the tenant namespace messages are recorded in, as the inbox's.
+	// Scope is the default tenant namespace messages are recorded in, as the
+	// inbox's. May be empty for a multi-scope outbox used through ForScope
+	// and EraseUserTx; Run and Process always work across every scope.
 	Scope string
 	// Email and SMS are the direct senders (helpers' message/email and
 	// message/twilio); nil turns the channel off. With neither, the outbox
@@ -81,8 +83,8 @@ func New(cfg Config) (*Outbox, error) {
 	if cfg.Pool == nil {
 		return nil, errors.New("outbox: a PostgreSQL pool is required")
 	}
-	if strings.TrimSpace(cfg.Scope) == "" || len(cfg.Scope) > 512 {
-		return nil, errors.New("outbox: a scope is required")
+	if cfg.Scope != "" && !validScope(cfg.Scope) {
+		return nil, errors.New("outbox: invalid scope")
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = 10
@@ -109,6 +111,27 @@ func New(cfg Config) (*Outbox, error) {
 	return o, nil
 }
 
+func validScope(v string) bool {
+	return strings.TrimSpace(v) != "" && len(v) <= 512 && !strings.ContainsRune(v, 0)
+}
+
+// ForScope returns an outbox bound to scope on the same pool, senders and
+// worker wake channel. When scope differs from the receiver's Scope, Notices
+// is cleared so another scope's messages are never published into a publisher
+// bound to the parent's scope.
+func (o *Outbox) ForScope(scope string) (*Outbox, error) {
+	if !validScope(scope) {
+		return nil, errors.New("outbox: a scope is required")
+	}
+	if scope == o.cfg.Scope {
+		return o, nil
+	}
+	cp := *o
+	cp.cfg.Scope = scope
+	cp.cfg.Notices = nil
+	return &cp, nil
+}
+
 // content is what a queued row keeps of its message, and an inbox notice's
 // data.
 type content struct {
@@ -120,6 +143,7 @@ type content struct {
 	From    *message.Address `json:"from,omitempty"`
 	ReplyTo *message.Address `json:"reply_to,omitempty"`
 	Brand   string           `json:"brand,omitempty"`
+	ToName  string           `json:"to_name,omitempty"`
 	// Unsubscribe is a marketing message's one-click unsubscribe.
 	Unsubscribe string `json:"unsubscribe,omitempty"`
 }
@@ -151,6 +175,9 @@ func (o *Outbox) channel(name string, sender message.Sender) message.Sender {
 // sensitive message is sent now instead. A message without this channel's
 // address is message.ErrNoAddress.
 func (c *channel) Send(ctx context.Context, m message.Message) error {
+	if c.o.cfg.Scope == "" {
+		return errors.New("outbox: a scope is required")
+	}
 	m, err := addressed(c.name, m)
 	if err != nil {
 		return err
@@ -166,7 +193,7 @@ func addressed(channel string, m message.Message) (message.Message, error) {
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
-	to := message.Recipient{UserID: m.To.UserID}
+	to := message.Recipient{UserID: m.To.UserID, Name: m.To.Name}
 	if channel == ChannelEmail {
 		to.Email = strings.TrimSpace(m.To.Email)
 	} else {
@@ -215,6 +242,8 @@ func (c *channel) queue(ctx context.Context, m message.Message) error {
 // message.ErrNoAddress; a sensitive one, which is never queued, is refused.
 func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message) error {
 	switch {
+	case o.cfg.Scope == "":
+		return errors.New("outbox: a scope is required")
 	case channel == ChannelEmail && o.cfg.Email == nil, channel == ChannelSMS && o.cfg.SMS == nil:
 		return fmt.Errorf("outbox: no %s sender", channel)
 	case channel != ChannelEmail && channel != ChannelSMS:
@@ -237,7 +266,7 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 // content; an empty ID means it was queued before under its message ID.
 func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message) (string, []byte, error) {
 	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
-		ReplyTo: m.ReplyTo, Brand: m.Brand, Unsubscribe: m.Unsubscribe})
+		ReplyTo: m.ReplyTo, Brand: m.Brand, ToName: m.To.Name, Unsubscribe: m.Unsubscribe})
 	if err != nil {
 		return "", nil, err
 	}
@@ -255,6 +284,9 @@ VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,messa
 // CancelTx deletes, in the caller's transaction, a user's queued messages
 // whose ID starts with prefix. One being sent or already sent stays.
 func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string) error {
+	if o.cfg.Scope == "" {
+		return errors.New("outbox: a scope is required")
+	}
 	if strings.TrimSpace(userID) == "" || prefix == "" {
 		return errors.New("outbox: a user and an ID prefix are required")
 	}
