@@ -11,3 +11,15 @@ export type {
   NotificationPage,
   NotificationStatus,
 } from "./types.js"
+export {
+  createJourneyTracker,
+  type JourneyAttribution,
+  type JourneyEventKind,
+  type JourneyStorage,
+  type JourneyTracker,
+  type JourneyTrackerOptions,
+  type TrackAuthCompletedInput,
+  type TrackAuthStartedInput,
+  type TrackCTAInput,
+  type TrackPageViewInput,
+} from "../journey.js"
