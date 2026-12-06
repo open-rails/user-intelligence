@@ -23,3 +23,12 @@ export {
   type TrackCTAInput,
   type TrackPageViewInput,
 } from "../journey.js"
+export {
+  createPollsClient,
+  type PollListOptions,
+  type PollOption,
+  type PollQuestion,
+  type PollsClient,
+  type PollsClientOptions,
+  type PollSubject,
+} from "../polls.js"

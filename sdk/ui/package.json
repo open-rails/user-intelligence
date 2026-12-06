@@ -42,6 +42,10 @@
       "types": "./dist/journey.d.ts",
       "import": "./dist/journey.js"
     },
+    "./polls": {
+      "types": "./dist/polls.d.ts",
+      "import": "./dist/polls.js"
+    },
     "./locales/*": {
       "types": "./dist/locales/*.d.ts",
       "import": "./dist/locales/*.js"
