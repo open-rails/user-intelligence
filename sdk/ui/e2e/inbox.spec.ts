@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test"
 
-type Fixture = { UserID: string; ID: string; Withdrawn?: boolean }
+type Fixture = { UserID: string; ID: string; Withdrawn?: boolean; Data?: Record<string, unknown> }
 
 async function publish(request: APIRequestContext, notification: Fixture) {
   const response = await request.post("/__fixture/notification", { data: notification })
@@ -211,4 +211,89 @@ test("views read on open, return and change, never on a timer, each only its own
   await rows.filter({ hasText: "reads:first" }).getByRole("button", { name: "Mark read", exact: true }).click()
   await settled(["unread", "unread", "inbox:3"])
   await expect(rows).toHaveCount(3)
+})
+
+test("default renderer displays data.body, falls back to data.message, and allows only http(s) links", async ({ page, request }) => {
+  const user = randomUUID()
+  const items: Array<{ id: string; data: Record<string, unknown> }> = [
+    {
+      id: "default:body-and-https",
+      data: {
+        title: "Your payment failed",
+        body: "We could not charge your card.",
+        link: { label: "Update your card", url: "https://shop.example/billing" },
+      },
+    },
+    {
+      id: "default:message-fallback",
+      data: { title: "Legacy notice", message: "Legacy message fallback." },
+    },
+    {
+      id: "default:body-wins",
+      data: { title: "Body wins", body: "Preferred body text.", message: "Ignored legacy text." },
+    },
+    {
+      id: "default:http-string-link",
+      data: { title: "Plain http link", link: "http://shop.example/help" },
+    },
+    {
+      id: "default:unsafe-javascript",
+      data: { title: "Unsafe JS Lower", body: "Still readable.", link: { label: "Exploit", url: "javascript:alert(1)" } },
+    },
+    {
+      id: "default:unsafe-javascript-upper",
+      data: { title: "Unsafe JS Upper", body: "No link here.", link: { label: "Exploit 2", url: "  JAVASCRIPT:alert(1)" } },
+    },
+    {
+      id: "default:unsafe-data",
+      data: { title: "Unsafe Data", body: "No data URI.", link: { label: "Data URI", url: "data:text/html,<script>alert(1)</script>" } },
+    },
+    {
+      id: "default:unsafe-vbscript",
+      data: { title: "Unsafe VBScript", body: "No vbscript.", link: "vbscript:msgbox(1)" },
+    },
+    {
+      id: "default:unsafe-relative",
+      data: { title: "Relative Link", body: "Not absolute.", link: { label: "Relative", url: "/admin" } },
+    },
+  ]
+  for (const item of items) {
+    await publish(request, { UserID: user, ID: item.id, Data: item.data })
+  }
+
+  await page.goto("/?notification-widgets&notification-default&page-size=20")
+  await signIn(page, user)
+  const inbox = page.getByTestId("notification-inbox")
+  const rows = inbox.locator('[data-uii="notification-item"]')
+  await expect(rows).toHaveCount(items.length)
+
+  // OpenRails/outbox data.body + safe https link render properly.
+  const bodyRow = rows.filter({ hasText: "Your payment failed" })
+  await expect(bodyRow).toContainText("We could not charge your card.")
+  const billingLink = bodyRow.getByRole("link", { name: "Update your card", exact: true })
+  await expect(billingLink).toHaveAttribute("href", "https://shop.example/billing")
+  await expect(billingLink).toHaveAttribute("rel", "noopener noreferrer")
+
+  // Legacy data.message fallback renders when data.body is absent.
+  const legacyRow = rows.filter({ hasText: "Legacy notice" })
+  await expect(legacyRow).toContainText("Legacy message fallback.")
+
+  // data.body takes precedence over data.message when both are present.
+  const bothRow = rows.filter({ hasText: "Body wins" })
+  await expect(bothRow).toContainText("Preferred body text.")
+  await expect(bothRow).not.toContainText("Ignored legacy text.")
+
+  // Safe http string link renders with href as label.
+  const httpRow = rows.filter({ hasText: "Plain http link" })
+  await expect(httpRow.getByRole("link", { name: "http://shop.example/help", exact: true })).toHaveAttribute(
+    "href",
+    "http://shop.example/help"
+  )
+
+  // Unsafe schemes and relative URLs NEVER render an anchor element.
+  for (const title of ["Unsafe JS Lower", "Unsafe JS Upper", "Unsafe Data", "Unsafe VBScript", "Relative Link"]) {
+    const unsafeRow = rows.filter({ hasText: title })
+    await expect(unsafeRow).toBeVisible()
+    await expect(unsafeRow.locator("a")).toHaveCount(0)
+  }
 })

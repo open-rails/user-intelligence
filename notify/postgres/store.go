@@ -31,6 +31,12 @@ type Config struct {
 	// replaces its content. By default the update marks it unread again, in
 	// case its recipient missed the change. Neither makes a new notification.
 	QuietUpdates bool
+	// Prepare, when set, runs with the validated, bound mutations before
+	// Apply begins its transaction (or before ApplyTx takes its row locks).
+	// Its returned context is passed to the applying transaction and Changed,
+	// so external reads such as Contacts happen without holding row locks.
+	// Its error refuses the batch.
+	Prepare func(ctx context.Context, mutations []notify.Mutation) (context.Context, error)
 	// Changed, when set, runs in the applying transaction after each batch
 	// that showed or withdrew a notice, such as to send it. Its error refuses
 	// the batch.
@@ -58,6 +64,7 @@ type Store struct {
 	scope, appID                   string
 	directory                      notify.Directory
 	quietUpdates                   bool
+	prepare                        func(context.Context, []notify.Mutation) (context.Context, error)
 	changed                        func(context.Context, pgx.Tx, []Change) error
 	table, recipients, appErasures string
 }
@@ -71,7 +78,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
 		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, changed: cfg.Changed,
+	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 

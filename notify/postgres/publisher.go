@@ -57,9 +57,8 @@ func (p *publisher) apply(ctx context.Context, changes []notify.Mutation, transa
 	if err != nil {
 		return err
 	}
-	apply := func(batch pgx.Tx) error { return p.store.apply(ctx, batch, bound) }
 	if tx == nil {
-		return pgx.BeginFunc(ctx, p.store.pool, apply)
+		return p.store.Apply(ctx, bound)
 	}
-	return pgx.BeginFunc(ctx, tx, apply)
+	return p.store.ApplyTx(ctx, tx, bound)
 }

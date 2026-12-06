@@ -22,8 +22,17 @@ func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
 	}
+	batch, locked, err := s.validateBatch(mutations)
+	if err != nil {
+		return err
+	}
+	if s.prepare != nil {
+		if ctx, err = s.prepare(ctx, batch); err != nil {
+			return err
+		}
+	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return s.apply(ctx, tx, mutations)
+		return s.apply(ctx, tx, batch, locked)
 	})
 }
 
@@ -34,9 +43,10 @@ func (s *Store) Apply(ctx context.Context, mutations []notify.Mutation) error {
 // the notice's stored sequence: an equal or older one is ignored. An invalid
 // mutation or one whose visibility differs from its notice's refuses the whole
 // batch (ErrInvalid, ErrConflict); an unbound batch or one outside the store's
-// app is notify.ErrMisconfigured. Config.Changed then sees what it showed and
-// withdrew. Its savepoint keeps the batch atomic even if the caller handles an
-// error and commits other work.
+// app is notify.ErrMisconfigured. Config.Prepare runs before row locks are
+// taken; Config.Changed then sees what it showed and withdrew. Its savepoint
+// keeps the batch atomic even if the caller handles an error and commits other
+// work.
 func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
 	if len(mutations) == 0 {
 		return nil
@@ -44,14 +54,23 @@ func (s *Store) ApplyTx(ctx context.Context, tx pgx.Tx, mutations []notify.Mutat
 	if tx == nil {
 		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
 	}
-	return pgx.BeginFunc(ctx, tx, func(batch pgx.Tx) error {
-		return s.apply(ctx, batch, mutations)
+	batch, locked, err := s.validateBatch(mutations)
+	if err != nil {
+		return err
+	}
+	if s.prepare != nil {
+		if ctx, err = s.prepare(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return pgx.BeginFunc(ctx, tx, func(batchTx pgx.Tx) error {
+		return s.apply(ctx, batchTx, batch, locked)
 	})
 }
 
-func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutation) error {
+func (s *Store) validateBatch(mutations []notify.Mutation) ([]notify.Mutation, []notify.Recipient, error) {
 	if len(mutations) > hnotify.MaxMutations {
-		return fmt.Errorf("%w: at most %d mutations", hnotify.ErrInvalid, hnotify.MaxMutations)
+		return nil, nil, fmt.Errorf("%w: at most %d mutations", hnotify.ErrInvalid, hnotify.MaxMutations)
 	}
 	batch := make([]notify.Mutation, len(mutations))
 	recipients := make([]notify.Recipient, len(mutations))
@@ -59,14 +78,14 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 		// The publisher leaves these to the receiver; their absence means the
 		// host skipped Producer.Bind, which no retry of the batch can fix.
 		if in.Origin.System == "" || in.Origin.Scope == "" || in.Visibility == "" {
-			return fmt.Errorf("%w: batch not bound to a producer", notify.ErrMisconfigured)
+			return nil, nil, fmt.Errorf("%w: batch not bound to a producer", notify.ErrMisconfigured)
 		}
 		var err error
 		if batch[i], err = notify.ValidateMutation(in); err != nil {
-			return err
+			return nil, nil, err
 		}
 		if !s.visible(batch[i].Input) {
-			return fmt.Errorf("%w: producer app %q outside the store's app %q", notify.ErrMisconfigured, batch[i].AppID, s.appID)
+			return nil, nil, fmt.Errorf("%w: producer app %q outside the store's app %q", notify.ErrMisconfigured, batch[i].AppID, s.appID)
 		}
 		recipients[i] = batch[i].Recipient
 	}
@@ -74,8 +93,13 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, mutations []notify.Mutatio
 	// producer's input order. These locks also fence concurrent erasure.
 	locked, err := canonical(recipients)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	return batch, locked, nil
+}
+
+func (s *Store) apply(ctx context.Context, tx pgx.Tx, batch []notify.Mutation, locked []notify.Recipient) error {
+	var err error
 	if s.directory != nil {
 		users := slices.DeleteFunc(slices.Clone(locked), func(r notify.Recipient) bool { return r.Audience != notify.AudienceUser })
 		states, err := s.directory(ctx, tx, users)

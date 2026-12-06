@@ -487,3 +487,126 @@ func (base redirect) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.URL.Scheme, r.URL.Host = u.Scheme, u.Host
 	return http.DefaultTransport.RoundTrip(r)
 }
+
+// spySender records the exact message.Messages delivered to it.
+type spySender struct {
+	mu   sync.Mutex
+	sent []message.Message
+}
+
+func (s *spySender) Send(_ context.Context, m message.Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent = append(s.sent, m)
+	return nil
+}
+
+func (s *spySender) CheckHealth(context.Context) error { return nil }
+
+// A multi-scope outbox isolates enqueue, cancel, history and erasure per scope
+// while a single shared worker processes every scope.
+func TestMultiScopeIsolationAndEraseUserTx(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	spy := &spySender{}
+	c := &clock{now: time.Now().UTC().Truncate(time.Microsecond)}
+	o, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Email: spy, Now: c.Now})
+	must(t, err)
+
+	// Unscoped calls fail loudly when Config.Scope is empty.
+	if err := o.Email().Send(ctx, receipt("ntf_unscoped")); err == nil {
+		t.Fatal("unscoped Send succeeded without a default scope")
+	}
+	if _, err := o.List(ctx, outbox.ListOptions{UserID: ana}); err == nil {
+		t.Fatal("unscoped List succeeded without a default scope")
+	}
+	if err := o.EraseUser(ctx, ana); err == nil {
+		t.Fatal("unscoped EraseUser succeeded without a default scope")
+	}
+	if err := o.EraseAddress(ctx, "ana@example.com"); err == nil {
+		t.Fatal("unscoped EraseAddress succeeded without a default scope")
+	}
+	if _, err := o.ForScope(""); err == nil {
+		t.Fatal("ForScope accepted empty scope")
+	}
+	if _, err := o.ForScope("   "); err == nil {
+		t.Fatal("ForScope accepted whitespace scope")
+	}
+
+	scopeA, err := o.ForScope("tenant-a")
+	must(t, err)
+	scopeB, err := o.ForScope("tenant-b")
+	must(t, err)
+
+	// Same message ID in two scopes stays isolated and preserves Recipient.Name.
+	mA := receipt("ntf_shared")
+	mA.To.Name = "Ana Alpha"
+	mB := receipt("ntf_shared")
+	mB.To.Name = "Ana Beta"
+	must(t, scopeA.Email().Send(ctx, mA))
+	must(t, scopeB.Email().Send(ctx, mB))
+
+	other := receipt("ntf_other")
+	other.To.UserID = "other"
+	must(t, scopeA.Email().Send(ctx, other))
+
+	// CancelTx in scopeB never cancels scopeA's queued row.
+	must(t, scopeA.Email().Send(ctx, receipt("cancel:1")))
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return scopeB.CancelTx(ctx, tx, ana, "cancel:")
+	}))
+	if got := list(t, scopeA); len(got) != 2 {
+		t.Fatalf("scopeB cancel affected scopeA: %+v", got)
+	}
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return scopeA.CancelTx(ctx, tx, ana, "cancel:")
+	}))
+	if got := list(t, scopeA); len(got) != 1 {
+		t.Fatalf("scopeA cancel left %+v", got)
+	}
+
+	// One worker processes every scope.
+	n, err := o.Process(ctx)
+	must(t, err)
+	if n != 3 {
+		t.Fatalf("claimed %d, want 3 across both scopes", n)
+	}
+	names := map[string]bool{}
+	for _, m := range spy.sent {
+		names[m.To.Name] = true
+	}
+	if !names["Ana Alpha"] || !names["Ana Beta"] {
+		t.Fatalf("To.Name not preserved across outbox: %+v", spy.sent)
+	}
+	if got := list(t, scopeA); len(got) != 1 || got[0].Status != "sent" {
+		t.Fatalf("scopeA history %+v", got)
+	}
+	if got := list(t, scopeB); len(got) != 1 || got[0].Status != "sent" {
+		t.Fatalf("scopeB history %+v", got)
+	}
+
+	// EraseUserTx rolls back atomically with its transaction and only deletes
+	// (scope, userID) when committed.
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	must(t, o.EraseUserTx(ctx, tx, "tenant-a", ana))
+	must(t, tx.Rollback(ctx))
+	if got := list(t, scopeA); len(got) != 1 {
+		t.Fatalf("rolled-back EraseUserTx removed rows: %+v", got)
+	}
+
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		return o.EraseUserTx(ctx, tx, "tenant-a", ana)
+	}))
+	if got := list(t, scopeA); len(got) != 0 {
+		t.Fatalf("scopeA ana not erased: %+v", got)
+	}
+	if got := list(t, scopeB); len(got) != 1 {
+		t.Fatalf("scopeB ana was touched by scopeA erasure: %+v", got)
+	}
+	otherRecs, err := scopeA.List(ctx, outbox.ListOptions{UserID: "other"})
+	must(t, err)
+	if len(otherRecs) != 1 {
+		t.Fatalf("other user in scopeA was touched: %+v", otherRecs)
+	}
+}
