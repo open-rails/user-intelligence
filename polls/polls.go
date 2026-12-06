@@ -1,0 +1,432 @@
+// Package polls implements first-class single-select and multi-select polls
+// (max_choices >= 1) with optional subject attachment (e.g. a ContentKit post
+// or channel), authenticated or privacy-preserving anonymous voting, and exact
+// unique-voter percentage accounting.
+package polls
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	hnotify "github.com/open-rails/helpers/notify"
+)
+
+// Bounds enforced on poll questions, options, and votes.
+const (
+	MinOptions           = 2
+	MaxOptions           = 20
+	MaxScopeBytes        = 512
+	MaxQuestionLength    = 1000
+	MaxOptionLabelLength = 256
+	MaxImageKeyBytes     = 512
+	MaxLanguageBytes     = 32
+	MaxVisitorTokenBytes = 256
+	MaxSubjectIDBytes    = 512
+	MaxVoteOptionsInput  = 100
+	DefaultListLimit     = 50
+	MaxListLimit         = 100
+)
+
+var (
+	// ErrInvalid indicates invalid question, option, vote, or query input.
+	ErrInvalid = errors.New("polls: invalid input")
+	// ErrUnauthenticated is Identify's answer for a request without valid credentials.
+	ErrUnauthenticated = errors.New("polls: unauthenticated")
+	// ErrNotFound indicates the poll question does not exist in scope.
+	ErrNotFound = errors.New("polls: question not found")
+	// ErrPollClosed indicates the poll is inactive, not yet live, or past closes_at.
+	ErrPollClosed = errors.New("polls: poll is closed or not yet live")
+	// ErrTooManyChoices indicates more distinct options were submitted than max_choices allows.
+	ErrTooManyChoices = errors.New("polls: too many choices selected")
+	// ErrInvalidOption indicates one or more option IDs do not belong to the question.
+	ErrInvalidOption = errors.New("polls: invalid option for question")
+	// ErrAlreadyVoted indicates the viewer already voted on a poll that disallows vote changes.
+	ErrAlreadyVoted = errors.New("polls: viewer has already voted")
+)
+
+// Subject is an optional reference into another system, such as
+// {System: "contentkit", Type: "post", ID: "post_123"}. Nothing checks that it exists.
+type Subject struct {
+	System string `json:"system"`
+	Type   string `json:"type"`
+	ID     string `json:"id"`
+}
+
+// Option is one selectable choice in a poll question.
+// VoterShare is VoteCount / TotalVoters (0 when TotalVoters == 0), representing
+// the fraction of unique voters who selected this option. On multi-select polls
+// (MaxChoices > 1), VoterShare values across options can sum to more than 1.0.
+type Option struct {
+	ID         string  `json:"id"`
+	QuestionID string  `json:"question_id"`
+	Label      string  `json:"label"`
+	ImageKey   string  `json:"image_key,omitempty"`
+	Position   int     `json:"position"`
+	VoteCount  int64   `json:"vote_count"`
+	VoterShare float64 `json:"voter_share"`
+}
+
+// Question is a poll question with its ordered options, aggregate vote counts,
+// and the current viewer's selected option IDs.
+type Question struct {
+	ID              string     `json:"id"`
+	Scope           string     `json:"scope"`
+	Question        string     `json:"question"`
+	Language        string     `json:"language"`
+	MaxChoices      int        `json:"max_choices"`
+	AllowVoteChange bool       `json:"allow_vote_change"`
+	IsActive        bool       `json:"is_active"`
+	LiveAt          time.Time  `json:"live_at"`
+	ClosesAt        *time.Time `json:"closes_at"`
+	Subject         *Subject   `json:"subject"`
+	Options         []Option   `json:"options"`
+	TotalVoters     int64      `json:"total_voters"`
+	TotalVotes      int64      `json:"total_votes"`
+	ViewerChoices   []string   `json:"viewer_choices"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// IsOpen reports whether q is active, live, and not past ClosesAt at now.
+func (q Question) IsOpen(now time.Time) bool {
+	if !q.IsActive {
+		return false
+	}
+	if now.Before(q.LiveAt) {
+		return false
+	}
+	if q.ClosesAt != nil && !now.Before(*q.ClosesAt) {
+		return false
+	}
+	return true
+}
+
+// OptionInput defines one option when creating a poll question.
+type OptionInput struct {
+	ID       string `json:"id,omitempty"`
+	Label    string `json:"label"`
+	ImageKey string `json:"image_key,omitempty"`
+}
+
+// CreateQuestionInput creates a poll question with 2-20 options.
+type CreateQuestionInput struct {
+	ID              string        `json:"id,omitempty"`
+	Scope           string        `json:"scope"`
+	Question        string        `json:"question"`
+	Language        string        `json:"language,omitempty"`
+	MaxChoices      int           `json:"max_choices,omitempty"`
+	AllowVoteChange bool          `json:"allow_vote_change,omitempty"`
+	IsActive        *bool         `json:"is_active,omitempty"`
+	LiveAt          time.Time     `json:"live_at,omitempty"`
+	ClosesAt        *time.Time    `json:"closes_at,omitempty"`
+	Subject         *Subject      `json:"subject,omitempty"`
+	Options         []OptionInput `json:"options"`
+}
+
+// Bool returns a pointer to v for optional boolean inputs such as IsActive.
+func Bool(v bool) *bool { return &v }
+
+// ViewerRef identifies whose selections to populate in Question.ViewerChoices.
+// Set at most one of UserID or VisitorToken; leaving both empty yields empty ViewerChoices.
+type ViewerRef struct {
+	UserID       string
+	VisitorToken string
+}
+
+// ListQuestionsOptions filters ListQuestions.
+type ListQuestionsOptions struct {
+	Scope           string
+	Language        string
+	Subject         *Subject
+	Viewer          ViewerRef
+	IncludeClosed   bool
+	IncludeInactive bool
+	Limit           int
+}
+
+// VoteInput submits a viewer's selection(s) on a poll question.
+// Specify either UserID (authenticated) or VisitorToken (anonymous), never both.
+type VoteInput struct {
+	Scope        string   `json:"scope"`
+	QuestionID   string   `json:"question_id"`
+	OptionIDs    []string `json:"option_ids"`
+	UserID       string   `json:"user_id,omitempty"`
+	VisitorToken string   `json:"visitor_token,omitempty"`
+}
+
+// ValidatedVote is the canonical representation of a VoteInput ready for storage.
+// Raw VisitorToken is hashed into VisitorHash (32-byte SHA-256) and discarded.
+type ValidatedVote struct {
+	Scope       string
+	QuestionID  string
+	OptionIDs   []string
+	UserID      string
+	VisitorHash []byte
+}
+
+var (
+	keyRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+	languageRe = regexp.MustCompile(`^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$`)
+)
+
+// ValidKey reports whether v is a valid subject system or type:
+// 1-64 of a-z, 0-9, '-' and '_', starting with a letter.
+func ValidKey(v string) bool {
+	return keyRe.MatchString(v)
+}
+
+// HashVisitor computes the 32-byte scope-salted SHA-256 digest of scope + ":" + token.
+// Raw visitor tokens and raw IP addresses are never stored.
+func HashVisitor(scope, token string) []byte {
+	sum := sha256.Sum256([]byte(scope + ":" + token))
+	return sum[:]
+}
+
+// ComputeVoterShare computes voteCount / totalVoters, returning 0 when totalVoters <= 0.
+func ComputeVoterShare(voteCount, totalVoters int64) float64 {
+	if totalVoters <= 0 || voteCount <= 0 {
+		return 0
+	}
+	return float64(voteCount) / float64(totalVoters)
+}
+
+// ValidateScope validates and trims a tenant/site scope.
+func ValidateScope(scope string) (string, error) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" || len(scope) > MaxScopeBytes || !utf8.ValidString(scope) || strings.ContainsRune(scope, 0) {
+		return "", fmt.Errorf("%w: scope must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxScopeBytes)
+	}
+	return scope, nil
+}
+
+// ValidateUUID validates and canonicalizes a nonzero UUID string.
+func ValidateUUID(field, id string) (string, error) {
+	id = strings.TrimSpace(id)
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
+		return "", fmt.Errorf("%w: %s must be a nonzero UUID", ErrInvalid, field)
+	}
+	return u.String(), nil
+}
+
+// ValidateUserID canonicalizes a non-empty user UUID via helpers/notify.CanonicalID.
+func ValidateUserID(id string) (string, error) {
+	c, err := hnotify.CanonicalID(id)
+	if err != nil {
+		return "", fmt.Errorf("%w: user ID must be a nonzero UUID", ErrInvalid)
+	}
+	return c, nil
+}
+
+// ValidateVisitorToken validates and trims an opaque first-party visitor token.
+func ValidateVisitorToken(token string) (string, error) {
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > MaxVisitorTokenBytes || !utf8.ValidString(token) || strings.ContainsRune(token, 0) {
+		return "", fmt.Errorf("%w: visitor token must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxVisitorTokenBytes)
+	}
+	return token, nil
+}
+
+// ValidateLanguage validates an optional BCP-47 language tag (empty returns "").
+func ValidateLanguage(lang string) (string, error) {
+	lang = strings.TrimSpace(lang)
+	if lang == "" {
+		return "", nil
+	}
+	if len(lang) > MaxLanguageBytes || !languageRe.MatchString(lang) {
+		return "", fmt.Errorf("%w: invalid language %q", ErrInvalid, lang)
+	}
+	return lang, nil
+}
+
+// ValidateSubject accepts nil or a complete Subject reference.
+func ValidateSubject(s *Subject) (*Subject, error) {
+	if s == nil {
+		return nil, nil
+	}
+	system := strings.TrimSpace(s.System)
+	kind := strings.TrimSpace(s.Type)
+	id := strings.TrimSpace(s.ID)
+	if !ValidKey(system) || !ValidKey(kind) || id == "" || len(id) > MaxSubjectIDBytes || strings.ContainsRune(id, 0) || !utf8.ValidString(id) {
+		return nil, fmt.Errorf("%w: subject needs a valid system, type and ID", ErrInvalid)
+	}
+	return &Subject{System: system, Type: kind, ID: id}, nil
+}
+
+// ValidateViewerRef validates an optional ViewerRef for read operations and
+// returns canonical (userID, visitorHash).
+func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
+	uidRaw := strings.TrimSpace(v.UserID)
+	tokRaw := strings.TrimSpace(v.VisitorToken)
+	if uidRaw != "" && tokRaw != "" {
+		return "", nil, fmt.Errorf("%w: viewer must specify either user_id or visitor_token, not both", ErrInvalid)
+	}
+	if uidRaw != "" {
+		uid, err := ValidateUserID(uidRaw)
+		if err != nil {
+			return "", nil, err
+		}
+		return uid, nil, nil
+	}
+	if tokRaw != "" {
+		tok, err := ValidateVisitorToken(tokRaw)
+		if err != nil {
+			return "", nil, err
+		}
+		return "", HashVisitor(scope, tok), nil
+	}
+	return "", nil, nil
+}
+
+// ValidateCreateQuestion checks in and returns its canonical copy.
+// Zero MaxChoices defaults to 1 (single-select); nil IsActive defaults to true;
+// empty Language defaults to "en".
+func ValidateCreateQuestion(in CreateQuestionInput) (CreateQuestionInput, error) {
+	var err error
+	if in.Scope, err = ValidateScope(in.Scope); err != nil {
+		return CreateQuestionInput{}, err
+	}
+	if in.ID != "" {
+		if in.ID, err = ValidateUUID("question ID", in.ID); err != nil {
+			return CreateQuestionInput{}, err
+		}
+	}
+	in.Question = strings.TrimSpace(in.Question)
+	if in.Question == "" || !utf8.ValidString(in.Question) || strings.ContainsRune(in.Question, 0) || utf8.RuneCountInString(in.Question) > MaxQuestionLength {
+		return CreateQuestionInput{}, fmt.Errorf("%w: question must be 1-%d characters", ErrInvalid, MaxQuestionLength)
+	}
+	if in.Language == "" {
+		in.Language = "en"
+	} else {
+		if in.Language, err = ValidateLanguage(in.Language); err != nil {
+			return CreateQuestionInput{}, err
+		}
+	}
+	if len(in.Options) < MinOptions || len(in.Options) > MaxOptions {
+		return CreateQuestionInput{}, fmt.Errorf("%w: options must have %d-%d choices", ErrInvalid, MinOptions, MaxOptions)
+	}
+	if in.MaxChoices == 0 {
+		in.MaxChoices = 1
+	}
+	if in.MaxChoices < 1 || in.MaxChoices > len(in.Options) {
+		return CreateQuestionInput{}, fmt.Errorf("%w: max_choices must be between 1 and %d", ErrInvalid, len(in.Options))
+	}
+	if in.IsActive == nil {
+		in.IsActive = Bool(true)
+	} else {
+		in.IsActive = Bool(*in.IsActive)
+	}
+	if !in.LiveAt.IsZero() {
+		in.LiveAt = in.LiveAt.UTC().Truncate(time.Microsecond)
+	}
+	if in.ClosesAt != nil {
+		if in.ClosesAt.IsZero() {
+			return CreateQuestionInput{}, fmt.Errorf("%w: closes_at must be nonzero when set", ErrInvalid)
+		}
+		closed := in.ClosesAt.UTC().Truncate(time.Microsecond)
+		if !in.LiveAt.IsZero() && !closed.After(in.LiveAt) {
+			return CreateQuestionInput{}, fmt.Errorf("%w: closes_at must be after live_at", ErrInvalid)
+		}
+		in.ClosesAt = &closed
+	}
+	if in.Subject, err = ValidateSubject(in.Subject); err != nil {
+		return CreateQuestionInput{}, err
+	}
+
+	opts := make([]OptionInput, len(in.Options))
+	seenIDs := make(map[string]struct{}, len(in.Options))
+	for i, opt := range in.Options {
+		if opt.ID != "" {
+			opt.ID, err = ValidateUUID("option ID", opt.ID)
+			if err != nil {
+				return CreateQuestionInput{}, err
+			}
+			if _, dup := seenIDs[opt.ID]; dup {
+				return CreateQuestionInput{}, fmt.Errorf("%w: duplicate option ID %q", ErrInvalid, opt.ID)
+			}
+			seenIDs[opt.ID] = struct{}{}
+		}
+		opt.Label = strings.TrimSpace(opt.Label)
+		if opt.Label == "" || !utf8.ValidString(opt.Label) || strings.ContainsRune(opt.Label, 0) || utf8.RuneCountInString(opt.Label) > MaxOptionLabelLength {
+			return CreateQuestionInput{}, fmt.Errorf("%w: option %d label must be 1-%d characters", ErrInvalid, i, MaxOptionLabelLength)
+		}
+		opt.ImageKey = strings.TrimSpace(opt.ImageKey)
+		if opt.ImageKey != "" && (len(opt.ImageKey) > MaxImageKeyBytes || !utf8.ValidString(opt.ImageKey) || strings.ContainsRune(opt.ImageKey, 0)) {
+			return CreateQuestionInput{}, fmt.Errorf("%w: option %d image_key exceeds %d bytes or is invalid UTF-8", ErrInvalid, i, MaxImageKeyBytes)
+		}
+		opts[i] = opt
+	}
+	in.Options = opts
+	return in, nil
+}
+
+// ValidateVote checks in, deduplicates OptionIDs preserving order, validates
+// actor identity (UserID XOR VisitorToken), and hashes VisitorToken server-side.
+func ValidateVote(in VoteInput) (ValidatedVote, error) {
+	scope, err := ValidateScope(in.Scope)
+	if err != nil {
+		return ValidatedVote{}, err
+	}
+	qid, err := ValidateUUID("question_id", in.QuestionID)
+	if err != nil {
+		return ValidatedVote{}, err
+	}
+	if len(in.OptionIDs) == 0 {
+		return ValidatedVote{}, fmt.Errorf("%w: option_ids must be non-empty", ErrInvalid)
+	}
+	if len(in.OptionIDs) > MaxVoteOptionsInput {
+		return ValidatedVote{}, fmt.Errorf("%w: too many option_ids entries", ErrTooManyChoices)
+	}
+
+	dedup := make([]string, 0, len(in.OptionIDs))
+	seen := make(map[string]struct{}, len(in.OptionIDs))
+	for _, raw := range in.OptionIDs {
+		oid, err := ValidateUUID("option_id", raw)
+		if err != nil {
+			return ValidatedVote{}, err
+		}
+		if _, ok := seen[oid]; ok {
+			continue
+		}
+		seen[oid] = struct{}{}
+		dedup = append(dedup, oid)
+	}
+
+	uidRaw := strings.TrimSpace(in.UserID)
+	tokRaw := strings.TrimSpace(in.VisitorToken)
+	if uidRaw != "" && tokRaw != "" {
+		return ValidatedVote{}, fmt.Errorf("%w: vote must specify either user_id or visitor_token, not both", ErrInvalid)
+	}
+	if uidRaw == "" && tokRaw == "" {
+		return ValidatedVote{}, fmt.Errorf("%w: vote requires authenticated user_id or visitor_token", ErrInvalid)
+	}
+
+	var userID string
+	var visitorHash []byte
+	if uidRaw != "" {
+		userID, err = ValidateUserID(uidRaw)
+		if err != nil {
+			return ValidatedVote{}, err
+		}
+	} else {
+		tok, err := ValidateVisitorToken(tokRaw)
+		if err != nil {
+			return ValidatedVote{}, err
+		}
+		visitorHash = HashVisitor(scope, tok)
+	}
+
+	return ValidatedVote{
+		Scope:       scope,
+		QuestionID:  qid,
+		OptionIDs:   dedup,
+		UserID:      userID,
+		VisitorHash: visitorHash,
+	}, nil
+}
