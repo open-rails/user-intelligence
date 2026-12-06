@@ -52,7 +52,7 @@ func TestSignedHTTPPublisher(t *testing.T) {
 	}
 	sink := publisher(s.url, "comments", commentsSecret)
 	retrying := func(left int) hnotify.Publication {
-		n := notice(alice, "subscription:7:payment_failed")
+		n := notice(alice, "subscription:7:payment_method_failed")
 		n.Data = json.RawMessage(fmt.Sprintf(`{"retries_left":%d}`, left))
 		return n
 	}

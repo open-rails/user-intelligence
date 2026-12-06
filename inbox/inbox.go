@@ -61,8 +61,19 @@ type Producer struct {
 	// Rules also sends its notices of a kind, by email, SMS or both, when a
 	// publication shows one: first, or again after a withdrawal. An update
 	// sends nothing more, and a kind without a rule stays in the inbox. Keys
-	// are kinds, lowercase dotted words such as "openrails.payment_failed".
+	// are kinds (lowercase dotted words such as "openrails.payment_method_failed"),
+	// prefix wildcards ("openrails.*"), or "*" for every kind from this
+	// producer. An exact match overrides a prefix wildcard, a longer prefix
+	// wildcard overrides a shorter one, and any prefix wildcard overrides "*".
 	Rules map[string]Rule
+	// Contacts, when set, names whose people this producer's notices address
+	// in Config.Contacts (Tenant and Issuer). An empty Tenant defaults to
+	// Origin.Scope; an empty Issuer means the host's own users.
+	Contacts message.Scope
+	// From, when set, replaces the email sender's default From address for
+	// notices from this producer when Config.BrandFrom does not name the
+	// notice's brand.
+	From *message.Address
 }
 
 // Rule is how a kind of notice is sent besides the inbox.
@@ -88,6 +99,21 @@ type remote struct {
 	secrets []webhook.Secret
 }
 
+// UserEraser erases a user's records in scope inside the host's account-erasure
+// transaction. Stores such as journey/postgres.Store and recovery/postgres.Store
+// satisfy this interface directly via their EraseUserTx method.
+type UserEraser interface {
+	EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error
+}
+
+// UserEraserFunc adapts a function to UserEraser.
+type UserEraserFunc func(ctx context.Context, tx pgx.Tx, scope, userID string) error
+
+// EraseUserTx calls f(ctx, tx, scope, userID).
+func (f UserEraserFunc) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	return f(ctx, tx, scope, userID)
+}
+
 // Config is the host's inbox.
 type Config struct {
 	// Pool reaches the schema notify/postgres.Migrate and
@@ -107,11 +133,29 @@ type Config struct {
 	QuietUpdates bool
 	Producers    []Producer
 	// Outbox sends the notices producers' Rules name, queued in the
-	// transaction that applies them: it is on the inbox's database.
+	// transaction that applies them (in the notice's inbox scope): it is on
+	// the inbox's database. When set, EraseUserTx also deletes the user's
+	// outbox records in the same transaction.
 	Outbox *outbox.Outbox
+	// Erasers are optional additional User Intelligence stores (such as
+	// journey/postgres.Store and recovery/postgres.Store) invoked atomically
+	// inside EraseUserTx in the same transaction.
+	Erasers []UserEraser
 	// Contacts is the host's directory (AuthKit's Client.Contacts()): where
-	// a notice is sent. Required with Rules.
+	// a notice is sent. Required with Rules. Read outside the applying
+	// transaction.
 	Contacts message.Contacts
+	// BrandFrom maps a notice's brand key (data.brand, matching
+	// email.Config.Brands) to the email From address used for that brand.
+	// When absent, Producer.From (if set) or the email transport's default
+	// From is used.
+	BrandFrom map[string]message.Address
+	// Greeting, when set, returns a greeting line (such as "Hi Alice,")
+	// prepended as a paragraph before an email's body when Contacts returns
+	// a non-empty recipient Name. Return "" to omit the greeting. When nil,
+	// the body is sent unchanged (Recipient.Name is still copied onto the
+	// message for custom senders).
+	Greeting func(name, locale string) string
 	// Unsubscribe signs marketing email's one-click unsubscribe links;
 	// required with a marketing email rule.
 	Unsubscribe *Unsubscribe
@@ -121,12 +165,16 @@ type Config struct {
 
 // Inbox is a configured inbox, safe for concurrent use.
 type Inbox struct {
-	cfg         Config
-	producers   map[string]Producer
-	remotes     map[string]remote
-	rules       map[notify.OriginScope]map[string]Rule
-	unsubscribe *unsubscriber
-	log         *slog.Logger
+	cfg           Config
+	producers     map[string]Producer
+	remotes       map[string]remote
+	rules         map[notify.OriginScope]map[string]Rule
+	contactScopes map[notify.OriginScope]message.Scope
+	producerFrom  map[notify.OriginScope]*message.Address
+	brandFrom     map[string]message.Address
+	unsubscribe   *unsubscriber
+	erasers       []UserEraser
+	log           *slog.Logger
 }
 
 // New checks cfg. It neither migrates nor opens connections.
@@ -138,10 +186,29 @@ func New(cfg Config) (*Inbox, error) {
 	if _, err := postgres.New(cfg.Pool, postgres.Config{Schema: cfg.Schema, Scope: "inbox", AppID: cfg.AppID}); err != nil {
 		return nil, fmt.Errorf("inbox: %w", err)
 	}
-	in := &Inbox{cfg: cfg, producers: make(map[string]Producer, len(cfg.Producers)), remotes: map[string]remote{},
-		rules: map[notify.OriginScope]map[string]Rule{}, log: cfg.Logger}
+	in := &Inbox{
+		cfg:           cfg,
+		producers:     make(map[string]Producer, len(cfg.Producers)),
+		remotes:       map[string]remote{},
+		rules:         map[notify.OriginScope]map[string]Rule{},
+		contactScopes: map[notify.OriginScope]message.Scope{},
+		producerFrom:  map[notify.OriginScope]*message.Address{},
+		brandFrom:     make(map[string]message.Address, len(cfg.BrandFrom)),
+		log:           cfg.Logger,
+	}
 	if in.log == nil {
 		in.log = slog.Default()
+	}
+	for _, e := range cfg.Erasers {
+		if e != nil {
+			in.erasers = append(in.erasers, e)
+		}
+	}
+	for brand, addr := range cfg.BrandFrom {
+		if err := checkBrandFrom(brand, addr); err != nil {
+			return nil, fmt.Errorf("inbox: %w", err)
+		}
+		in.brandFrom[brand] = addr
 	}
 	if cfg.Unsubscribe != nil {
 		var err error
@@ -175,6 +242,19 @@ func New(cfg Config) (*Inbox, error) {
 		origins[p.Origin] = p.Name
 		if err := in.checkRules(p.Rules); err != nil {
 			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
+		}
+		if err := checkContactsScope(p.Contacts); err != nil {
+			return nil, fmt.Errorf("inbox: producer %q: %w", p.Name, err)
+		}
+		if p.From != nil {
+			if err := checkAddress(*p.From); err != nil {
+				return nil, fmt.Errorf("inbox: producer %q from: %w", p.Name, err)
+			}
+			cp := *p.From
+			in.producerFrom[p.Origin] = &cp
+		}
+		if p.Contacts != (message.Scope{}) {
+			in.contactScopes[p.Origin] = p.Contacts
 		}
 		if len(p.Rules) > 0 {
 			in.rules[p.Origin] = maps.Clone(p.Rules)
@@ -215,6 +295,9 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
 	if in.cfg.Outbox != nil {
+		if len(in.rules) > 0 {
+			cfg.Prepare = in.prepare()
+		}
 		cfg.Changed = in.send(scope)
 	}
 	return postgres.New(in.cfg.Pool, cfg)
@@ -233,8 +316,10 @@ func (in *Inbox) EraseUser(ctx context.Context, scope, userID string) error {
 }
 
 // EraseUserTx joins the host's account erasure: it deletes the user's inbox,
-// fences delayed publications (postgres.Store.EraseRecipientTx) and blanks the
-// text of their feedback.
+// fences delayed publications (postgres.Store.EraseRecipientTx), blanks the
+// text of their feedback and, when configured, deletes their outbox records
+// and invokes every registered Config.Erasers hook (such as journey and
+// recovery) in scope in the same transaction.
 func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	store, err := in.Store(scope)
 	if err != nil {
@@ -247,7 +332,26 @@ func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err := store.EraseRecipientTx(ctx, tx, notify.User(userID)); err != nil {
 		return err
 	}
-	return answers.EraseCustomerTx(ctx, tx, userID)
+	if err := answers.EraseCustomerTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	if in.cfg.Outbox != nil || len(in.erasers) > 0 {
+		canonicalID, err := hnotify.CanonicalID(userID)
+		if err != nil {
+			return err
+		}
+		if in.cfg.Outbox != nil {
+			if err := in.cfg.Outbox.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
+				return err
+			}
+		}
+		for _, e := range in.erasers {
+			if err := e.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Publisher is a declared producer's in-process channel into scope's inbox,

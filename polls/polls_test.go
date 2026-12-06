@@ -1,0 +1,180 @@
+package polls
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testUserA = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	testQID   = "0193a6f2-0000-7000-8000-000000000010"
+	testOpt1  = "0193a6f2-0000-7000-8000-000000000011"
+	testOpt2  = "0193a6f2-0000-7000-8000-000000000012"
+	testOpt3  = "0193a6f2-0000-7000-8000-000000000013"
+)
+
+func TestValidateCreateQuestionDefaultsAndBounds(t *testing.T) {
+	in := CreateQuestionInput{
+		Scope:    " site-main ",
+		Question: "  Which formats do you prefer? ",
+		Subject:  &Subject{System: "contentkit", Type: "post", ID: " post_42 "},
+		Options: []OptionInput{
+			{Label: "  Video "},
+			{Label: "Audio", ImageKey: " img/audio.png "},
+			{Label: "Text"},
+		},
+	}
+	got, err := ValidateCreateQuestion(in)
+	if err != nil {
+		t.Fatalf("ValidateCreateQuestion failed: %v", err)
+	}
+	if got.Scope != "site-main" || got.Question != "Which formats do you prefer?" {
+		t.Fatalf("unexpected trimmed fields: %+v", got)
+	}
+	if got.Language != "en" || got.MaxChoices != 1 || got.IsActive == nil || !*got.IsActive {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+	if got.Subject == nil || got.Subject.ID != "post_42" {
+		t.Fatalf("unexpected subject: %+v", got.Subject)
+	}
+	if got.Options[0].Label != "Video" || got.Options[1].ImageKey != "img/audio.png" {
+		t.Fatalf("unexpected options: %+v", got.Options)
+	}
+
+	// Multi-select up to len(Options) is valid.
+	in.MaxChoices = 3
+	if got, err = ValidateCreateQuestion(in); err != nil || got.MaxChoices != 3 {
+		t.Fatalf("multi-select max_choices=3: got=%+v err=%v", got, err)
+	}
+
+	// Invalid cases.
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	tooManyOpts := make([]OptionInput, MaxOptions+1)
+	for i := range tooManyOpts {
+		tooManyOpts[i] = OptionInput{Label: "Choice"}
+	}
+	cases := map[string]func(*CreateQuestionInput){
+		"empty scope":       func(c *CreateQuestionInput) { c.Scope = "  " },
+		"empty question":    func(c *CreateQuestionInput) { c.Question = "\n\t" },
+		"long question":     func(c *CreateQuestionInput) { c.Question = strings.Repeat("é", MaxQuestionLength+1) },
+		"bad language":      func(c *CreateQuestionInput) { c.Language = "en US!" },
+		"too few options":   func(c *CreateQuestionInput) { c.Options = []OptionInput{{Label: "Only one"}} },
+		"too many options":  func(c *CreateQuestionInput) { c.Options = tooManyOpts },
+		"negative choices":  func(c *CreateQuestionInput) { c.MaxChoices = -1 },
+		"choices > options": func(c *CreateQuestionInput) { c.MaxChoices = 4 },
+		"blank option":      func(c *CreateQuestionInput) { c.Options[1].Label = "  " },
+		"dup option id": func(c *CreateQuestionInput) {
+			c.Options[0].ID = testOpt1
+			c.Options[1].ID = strings.ToUpper(testOpt1)
+		},
+		"closes <= live": func(c *CreateQuestionInput) {
+			c.LiveAt = now
+			c.ClosesAt = &past
+		},
+		"partial subject": func(c *CreateQuestionInput) {
+			c.Subject = &Subject{System: "contentkit", Type: "", ID: "post_1"}
+		},
+		"bad subject system": func(c *CreateQuestionInput) {
+			c.Subject = &Subject{System: "ContentKit", Type: "post", ID: "post_1"}
+		},
+	}
+	for name, mutate := range cases {
+		c := CreateQuestionInput{
+			Scope:    "site-main",
+			Question: "Pick one",
+			Options:  []OptionInput{{Label: "A"}, {Label: "B"}, {Label: "C"}},
+		}
+		mutate(&c)
+		if _, err := ValidateCreateQuestion(c); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: got %v, want ErrInvalid", name, err)
+		}
+	}
+}
+
+func TestValidateVoteDeduplicatesAndHashesVisitor(t *testing.T) {
+	got, err := ValidateVote(VoteInput{
+		Scope:      "site-main",
+		QuestionID: strings.ToUpper(testQID),
+		OptionIDs:  []string{strings.ToUpper(testOpt2), testOpt1, testOpt2},
+		UserID:     strings.ToUpper(testUserA),
+	})
+	if err != nil {
+		t.Fatalf("ValidateVote user failed: %v", err)
+	}
+	if got.QuestionID != testQID || got.UserID != testUserA || len(got.VisitorHash) != 0 {
+		t.Fatalf("unexpected validated vote: %+v", got)
+	}
+	if !slices.Equal(got.OptionIDs, []string{testOpt2, testOpt1}) {
+		t.Fatalf("deduplicated option IDs = %v, want [%s %s]", got.OptionIDs, testOpt2, testOpt1)
+	}
+
+	anon, err := ValidateVote(VoteInput{
+		Scope:        "site-main",
+		QuestionID:   testQID,
+		OptionIDs:    []string{testOpt1},
+		VisitorToken: "vis-token-123",
+	})
+	if err != nil {
+		t.Fatalf("ValidateVote visitor failed: %v", err)
+	}
+	if anon.UserID != "" || len(anon.VisitorHash) != 32 {
+		t.Fatalf("expected 32-byte visitor hash, got %+v", anon)
+	}
+	// Scope-salted: different scope produces different hash for the same token.
+	otherHash := HashVisitor("site-other", "vis-token-123")
+	if bytes.Equal(anon.VisitorHash, otherHash) {
+		t.Fatal("visitor hash must be salted by scope")
+	}
+
+	// Rejects empty options, missing actor, and both actors.
+	for name, in := range map[string]VoteInput{
+		"empty options": {Scope: "s", QuestionID: testQID, UserID: testUserA},
+		"bad option":    {Scope: "s", QuestionID: testQID, OptionIDs: []string{"not-uuid"}, UserID: testUserA},
+		"no actor":      {Scope: "s", QuestionID: testQID, OptionIDs: []string{testOpt1}},
+		"both actors":   {Scope: "s", QuestionID: testQID, OptionIDs: []string{testOpt1}, UserID: testUserA, VisitorToken: "v1"},
+	} {
+		if _, err := ValidateVote(in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: got %v, want ErrInvalid", name, err)
+		}
+	}
+}
+
+func TestComputeVoterShareAndIsOpen(t *testing.T) {
+	if s := ComputeVoterShare(0, 0); s != 0 {
+		t.Fatalf("0/0 = %v, want 0", s)
+	}
+	if s := ComputeVoterShare(2, 2); s != 1.0 {
+		t.Fatalf("2/2 = %v, want 1.0", s)
+	}
+	if s := ComputeVoterShare(1, 2); s != 0.5 {
+		t.Fatalf("1/2 = %v, want 0.5", s)
+	}
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+
+	q := Question{IsActive: true, LiveAt: past, ClosesAt: &future}
+	if !q.IsOpen(now) {
+		t.Fatal("active live open question reported closed")
+	}
+	q.IsActive = false
+	if q.IsOpen(now) {
+		t.Fatal("inactive question reported open")
+	}
+	q.IsActive = true
+	q.LiveAt = future
+	if q.IsOpen(now) {
+		t.Fatal("future question reported open")
+	}
+	q.LiveAt = past
+	q.ClosesAt = &past
+	if q.IsOpen(now) {
+		t.Fatal("expired question reported open")
+	}
+}

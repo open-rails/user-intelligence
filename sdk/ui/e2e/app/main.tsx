@@ -97,7 +97,7 @@ function App() {
           <div data-testid="notification-inbox">
             <NotificationInbox
               client={client}
-              pageSize={1}
+              pageSize={Number(params.get("page-size")) || 1}
               onSignIn={() => {}}
               renderItem={params.has("notification-default") ? () => null : (item) => <p>{item.origin.id}</p>}
             />

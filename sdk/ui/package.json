@@ -38,6 +38,14 @@
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react.js"
     },
+    "./journey": {
+      "types": "./dist/journey.d.ts",
+      "import": "./dist/journey.js"
+    },
+    "./polls": {
+      "types": "./dist/polls.d.ts",
+      "import": "./dist/polls.js"
+    },
     "./locales/*": {
       "types": "./dist/locales/*.d.ts",
       "import": "./dist/locales/*.js"

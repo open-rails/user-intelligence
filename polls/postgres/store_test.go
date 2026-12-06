@@ -1,0 +1,607 @@
+package postgres
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/open-rails/user-intelligence/polls"
+)
+
+const (
+	alice = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	bob   = "8ef39e53-19fe-4438-a152-31ef7471fa1d"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func database(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL polls tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	check(t, err)
+	schema := "crm_polls_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	check(t, Migrate(t.Context(), pool, schema))
+	db, err := sql.Open("pgx", url)
+	check(t, err)
+	defer db.Close()
+	check(t, MigrateDB(t.Context(), db, schema))
+	check(t, Validate(t.Context(), pool, schema))
+	return pool, schema
+}
+
+func newStore(t *testing.T, pool *pgxpool.Pool, schema string, now func() time.Time) *Store {
+	t.Helper()
+	s, err := New(pool, Config{Schema: schema, Now: now})
+	check(t, err)
+	return s
+}
+
+func approxEqual(a, b float64) bool {
+	return math.Abs(a-b) < 1e-9
+}
+
+func TestSingleSelectAndValidation(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	q, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "Favorite release cadence?",
+		Options: []polls.OptionInput{
+			{Label: "Weekly"},
+			{Label: "Monthly"},
+			{Label: "Quarterly"},
+		},
+	})
+	check(t, err)
+	if q.MaxChoices != 1 || q.AllowVoteChange || !q.IsActive || len(q.Options) != 3 {
+		t.Fatalf("unexpected created question: %+v", q)
+	}
+
+	// Single-select rejects 2 choices with ErrTooManyChoices.
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{q.Options[0].ID, q.Options[1].ID},
+		UserID:     alice,
+	}); !errors.Is(err, polls.ErrTooManyChoices) {
+		t.Fatalf("2 choices on max_choices=1: got %v, want ErrTooManyChoices", err)
+	}
+
+	// Valid single-select vote succeeds.
+	voted, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{q.Options[1].ID},
+		UserID:     strings.ToUpper(alice),
+	})
+	check(t, err)
+	if voted.TotalVoters != 1 || voted.TotalVotes != 1 || !slices.Equal(voted.ViewerChoices, []string{q.Options[1].ID}) {
+		t.Fatalf("unexpected voted state: %+v", voted)
+	}
+	if voted.Options[1].VoteCount != 1 || !approxEqual(voted.Options[1].VoterShare, 1.0) {
+		t.Fatalf("unexpected option 1 stats: %+v", voted.Options[1])
+	}
+
+	// Second vote when allow_vote_change=false returns ErrAlreadyVoted.
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{q.Options[0].ID},
+		UserID:     alice,
+	}); !errors.Is(err, polls.ErrAlreadyVoted) {
+		t.Fatalf("second vote without allow_vote_change: got %v, want ErrAlreadyVoted", err)
+	}
+
+	// Option belonging to another question returns ErrInvalidOption.
+	otherQ, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "Other question?",
+		Options:  []polls.OptionInput{{Label: "Yes"}, {Label: "No"}},
+	})
+	check(t, err)
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{otherQ.Options[0].ID},
+		UserID:     bob,
+	}); !errors.Is(err, polls.ErrInvalidOption) {
+		t.Fatalf("cross-question option: got %v, want ErrInvalidOption", err)
+	}
+}
+
+func TestMultiSelectVoterShareAndVoteChange(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	q, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:           "tenant-a",
+		Question:        "Pick up to 3 topics",
+		MaxChoices:      3,
+		AllowVoteChange: true,
+		Options: []polls.OptionInput{
+			{Label: "Go"},
+			{Label: "Postgres"},
+			{Label: "React"},
+			{Label: "Design"},
+		},
+	})
+	check(t, err)
+	optA, optB, optC, optD := q.Options[0].ID, q.Options[1].ID, q.Options[2].ID, q.Options[3].ID
+
+	// Exceeding max_choices=3 is rejected.
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{optA, optB, optC, optD},
+		UserID:     alice,
+	}); !errors.Is(err, polls.ErrTooManyChoices) {
+		t.Fatalf("4 choices on max_choices=3: got %v, want ErrTooManyChoices", err)
+	}
+
+	// Voter 1 (alice) picks [A, B] (with a duplicate A that deduplicates cleanly).
+	_, err = s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{optA, optB, optA},
+		UserID:     alice,
+	})
+	check(t, err)
+
+	// Voter 2 (bob) picks [A].
+	// TotalVoters = 2, TotalVotes = 3:
+	//   A: 2 votes -> 100% of unique voters (1.0)
+	//   B: 1 vote  ->  50% of unique voters (0.5)
+	//   C: 0 votes ->   0% of unique voters (0.0)
+	res, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{optA},
+		UserID:     bob,
+	})
+	check(t, err)
+	if res.TotalVoters != 2 || res.TotalVotes != 3 {
+		t.Fatalf("totals = (voters=%d, votes=%d), want (2, 3)", res.TotalVoters, res.TotalVotes)
+	}
+	if res.Options[0].VoteCount != 2 || !approxEqual(res.Options[0].VoterShare, 1.0) {
+		t.Fatalf("option A = %+v, want count=2 share=1.0", res.Options[0])
+	}
+	if res.Options[1].VoteCount != 1 || !approxEqual(res.Options[1].VoterShare, 0.5) {
+		t.Fatalf("option B = %+v, want count=1 share=0.5", res.Options[1])
+	}
+	if res.Options[2].VoteCount != 0 || !approxEqual(res.Options[2].VoterShare, 0.0) {
+		t.Fatalf("option C = %+v, want count=0 share=0.0", res.Options[2])
+	}
+	if !slices.Equal(res.ViewerChoices, []string{optA}) {
+		t.Fatalf("bob viewer_choices = %v, want [%s]", res.ViewerChoices, optA)
+	}
+
+	// AllowVoteChange=true: alice replaces [A, B] with [B, C, D] atomically.
+	changed, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: q.ID,
+		OptionIDs:  []string{optD, optB, optC},
+		UserID:     alice,
+	})
+	check(t, err)
+	if changed.TotalVoters != 2 || changed.TotalVotes != 4 {
+		t.Fatalf("after vote change: totals = (voters=%d, votes=%d), want (2, 4)", changed.TotalVoters, changed.TotalVotes)
+	}
+	// ViewerChoices ordered by option position ASC.
+	if !slices.Equal(changed.ViewerChoices, []string{optB, optC, optD}) {
+		t.Fatalf("alice viewer_choices = %v, want [%s %s %s]", changed.ViewerChoices, optB, optC, optD)
+	}
+	for i, wantCount := range []int64{1, 1, 1, 1} {
+		if changed.Options[i].VoteCount != wantCount || !approxEqual(changed.Options[i].VoterShare, 0.5) {
+			t.Fatalf("option %d = %+v, want count=%d share=0.5", i, changed.Options[i], wantCount)
+		}
+	}
+}
+
+func TestConcurrentVotesNeverExceedMaxChoices(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	// 1. allow_vote_change=false: exactly 1 concurrent submission succeeds,
+	// all others fail with ErrAlreadyVoted, and stored choices <= max_choices.
+	qLocked, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:           "tenant-a",
+		Question:        "Pick up to 3 (locked)",
+		MaxChoices:      3,
+		AllowVoteChange: false,
+		Options: []polls.OptionInput{
+			{Label: "1"}, {Label: "2"}, {Label: "3"}, {Label: "4"}, {Label: "5"},
+		},
+	})
+	check(t, err)
+
+	var succeeded atomic.Int32
+	var alreadyVoted atomic.Int32
+	var unexpectedErr atomic.Value
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			o1 := qLocked.Options[idx%5].ID
+			o2 := qLocked.Options[(idx+1)%5].ID
+			o3 := qLocked.Options[(idx+2)%5].ID
+			_, err := s.Vote(t.Context(), polls.VoteInput{
+				Scope:      "tenant-a",
+				QuestionID: qLocked.ID,
+				OptionIDs:  []string{o1, o2, o3},
+				UserID:     alice,
+			})
+			switch {
+			case err == nil:
+				succeeded.Add(1)
+			case errors.Is(err, polls.ErrAlreadyVoted):
+				alreadyVoted.Add(1)
+			default:
+				unexpectedErr.Store(err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if v := unexpectedErr.Load(); v != nil {
+		t.Fatalf("unexpected concurrent error: %v", v)
+	}
+	if succeeded.Load() != 1 || alreadyVoted.Load() != 11 {
+		t.Fatalf("locked concurrency: succeeded=%d alreadyVoted=%d, want 1 and 11", succeeded.Load(), alreadyVoted.Load())
+	}
+	got, err := s.GetQuestion(t.Context(), "tenant-a", qLocked.ID, polls.ViewerRef{UserID: alice})
+	check(t, err)
+	if len(got.ViewerChoices) != 3 || got.TotalVoters != 1 || got.TotalVotes != 3 {
+		t.Fatalf("locked concurrent final state violated max_choices: %+v", got)
+	}
+
+	// 2. allow_vote_change=true: all concurrent replacements serialize cleanly
+	// without deadlocks and final count never exceeds max_choices.
+	qChange, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:           "tenant-a",
+		Question:        "Pick up to 2 (changeable)",
+		MaxChoices:      2,
+		AllowVoteChange: true,
+		Options: []polls.OptionInput{
+			{Label: "1"}, {Label: "2"}, {Label: "3"}, {Label: "4"},
+		},
+	})
+	check(t, err)
+
+	var changeErr atomic.Value
+	start2 := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start2
+			o1 := qChange.Options[idx%4].ID
+			o2 := qChange.Options[(idx+1)%4].ID
+			if _, err := s.Vote(t.Context(), polls.VoteInput{
+				Scope:      "tenant-a",
+				QuestionID: qChange.ID,
+				OptionIDs:  []string{o1, o2},
+				UserID:     alice,
+			}); err != nil {
+				changeErr.Store(err)
+			}
+		}(i)
+	}
+	close(start2)
+	wg.Wait()
+
+	if v := changeErr.Load(); v != nil {
+		t.Fatalf("concurrent vote change error: %v", v)
+	}
+	got2, err := s.GetQuestion(t.Context(), "tenant-a", qChange.ID, polls.ViewerRef{UserID: alice})
+	check(t, err)
+	if len(got2.ViewerChoices) != 2 || got2.TotalVoters != 1 || got2.TotalVotes != 2 {
+		t.Fatalf("changeable concurrent final state violated max_choices: %+v", got2)
+	}
+}
+
+func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, func() time.Time { return now })
+
+	postSubj := &polls.Subject{System: "contentkit", Type: "post", ID: "post_101"}
+	chanSubj := &polls.Subject{System: "contentkit", Type: "channel", ID: "ch_news"}
+
+	// Live poll attached to post_101 (en).
+	qPost, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:      "tenant-a",
+		Question:   "Rate this post",
+		Language:   "en",
+		MaxChoices: 2,
+		LiveAt:     now.Add(-time.Hour),
+		Subject:    postSubj,
+		Options:    []polls.OptionInput{{Label: "Helpful"}, {Label: "Clear"}, {Label: "Too long"}},
+	})
+	check(t, err)
+
+	// Live poll attached to channel (es).
+	_, err = s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "¿Tema próximo?",
+		Language: "es",
+		LiveAt:   now.Add(-30 * time.Minute),
+		Subject:  chanSubj,
+		Options:  []polls.OptionInput{{Label: "Uno"}, {Label: "Dos"}},
+	})
+	check(t, err)
+
+	// Future scheduled poll (should not appear in default ListQuestions and reject votes).
+	qFuture, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "Future poll",
+		LiveAt:   now.Add(2 * time.Hour),
+		Options:  []polls.OptionInput{{Label: "A"}, {Label: "B"}},
+	})
+	check(t, err)
+
+	// Other scope poll (must never leak into tenant-a).
+	_, err = s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-b",
+		Question: "Tenant B poll",
+		Subject:  postSubj,
+		LiveAt:   now.Add(-time.Hour),
+		Options:  []polls.OptionInput{{Label: "X"}, {Label: "Y"}},
+	})
+	check(t, err)
+
+	// Anonymous visitor votes on qPost.
+	voted, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:        "tenant-a",
+		QuestionID:   qPost.ID,
+		OptionIDs:    []string{qPost.Options[0].ID, qPost.Options[1].ID},
+		VisitorToken: "anon-visitor-token-1",
+	})
+	check(t, err)
+	if voted.TotalVoters != 1 || voted.TotalVotes != 2 || !slices.Equal(voted.ViewerChoices, []string{qPost.Options[0].ID, qPost.Options[1].ID}) {
+		t.Fatalf("anonymous vote result: %+v", voted)
+	}
+
+	// Another scope cannot vote on tenant-a's question.
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:        "tenant-b",
+		QuestionID:   qPost.ID,
+		OptionIDs:    []string{qPost.Options[0].ID},
+		VisitorToken: "anon-visitor-token-1",
+	}); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-scope vote: got %v, want ErrNotFound", err)
+	}
+
+	// Future poll rejects votes with ErrPollClosed.
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:        "tenant-a",
+		QuestionID:   qFuture.ID,
+		OptionIDs:    []string{qFuture.Options[0].ID},
+		VisitorToken: "anon-visitor-token-1",
+	}); !errors.Is(err, polls.ErrPollClosed) {
+		t.Fatalf("future poll vote: got %v, want ErrPollClosed", err)
+	}
+
+	// ListQuestions filters by subject and populates anonymous viewer_choices.
+	listed, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
+		Scope:   "tenant-a",
+		Subject: postSubj,
+		Viewer:  polls.ViewerRef{VisitorToken: "anon-visitor-token-1"},
+	})
+	check(t, err)
+	if len(listed) != 1 || listed[0].ID != qPost.ID || !slices.Equal(listed[0].ViewerChoices, []string{qPost.Options[0].ID, qPost.Options[1].ID}) {
+		t.Fatalf("subject list = %+v", listed)
+	}
+
+	// Language filter returns only Spanish poll.
+	esList, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
+		Scope:    "tenant-a",
+		Language: "es",
+	})
+	check(t, err)
+	if len(esList) != 1 || esList[0].Language != "es" {
+		t.Fatalf("es list = %+v", esList)
+	}
+
+	// Scheduled closes_at rejects votes once clock reaches closes_at, while GetQuestion still reads it.
+	closesSoon := now.Add(15 * time.Minute)
+	qExpiring, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "Expiring poll",
+		LiveAt:   now.Add(-5 * time.Minute),
+		ClosesAt: &closesSoon,
+		Options:  []polls.OptionInput{{Label: "Now"}, {Label: "Later"}},
+	})
+	check(t, err)
+	now = closesSoon
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: qExpiring.ID,
+		OptionIDs:  []string{qExpiring.Options[0].ID},
+		UserID:     bob,
+	}); !errors.Is(err, polls.ErrPollClosed) {
+		t.Fatalf("expired closes_at vote: got %v, want ErrPollClosed", err)
+	}
+	if _, err := s.GetQuestion(t.Context(), "tenant-a", qExpiring.ID, polls.ViewerRef{}); err != nil {
+		t.Fatalf("GetQuestion on expired poll failed: %v", err)
+	}
+	now = time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	// CloseQuestion closes qPost, removes it from active list, and rejects further votes.
+	closed, err := s.CloseQuestion(t.Context(), "tenant-a", qPost.ID)
+	check(t, err)
+	if closed.IsActive || closed.TotalVoters != 1 {
+		t.Fatalf("closed question = %+v", closed)
+	}
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-a",
+		QuestionID: qPost.ID,
+		OptionIDs:  []string{qPost.Options[2].ID},
+		UserID:     bob,
+	}); !errors.Is(err, polls.ErrPollClosed) {
+		t.Fatalf("vote after CloseQuestion: got %v, want ErrPollClosed", err)
+	}
+	activeAfterClose, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
+		Scope:   "tenant-a",
+		Subject: postSubj,
+	})
+	check(t, err)
+	if len(activeAfterClose) != 0 {
+		t.Fatalf("closed question still in active list: %+v", activeAfterClose)
+	}
+}
+
+func TestEraseUserTxAtomicRollbackAndScopeIsolation(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	// Structural check matching inbox.UserEraser without importing inbox.
+	type userEraser interface {
+		EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error
+	}
+	var _ userEraser = s
+
+	qA, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:      "tenant-a",
+		Question:   "Tenant A poll",
+		MaxChoices: 2,
+		Options:    []polls.OptionInput{{Label: "A"}, {Label: "B"}},
+	})
+	check(t, err)
+	qB, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-b",
+		Question: "Tenant B poll",
+		Options:  []polls.OptionInput{{Label: "X"}, {Label: "Y"}},
+	})
+	check(t, err)
+
+	// Alice, Bob, and an anonymous visitor vote in tenant-a; Alice also votes in tenant-b.
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[0].ID, qA.Options[1].ID}, UserID: alice})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[0].ID}, UserID: bob})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[1].ID}, VisitorToken: "vis-keep"})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-b", QuestionID: qB.ID, OptionIDs: []string{qB.Options[0].ID}, UserID: alice})
+	check(t, err)
+
+	// 1. Rolled-back transaction leaves Alice's votes intact.
+	tx, err := pool.Begin(t.Context())
+	check(t, err)
+	check(t, s.EraseUserTx(t.Context(), tx, "tenant-a", strings.ToUpper(alice)))
+	check(t, tx.Rollback(t.Context()))
+
+	afterRollback, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{UserID: alice})
+	check(t, err)
+	if afterRollback.TotalVoters != 3 || len(afterRollback.ViewerChoices) != 2 {
+		t.Fatalf("rollback did not preserve votes: %+v", afterRollback)
+	}
+
+	// 2. Committed transaction deletes only Alice's votes in tenant-a.
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseUserTx(t.Context(), tx, "tenant-a", alice)
+	}))
+
+	afterCommit, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{UserID: alice})
+	check(t, err)
+	if afterCommit.TotalVoters != 2 || afterCommit.TotalVotes != 2 || len(afterCommit.ViewerChoices) != 0 {
+		t.Fatalf("after commit tenant-a state = %+v, want 2 voters / 2 votes / 0 alice choices", afterCommit)
+	}
+	// Bob's and anonymous visitor's votes are untouched.
+	bobView, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{UserID: bob})
+	check(t, err)
+	if !slices.Equal(bobView.ViewerChoices, []string{qA.Options[0].ID}) {
+		t.Fatalf("bob choices altered: %v", bobView.ViewerChoices)
+	}
+	anonView, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{VisitorToken: "vis-keep"})
+	check(t, err)
+	if !slices.Equal(anonView.ViewerChoices, []string{qA.Options[1].ID}) {
+		t.Fatalf("anon choices altered: %v", anonView.ViewerChoices)
+	}
+	// Alice's vote in tenant-b is untouched.
+	otherScope, err := s.GetQuestion(t.Context(), "tenant-b", qB.ID, polls.ViewerRef{UserID: alice})
+	check(t, err)
+	if otherScope.TotalVoters != 1 || !slices.Equal(otherScope.ViewerChoices, []string{qB.Options[0].ID}) {
+		t.Fatalf("tenant-b altered: %+v", otherScope)
+	}
+	// Nil tx rejected.
+	if err := s.EraseUserTx(t.Context(), nil, "tenant-a", alice); !errors.Is(err, polls.ErrInvalid) {
+		t.Fatalf("nil tx: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestTableCheckConstraints(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+	q, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-a",
+		Question: "Check test",
+		Options:  []polls.OptionInput{{Label: "A"}, {Label: "B"}},
+	})
+	check(t, err)
+
+	qTable := pgx.Identifier{schema, "poll_questions"}.Sanitize()
+	vTable := pgx.Identifier{schema, "poll_votes"}.Sanitize()
+
+	// max_choices < 1 rejected at SQL layer.
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO `+qTable+` (scope,question,max_choices) VALUES ('tenant-a','Bad',0)`,
+	); err == nil {
+		t.Error("expected max_choices=0 to fail CHECK")
+	}
+	// XOR user_id / visitor_hash enforced at SQL layer.
+	hash := polls.HashVisitor("tenant-a", "tok")
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO `+vTable+` (scope,question_id,option_id,user_id,visitor_hash) VALUES ($1,$2,$3,$4,$5)`,
+		"tenant-a", q.ID, q.Options[0].ID, alice, hash,
+	); err == nil {
+		t.Error("expected both user_id and visitor_hash to fail CHECK")
+	}
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO `+vTable+` (scope,question_id,option_id,user_id,visitor_hash) VALUES ($1,$2,$3,NULL,NULL)`,
+		"tenant-a", q.ID, q.Options[0].ID,
+	); err == nil {
+		t.Error("expected neither user_id nor visitor_hash to fail CHECK")
+	}
+	// Short visitor_hash rejected.
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO `+vTable+` (scope,question_id,option_id,visitor_hash) VALUES ($1,$2,$3,$4)`,
+		"tenant-a", q.ID, q.Options[0].ID, []byte("short"),
+	); err == nil {
+		t.Error("expected short visitor_hash to fail CHECK")
+	}
+}

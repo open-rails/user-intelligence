@@ -116,6 +116,7 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	if c.userID != nil {
 		m.To.UserID = *c.userID
 	}
+	m.To.Name = c.content.ToName
 	sender := o.cfg.Email
 	if c.channel == ChannelSMS {
 		sender, m.To.Phone = o.cfg.SMS, c.address
