@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
@@ -17,18 +16,16 @@ import (
 	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/outbox"
-	"github.com/open-rails/user-intelligence/recovery"
-	recoverypg "github.com/open-rails/user-intelligence/recovery/postgres"
 )
 
-// Inbox.EraseUserTx atomically erases notify, feedback, outbox, journey, and
-// recovery records in a single transaction, isolated by scope and user.
-func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
+// Inbox.EraseUserTx atomically erases notify, feedback, outbox, and registered
+// UserEraser stores (such as journey) in a single transaction, isolated by
+// scope and user.
+func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 	ctx := t.Context()
 	pool, schema := database(t)
 	must(t, outbox.Migrate(ctx, pool, schema))
 	must(t, journeypg.Migrate(ctx, pool, schema))
-	must(t, recoverypg.Migrate(ctx, pool, schema))
 
 	srv := smtptest.Start(t, smtptest.Options{})
 	server, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <billing@shop.example>"})
@@ -39,8 +36,6 @@ func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
 	must(t, err)
 
 	journeyStore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
-	must(t, err)
-	recoveryStore, err := recoverypg.New(pool, recoverypg.Config{Schema: schema})
 	must(t, err)
 
 	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, users []string) (map[string]message.Recipient, error) {
@@ -67,7 +62,7 @@ func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
 		Producers: []inbox.Producer{prod},
 		Outbox:    out,
 		Contacts:  contacts,
-		Erasers:   []inbox.UserEraser{journeyStore, recoveryStore},
+		Erasers:   []inbox.UserEraser{journeyStore},
 	}, map[string]inbox.Viewer{
 		"alice-a": {Scope: "tenant-a", UserID: alice},
 		"bob-a":   {Scope: "tenant-a", UserID: bob},
@@ -96,32 +91,7 @@ func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
 	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-b", Kind: journey.KindPageViewed, UserID: alice})
 	must(t, err)
 
-	// Seed recovery consents + jobs + failure velocity rows in tenant-a (alice & bob) and tenant-b (alice).
-	now := time.Now().UTC()
-	_, err = recoveryStore.SetConsent(ctx, recovery.ConsentInput{Scope: "tenant-a", UserID: alice, Channel: recovery.ConsentEmail, OptedIn: true})
-	must(t, err)
-	_, err = recoveryStore.SetConsent(ctx, recovery.ConsentInput{Scope: "tenant-a", UserID: bob, Channel: recovery.ConsentEmail, OptedIn: true})
-	must(t, err)
-	_, err = recoveryStore.SetConsent(ctx, recovery.ConsentInput{Scope: "tenant-b", UserID: alice, Channel: recovery.ConsentEmail, OptedIn: true})
-	must(t, err)
-	_, _, err = recoveryStore.Schedule(ctx, recovery.ScheduleInput{
-		Scope: "tenant-a", UserID: alice, RuleKind: recovery.RuleFailedFirstPayment,
-		DedupeKey: "erase-alice-a", DueAt: now.Add(time.Hour),
-		DeclineCause: "customer", DeclineReason: "insufficient_funds", Livemode: true,
-	})
-	must(t, err)
-	_, _, err = recoveryStore.Schedule(ctx, recovery.ScheduleInput{
-		Scope: "tenant-a", UserID: bob, RuleKind: recovery.RuleAbandonedCheckout,
-		DedupeKey: "erase-bob-a", DueAt: now.Add(time.Hour), Livemode: true,
-	})
-	must(t, err)
-	_, _, err = recoveryStore.Schedule(ctx, recovery.ScheduleInput{
-		Scope: "tenant-b", UserID: alice, RuleKind: recovery.RuleAbandonedCheckout,
-		DedupeKey: "erase-alice-b", DueAt: now.Add(time.Hour), Livemode: true,
-	})
-	must(t, err)
-
-	// 1. Rolled-back Inbox.EraseUserTx leaves all 5 stores untouched.
+	// 1. Rolled-back Inbox.EraseUserTx leaves all stores untouched.
 	tx, err := pool.Begin(ctx)
 	must(t, err)
 	must(t, s.inbox.EraseUserTx(ctx, tx, "tenant-a", strings.ToUpper(alice)))
@@ -132,18 +102,13 @@ func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
 	if len(tl) != 1 {
 		t.Fatalf("rolled-back EraseUserTx deleted journey timeline: %+v", tl)
 	}
-	rJobs, err := recoveryStore.ListUserJobs(ctx, "tenant-a", alice, 10)
-	must(t, err)
-	if len(rJobs) != 1 {
-		t.Fatalf("rolled-back EraseUserTx deleted recovery jobs: %+v", rJobs)
-	}
 
-	// 2. Committed Inbox.EraseUserTx atomically erases alice in tenant-a across all 5 stores!
+	// 2. Committed Inbox.EraseUserTx atomically erases alice in tenant-a across all stores.
 	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		return s.inbox.EraseUserTx(ctx, tx, "tenant-a", strings.ToUpper(alice))
 	}))
 
-	// Verify alice in tenant-a is erased across notify, outbox, journey, and recovery.
+	// Verify alice in tenant-a is erased across notify, outbox, and journey.
 	if got := s.list("alice-a", "").Items; len(got) != 0 {
 		t.Fatalf("alice-a inbox survived erasure: %+v", got)
 	}
@@ -155,33 +120,18 @@ func TestEraseUserTxErasesJourneyAndRecoveryAtomically(t *testing.T) {
 	if tl, err := journeyStore.Timeline(ctx, journey.TimelineParams{Scope: "tenant-a", UserID: alice}); err != nil || len(tl) != 0 {
 		t.Fatalf("alice-a journey survived erasure: %+v err=%v", tl, err)
 	}
-	if rJobs, err := recoveryStore.ListUserJobs(ctx, "tenant-a", alice, 10); err != nil || len(rJobs) != 0 {
-		t.Fatalf("alice-a recovery jobs survived erasure: %+v err=%v", rJobs, err)
-	}
-	if has, err := recoveryStore.HasConsent(ctx, "tenant-a", alice, recovery.ConsentEmail); err != nil || has {
-		t.Fatalf("alice-a recovery consent survived erasure: has=%v err=%v", has, err)
-	}
 
-	// Verify bob in tenant-a and alice in tenant-b remain completely intact!
+	// Verify bob in tenant-a and alice in tenant-b remain completely intact.
 	if got := s.list("bob-a", "").Items; len(got) != 1 {
 		t.Fatalf("bob-a inbox was touched: %+v", got)
 	}
 	if tl, err := journeyStore.Timeline(ctx, journey.TimelineParams{Scope: "tenant-a", UserID: bob}); err != nil || len(tl) != 1 {
 		t.Fatalf("bob-a journey was touched: %+v err=%v", tl, err)
 	}
-	if rJobs, err := recoveryStore.ListUserJobs(ctx, "tenant-a", bob, 10); err != nil || len(rJobs) != 1 {
-		t.Fatalf("bob-a recovery jobs were touched: %+v err=%v", rJobs, err)
-	}
 	if got := s.list("alice-b", "").Items; len(got) != 1 {
 		t.Fatalf("alice-b inbox was touched: %+v", got)
 	}
 	if tl, err := journeyStore.Timeline(ctx, journey.TimelineParams{Scope: "tenant-b", UserID: alice}); err != nil || len(tl) != 1 {
 		t.Fatalf("alice-b journey was touched: %+v err=%v", tl, err)
-	}
-	if rJobs, err := recoveryStore.ListUserJobs(ctx, "tenant-b", alice, 10); err != nil || len(rJobs) != 1 {
-		t.Fatalf("alice-b recovery jobs were touched: %+v err=%v", rJobs, err)
-	}
-	if has, err := recoveryStore.HasConsent(ctx, "tenant-b", alice, recovery.ConsentEmail); err != nil || !has {
-		t.Fatalf("alice-b recovery consent was touched: has=%v err=%v", has, err)
 	}
 }

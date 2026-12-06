@@ -485,14 +485,20 @@ func TestPruneAndRunPruner(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- s.RunPruner(ctx, 10*time.Millisecond)
+		done <- s.RunPruner(ctx, 20*time.Millisecond)
 	}()
-	time.Sleep(40 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+s.events).Scan(&remaining))
+		if remaining == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("RunPruner returned %v, want context.Canceled", err)
 	}
-	check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+s.events).Scan(&remaining))
 	if remaining != 2 {
 		t.Fatalf("remaining events after RunPruner = %d, want 2", remaining)
 	}
