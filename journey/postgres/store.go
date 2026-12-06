@@ -49,6 +49,7 @@ type Store struct {
 	pool           *pgxpool.Pool
 	events         string
 	links          string
+	funnels        string
 	sink           journey.Sink
 	unlinkedRetain time.Duration
 	linkedRetain   time.Duration
@@ -88,6 +89,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		pool:           pool,
 		events:         schema + `.journey_events`,
 		links:          schema + `.journey_visitor_links`,
+		funnels:        schema + `.journey_funnels`,
 		sink:           cfg.Sink,
 		unlinkedRetain: unlinked,
 		linkedRetain:   linked,
