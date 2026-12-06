@@ -38,6 +38,10 @@
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react.js"
     },
+    "./journey": {
+      "types": "./dist/journey.d.ts",
+      "import": "./dist/journey.js"
+    },
     "./locales/*": {
       "types": "./dist/locales/*.d.ts",
       "import": "./dist/locales/*.js"

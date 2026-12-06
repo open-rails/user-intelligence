@@ -22,6 +22,7 @@ export default defineConfig({
         index: src("index.ts"),
         client: src("client/index.ts"),
         react: src("react/index.ts"),
+        journey: src("journey.ts"),
         ...Object.fromEntries(LOCALES.map((l) => [`locales/${l}`, src(`locales/${l}.ts`)])),
       },
       formats: ["es"],
