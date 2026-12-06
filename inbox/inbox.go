@@ -99,6 +99,21 @@ type remote struct {
 	secrets []webhook.Secret
 }
 
+// UserEraser erases a user's records in scope inside the host's account-erasure
+// transaction. Stores such as journey/postgres.Store and recovery/postgres.Store
+// satisfy this interface directly via their EraseUserTx method.
+type UserEraser interface {
+	EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error
+}
+
+// UserEraserFunc adapts a function to UserEraser.
+type UserEraserFunc func(ctx context.Context, tx pgx.Tx, scope, userID string) error
+
+// EraseUserTx calls f(ctx, tx, scope, userID).
+func (f UserEraserFunc) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	return f(ctx, tx, scope, userID)
+}
+
 // Config is the host's inbox.
 type Config struct {
 	// Pool reaches the schema notify/postgres.Migrate and
@@ -122,6 +137,10 @@ type Config struct {
 	// the inbox's database. When set, EraseUserTx also deletes the user's
 	// outbox records in the same transaction.
 	Outbox *outbox.Outbox
+	// Erasers are optional additional User Intelligence stores (such as
+	// journey/postgres.Store and recovery/postgres.Store) invoked atomically
+	// inside EraseUserTx in the same transaction.
+	Erasers []UserEraser
 	// Contacts is the host's directory (AuthKit's Client.Contacts()): where
 	// a notice is sent. Required with Rules. Read outside the applying
 	// transaction.
@@ -154,6 +173,7 @@ type Inbox struct {
 	producerFrom  map[notify.OriginScope]*message.Address
 	brandFrom     map[string]message.Address
 	unsubscribe   *unsubscriber
+	erasers       []UserEraser
 	log           *slog.Logger
 }
 
@@ -178,6 +198,11 @@ func New(cfg Config) (*Inbox, error) {
 	}
 	if in.log == nil {
 		in.log = slog.Default()
+	}
+	for _, e := range cfg.Erasers {
+		if e != nil {
+			in.erasers = append(in.erasers, e)
+		}
 	}
 	for brand, addr := range cfg.BrandFrom {
 		if err := checkBrandFrom(brand, addr); err != nil {
@@ -292,8 +317,9 @@ func (in *Inbox) EraseUser(ctx context.Context, scope, userID string) error {
 
 // EraseUserTx joins the host's account erasure: it deletes the user's inbox,
 // fences delayed publications (postgres.Store.EraseRecipientTx), blanks the
-// text of their feedback and, when Config.Outbox is set, deletes their outbox
-// records in scope.
+// text of their feedback and, when configured, deletes their outbox records
+// and invokes every registered Config.Erasers hook (such as journey and
+// recovery) in scope in the same transaction.
 func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	store, err := in.Store(scope)
 	if err != nil {
@@ -309,13 +335,20 @@ func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err := answers.EraseCustomerTx(ctx, tx, userID); err != nil {
 		return err
 	}
-	if in.cfg.Outbox != nil {
+	if in.cfg.Outbox != nil || len(in.erasers) > 0 {
 		canonicalID, err := hnotify.CanonicalID(userID)
 		if err != nil {
 			return err
 		}
-		if err := in.cfg.Outbox.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
-			return err
+		if in.cfg.Outbox != nil {
+			if err := in.cfg.Outbox.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
+				return err
+			}
+		}
+		for _, e := range in.erasers {
+			if err := e.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
