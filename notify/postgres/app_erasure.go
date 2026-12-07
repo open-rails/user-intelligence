@@ -46,17 +46,16 @@ func (s *Store) AppErasedRecipients(ctx context.Context, audience notify.Audienc
 	if limit < 1 || limit > 1000 {
 		return nil, fmt.Errorf("%w: erasure page limit must be 1-1000", hnotify.ErrInvalid)
 	}
-	var from *string
+	var afterID string
 	if after != "" {
 		id, err := hnotify.CanonicalID(after)
 		if err != nil {
 			return nil, err
 		}
-		from = &id
+		afterID = id
 	}
-	rows, err := s.pool.Query(ctx, `SELECT recipient FROM `+s.recipients+` r WHERE scope=$1 AND audience=$2 AND ($3::uuid IS NULL OR recipient>$3) AND
-(erased_at IS NOT NULL OR EXISTS(SELECT 1 FROM `+s.appErasures+` f WHERE f.scope=r.scope AND f.audience=r.audience AND f.recipient=r.recipient AND f.app_id=$4))
-ORDER BY recipient LIMIT $5`, s.scope, audience, from, appID, limit)
+	query, args := s.appErasedRecipientsQuery(audience, appID, afterID, limit)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -69,4 +68,20 @@ ORDER BY recipient LIMIT $5`, s.scope, audience, from, appID, limit)
 		out[i] = notify.Recipient{Audience: audience, ID: id}
 	}
 	return out, nil
+}
+
+func (s *Store) appErasedRecipientsQuery(audience notify.Audience, appID, afterID string, limit int) (string, []any) {
+	args := []any{s.scope, audience, appID, limit}
+	afterFilter := ``
+	if afterID != "" {
+		args = append(args, afterID)
+		afterFilter = ` AND recipient>$5`
+	}
+	query := `SELECT recipient FROM (
+	(SELECT recipient FROM ` + s.recipients + ` WHERE scope=$1 AND audience=$2 AND erased_at IS NOT NULL` + afterFilter + ` ORDER BY recipient LIMIT $4)
+	UNION
+	(SELECT recipient FROM ` + s.appErasures + ` WHERE scope=$1 AND audience=$2 AND app_id=$3` + afterFilter + ` ORDER BY recipient LIMIT $4)
+) erased
+ORDER BY recipient LIMIT $4`
+	return query, args
 }

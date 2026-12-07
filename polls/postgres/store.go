@@ -5,9 +5,9 @@ package postgres
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -59,7 +59,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	}, nil
 }
 
-const questionColumns = `id::text,scope,question,language,max_choices,allow_vote_change,is_active,live_at,closes_at,subject_system,subject_type,subject_id,created_at,updated_at`
+const questionColumns = `id::text,scope,question,language,max_choices,allow_vote_change,is_active,live_at,closes_at,subject_system,subject_type,subject_id,total_voters,created_at,updated_at`
 
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -82,6 +82,7 @@ func scanQuestion(row pgx.Row) (polls.Question, error) {
 		&subSys,
 		&subType,
 		&subID,
+		&q.TotalVoters,
 		&q.CreatedAt,
 		&q.UpdatedAt,
 	)
@@ -322,25 +323,20 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 }
 
 // Vote atomically records or replaces a viewer's option selections inside a
-// single Postgres transaction. It acquires FOR SHARE on the question row and a
-// per-(scope, question, actor) transaction advisory lock so concurrent
-// multi-select submissions can never exceed max_choices or bypass allow_vote_change.
+// single Postgres transaction. It acquires FOR NO KEY UPDATE on the question
+// row so concurrent submissions serialize cleanly while maintaining exact
+// denormalized total_voters and per-option vote_count totals without deadlocks.
 func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, error) {
 	v, err := polls.ValidateVote(in)
 	if err != nil {
 		return polls.Question{}, err
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
-	actorKey := "u:" + v.UserID
-	if v.UserID == "" {
-		actorKey = "v:" + hex.EncodeToString(v.VisitorHash)
-	}
-	lockKey := v.Scope + ":" + v.QuestionID + ":" + actorKey
 
 	var updated polls.Question
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q, err := scanQuestion(tx.QueryRow(ctx,
-			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE`,
+			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL FOR NO KEY UPDATE`,
 			v.Scope, v.QuestionID,
 		))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -348,11 +344,6 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 		}
 		if err != nil {
 			return fmt.Errorf("polls: load question for vote: %w", err)
-		}
-
-		// Serialize concurrent submissions for the same (scope, question, actor).
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
-			return fmt.Errorf("polls: lock actor vote: %w", err)
 		}
 
 		if !q.IsOpen(now) {
@@ -388,41 +379,50 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 			}
 		}
 
-		// Check whether this actor already voted.
-		var existingCount int64
-		if v.UserID != "" {
-			err = tx.QueryRow(ctx,
-				`SELECT count(*)::bigint FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3`,
-				v.Scope, v.QuestionID, v.UserID,
-			).Scan(&existingCount)
-		} else {
-			err = tx.QueryRow(ctx,
-				`SELECT count(*)::bigint FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND visitor_hash=$3`,
-				v.Scope, v.QuestionID, v.VisitorHash,
-			).Scan(&existingCount)
-		}
-		if err != nil {
-			return fmt.Errorf("polls: check existing vote: %w", err)
-		}
-
-		if existingCount > 0 {
-			if !q.AllowVoteChange {
+		// Check or clear existing selections for this actor using the
+		// (scope, question_id, user_id|visitor_hash) partial indexes.
+		var prevOptionIDs []string
+		var hadPrev bool
+		if !q.AllowVoteChange {
+			var exists bool
+			if v.UserID != "" {
+				err = tx.QueryRow(ctx,
+					`SELECT EXISTS(SELECT 1 FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3)`,
+					v.Scope, v.QuestionID, v.UserID,
+				).Scan(&exists)
+			} else {
+				err = tx.QueryRow(ctx,
+					`SELECT EXISTS(SELECT 1 FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND visitor_hash=$3)`,
+					v.Scope, v.QuestionID, v.VisitorHash,
+				).Scan(&exists)
+			}
+			if err != nil {
+				return fmt.Errorf("polls: check existing vote: %w", err)
+			}
+			if exists {
 				return polls.ErrAlreadyVoted
 			}
+		} else {
+			var delRows pgx.Rows
 			if v.UserID != "" {
-				_, err = tx.Exec(ctx,
-					`DELETE FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3`,
+				delRows, err = tx.Query(ctx,
+					`DELETE FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3 RETURNING option_id::text`,
 					v.Scope, v.QuestionID, v.UserID,
 				)
 			} else {
-				_, err = tx.Exec(ctx,
-					`DELETE FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND visitor_hash=$3`,
+				delRows, err = tx.Query(ctx,
+					`DELETE FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND visitor_hash=$3 RETURNING option_id::text`,
 					v.Scope, v.QuestionID, v.VisitorHash,
 				)
 			}
 			if err != nil {
 				return fmt.Errorf("polls: clear previous vote: %w", err)
 			}
+			prevOptionIDs, err = pgx.CollectRows(delRows, pgx.RowTo[string])
+			if err != nil {
+				return fmt.Errorf("polls: scan previous vote: %w", err)
+			}
+			hadPrev = len(prevOptionIDs) > 0
 		}
 
 		var userArg, visitorArg any
@@ -431,13 +431,51 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 		} else {
 			visitorArg = v.VisitorHash
 		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO `+s.votes+` (scope,question_id,option_id,user_id,visitor_hash,created_at)
+SELECT $1,$2,oid,$4,$5,$6 FROM unnest($3::uuid[]) AS oid`,
+			v.Scope, v.QuestionID, v.OptionIDs, userArg, visitorArg, now,
+		); err != nil {
+			return fmt.Errorf("polls: insert vote: %w", err)
+		}
+
+		// Apply exact net vote_count deltas to affected options only.
+		deltas := make(map[string]int64, len(prevOptionIDs)+len(v.OptionIDs))
+		for _, oid := range prevOptionIDs {
+			deltas[oid]--
+		}
 		for _, oid := range v.OptionIDs {
+			deltas[oid]++
+		}
+		changedIDs := make([]string, 0, len(deltas))
+		for oid, d := range deltas {
+			if d != 0 {
+				changedIDs = append(changedIDs, oid)
+			}
+		}
+		if len(changedIDs) > 0 {
+			slices.Sort(changedIDs)
+			changedDeltas := make([]int64, len(changedIDs))
+			for i, oid := range changedIDs {
+				changedDeltas[i] = deltas[oid]
+			}
 			if _, err := tx.Exec(ctx,
-				`INSERT INTO `+s.votes+` (scope,question_id,option_id,user_id,visitor_hash,created_at)
-VALUES ($1,$2,$3,$4,$5,$6)`,
-				v.Scope, v.QuestionID, oid, userArg, visitorArg, now,
+				`UPDATE `+s.options+` o
+SET vote_count = o.vote_count + d.delta
+FROM unnest($3::uuid[], $4::bigint[]) AS d(option_id, delta)
+WHERE o.scope = $1 AND o.question_id = $2 AND o.id = d.option_id`,
+				v.Scope, v.QuestionID, changedIDs, changedDeltas,
 			); err != nil {
-				return fmt.Errorf("polls: insert vote: %w", err)
+				return fmt.Errorf("polls: update option vote counts: %w", err)
+			}
+		}
+
+		if !hadPrev {
+			if err := tx.QueryRow(ctx,
+				`UPDATE `+s.questions+` SET total_voters = total_voters + 1 WHERE scope=$1 AND id=$2 RETURNING total_voters`,
+				v.Scope, v.QuestionID,
+			).Scan(&q.TotalVoters); err != nil {
+				return fmt.Errorf("polls: increment total_voters: %w", err)
 			}
 		}
 
@@ -454,8 +492,9 @@ VALUES ($1,$2,$3,$4,$5,$6)`,
 	return updated, nil
 }
 
-// EraseUserTx atomically deletes all poll votes cast by userID in scope inside
-// the host's account-erasure transaction. Satisfies inbox.UserEraser.
+// EraseUserTx atomically deletes all poll votes cast by userID in scope and
+// decrements the affected questions' total_voters and options' vote_count
+// inside the host's account-erasure transaction. Satisfies inbox.UserEraser.
 func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	if tx == nil {
 		return fmt.Errorf("%w: transaction required", polls.ErrInvalid)
@@ -468,7 +507,53 @@ func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM `+s.votes+` WHERE scope=$1 AND user_id=$2`, scope, uid); err != nil {
+
+	// Lock affected questions in canonical ID order first so concurrent Vote
+	// and EraseUserTx transactions never invert lock acquisition order.
+	lockRows, err := tx.Query(ctx,
+		`SELECT id::text FROM `+s.questions+`
+WHERE scope = $1
+  AND id IN (SELECT DISTINCT question_id FROM `+s.votes+` WHERE scope = $1 AND user_id = $2)
+ORDER BY id ASC
+FOR NO KEY UPDATE`,
+		scope, uid,
+	)
+	if err != nil {
+		return fmt.Errorf("polls: lock questions for erasure: %w", err)
+	}
+	lockedIDs, err := pgx.CollectRows(lockRows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("polls: lock questions rows: %w", err)
+	}
+	if len(lockedIDs) == 0 {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx,
+		`WITH deleted AS (
+	DELETE FROM `+s.votes+`
+	WHERE scope = $1 AND user_id = $2 AND question_id = ANY($3::uuid[])
+	RETURNING question_id, option_id
+),
+opt_dec AS (
+	UPDATE `+s.options+` o
+	SET vote_count = o.vote_count - d.cnt
+	FROM (
+		SELECT option_id, count(*)::bigint AS cnt
+		FROM deleted
+		GROUP BY option_id
+	) d
+	WHERE o.scope = $1 AND o.id = d.option_id
+)
+UPDATE `+s.questions+` q
+SET total_voters = q.total_voters - 1
+FROM (
+	SELECT DISTINCT question_id
+	FROM deleted
+) d
+WHERE q.scope = $1 AND q.id = d.question_id`,
+		scope, uid, lockedIDs,
+	); err != nil {
 		return fmt.Errorf("polls: erase votes: %w", err)
 	}
 	return nil
@@ -485,13 +570,12 @@ func (s *Store) hydrateQuestions(ctx context.Context, q querier, scope string, q
 		idxByID[questions[i].ID] = i
 		questions[i].Options = []polls.Option{}
 		questions[i].ViewerChoices = []string{}
-		questions[i].TotalVoters = 0
 		questions[i].TotalVotes = 0
 	}
 
-	// 1. Load ordered options for all questions.
+	// 1. Load ordered options with maintained vote_count for all questions.
 	optRows, err := q.Query(ctx,
-		`SELECT id::text,question_id::text,label,image_key,position
+		`SELECT id::text,question_id::text,label,image_key,position,vote_count
 FROM `+s.options+`
 WHERE scope=$1 AND question_id = ANY($2::uuid[])
 ORDER BY question_id ASC, position ASC, id ASC`,
@@ -502,11 +586,13 @@ ORDER BY question_id ASC, position ASC, id ASC`,
 	}
 	for optRows.Next() {
 		var opt polls.Option
-		if err := optRows.Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position); err != nil {
+		if err := optRows.Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position, &opt.VoteCount); err != nil {
 			optRows.Close()
 			return fmt.Errorf("polls: scan option: %w", err)
 		}
 		if idx, ok := idxByID[opt.QuestionID]; ok {
+			questions[idx].TotalVotes += opt.VoteCount
+			opt.VoterShare = polls.ComputeVoterShare(opt.VoteCount, questions[idx].TotalVoters)
 			questions[idx].Options = append(questions[idx].Options, opt)
 		}
 	}
@@ -514,96 +600,28 @@ ORDER BY question_id ASC, position ASC, id ASC`,
 		return fmt.Errorf("polls: option rows: %w", err)
 	}
 
-	// 2. Load vote counts per option.
-	cntRows, err := q.Query(ctx,
-		`SELECT question_id::text, option_id::text, count(*)::bigint
-FROM `+s.votes+`
-WHERE scope=$1 AND question_id = ANY($2::uuid[])
-GROUP BY question_id, option_id`,
-		scope, ids,
-	)
-	if err != nil {
-		return fmt.Errorf("polls: load vote counts: %w", err)
-	}
-	countsByOpt := make(map[string]int64)
-	for cntRows.Next() {
-		var qid, oid string
-		var cnt int64
-		if err := cntRows.Scan(&qid, &oid, &cnt); err != nil {
-			cntRows.Close()
-			return fmt.Errorf("polls: scan vote count: %w", err)
-		}
-		countsByOpt[oid] = cnt
-		if idx, ok := idxByID[qid]; ok {
-			questions[idx].TotalVotes += cnt
-		}
-	}
-	if err := cntRows.Err(); err != nil {
-		return fmt.Errorf("polls: vote count rows: %w", err)
-	}
-
-	// 3. Load unique voter counts per question.
-	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || encode(visitor_hash, 'hex') END`
-	voterRows, err := q.Query(ctx,
-		`SELECT question_id::text, count(DISTINCT `+actorExpr+`)::bigint
-FROM `+s.votes+`
-WHERE scope=$1 AND question_id = ANY($2::uuid[])
-GROUP BY question_id`,
-		scope, ids,
-	)
-	if err != nil {
-		return fmt.Errorf("polls: load voter totals: %w", err)
-	}
-	for voterRows.Next() {
-		var qid string
-		var voters int64
-		if err := voterRows.Scan(&qid, &voters); err != nil {
-			voterRows.Close()
-			return fmt.Errorf("polls: scan voter total: %w", err)
-		}
-		if idx, ok := idxByID[qid]; ok {
-			questions[idx].TotalVoters = voters
-		}
-	}
-	if err := voterRows.Err(); err != nil {
-		return fmt.Errorf("polls: voter total rows: %w", err)
-	}
-
-	// Apply per-option counts and VoterShare = VoteCount / TotalVoters.
-	for i := range questions {
-		totalVoters := questions[i].TotalVoters
-		for j := range questions[i].Options {
-			cnt := countsByOpt[questions[i].Options[j].ID]
-			questions[i].Options[j].VoteCount = cnt
-			questions[i].Options[j].VoterShare = polls.ComputeVoterShare(cnt, totalVoters)
-		}
-	}
-
-	// 4. Load viewer_choices if a viewer was provided, ordered by option position.
+	// 2. Load viewer_choices if a viewer was provided, ordered by option position.
 	if userID != "" || len(visitorHash) > 0 {
 		var choiceRows pgx.Rows
 		if userID != "" {
 			choiceRows, err = q.Query(ctx,
-				`SELECT v.question_id::text, v.option_id::text
-FROM `+s.votes+` v
-JOIN `+s.options+` o ON o.scope = v.scope AND o.id = v.option_id
-WHERE v.scope=$1 AND v.question_id = ANY($2::uuid[]) AND v.user_id=$3
-ORDER BY o.position ASC, o.id ASC`,
+				`SELECT question_id::text, option_id::text
+FROM `+s.votes+`
+WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND user_id=$3`,
 				scope, ids, userID,
 			)
 		} else {
 			choiceRows, err = q.Query(ctx,
-				`SELECT v.question_id::text, v.option_id::text
-FROM `+s.votes+` v
-JOIN `+s.options+` o ON o.scope = v.scope AND o.id = v.option_id
-WHERE v.scope=$1 AND v.question_id = ANY($2::uuid[]) AND v.visitor_hash=$3
-ORDER BY o.position ASC, o.id ASC`,
+				`SELECT question_id::text, option_id::text
+FROM `+s.votes+`
+WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND visitor_hash=$3`,
 				scope, ids, visitorHash,
 			)
 		}
 		if err != nil {
 			return fmt.Errorf("polls: load viewer choices: %w", err)
 		}
+		selectedByQuestion := make(map[int]map[string]struct{})
 		for choiceRows.Next() {
 			var qid, oid string
 			if err := choiceRows.Scan(&qid, &oid); err != nil {
@@ -611,11 +629,23 @@ ORDER BY o.position ASC, o.id ASC`,
 				return fmt.Errorf("polls: scan viewer choice: %w", err)
 			}
 			if idx, ok := idxByID[qid]; ok {
-				questions[idx].ViewerChoices = append(questions[idx].ViewerChoices, oid)
+				set := selectedByQuestion[idx]
+				if set == nil {
+					set = make(map[string]struct{})
+					selectedByQuestion[idx] = set
+				}
+				set[oid] = struct{}{}
 			}
 		}
 		if err := choiceRows.Err(); err != nil {
 			return fmt.Errorf("polls: viewer choice rows: %w", err)
+		}
+		for idx, set := range selectedByQuestion {
+			for _, opt := range questions[idx].Options {
+				if _, ok := set[opt.ID]; ok {
+					questions[idx].ViewerChoices = append(questions[idx].ViewerChoices, opt.ID)
+				}
+			}
 		}
 	}
 
