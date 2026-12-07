@@ -169,13 +169,53 @@ func TestMigrationUpgradeFrom0001AndAppErasedRecipientsPlan(t *testing.T) {
 		t.Fatalf("page2 = %+v err=%v, want [carol]", page2, err)
 	}
 
-	// 4. Seed sparse active recipients and ANALYZE so EXPLAIN deterministically
+	// 4. Verify both 0002 indexes exist and are valid on the upgraded schema.
+	// Note: creating an index right after HOT-updating notification_recipients can
+	// set pg_index.indcheckxmin=true while sibling test packages hold an older
+	// active XID, deferring planner use until those transactions end. The
+	// planner EXPLAIN assertion therefore runs in TestAppErasedRecipientsPlan on
+	// a freshly migrated schema where CREATE INDEX sees no pre-existing HOT chains.
+	var validCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1
+		  AND c.relname IN ('notification_recipients_erased_idx', 'notification_app_erasures_app_idx')
+		  AND i.indisvalid
+		  AND i.indisready`, schema).Scan(&validCount); err != nil {
+		t.Fatal(err)
+	}
+	if validCount != 2 {
+		t.Fatalf("expected 2 valid 0002 erasure indexes in schema %s, got %d", schema, validCount)
+	}
+}
+
+func TestAppErasedRecipientsPlan(t *testing.T) {
+	s, pool, schema := database(t)
+	ctx := t.Context()
+
+	if err := s.EraseAppRecipient(ctx, notify.User(alice), "app-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseRecipient(ctx, notify.User(alice)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseRecipient(ctx, notify.User(bob)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseAppRecipient(ctx, notify.User(carol), "app-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed sparse active recipients and ANALYZE so EXPLAIN deterministically
 	// exercises the sparse-erasure production plan using BOTH new indexes.
 	if _, err := pool.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s.notification_recipients (scope, audience, recipient)
-		SELECT 'tenant-a', 'user', md5(g::text)::uuid
+		SELECT $1, 'user', md5(g::text)::uuid
 		FROM generate_series(1, 2000) g
-		ON CONFLICT DO NOTHING`, schema)); err != nil {
+		ON CONFLICT DO NOTHING`, schema), s.scope); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, fmt.Sprintf("VACUUM ANALYZE %s.notification_recipients", schema)); err != nil {
