@@ -1,10 +1,17 @@
 package postgres
 
 import (
+	"context"
+	"crypto/rand"
 	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -84,5 +91,90 @@ func TestAppErasureRejectsOldSnapshot(t *testing.T) {
 	}
 	if err := s.ApplyTx(ctx, tx, []notify.Mutation{{Input: in, Sequence: 1}}); err == nil {
 		t.Fatal("old snapshot bypassed app erasure")
+	}
+}
+
+func TestMigrationUpgradeFrom0001AndAppErasedRecipientsPlan(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL inbox tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "crm_notify_upg_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+
+	// 1. Apply ONLY 0001_notifications.up.sql.
+	allMigs, err := chain.Load(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allMigs) < 2 {
+		t.Fatalf("expected at least 2 notify migrations, got %d", len(allMigs))
+	}
+	m, err := migratekit.NewPostgresFromPGXPool(pool, App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.WithSchema(schema).WithImmutableMigrations().ApplyMigrations(t.Context(), allMigs[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(pool, Config{Schema: schema, Scope: "tenant-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	// Seed: alice is BOTH app-erased (app-a) AND globally erased; bob is globally erased; carol is app-erased (app-a).
+	if err := s.EraseAppRecipient(ctx, notify.User(alice), "app-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseRecipient(ctx, notify.User(alice)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseRecipient(ctx, notify.User(bob)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EraseAppRecipient(ctx, notify.User(carol), "app-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Upgrade to 0002 and validate.
+	if err := Migrate(ctx, pool, schema); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(ctx, pool, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Verify deduplication (alice returned once) and pagination across UNION branches.
+	page1, err := s.AppErasedRecipients(ctx, notify.AudienceUser, "app-a", "", 2)
+	if err != nil || len(page1) != 2 || page1[0].ID != alice || page1[1].ID != bob {
+		t.Fatalf("page1 = %+v err=%v, want [alice, bob]", page1, err)
+	}
+	page2, err := s.AppErasedRecipients(ctx, notify.AudienceUser, "app-a", page1[1].ID, 2)
+	if err != nil || len(page2) != 1 || page2[0].ID != carol {
+		t.Fatalf("page2 = %+v err=%v, want [carol]", page2, err)
+	}
+
+	// 4. Verify EXPLAIN uses BOTH new erasure indexes.
+	q, args := s.appErasedRecipientsQuery(notify.AudienceUser, "app-a", alice, 100)
+	plan := explainPlan(t, pool, q, args...)
+	if !strings.Contains(plan, "notification_recipients_erased_idx") {
+		t.Errorf("AppErasedRecipients plan missing notification_recipients_erased_idx:\n%s", plan)
+	}
+	if !strings.Contains(plan, "notification_app_erasures_app_idx") {
+		t.Errorf("AppErasedRecipients plan missing notification_app_erasures_app_idx:\n%s", plan)
 	}
 }

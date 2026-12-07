@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/journey"
 )
 
@@ -652,5 +654,299 @@ func TestTableCheckConstraints(t *testing.T) {
 		if _, err := pool.Exec(t.Context(), insert, row...); err == nil {
 			t.Errorf("%s: DB check unexpectedly accepted row", name)
 		}
+	}
+}
+
+func explainPlan(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {
+	t.Helper()
+	var plan strings.Builder
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+			return err
+		}
+		rows, err := tx.Query(t.Context(), `EXPLAIN `+query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			plan.WriteString(line)
+			plan.WriteByte('\n')
+		}
+		return rows.Err()
+	}))
+	return plan.String()
+}
+
+func TestMigrationUpgradeFrom0001AndPruneIndexPlans(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL journey tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	check(t, err)
+	schema := "crm_journey_upg_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+
+	// 1. Apply only 0001_journey.up.sql to simulate an existing deployment.
+	allMigs, err := chain.Load(schema)
+	check(t, err)
+	if len(allMigs) < 3 {
+		t.Fatalf("expected at least 3 journey migrations, got %d", len(allMigs))
+	}
+	m, err := migratekit.NewPostgresFromPGXPool(pool, App)
+	check(t, err)
+	defer m.Close()
+	check(t, m.WithSchema(schema).WithImmutableMigrations().ApplyMigrations(t.Context(), allMigs[:1]))
+
+	// Seed pre-upgrade rows on 0001 schema.
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, Config{Now: func() time.Time { return now }})
+	_, err = s.Record(t.Context(), journey.EventInput{
+		Scope: "site-a", OccurredAt: now.Add(-200 * 24 * time.Hour),
+		Kind: journey.KindPageViewed, VisitorToken: "v-stale-orphan",
+	})
+	check(t, err)
+	_, err = s.Record(t.Context(), journey.EventInput{
+		Scope: "site-a", OccurredAt: now.Add(-20 * 24 * time.Hour),
+		Kind: journey.KindPageViewed, VisitorToken: "v-stale-with-event",
+	})
+	check(t, err)
+	// Insert links directly with old linked_at (>180d) and recent linked_at.
+	staleOrphanHash := journey.HashVisitor("site-a", "v-stale-orphan")
+	staleActiveHash := journey.HashVisitor("site-a", "v-stale-with-event")
+	recentOrphanHash := journey.HashVisitor("site-a", "v-recent-orphan")
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+s.links+` (scope, visitor_hash, user_id, linked_at) VALUES
+		('site-a', $1, $4, $5),
+		('site-a', $2, $4, $5),
+		('site-a', $3, $4, $6)`,
+		staleOrphanHash, staleActiveHash, recentOrphanHash, alice,
+		now.Add(-200*24*time.Hour), now.Add(-10*24*time.Hour),
+	)
+	check(t, err)
+	// Link the active event to alice so only journey_events_visitor_idx (not unlinked_idx) covers it.
+	_, err = pool.Exec(t.Context(),
+		`UPDATE `+s.events+` SET user_id=$1 WHERE scope='site-a' AND visitor_hash=$2`,
+		alice, staleActiveHash,
+	)
+	check(t, err)
+
+	// 2. Upgrade to latest migrations (0002 + 0003) and validate.
+	check(t, Migrate(t.Context(), pool, schema))
+	check(t, Validate(t.Context(), pool, schema))
+
+	// 3. Verify Prune deletes expired event + orphaned stale link, while keeping
+	//    stale link that still has a linked event and recent orphaned link.
+	deleted, err := s.Prune(t.Context(), now, 0, 0)
+	check(t, err)
+	if deleted != 1 {
+		t.Fatalf("pruned events = %d, want 1", deleted)
+	}
+	var keptHashes []string
+	rows, err := pool.Query(t.Context(), `SELECT visitor_hash FROM `+s.links+` WHERE scope='site-a' ORDER BY visitor_hash`)
+	check(t, err)
+	keptHashes, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	check(t, err)
+	wantKept := []string{staleActiveHash, recentOrphanHash}
+	slices.Sort(wantKept)
+	if !slices.Equal(keptHashes, wantKept) {
+		t.Fatalf("kept visitor links = %v, want %v", keptHashes, wantKept)
+	}
+
+	// 4. Verify EXPLAIN for the Prune visitor-links query uses BOTH new indexes.
+	plan := explainPlan(t, pool,
+		`SELECT l.scope, l.visitor_hash
+FROM `+s.links+` l
+WHERE l.linked_at < $1
+  AND NOT EXISTS (
+    SELECT 1 FROM `+s.events+` e
+    WHERE e.scope = l.scope AND e.visitor_hash = l.visitor_hash
+  )
+ORDER BY l.linked_at
+LIMIT $2
+FOR UPDATE OF l SKIP LOCKED`,
+		now.Add(-180*24*time.Hour), pruneBatch,
+	)
+	if !strings.Contains(plan, "journey_visitor_links_linked_at_idx") {
+		t.Errorf("Prune plan missing journey_visitor_links_linked_at_idx:\n%s", plan)
+	}
+	if !strings.Contains(plan, "journey_events_visitor_idx") {
+		t.Errorf("Prune plan missing journey_events_visitor_idx:\n%s", plan)
+	}
+}
+
+func TestHighIntentNonBuyersDropoffAndFunnelParity(t *testing.T) {
+	pool, schema := database(t)
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, Config{Now: func() time.Time { return t0.Add(3 * time.Hour) }})
+
+	rec := func(in journey.EventInput) {
+		t.Helper()
+		_, err := s.Record(t.Context(), in)
+		check(t, err)
+	}
+
+	// Alice: earlier event has product_key/country/source, newer event has empty fields;
+	// two payment_failed events -> must pick LATEST payment_failed reason AND latest non-empty metadata.
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: alice,
+		Country: "CA", ProductKey: "starter", Attribution: journey.Attribution{Source: "reddit"},
+	})
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindPaymentFailed, UserID: alice,
+		ExternalID: "evt_af1", ProductKey: "pro", Country: "US",
+		Properties: map[string]any{"decline_cause": "issuer", "decline_reason": "do_not_honor", "pad": strings.Repeat("x", 1024)},
+	})
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(4 * time.Minute), Kind: journey.KindPaymentFailed, UserID: alice,
+		ExternalID: "evt_af2",
+		Properties: map[string]any{"decline_cause": "customer", "decline_reason": "insufficient_funds", "pad": strings.Repeat("y", 1024)},
+	})
+
+	// Bob: checkout_created with opened=true, then checkout_abandoned with opened=false
+	// -> matches dropoffReasonSQL's OR branch (checkout_opened_not_submitted).
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindCheckoutCreated, UserID: bob,
+		ExternalID: "evt_bc1", Country: "DE", ProductKey: "pro", Attribution: journey.Attribution{Source: "google"},
+		Properties: map[string]any{"opened": true},
+	})
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Kind: journey.KindCheckoutAbandoned, UserID: bob,
+		ExternalID: "evt_ba1", Country: "DE", ProductKey: "pro", Attribution: journey.Attribution{Source: "google"},
+		Properties: map[string]any{"opened": false},
+	})
+
+	// Charlie: browser events with country=US/source=google, then server billing checkout_paid
+	// WITHOUT country/source -> DropoffReasons(Country=US, Source=google) MUST still exclude Charlie!
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Kind: journey.KindPageViewed, UserID: charlie,
+		Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google"},
+	})
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(21 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: charlie,
+		ExternalID: "evt_cp1", ProductKey: "pro",
+	})
+
+	// Dana: checkout_abandoned with stage=not_opened (no checkout_created opened=true) -> checkout_not_opened.
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(70 * time.Minute), Kind: journey.KindCheckoutCreated, UserID: dana,
+		ExternalID: "evt_dc1", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google"},
+	})
+	rec(journey.EventInput{
+		Scope: "site-a", OccurredAt: t0.Add(71 * time.Minute), Kind: journey.KindCheckoutAbandoned, UserID: dana,
+		ExternalID: "evt_da1", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google"},
+		Properties: map[string]any{"stage": "not_opened"},
+	})
+
+	// Verify HighIntentNonBuyers parity.
+	nbs, err := s.HighIntentNonBuyers(t.Context(), journey.NonBuyerParams{
+		Scope: "site-a", Since: t0, Until: t0.Add(2 * time.Hour), MinIntentEvents: 2, Limit: 10,
+	})
+	check(t, err)
+	if len(nbs) != 3 {
+		t.Fatalf("non-buyers = %+v, want 3 (alice, bob, dana)", nbs)
+	}
+	// Ordered by intent_count DESC (alice=3, bob=2, dana=2), last_seen_at DESC (dana > bob).
+	if nbs[0].UserID != alice || nbs[0].DropoffReason != "payment_declined:customer:insufficient_funds" ||
+		nbs[0].LastProductKey != "pro" || nbs[0].LastCountry != "US" || nbs[0].LastSource != "reddit" {
+		t.Errorf("unexpected alice non-buyer: %+v", nbs[0])
+	}
+	if nbs[1].UserID != dana || nbs[1].DropoffReason != journey.DropoffCheckoutNotOpened {
+		t.Errorf("unexpected dana non-buyer: %+v", nbs[1])
+	}
+	if nbs[2].UserID != bob || nbs[2].DropoffReason != journey.DropoffCheckoutOpenedNotSubmitted {
+		t.Errorf("unexpected bob non-buyer: %+v", nbs[2])
+	}
+
+	// Verify DropoffReasons with Country/Source filters (separate paid scan excludes Charlie).
+	filteredDrop, err := s.DropoffReasons(t.Context(), journey.DropoffParams{
+		Scope: "site-a", From: t0, To: t0.Add(2 * time.Hour), Country: "US", Source: "google", ProductKey: "pro",
+	})
+	check(t, err)
+	if len(filteredDrop) != 1 || filteredDrop[0].Reason != journey.DropoffCheckoutNotOpened || filteredDrop[0].Actors != 1 {
+		t.Fatalf("filtered dropoffs = %+v, want only dana (checkout_not_opened:1)", filteredDrop)
+	}
+
+	// Verify DropoffReasons without Country/Source filters (single scan path).
+	unfilteredDrop, err := s.DropoffReasons(t.Context(), journey.DropoffParams{
+		Scope: "site-a", From: t0, To: t0.Add(2 * time.Hour),
+	})
+	check(t, err)
+	gotUnfiltered := map[string]int64{}
+	for _, d := range unfilteredDrop {
+		gotUnfiltered[d.Reason] = d.Actors
+	}
+	wantUnfiltered := map[string]int64{
+		"payment_declined:customer:insufficient_funds": 1,
+		journey.DropoffCheckoutOpenedNotSubmitted:      1,
+		journey.DropoffCheckoutNotOpened:               1,
+	}
+	if fmt.Sprint(gotUnfiltered) != fmt.Sprint(wantUnfiltered) {
+		t.Fatalf("unfiltered dropoffs = %v, want %v", gotUnfiltered, wantUnfiltered)
+	}
+
+	// Verify Funnel parity between grain="" and grain="hour" (overall steps identical, buckets accurate).
+	noGrain, err := s.Funnel(t.Context(), journey.FunnelParams{Scope: "site-a", From: t0, To: t0.Add(2 * time.Hour)})
+	check(t, err)
+	withGrain, err := s.Funnel(t.Context(), journey.FunnelParams{Scope: "site-a", From: t0, To: t0.Add(2 * time.Hour), Grain: "hour"})
+	check(t, err)
+	if !slices.Equal(noGrain.Steps, withGrain.Steps) {
+		t.Fatalf("Funnel overall steps differ between grain='' (%+v) and grain='hour' (%+v)", noGrain.Steps, withGrain.Steps)
+	}
+	if len(withGrain.Buckets) != 2 {
+		t.Fatalf("Funnel hour buckets = %+v, want 2", withGrain.Buckets)
+	}
+
+	// Verify empty Funnel with grain returns zeroed steps and non-nil empty buckets.
+	emptyGrain, err := s.Funnel(t.Context(), journey.FunnelParams{Scope: "site-empty", Grain: "day"})
+	check(t, err)
+	if len(emptyGrain.Steps) != len(journey.FunnelSteps) || emptyGrain.Buckets == nil || len(emptyGrain.Buckets) != 0 {
+		t.Fatalf("empty Funnel with grain = %+v", emptyGrain)
+	}
+
+	// Verify EXPLAIN for HighIntentNonBuyers lateral lookups uses journey_events_user_idx.
+	nbPlan := explainPlan(t, pool, `WITH top_users AS (
+	SELECT user_id, count(*)::bigint AS intent_count, max(occurred_at) AS last_seen_at,
+		bool_or(kind = 'payment_failed') AS has_payment_failed
+	FROM `+s.events+`
+	WHERE scope=$1 AND user_id IS NOT NULL AND occurred_at>=$2 AND occurred_at<$3
+	GROUP BY user_id
+	HAVING NOT bool_or(kind = 'checkout_paid') AND count(*) >= $4
+	ORDER BY intent_count DESC, last_seen_at DESC, user_id ASC
+	LIMIT $5
+)
+SELECT u.user_id::text, lf.last_fail_props, lp.product_key
+FROM top_users u
+LEFT JOIN LATERAL (
+	SELECT properties AS last_fail_props
+	FROM `+s.events+` e
+	WHERE u.has_payment_failed AND e.scope = $1 AND e.user_id = u.user_id AND e.occurred_at>=$2 AND e.occurred_at<$3 AND e.kind = 'payment_failed'
+	ORDER BY e.occurred_at DESC, e.id DESC
+	LIMIT 1
+) lf ON true
+LEFT JOIN LATERAL (
+	SELECT product_key
+	FROM `+s.events+` e
+	WHERE e.scope = $1 AND e.user_id = u.user_id AND e.occurred_at>=$2 AND e.occurred_at<$3 AND e.product_key <> ''
+	ORDER BY e.occurred_at DESC, e.id DESC
+	LIMIT 1
+) lp ON true`,
+		"site-a", t0, t0.Add(2*time.Hour), 2, 10,
+	)
+	if !strings.Contains(nbPlan, "journey_events_user_idx") {
+		t.Errorf("HighIntentNonBuyers lateral plan missing journey_events_user_idx:\n%s", nbPlan)
 	}
 }

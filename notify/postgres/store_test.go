@@ -446,3 +446,95 @@ func TestValidateIsReadOnlyAndRefusesEditedMigrations(t *testing.T) {
 		t.Fatal("missing migration accepted")
 	}
 }
+
+func explainPlan(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {
+	t.Helper()
+	var plan strings.Builder
+	if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+			return err
+		}
+		rows, err := tx.Query(t.Context(), `EXPLAIN `+query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			plan.WriteString(line)
+			plan.WriteByte('\n')
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return plan.String()
+}
+
+func TestListRecipientsUsesPartialIndexes(t *testing.T) {
+	s, pool, _ := database(t)
+	ctx := t.Context()
+
+	// Seed 1,000 notifications for alice so Postgres planner costs reflect a
+	// non-trivial inbox: 950 dismissed+read, 30 visible+read, 20 visible+unread.
+	base := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO `+s.recipients+` (scope, audience, recipient) VALUES ($1, 'user', $2) ON CONFLICT DO NOTHING`,
+		s.scope, alice,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO `+s.table+` (
+			scope, id, audience, recipient, source, source_scope, source_id,
+			visibility, app_id, kind, data, status, action_requested,
+			producer_revision, producer_hash, created_at, read_at, dismissed_at
+		)
+		SELECT
+			$1, 'notif-' || lpad(g::text, 4, '0'), 'user', $2::uuid,
+			'billing.example', 'merchant-1', 'item-' || lpad(g::text, 4, '0'),
+			'tenant', '', 'payment.failed', '{}'::jsonb, 'open', true,
+			1, decode(repeat('00', 32), 'hex'),
+			$3::timestamptz + (g * interval '1 minute'),
+			CASE WHEN g <= 980 THEN $3::timestamptz + (g * interval '1 minute') ELSE NULL END,
+			CASE WHEN g <= 950 THEN $3::timestamptz + (g * interval '1 minute') ELSE NULL END
+		FROM generate_series(1, 1000) AS g`,
+		s.scope, alice, base,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE `+s.table); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify active inbox returns 50 items and uses notifications_visible_idx.
+	activePage, err := s.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100})
+	if err != nil || len(activePage.Items) != 50 {
+		t.Fatalf("active inbox len=%d err=%v, want 50", len(activePage.Items), err)
+	}
+	qVisible, argsVisible := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20}, cursor{})
+	planVisible := explainPlan(t, pool, qVisible, argsVisible...)
+	if !strings.Contains(planVisible, "notifications_visible_idx") {
+		t.Errorf("active inbox query did not use notifications_visible_idx:\n%s", planVisible)
+	}
+
+	// Verify unread inbox returns 20 items and uses notifications_unread_idx.
+	unreadPage, err := s.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100, UnreadOnly: true})
+	if err != nil || len(unreadPage.Items) != 20 {
+		t.Fatalf("unread inbox len=%d err=%v, want 20", len(unreadPage.Items), err)
+	}
+	qUnread, argsUnread := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20, UnreadOnly: true}, cursor{})
+	planUnread := explainPlan(t, pool, qUnread, argsUnread...)
+	if !strings.Contains(planUnread, "notifications_unread_idx") {
+		t.Errorf("unread inbox query did not use notifications_unread_idx:\n%s", planUnread)
+	}
+
+	// Verify dismissed archive returns bounded page cleanly.
+	dismissedPage, err := s.List(ctx, notify.User(alice), notify.ListOptions{Limit: 100, Dismissed: true})
+	if err != nil || len(dismissedPage.Items) != 100 || dismissedPage.NextCursor == "" {
+		t.Fatalf("dismissed archive len=%d next=%q err=%v, want 100 with cursor", len(dismissedPage.Items), dismissedPage.NextCursor, err)
+	}
+}
