@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -168,7 +169,22 @@ func TestMigrationUpgradeFrom0001AndAppErasedRecipientsPlan(t *testing.T) {
 		t.Fatalf("page2 = %+v err=%v, want [carol]", page2, err)
 	}
 
-	// 4. Verify EXPLAIN uses BOTH new erasure indexes.
+	// 4. Seed sparse active recipients and ANALYZE so EXPLAIN deterministically
+	// exercises the sparse-erasure production plan using BOTH new indexes.
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s.notification_recipients (scope, audience, recipient)
+		SELECT 'tenant-a', 'user', md5(g::text)::uuid
+		FROM generate_series(1, 2000) g
+		ON CONFLICT DO NOTHING`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, fmt.Sprintf("VACUUM ANALYZE %s.notification_recipients", schema)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, fmt.Sprintf("VACUUM ANALYZE %s.notification_app_erasures", schema)); err != nil {
+		t.Fatal(err)
+	}
+
 	q, args := s.appErasedRecipientsQuery(notify.AudienceUser, "app-a", alice, 100)
 	plan := explainPlan(t, pool, q, args...)
 	if !strings.Contains(plan, "notification_recipients_erased_idx") {
