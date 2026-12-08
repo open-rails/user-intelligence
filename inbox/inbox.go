@@ -19,6 +19,7 @@ import (
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
+	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
@@ -74,9 +75,14 @@ type Producer struct {
 	// notices from this producer when Config.BrandFrom does not name the
 	// notice's brand.
 	From *message.Address
+	// DefaultLocale, when set, is the default BCP-47 language tag for notices
+	// from this producer when neither the recipient, notice, nor BrandLocale
+	// specifies one.
+	DefaultLocale string
 }
 
 // Rule is how a kind of notice is sent besides the inbox.
+// Both Email and SMS are false (off) by default.
 type Rule struct {
 	Email, SMS bool
 	// Marketing sends it only to people who opted in
@@ -84,6 +90,69 @@ type Rule struct {
 	// (Config.Unsubscribe). Otherwise the kind is transactional, such as a
 	// receipt or a failed payment, and always sent.
 	Marketing bool
+}
+
+// Recipient is a person's delivery addresses and preferences returned by
+// RecipientContacts.
+type Recipient struct {
+	UserID string
+	Name   string
+	Email  string
+	// Phone is an E.164 phone number (for example, "+14155550100").
+	Phone string
+	// PhoneVerified reports whether Phone has been verified for SMS delivery.
+	// SMS delivery skips recipients whose phone is empty or unverified.
+	PhoneVerified bool
+	// Language is the recipient's preferred BCP-47 language tag (for example,
+	// "en", "ja", "es", or "pt-BR"). Empty falls back to notice locale,
+	// brand/producer/host defaults, and finally "en".
+	Language string
+}
+
+// RecipientContacts resolves per-recipient contact details including verified
+// phone state and preferred BCP-47 language tag. Hosts may supply this via
+// Config.RecipientContacts or implement it on the value passed to Config.Contacts.
+type RecipientContacts interface {
+	RecipientProfiles(ctx context.Context, scope message.Scope, ids []string) (map[string]Recipient, error)
+}
+
+// RecipientContactsFunc adapts a function to RecipientContacts.
+type RecipientContactsFunc func(ctx context.Context, scope message.Scope, ids []string) (map[string]Recipient, error)
+
+// RecipientProfiles calls f.
+func (f RecipientContactsFunc) RecipientProfiles(ctx context.Context, scope message.Scope, ids []string) (map[string]Recipient, error) {
+	return f(ctx, scope, ids)
+}
+
+// RenderRequest describes one notice being prepared for a delivery channel in
+// a resolved BCP-47 locale.
+type RenderRequest struct {
+	// Channel is outbox.ChannelEmail or outbox.ChannelSMS.
+	Channel string
+	// Locale is the BCP-47 language tag currently being attempted.
+	Locale string
+	// FallbackLocale is the resolved brand/producer/host default BCP-47 tag
+	// (or "en" when none is configured).
+	FallbackLocale string
+	Recipient      Recipient
+	// Message carries the notice's content, fields, link, brand, and Locale.
+	Message message.Message
+}
+
+// Renderer optionally translates or formats a notice for a channel and locale
+// before it is queued in the outbox. Return (msg, true, nil) to send msg, or
+// (_, false, nil) when no translation exists for req.Locale; the inbox then
+// falls back to FallbackLocale, then "en", then the notice's original words.
+type Renderer interface {
+	Render(ctx context.Context, req RenderRequest) (message.Message, bool, error)
+}
+
+// RendererFunc adapts a function to Renderer.
+type RendererFunc func(ctx context.Context, req RenderRequest) (message.Message, bool, error)
+
+// Render calls f.
+func (f RendererFunc) Render(ctx context.Context, req RenderRequest) (message.Message, bool, error) {
+	return f(ctx, req)
 }
 
 // Webhook is a remote producer's admission: the scope its batches apply in and
@@ -142,9 +211,23 @@ type Config struct {
 	// inside EraseUserTx in the same transaction.
 	Erasers []UserEraser
 	// Contacts is the host's directory (AuthKit's Client.Contacts()): where
-	// a notice is sent. Required with Rules. Read outside the applying
-	// transaction.
+	// a notice is sent. Required with Rules unless RecipientContacts is set.
+	// Read outside the applying transaction. A value implementing
+	// RecipientContacts automatically supplies verified phone and language data.
 	Contacts message.Contacts
+	// RecipientContacts is an alternative to Contacts when the host's directory
+	// supplies verified phone state and per-customer BCP-47 language tags
+	// directly. Set at most one of Contacts or RecipientContacts.
+	RecipientContacts RecipientContacts
+	// DefaultLocale is the host's default BCP-47 language tag when neither the
+	// recipient, notice, brand, nor producer specifies one; empty defaults to "en".
+	DefaultLocale string
+	// BrandLocale maps a notice's brand key (data.brand) to its default BCP-47
+	// language tag.
+	BrandLocale map[string]string
+	// Renderer optionally localizes or formats notices for email and SMS
+	// delivery using the resolved BCP-47 locale with automatic fallback.
+	Renderer Renderer
 	// BrandFrom maps a notice's brand key (data.brand, matching
 	// email.Config.Brands) to the email From address used for that brand.
 	// When absent, Producer.From (if set) or the email transport's default
@@ -165,16 +248,19 @@ type Config struct {
 
 // Inbox is a configured inbox, safe for concurrent use.
 type Inbox struct {
-	cfg           Config
-	producers     map[string]Producer
-	remotes       map[string]remote
-	rules         map[notify.OriginScope]map[string]Rule
-	contactScopes map[notify.OriginScope]message.Scope
-	producerFrom  map[notify.OriginScope]*message.Address
-	brandFrom     map[string]message.Address
-	unsubscribe   *unsubscriber
-	erasers       []UserEraser
-	log           *slog.Logger
+	cfg            Config
+	producers      map[string]Producer
+	remotes        map[string]remote
+	rules          map[notify.OriginScope]map[string]Rule
+	contactScopes  map[notify.OriginScope]message.Scope
+	producerFrom   map[notify.OriginScope]*message.Address
+	producerLocale map[notify.OriginScope]string
+	brandFrom      map[string]message.Address
+	brandLocale    map[string]string
+	defaultLocale  string
+	unsubscribe    *unsubscriber
+	erasers        []UserEraser
+	log            *slog.Logger
 }
 
 // New checks cfg. It neither migrates nor opens connections.
@@ -186,15 +272,28 @@ func New(cfg Config) (*Inbox, error) {
 	if _, err := postgres.New(cfg.Pool, postgres.Config{Schema: cfg.Schema, Scope: "inbox", AppID: cfg.AppID}); err != nil {
 		return nil, fmt.Errorf("inbox: %w", err)
 	}
+	if cfg.Contacts != nil && cfg.RecipientContacts != nil {
+		return nil, errors.New("inbox: set Contacts or RecipientContacts, not both")
+	}
+	defaultLocale, err := locale.Parse(cfg.DefaultLocale)
+	if err != nil {
+		return nil, fmt.Errorf("inbox: DefaultLocale: %w", err)
+	}
+	if defaultLocale == "" {
+		defaultLocale = locale.Default
+	}
 	in := &Inbox{
-		cfg:           cfg,
-		producers:     make(map[string]Producer, len(cfg.Producers)),
-		remotes:       map[string]remote{},
-		rules:         map[notify.OriginScope]map[string]Rule{},
-		contactScopes: map[notify.OriginScope]message.Scope{},
-		producerFrom:  map[notify.OriginScope]*message.Address{},
-		brandFrom:     make(map[string]message.Address, len(cfg.BrandFrom)),
-		log:           cfg.Logger,
+		cfg:            cfg,
+		producers:      make(map[string]Producer, len(cfg.Producers)),
+		remotes:        map[string]remote{},
+		rules:          map[notify.OriginScope]map[string]Rule{},
+		contactScopes:  map[notify.OriginScope]message.Scope{},
+		producerFrom:   map[notify.OriginScope]*message.Address{},
+		producerLocale: map[notify.OriginScope]string{},
+		brandFrom:      make(map[string]message.Address, len(cfg.BrandFrom)),
+		brandLocale:    make(map[string]string, len(cfg.BrandLocale)),
+		defaultLocale:  defaultLocale,
+		log:            cfg.Logger,
 	}
 	if in.log == nil {
 		in.log = slog.Default()
@@ -209,6 +308,13 @@ func New(cfg Config) (*Inbox, error) {
 			return nil, fmt.Errorf("inbox: %w", err)
 		}
 		in.brandFrom[brand] = addr
+	}
+	for brand, raw := range cfg.BrandLocale {
+		if err := checkBrandLocale(brand, raw); err != nil {
+			return nil, fmt.Errorf("inbox: %w", err)
+		}
+		tag, _ := locale.Parse(raw)
+		in.brandLocale[brand] = tag
 	}
 	if cfg.Unsubscribe != nil {
 		var err error
@@ -252,6 +358,13 @@ func New(cfg Config) (*Inbox, error) {
 			}
 			cp := *p.From
 			in.producerFrom[p.Origin] = &cp
+		}
+		if p.DefaultLocale != "" {
+			tag, err := locale.Parse(p.DefaultLocale)
+			if err != nil {
+				return nil, fmt.Errorf("inbox: producer %q default_locale: %w", p.Name, err)
+			}
+			in.producerLocale[p.Origin] = tag
 		}
 		if p.Contacts != (message.Scope{}) {
 			in.contactScopes[p.Origin] = p.Contacts

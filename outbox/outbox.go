@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 )
 
@@ -38,10 +39,27 @@ type Config struct {
 	// and EraseUserTx; Run and Process always work across every scope.
 	Scope string
 	// Email and SMS are the direct senders (helpers' message/email and
-	// message/twilio); nil turns the channel off. With neither, the outbox
-	// sends nothing but still lists, erases and expires records.
+	// message/twilio); nil turns the channel off. With neither (and no
+	// SMSSender), the outbox sends nothing but still lists, erases and expires
+	// records.
 	Email message.Sender
 	SMS   message.Sender
+	// SMSSender is an optional vendor-neutral SMS transport (alternative to
+	// SMS) adapted via NewSMSSender using SMSMaxLength and SMSDomain. Set at
+	// most one of SMS or SMSSender.
+	SMSSender SMSSender
+	// SMSMaxLength bounds the rendered SMS body length (in GSM-7 septets or
+	// UTF-16 code units); 0 defaults to DefaultSMSMaxLength (160).
+	SMSMaxLength int
+	// SMSDomain is the site host appended as "@domain #code" for WebOTP SMS
+	// messages sent through SMSSender and accounted for during length checks.
+	SMSDomain string
+	// DefaultLocale is the default BCP-47 language tag used when a message and
+	// its brand specify none (empty defaults to "en").
+	DefaultLocale string
+	// BrandLocale maps a message's Brand key to its default BCP-47 language
+	// tag when the message itself specifies no locale.
+	BrandLocale map[string]string
 	// Notices, when set, also shows each non-sensitive message to a user in
 	// their inbox: inbox.Inbox.Publisher on this database, so the notice
 	// commits with the queued send. The notice's kind is the category and
@@ -78,12 +96,16 @@ type Config struct {
 
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
-	cfg          Config
-	table        string
-	journeyTable string
-	tracker      *tracker
-	log          *slog.Logger
-	wake         chan struct{}
+	cfg           Config
+	table         string
+	journeyTable  string
+	tracker       *tracker
+	log           *slog.Logger
+	wake          chan struct{}
+	smsMaxLength  int
+	smsDomain     string
+	defaultLocale string
+	brandLocale   map[string]string
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -113,6 +135,45 @@ func New(cfg Config) (*Outbox, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.SMS != nil && cfg.SMSSender != nil {
+		return nil, errors.New("outbox: set SMS or SMSSender, not both")
+	}
+	smsMaxLength := cfg.SMSMaxLength
+	if smsMaxLength == 0 {
+		smsMaxLength = DefaultSMSMaxLength
+	}
+	if smsMaxLength < 1 || smsMaxLength > MaxSMSLength {
+		return nil, fmt.Errorf("outbox: SMSMaxLength must be 1-%d", MaxSMSLength)
+	}
+	smsDomain := strings.TrimSpace(cfg.SMSDomain)
+	if strings.ContainsAny(smsDomain, " \t\r\n\x00") {
+		return nil, fmt.Errorf("outbox: invalid SMSDomain %q", cfg.SMSDomain)
+	}
+	if cfg.SMSSender != nil {
+		adapted, err := NewSMSSender(cfg.SMSSender, WithSMSMaxLength(smsMaxLength), WithSMSDomain(smsDomain))
+		if err != nil {
+			return nil, err
+		}
+		cfg.SMS = adapted
+	}
+	defaultLocale, err := locale.Parse(cfg.DefaultLocale)
+	if err != nil {
+		return nil, fmt.Errorf("outbox: DefaultLocale: %w", err)
+	}
+	if defaultLocale == "" {
+		defaultLocale = locale.Default
+	}
+	brandLocale := make(map[string]string, len(cfg.BrandLocale))
+	for brand, raw := range cfg.BrandLocale {
+		if strings.TrimSpace(brand) == "" {
+			return nil, errors.New("outbox: BrandLocale key must not be empty")
+		}
+		tag, err := locale.Parse(raw)
+		if err != nil || tag == "" {
+			return nil, fmt.Errorf("outbox: BrandLocale[%q]: %w", brand, locale.ErrInvalid)
+		}
+		brandLocale[brand] = tag
+	}
 	tr, err := newTracker(cfg.TrackingBaseURL, cfg.TrackingSecret, cfg.TrackingPreviousSecrets)
 	if err != nil {
 		return nil, err
@@ -125,7 +186,18 @@ func New(cfg Config) (*Outbox, error) {
 		}
 		journeyTable = jname + ".journey_events"
 	}
-	o := &Outbox{cfg: cfg, table: name + ".outbox", journeyTable: journeyTable, tracker: tr, log: cfg.Logger, wake: make(chan struct{}, 1)}
+	o := &Outbox{
+		cfg:           cfg,
+		table:         name + ".outbox",
+		journeyTable:  journeyTable,
+		tracker:       tr,
+		log:           cfg.Logger,
+		wake:          make(chan struct{}, 1),
+		smsMaxLength:  smsMaxLength,
+		smsDomain:     smsDomain,
+		defaultLocale: defaultLocale,
+		brandLocale:   brandLocale,
+	}
 	if o.log == nil {
 		o.log = slog.Default()
 	}
@@ -205,7 +277,7 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 	if c.o.cfg.Scope == "" {
 		return errors.New("outbox: a scope is required")
 	}
-	m, err := addressed(c.name, m)
+	m, err := c.o.addressed(c.name, m)
 	if err != nil {
 		return err
 	}
@@ -215,21 +287,36 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 	return c.queue(ctx, m)
 }
 
-// addressed validates m and keeps only channel's address in its To.
-func addressed(channel string, m message.Message) (message.Message, error) {
+func (o *Outbox) resolveLocale(msgLocale, brand string) string {
+	return locale.Resolve(msgLocale, o.brandLocale[brand], o.defaultLocale)
+}
+
+// addressed validates m, resolves its locale, enforces channel-specific safety
+// bounds (E.164 phone and SMS length), and keeps only channel's address in To.
+func (o *Outbox) addressed(channel string, m message.Message) (message.Message, error) {
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
 	to := message.Recipient{UserID: m.To.UserID, Name: m.To.Name}
 	if channel == ChannelEmail {
 		to.Email = strings.TrimSpace(m.To.Email)
+		if to.Email == "" {
+			return m, message.ErrNoAddress
+		}
 	} else {
 		to.Phone = strings.TrimSpace(m.To.Phone)
-	}
-	if to.Email == "" && to.Phone == "" {
-		return m, message.ErrNoAddress
+		if to.Phone == "" {
+			return m, message.ErrNoAddress
+		}
+		if !ValidE164(to.Phone) {
+			return m, fmt.Errorf("%w: %q", ErrInvalidPhone, to.Phone)
+		}
+		if err := checkSMSBody(FormatSMS(m, o.smsDomain), o.smsMaxLength); err != nil {
+			return m, err
+		}
 	}
 	m.To = to
+	m.Locale = o.resolveLocale(m.Locale, m.Brand)
 	return m, nil
 }
 
@@ -278,7 +365,7 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 	case m.Sensitive:
 		return errors.New("outbox: a sensitive message is sent at once, never queued")
 	}
-	m, err := addressed(channel, m)
+	m, err := o.addressed(channel, m)
 	if err != nil {
 		return err
 	}
