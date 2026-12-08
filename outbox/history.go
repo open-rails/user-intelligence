@@ -25,6 +25,7 @@ type Record struct {
 	Body      string
 	Fields    []message.Field
 	Link      *message.Link
+	Locale    string
 	// Status is queued, sending, sent or failed.
 	Status   string
 	Attempts int
@@ -80,7 +81,7 @@ WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORD
 		if err == nil && data != nil {
 			var c content
 			if err = json.Unmarshal(data, &c); err == nil {
-				r.Title, r.Body, r.Fields, r.Link = c.Title, c.Body, c.Fields, c.Link
+				r.Title, r.Body, r.Fields, r.Link, r.Locale = c.Title, c.Body, c.Fields, c.Link, c.Locale
 			}
 		}
 		return r, err

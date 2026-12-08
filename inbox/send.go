@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
@@ -59,6 +60,17 @@ func checkBrandFrom(brand string, a message.Address) error {
 	return nil
 }
 
+func checkBrandLocale(brand, raw string) error {
+	if strings.TrimSpace(brand) == "" {
+		return errors.New("brand_locale key must not be empty")
+	}
+	tag, err := locale.Parse(raw)
+	if err != nil || tag == "" {
+		return fmt.Errorf("brand %q locale: %w", brand, locale.ErrInvalid)
+	}
+	return nil
+}
+
 func checkContactsScope(s message.Scope) error {
 	for name, v := range map[string]string{"tenant": s.Tenant, "issuer": s.Issuer} {
 		if len(v) > 512 || strings.ContainsRune(v, 0) {
@@ -73,8 +85,8 @@ func (in *Inbox) checkRules(rules map[string]Rule) error {
 	if len(rules) == 0 {
 		return nil
 	}
-	if in.cfg.Outbox == nil || in.cfg.Contacts == nil {
-		return errors.New("rules need an Outbox and Contacts")
+	if in.cfg.Outbox == nil || (in.cfg.Contacts == nil && in.cfg.RecipientContacts == nil) {
+		return errors.New("rules need an Outbox and Contacts or RecipientContacts")
 	}
 	for kind, r := range rules {
 		if err := checkRuleKey(kind); err != nil {
@@ -133,12 +145,74 @@ func (in *Inbox) emailFrom(origin notify.OriginScope, brand string) *message.Add
 	return nil
 }
 
+func (in *Inbox) fallbackLocale(origin notify.OriginScope, brand string) string {
+	return locale.Resolve(in.brandLocale[brand], in.producerLocale[origin], in.defaultLocale)
+}
+
+func (in *Inbox) resolveLocale(recipientLang, noticeLocale, fallback string) string {
+	return locale.Resolve(recipientLang, noticeLocale, fallback)
+}
+
+func (in *Inbox) render(ctx context.Context, channel, resolvedLocale, fallbackLocale string, to Recipient, base message.Message) (message.Message, error) {
+	if in.cfg.Renderer == nil {
+		base.Locale = resolvedLocale
+		return base, nil
+	}
+	var tries []string
+	addTry := func(loc string) {
+		if loc == "" {
+			return
+		}
+		for _, existing := range tries {
+			if existing == loc {
+				return
+			}
+		}
+		tries = append(tries, loc)
+	}
+	addTry(resolvedLocale)
+	addTry(fallbackLocale)
+	addTry(locale.Default)
+
+	for _, tryLoc := range tries {
+		candidate := base
+		candidate.Locale = tryLoc
+		rendered, ok, err := in.cfg.Renderer.Render(ctx, RenderRequest{
+			Channel:        channel,
+			Locale:         tryLoc,
+			FallbackLocale: fallbackLocale,
+			Recipient:      to,
+			Message:        candidate,
+		})
+		if err != nil {
+			return message.Message{}, err
+		}
+		if ok {
+			rendered.ID = base.ID
+			rendered.Category = base.Category
+			rendered.To = base.To
+			rendered.Sensitive = base.Sensitive
+			rendered.Unsubscribe = base.Unsubscribe
+			if tag, err := locale.Parse(rendered.Locale); err == nil && tag != "" {
+				rendered.Locale = tag
+			} else {
+				rendered.Locale = tryLoc
+			}
+			return rendered, nil
+		}
+	}
+	base.Locale = locale.Resolve(base.Locale, fallbackLocale)
+	return base, nil
+}
+
 // content is what a sent notice's data holds, besides anything its producer
 // adds for the inbox. Livemode false marks a notice of test data (as
-// OpenRails marks a fact on a test PSP): shown, never sent.
+// OpenRails marks a fact on a test PSP): shown, never sent. SMS, when set,
+// supplies a concise plain-text override for SMS delivery.
 type content struct {
 	Title    string          `json:"title"`
 	Body     string          `json:"body"`
+	SMS      string          `json:"sms"`
 	Fields   []message.Field `json:"fields"`
 	Link     *message.Link   `json:"link"`
 	Locale   string          `json:"locale"`
@@ -171,7 +245,7 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 			if _, ok := matchRule(in.rules[origin], m.Kind); !ok {
 				continue
 			}
-			_, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence})
+			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence})
 			if err != nil || !live {
 				continue
 			}
@@ -184,16 +258,49 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 		if len(users) == 0 {
 			return ctx, nil
 		}
-		books := make(map[message.Scope]map[string]message.Recipient, len(users))
-		for cs, ids := range users {
-			book, err := in.cfg.Contacts.Recipients(ctx, cs, ids)
-			if err != nil {
-				return ctx, fmt.Errorf("inbox: contacts: %w", err)
-			}
-			books[cs] = book
+		books, err := in.lookupRecipients(ctx, users)
+		if err != nil {
+			return ctx, fmt.Errorf("inbox: contacts: %w", err)
 		}
 		return context.WithValue(ctx, contactsKey{}, books), nil
 	}
+}
+
+func (in *Inbox) lookupRecipients(ctx context.Context, users map[message.Scope][]string) (map[message.Scope]map[string]Recipient, error) {
+	rc := in.cfg.RecipientContacts
+	if rc == nil && in.cfg.Contacts != nil {
+		if ext, ok := in.cfg.Contacts.(RecipientContacts); ok {
+			rc = ext
+		}
+	}
+	books := make(map[message.Scope]map[string]Recipient, len(users))
+	for cs, ids := range users {
+		if rc != nil {
+			book, err := rc.RecipientProfiles(ctx, cs, ids)
+			if err != nil {
+				return nil, err
+			}
+			books[cs] = book
+			continue
+		}
+		raw, err := in.cfg.Contacts.Recipients(ctx, cs, ids)
+		if err != nil {
+			return nil, err
+		}
+		book := make(map[string]Recipient, len(raw))
+		for id, r := range raw {
+			phone := strings.TrimSpace(r.Phone)
+			book[id] = Recipient{
+				UserID:        r.UserID,
+				Name:          r.Name,
+				Email:         r.Email,
+				Phone:         phone,
+				PhoneVerified: phone != "",
+			}
+		}
+		books[cs] = book
+	}
+	return books, nil
 }
 
 // send is the store's Changed hook for scope: in the applying transaction it
@@ -208,6 +315,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 		}
 		type pending struct {
 			m            message.Message
+			smsBody      string
 			rule         Rule
 			origin       notify.OriginScope
 			contactScope message.Scope
@@ -226,29 +334,35 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if !ok {
 				continue
 			}
-			m, live, err := compose(n)
+			m, smsBody, live, err := compose(n)
 			if err != nil {
 				return err
 			}
 			if !live || rule.Marketing && !c.Marketing {
 				continue
 			}
-			sends = append(sends, pending{m: m, rule: rule, origin: origin, contactScope: in.contactScope(origin)})
+			sends = append(sends, pending{m: m, smsBody: smsBody, rule: rule, origin: origin, contactScope: in.contactScope(origin)})
 		}
 		if len(sends) == 0 {
 			return nil
 		}
-		books, ok := ctx.Value(contactsKey{}).(map[message.Scope]map[string]message.Recipient)
+		books, ok := ctx.Value(contactsKey{}).(map[message.Scope]map[string]Recipient)
 		if !ok {
 			return errors.New("inbox: contacts were not prepared outside the transaction")
 		}
 		for _, p := range sends {
 			to := books[p.contactScope][p.m.To.UserID]
-			if p.rule.Email && to.Email != "" {
+			fallbackLoc := in.fallbackLocale(p.origin, p.m.Brand)
+			resolvedLoc := in.resolveLocale(to.Language, p.m.Locale, fallbackLoc)
+			if p.rule.Email && strings.TrimSpace(to.Email) != "" {
 				m := p.m
-				m.To.Email = to.Email
+				m.To.Email = strings.TrimSpace(to.Email)
 				m.To.Name = to.Name
 				m.From = in.emailFrom(p.origin, m.Brand)
+				m, err = in.render(ctx, outbox.ChannelEmail, resolvedLoc, fallbackLoc, to, m)
+				if err != nil {
+					return err
+				}
 				if in.cfg.Greeting != nil {
 					if name := strings.TrimSpace(to.Name); name != "" {
 						if g := strings.TrimSpace(in.cfg.Greeting(name, m.Locale)); g != "" {
@@ -267,12 +381,29 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 					return err
 				}
 			}
-			if p.rule.SMS && to.Phone != "" {
-				m := p.m
-				m.To.Phone = to.Phone
-				m.To.Name = to.Name
-				if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
-					return err
+			if p.rule.SMS {
+				phone := strings.TrimSpace(to.Phone)
+				if to.PhoneVerified && outbox.ValidE164(phone) {
+					m := p.m
+					if p.smsBody != "" {
+						m.Body = p.smsBody
+						m.Fields = nil
+					}
+					m.To.Phone = phone
+					m.To.Name = to.Name
+					m.From = nil
+					m.ReplyTo = nil
+					m.Unsubscribe = ""
+					m, err = in.render(ctx, outbox.ChannelSMS, resolvedLoc, fallbackLoc, to, m)
+					if err != nil {
+						return err
+					}
+					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
+						if errors.Is(err, outbox.ErrSMSTooLong) || errors.Is(err, outbox.ErrInvalidPhone) {
+							return fmt.Errorf("%w: %w", hnotify.ErrInvalid, err)
+						}
+						return err
+					}
 				}
 			}
 		}
@@ -284,17 +415,17 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 // its data's title, body, fields, link, locale and brand the words; live
 // unless its data says livemode false. Content no sender can send is the
 // batch's own fault (hnotify.ErrInvalid).
-func compose(n notify.Item) (_ message.Message, live bool, _ error) {
+func compose(n notify.Item) (_ message.Message, smsBody string, live bool, _ error) {
 	var c content
 	if err := json.Unmarshal(n.Data, &c); err != nil {
-		return message.Message{}, false, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
+		return message.Message{}, "", false, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
 	m := message.Message{ID: noticePrefix(n.ID) + strconv.FormatInt(n.ProducerSequence, 10), To: message.Recipient{UserID: n.Recipient.ID},
 		Category: n.Kind, Title: c.Title, Body: c.Body, Fields: c.Fields, Link: c.Link, Locale: c.Locale, Brand: c.Brand}
 	probe := m
 	probe.To.Email = "probe@example.invalid"
 	if err := probe.Validate(); err != nil {
-		return m, false, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)
+		return m, "", false, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
-	return m, c.Livemode == nil || *c.Livemode, nil
+	return m, strings.TrimSpace(c.SMS), c.Livemode == nil || *c.Livemode, nil
 }
