@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/journey"
 )
 
@@ -538,5 +539,127 @@ func TestEvaluateFunnelBucketsFiltersAndAdHoc(t *testing.T) {
 	check(t, err)
 	if gbRes.Steps[0].Actors != 1 || gbRes.Steps[1].Actors != 1 {
 		t.Fatalf("GB/newsletter steps = [%d, %d], want [1, 1]", gbRes.Steps[0].Actors, gbRes.Steps[1].Actors)
+	}
+}
+
+func TestEvaluateFunnelSQLParityWithReference(t *testing.T) {
+	pool, schema := database(t)
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, Config{})
+
+	rec := func(in journey.EventInput) {
+		t.Helper()
+		_, err := s.Record(t.Context(), in)
+		check(t, err)
+	}
+
+	// Alice enters step 0 in 10:00 AND re-enters step 0 in 11:00, then completes
+	// step 1 at 11:05 and step 2 at 11:08.
+	// - With window=0 (unlimited): BOTH 10:00 and 11:00 buckets convert all 3 steps.
+	// - With window=1800 (30m): 10:00 bucket stops at step 0 (10:10 -> 11:05 > 30m),
+	//   while 11:00 bucket converts all 3 steps (11:00 -> 11:08 <= 30m).
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/sub"})
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(60 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/sub"})
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Kind: journey.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "go"}})
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(68 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: alice, ExternalID: "evt_p_a"})
+
+	// Bob enters at 10:50, hits step 1 at 11:05 (within 30m), drops before step 2.
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(50 * time.Minute), Kind: journey.KindPageViewed, UserID: bob, Path: "/sub"})
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Kind: journey.KindCTAClicked, UserID: bob, Properties: map[string]any{"cta": "go"}})
+
+	// Charlie hits step 1 and step 2 WITHOUT ever hitting step 0 -> contributes 0 everywhere.
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(15 * time.Minute), Kind: journey.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "go"}})
+	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(16 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: charlie, ExternalID: "evt_p_c"})
+
+	steps := []journey.FunnelStepDef{
+		{Name: "View", Kind: journey.KindPageViewed, Path: "/sub"},
+		{Name: "Click", Kind: journey.KindCTAClicked, CTA: "go"},
+		{Name: "Pay", Kind: journey.KindCheckoutPaid},
+	}
+
+	// Unbounded + hourly grain.
+	unbounded, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
+		Scope: "site-p", Steps: steps, Grain: "hour",
+	})
+	check(t, err)
+	if unbounded.Steps[0].Actors != 2 || unbounded.Steps[1].Actors != 2 || unbounded.Steps[2].Actors != 1 {
+		t.Fatalf("unbounded overall = %+v, want [2, 2, 1]", unbounded.Steps)
+	}
+	if len(unbounded.Buckets) != 2 {
+		t.Fatalf("unbounded buckets len = %d, want 2", len(unbounded.Buckets))
+	}
+	// 10:00 bucket: alice ([1,1,1]) + bob ([1,1,0]) => [2, 2, 1].
+	if !unbounded.Buckets[0].Bucket.Equal(t0) ||
+		unbounded.Buckets[0].Steps[0].Actors != 2 || unbounded.Buckets[0].Steps[1].Actors != 2 || unbounded.Buckets[0].Steps[2].Actors != 1 {
+		t.Errorf("unbounded 10:00 bucket = %+v, want [2, 2, 1]", unbounded.Buckets[0])
+	}
+	// 11:00 bucket: alice ([1,1,1]) => [1, 1, 1].
+	if !unbounded.Buckets[1].Bucket.Equal(t0.Add(time.Hour)) ||
+		unbounded.Buckets[1].Steps[0].Actors != 1 || unbounded.Buckets[1].Steps[1].Actors != 1 || unbounded.Buckets[1].Steps[2].Actors != 1 {
+		t.Errorf("unbounded 11:00 bucket = %+v, want [1, 1, 1]", unbounded.Buckets[1])
+	}
+
+	// 30-minute window + hourly grain.
+	windowed, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
+		Scope: "site-p", Steps: steps, WindowSeconds: 1800, Grain: "hour",
+	})
+	check(t, err)
+	if windowed.Steps[0].Actors != 2 || windowed.Steps[1].Actors != 2 || windowed.Steps[2].Actors != 1 {
+		t.Fatalf("windowed overall = %+v, want [2, 2, 1]", windowed.Steps)
+	}
+	// 10:00 bucket: alice (10:10 -> 11:05 > 30m => [1,0,0]) + bob (10:50 -> 11:05 <= 30m => [1,1,0]) => [2, 1, 0].
+	if windowed.Buckets[0].Steps[0].Actors != 2 || windowed.Buckets[0].Steps[1].Actors != 1 || windowed.Buckets[0].Steps[2].Actors != 0 {
+		t.Errorf("windowed 10:00 bucket = %+v, want [2, 1, 0]", windowed.Buckets[0])
+	}
+	// 11:00 bucket: alice (11:00 -> 11:08 <= 30m => [1,1,1]) => [1, 1, 1].
+	if windowed.Buckets[1].Steps[0].Actors != 1 || windowed.Buckets[1].Steps[1].Actors != 1 || windowed.Buckets[1].Steps[2].Actors != 1 {
+		t.Errorf("windowed 11:00 bucket = %+v, want [1, 1, 1]", windowed.Buckets[1])
+	}
+
+	// Empty scope (no events) with and without grain must return 0 actors cleanly;
+	// with grain set, Buckets must be a non-nil empty slice.
+	for _, g := range []string{"", "hour"} {
+		empty, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
+			Scope: "site-empty", Steps: steps, Grain: g,
+		})
+		check(t, err)
+		if len(empty.Steps) != 3 || empty.Steps[0].Actors != 0 || empty.Steps[1].Actors != 0 || empty.Steps[2].Actors != 0 || len(empty.Buckets) != 0 {
+			t.Fatalf("empty funnel (grain=%q) = %+v", g, empty)
+		}
+		if g != "" && empty.Buckets == nil {
+			t.Fatalf("empty funnel (grain=%q) returned nil Buckets, want non-nil empty slice", g)
+		}
+	}
+
+	// Regression: DST spring-forward under a non-UTC session TimeZone (America/New_York)
+	// must NOT shrink a UTC day bucket's window upper bound to 23 hours.
+	// On 2026-03-08 (US spring-forward), 2026-03-08 00:00Z + interval '1 day' evaluates
+	// to 23:00Z in America/New_York, which with WindowSeconds=1800 would wrongly drop
+	// events at 23:45Z -> 23:55Z. Fixed 24-hour span preserves full UTC day conversion.
+	nyCfg := pool.Config().Copy()
+	nyCfg.ConnConfig.RuntimeParams["TimeZone"] = "America/New_York"
+	nyPool, err := pgxpool.NewWithConfig(t.Context(), nyCfg)
+	check(t, err)
+	defer nyPool.Close()
+	nyStore := newStore(t, nyPool, schema, Config{})
+
+	dstDay := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
+	_, err = nyStore.Record(t.Context(), journey.EventInput{
+		Scope: "site-dst", OccurredAt: dstDay.Add(23*time.Hour + 45*time.Minute),
+		Kind: journey.KindPageViewed, UserID: dana, Path: "/sub",
+	})
+	check(t, err)
+	_, err = nyStore.Record(t.Context(), journey.EventInput{
+		Scope: "site-dst", OccurredAt: dstDay.Add(23*time.Hour + 55*time.Minute),
+		Kind: journey.KindCTAClicked, UserID: dana, Properties: map[string]any{"cta": "go"},
+	})
+	check(t, err)
+	dstRes, err := nyStore.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
+		Scope: "site-dst", Steps: steps[:2], WindowSeconds: 1800, Grain: "day",
+	})
+	check(t, err)
+	if len(dstRes.Buckets) != 1 || !dstRes.Buckets[0].Bucket.Equal(dstDay) ||
+		dstRes.Buckets[0].Steps[0].Actors != 1 || dstRes.Buckets[0].Steps[1].Actors != 1 {
+		t.Fatalf("DST spring-forward day bucket = %+v, want [1, 1] at %v", dstRes.Buckets, dstDay)
 	}
 }

@@ -24,6 +24,7 @@ export default defineConfig({
         react: src("react/index.ts"),
         journey: src("journey.ts"),
         polls: src("polls.ts"),
+        analytics: src("analytics.ts"),
         ...Object.fromEntries(LOCALES.map((l) => [`locales/${l}`, src(`locales/${l}.ts`)])),
       },
       formats: ["es"],

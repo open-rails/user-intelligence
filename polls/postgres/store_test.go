@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -14,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/polls"
 )
 
@@ -603,5 +606,291 @@ func TestTableCheckConstraints(t *testing.T) {
 		"tenant-a", q.ID, q.Options[0].ID, []byte("short"),
 	); err == nil {
 		t.Error("expected short visitor_hash to fail CHECK")
+	}
+}
+
+func explainPlan(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {
+	t.Helper()
+	var plan strings.Builder
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+			return err
+		}
+		rows, err := tx.Query(t.Context(), `EXPLAIN `+query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			plan.WriteString(line)
+			plan.WriteByte('\n')
+		}
+		return rows.Err()
+	}))
+	return plan.String()
+}
+
+func assertCountersMatchRawVotes(t *testing.T, pool *pgxpool.Pool, s *Store, scope, qid string) {
+	t.Helper()
+	got, err := s.GetQuestion(t.Context(), scope, qid, polls.ViewerRef{})
+	check(t, err)
+
+	var rawVoters, rawVotes int64
+	check(t, pool.QueryRow(t.Context(),
+		`SELECT (count(DISTINCT user_id) + count(DISTINCT visitor_hash))::bigint, count(*)::bigint
+FROM `+s.votes+` WHERE scope=$1 AND question_id=$2`,
+		scope, qid,
+	).Scan(&rawVoters, &rawVotes))
+	if got.TotalVoters != rawVoters || got.TotalVotes != rawVotes {
+		t.Fatalf("counter drift on question %s: got (voters=%d, votes=%d), raw=(%d, %d)",
+			qid, got.TotalVoters, got.TotalVotes, rawVoters, rawVotes)
+	}
+	for _, opt := range got.Options {
+		var rawOpt int64
+		check(t, pool.QueryRow(t.Context(),
+			`SELECT count(*)::bigint FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND option_id=$3`,
+			scope, qid, opt.ID,
+		).Scan(&rawOpt))
+		if opt.VoteCount != rawOpt {
+			t.Fatalf("option %s vote_count drift: got %d, raw %d", opt.ID, opt.VoteCount, rawOpt)
+		}
+		wantShare := polls.ComputeVoterShare(rawOpt, rawVoters)
+		if !approxEqual(opt.VoterShare, wantShare) {
+			t.Fatalf("option %s voter_share drift: got %v, want %v", opt.ID, opt.VoterShare, wantShare)
+		}
+	}
+}
+
+func TestMigrationUpgradeFrom0001BackfillsCounters(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL polls tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	check(t, err)
+	schema := "crm_polls_upg_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+
+	// 1. Apply ONLY 0001_polls.up.sql to simulate an existing production schema.
+	allMigs, err := chain.Load(schema)
+	check(t, err)
+	if len(allMigs) < 2 {
+		t.Fatalf("expected at least 2 polls migrations, got %d", len(allMigs))
+	}
+	m, err := migratekit.NewPostgresFromPGXPool(pool, App)
+	check(t, err)
+	defer m.Close()
+	check(t, m.WithSchema(schema).WithImmutableMigrations().ApplyMigrations(t.Context(), allMigs[:1]))
+
+	qTable := pgx.Identifier{schema, "poll_questions"}.Sanitize()
+	oTable := pgx.Identifier{schema, "poll_options"}.Sanitize()
+	vTable := pgx.Identifier{schema, "poll_votes"}.Sanitize()
+
+	// Seed a multi-select poll and an empty poll on the 0001 schema.
+	var qID, emptyQID, opt0, opt1, opt2 string
+	check(t, pool.QueryRow(t.Context(),
+		`INSERT INTO `+qTable+` (scope,question,max_choices,allow_vote_change) VALUES ('tenant-a','Pre-upgrade multi',3,true) RETURNING id::text`,
+	).Scan(&qID))
+	check(t, pool.QueryRow(t.Context(),
+		`INSERT INTO `+qTable+` (scope,question) VALUES ('tenant-a','Pre-upgrade empty') RETURNING id::text`,
+	).Scan(&emptyQID))
+	check(t, pool.QueryRow(t.Context(),
+		`INSERT INTO `+oTable+` (scope,question_id,position,label) VALUES ('tenant-a',$1,0,'Go') RETURNING id::text`, qID,
+	).Scan(&opt0))
+	check(t, pool.QueryRow(t.Context(),
+		`INSERT INTO `+oTable+` (scope,question_id,position,label) VALUES ('tenant-a',$1,1,'PG') RETURNING id::text`, qID,
+	).Scan(&opt1))
+	check(t, pool.QueryRow(t.Context(),
+		`INSERT INTO `+oTable+` (scope,question_id,position,label) VALUES ('tenant-a',$1,2,'TS') RETURNING id::text`, qID,
+	).Scan(&opt2))
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+oTable+` (scope,question_id,position,label) VALUES ('tenant-a',$1,0,'Yes'),('tenant-a',$1,1,'No')`, emptyQID,
+	)
+	check(t, err)
+
+	// Insert pre-upgrade votes: alice=[opt0, opt1], bob=[opt0], anon1=[opt1, opt2].
+	// Expected backfill: total_voters=3, total_votes=5, counts=[2, 2, 1].
+	anonHash := polls.HashVisitor("tenant-a", "vis-pre-1")
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+vTable+` (scope,question_id,option_id,user_id,visitor_hash) VALUES
+		('tenant-a',$1,$2,$5,NULL),
+		('tenant-a',$1,$3,$5,NULL),
+		('tenant-a',$1,$2,$6,NULL),
+		('tenant-a',$1,$3,NULL,$7),
+		('tenant-a',$1,$4,NULL,$7)`,
+		qID, opt0, opt1, opt2, alice, bob, anonHash,
+	)
+	check(t, err)
+
+	// 2. Upgrade to 0002 and validate.
+	check(t, Migrate(t.Context(), pool, schema))
+	check(t, Validate(t.Context(), pool, schema))
+
+	s := newStore(t, pool, schema, nil)
+	got, err := s.GetQuestion(t.Context(), "tenant-a", qID, polls.ViewerRef{VisitorToken: "vis-pre-1"})
+	check(t, err)
+	if got.TotalVoters != 3 || got.TotalVotes != 5 {
+		t.Fatalf("backfilled totals = (voters=%d, votes=%d), want (3, 5)", got.TotalVoters, got.TotalVotes)
+	}
+	if got.Options[0].VoteCount != 2 || got.Options[1].VoteCount != 2 || got.Options[2].VoteCount != 1 {
+		t.Fatalf("backfilled option counts = [%d, %d, %d], want [2, 2, 1]",
+			got.Options[0].VoteCount, got.Options[1].VoteCount, got.Options[2].VoteCount)
+	}
+	if !slices.Equal(got.ViewerChoices, []string{opt1, opt2}) {
+		t.Fatalf("backfilled anon viewer_choices = %v, want [%s %s]", got.ViewerChoices, opt1, opt2)
+	}
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", qID)
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", emptyQID)
+
+	// 3. Re-voting with identical choices keeps counters unchanged (zero delta).
+	_, err = s.Vote(t.Context(), polls.VoteInput{
+		Scope: "tenant-a", QuestionID: qID, OptionIDs: []string{opt0, opt1}, UserID: alice,
+	})
+	check(t, err)
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", qID)
+
+	// 4. Changing vote to different choices updates only net deltas and preserves total_voters.
+	_, err = s.Vote(t.Context(), polls.VoteInput{
+		Scope: "tenant-a", QuestionID: qID, OptionIDs: []string{opt2}, UserID: alice,
+	})
+	check(t, err)
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", qID)
+
+	// 5. EraseUserTx decrements both vote_count and total_voters atomically.
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseUserTx(t.Context(), tx, "tenant-a", alice)
+	}))
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", qID)
+}
+
+func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	q, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:           "tenant-a",
+		Question:        "Concurrent multi-voter poll",
+		MaxChoices:      2,
+		AllowVoteChange: true,
+		Options: []polls.OptionInput{
+			{Label: "A"}, {Label: "B"}, {Label: "C"}, {Label: "D"},
+		},
+	})
+	check(t, err)
+
+	// Exercise concurrent votes by 16 distinct users + 8 anonymous visitors +
+	// vote changes + concurrent EraseUserTx on the same question: zero deadlocks, zero drift.
+	userIDs := make([]string, 16)
+	for i := range userIDs {
+		userIDs[i] = uuid.NewString()
+	}
+
+	var wg sync.WaitGroup
+	var firstErr atomic.Value
+	recordErr := func(err error) {
+		if err != nil {
+			firstErr.CompareAndSwap(nil, err)
+		}
+	}
+	start := make(chan struct{})
+	for i, uid := range userIDs {
+		wg.Add(1)
+		go func(idx int, user string) {
+			defer wg.Done()
+			<-start
+			o1 := q.Options[idx%4].ID
+			o2 := q.Options[(idx+1)%4].ID
+			if _, err := s.Vote(t.Context(), polls.VoteInput{
+				Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{o1, o2}, UserID: user,
+			}); err != nil {
+				recordErr(err)
+				return
+			}
+			// Half of users change their vote; a quarter get erased concurrently.
+			if idx%2 == 0 {
+				o3 := q.Options[(idx+2)%4].ID
+				if _, err := s.Vote(t.Context(), polls.VoteInput{
+					Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{o3}, UserID: user,
+				}); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+			if idx%4 == 0 {
+				if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+					return s.EraseUserTx(t.Context(), tx, "tenant-a", user)
+				}); err != nil {
+					recordErr(err)
+				}
+			}
+		}(i, uid)
+	}
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tok := fmt.Sprintf("anon-conc-%d", idx)
+			o1 := q.Options[idx%4].ID
+			if _, err := s.Vote(t.Context(), polls.VoteInput{
+				Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{o1}, VisitorToken: tok,
+			}); err != nil {
+				recordErr(err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if v := firstErr.Load(); v != nil {
+		t.Fatalf("concurrent vote/erase failed: %v", v)
+	}
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", q.ID)
+
+	// Seed additional questions voted on by userIDs[1] so Postgres prefers the
+	// per-question (scope, question_id, user_id) index over the user-wide
+	// (scope, user_id) erasure index when looking up one question's vote.
+	for i := 0; i < 40; i++ {
+		other, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+			Scope:    "tenant-a",
+			Question: fmt.Sprintf("Extra poll %d", i),
+			Options:  []polls.OptionInput{{Label: "Yes"}, {Label: "No"}},
+		})
+		check(t, err)
+		_, err = s.Vote(t.Context(), polls.VoteInput{
+			Scope: "tenant-a", QuestionID: other.ID, OptionIDs: []string{other.Options[0].ID}, UserID: userIDs[1],
+		})
+		check(t, err)
+	}
+	_, err = pool.Exec(t.Context(), `ANALYZE `+s.votes)
+	check(t, err)
+
+	// Verify EXPLAIN plans use both per-question voter indexes on poll_votes.
+	anonHash := polls.HashVisitor("tenant-a", "anon-conc-0")
+	visPlan := explainPlan(t, pool,
+		`SELECT question_id::text, option_id::text FROM `+s.votes+` WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND visitor_hash=$3`,
+		"tenant-a", []string{q.ID}, anonHash,
+	)
+	if !strings.Contains(visPlan, "poll_votes_question_visitor_idx") {
+		t.Errorf("anonymous viewer choices plan missing poll_votes_question_visitor_idx:\n%s", visPlan)
+	}
+	userPlan := explainPlan(t, pool,
+		`SELECT EXISTS(SELECT 1 FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3)`,
+		"tenant-a", q.ID, userIDs[1],
+	)
+	if !strings.Contains(userPlan, "poll_votes_question_user_idx") {
+		t.Errorf("user vote lookup plan missing poll_votes_question_user_idx:\n%s", userPlan)
 	}
 }

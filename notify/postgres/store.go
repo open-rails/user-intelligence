@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -199,21 +200,8 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 	if len(ids) == 0 {
 		return out, nil
 	}
-	var at *time.Time
-	if o.Cursor != "" {
-		at = &c.At
-	}
-	recipientsWhere := `(audience,recipient) IN (SELECT * FROM unnest($2::text[],$3::uuid[]))`
-	cursorWhere := `($6::timestamptz IS NULL OR (created_at,id)<($6,$7))`
-	if len(ids) == 1 {
-		// Equality and a direct cursor let generic plans seek the inbox index.
-		recipientsWhere = `audience=($2::text[])[1] AND recipient=($3::uuid[])[1]`
-		if at != nil {
-			cursorWhere = `(created_at,id)<($6::timestamptz,$7)`
-		}
-	}
-	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE scope=$1 AND `+recipientsWhere+` AND (NOT $4 OR read_at IS NULL) AND ($5::text IS NULL OR status=$5) AND `+cursorWhere+` AND (dismissed_at IS NOT NULL)=$9 `+s.readFilter(10)+` ORDER BY created_at DESC,id DESC LIMIT $8`,
-		s.scope, audiences, ids, o.UnreadOnly, o.Status, at, c.ID, o.Limit+1, o.Dismissed, s.appID)
+	query, args := s.listRecipientsQuery(audiences, ids, o, c)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return out, fmt.Errorf("notify: list: %w", err)
 	}
@@ -235,6 +223,43 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
 	}
 	return out, nil
+}
+
+func (s *Store) listRecipientsQuery(audiences, ids []string, o notify.ListOptions, c cursor) (string, []any) {
+	// Only the active filters reach SQL as literal predicates so Postgres can
+	// match the partial notifications_unread_idx and notifications_visible_idx
+	// indexes even under generic plans.
+	args := []any{s.scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1`
+	if len(ids) == 1 {
+		where += ` AND audience=` + arg(audiences[0]) + ` AND recipient=` + arg(ids[0])
+	} else {
+		where += ` AND (audience,recipient) IN (SELECT * FROM unnest(` + arg(audiences) + `::text[],` + arg(ids) + `::uuid[]))`
+	}
+	if o.UnreadOnly {
+		where += ` AND read_at IS NULL`
+	}
+	if o.Status != nil {
+		where += ` AND status=` + arg(*o.Status)
+	}
+	if o.Cursor != "" {
+		where += ` AND (created_at,id)<(` + arg(c.At) + `::timestamptz,` + arg(c.ID) + `)`
+	}
+	if o.Dismissed {
+		where += ` AND dismissed_at IS NOT NULL`
+	} else {
+		where += ` AND dismissed_at IS NULL`
+	}
+	where += ` AND NOT withdrawn`
+	if s.appID != "" {
+		where += ` AND (visibility='tenant' OR app_id=` + arg(s.appID) + `)`
+	}
+	query := `SELECT ` + columns + ` FROM ` + s.table + ` WHERE ` + where + ` ORDER BY created_at DESC,id DESC LIMIT ` + arg(o.Limit+1)
+	return query, args
 }
 
 // canonical returns the distinct canonical recipients in lock order.

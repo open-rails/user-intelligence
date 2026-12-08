@@ -4,9 +4,11 @@ import { StrictMode, useMemo, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import "../../src/styles.css"
 import {
+  EmailAnalyticsDashboard,
   FeedbackBox,
   NotificationBell,
   NotificationInbox,
+  createEmailAnalyticsClient,
   createInboxClient,
   useNotificationInbox,
   useNotificationUnread,
@@ -84,6 +86,14 @@ function App() {
       }),
     [current]
   )
+  const analyticsClient = useMemo(
+    () =>
+      createEmailAnalyticsClient({
+        baseUrl: "/api/admin/email-analytics",
+        headers: (): Record<string, string> => (current ? { Authorization: `Bearer ${current}` } : {}),
+      }),
+    [current]
+  )
   window.uii = { client, signIn: (id) => session.set(id), signOut: () => session.set(null) }
   return (
     <main>
@@ -91,6 +101,11 @@ function App() {
       {params.has("notifications") && <Probe client={client} />}
       {params.has("unread-probe") && <UnreadProbe client={client} />}
       {params.has("feedback") && <Feedback key={current} client={client} />}
+      {params.has("email-analytics") && (
+        <div data-testid="email-analytics">
+          <EmailAnalyticsDashboard client={analyticsClient} initialRange="30d" />
+        </div>
+      )}
       {params.has("notification-widgets") && (
         <>
           <NotificationBell client={client} renderItem={(item) => <p>{item.origin.id}</p>} />

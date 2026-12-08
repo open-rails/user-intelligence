@@ -14,19 +14,52 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
+	"github.com/open-rails/user-intelligence/journey"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
 )
+
+type fixtureEmailSender struct {
+	mu   sync.Mutex
+	sent map[string]message.Message
+}
+
+func (s *fixtureEmailSender) Send(_ context.Context, m message.Message) error {
+	if m.To.Email == "bounce@example.invalid" {
+		return message.Refuse("rejected")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sent == nil {
+		s.sent = map[string]message.Message{}
+	}
+	s.sent[m.ID] = m
+	return nil
+}
+
+func (s *fixtureEmailSender) CheckHealth(context.Context) error { return nil }
+
+func (s *fixtureEmailSender) last(id string) (message.Message, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.sent[id]
+	return m, ok
+}
 
 const scope = "site"
 
@@ -63,8 +96,33 @@ func main() {
 	if err := feedbackpg.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
+	if err := outbox.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
+	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
 
-	in, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, Producers: []inbox.Producer{
+	emailSender := &fixtureEmailSender{}
+	trackingBase := "http://" + *addr + "/api/inbox"
+	out, err := outbox.New(outbox.Config{
+		Pool:            pool,
+		Schema:          schema,
+		Scope:           scope,
+		Email:           emailSender,
+		TrackingBaseURL: trackingBase,
+		TrackingSecret:  webhook.NewSecret(),
+		JourneySchema:   schema,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	jstore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	in, err := inbox.New(inbox.Config{Pool: pool, Schema: schema, Outbox: out, Producers: []inbox.Producer{
 		{Name: "application", Origin: notify.OriginScope{System: "application", Scope: "browser"}, Visibility: notify.VisibilityTenant},
 	}})
 	if err != nil {
@@ -86,6 +144,90 @@ func main() {
 	var sequences atomic.Int64
 	mux := http.NewServeMux()
 	mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
+	identifyOperator := func(r *http.Request) (outbox.Operator, error) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || tok == "" {
+			return outbox.Operator{}, outbox.ErrUnauthenticated
+		}
+		if tok != "operator" {
+			return outbox.Operator{}, outbox.ErrForbidden
+		}
+		return outbox.Operator{Scope: scope}, nil
+	}
+	mux.Handle("/api/admin/email-analytics/", http.StripPrefix("/api/admin/email-analytics", in.EmailAnalyticsHandler(identifyOperator)))
+	mux.HandleFunc("POST /__fixture/email", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID        string
+			UserID    string
+			Email     string
+			Category  string
+			Title     string
+			LinkURL   string
+			Sensitive bool
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		m := message.Message{
+			ID:        req.ID,
+			To:        message.Recipient{UserID: req.UserID, Email: req.Email},
+			Category:  req.Category,
+			Title:     req.Title,
+			Body:      "Fixture message body.",
+			Sensitive: req.Sensitive,
+		}
+		if req.LinkURL != "" {
+			m.Link = &message.Link{Label: "Take action", URL: req.LinkURL}
+		}
+		_ = out.Email().Send(r.Context(), m)
+		if !req.Sensitive {
+			if _, err := out.Process(r.Context()); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		resp := struct {
+			OpenURL  string `json:"open_url"`
+			ClickURL string `json:"click_url"`
+		}{}
+		if delivered, ok := emailSender.last(req.ID); ok {
+			if px := delivered.Value(outbox.FieldTrackingPixel); px != "" {
+				resp.OpenURL = strings.TrimPrefix(px, "http://"+*addr)
+			}
+			if delivered.Link != nil && strings.HasPrefix(delivered.Link.URL, trackingBase) {
+				resp.ClickURL = strings.TrimPrefix(delivered.Link.URL, "http://"+*addr)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("POST /__fixture/conversion", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UserID     string
+			ExternalID string
+			EventType  string
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		props := map[string]any{}
+		if req.EventType != "" {
+			props["event_type"] = req.EventType
+		}
+		if _, err := jstore.IngestBillingEvent(r.Context(), journey.EventInput{
+			Scope:      scope,
+			Kind:       journey.KindCheckoutPaid,
+			UserID:     req.UserID,
+			ExternalID: req.ExternalID,
+			Properties: props,
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /__fixture/notification", func(w http.ResponseWriter, r *http.Request) {
 		var n struct {
 			UserID, ID string

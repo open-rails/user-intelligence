@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -151,11 +150,6 @@ func (s *Store) DeleteFunnel(ctx context.Context, scope, slug string) error {
 	return nil
 }
 
-type matchedEvent struct {
-	occurredAt time.Time
-	mask       int
-}
-
 // EvaluateFunnel computes strict ordered step conversion for either a saved
 // funnel (identified by Scope + Slug) or an inline ad-hoc Steps definition.
 // When Slug is set and WindowSeconds > 0, WindowSeconds overrides the saved
@@ -218,8 +212,9 @@ func (s *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPara
 		where += ` AND signed_in=` + arg(*norm.SignedIn)
 	}
 
-	stepConds := make([]string, len(steps))
-	maskParts := make([]string, len(steps))
+	numSteps := len(steps)
+	stepConds := make([]string, numSteps)
+	maskParts := make([]string, numSteps)
 	for i, st := range steps {
 		parts := []string{`kind=` + arg(string(st.Kind))}
 		if st.Path != "" {
@@ -243,104 +238,131 @@ func (s *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPara
 		maskParts[i] = fmt.Sprintf(`CASE WHEN %s THEN %d ELSE 0 END`, cond, 1<<i)
 	}
 
+	var winArg string
+	if windowSec > 0 {
+		winArg = arg(windowSec)
+	}
+
 	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || visitor_hash END`
-	query := `SELECT ` + actorExpr + ` AS actor, occurred_at, (` + strings.Join(maskParts, ` + `) + `)::integer AS step_mask
-FROM ` + s.events + `
-WHERE ` + where + ` AND (` + strings.Join(stepConds, ` OR `) + `)
-ORDER BY actor ASC, occurred_at ASC, id ASC`
-
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel: %w", err)
+	countExprs := make([]string, numSteps)
+	for i := 0; i < numSteps; i++ {
+		countExprs[i] = fmt.Sprintf(`count(*) FILTER (WHERE r%d)::bigint`, i)
 	}
-	defer rows.Close()
+	countList := strings.Join(countExprs, `, `)
 
-	numSteps := len(steps)
-	windowDur := time.Duration(windowSec) * time.Second
-	overallCounts := make([]int64, numSteps)
-	var bucketCounts map[time.Time][]int64
+	matchedHeader := `matched AS (`
 	if norm.Grain != "" {
-		bucketCounts = map[time.Time][]int64{}
+		matchedHeader = `matched AS MATERIALIZED (`
+	}
+	ctes := []string{
+		matchedHeader + `
+	SELECT ` + actorExpr + ` AS actor, occurred_at, id, (` + strings.Join(maskParts, ` + `) + `)::integer AS step_mask
+	FROM ` + s.events + `
+	WHERE ` + where + ` AND (` + strings.Join(stepConds, ` OR `) + `)
+)`,
+	}
+	ctes = append(ctes, buildFunnelStepCTEs(
+		`matched`, `o`, `actor`,
+		`CASE WHEN (step_mask & 1) <> 0 THEN occurred_at END`,
+		numSteps, winArg,
+	)...)
+
+	var query string
+	if norm.Grain == "" {
+		query = `WITH ` + strings.Join(ctes, ",\n") + `
+SELECT ` + countList + `
+FROM o_actors`
+	} else {
+		bucketExpr := `date_trunc('` + norm.Grain + `', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`
+		mBucketExpr := `date_trunc('` + norm.Grain + `', m.occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`
+		bucketSpan := `interval '1 hour'`
+		if norm.Grain == "day" {
+			// Use a fixed 24-hour span rather than interval '1 day' so DST
+			// spring-forward under non-UTC session time zones never shrinks a
+			// UTC day bucket to 23 hours.
+			bucketSpan = `interval '24 hours'`
+		}
+		var upperBound string
+		if winArg != "" {
+			upperBound = ` AND m.occurred_at <= eb.bucket + ` + bucketSpan + ` + (` + winArg + ` * interval '1 second')`
+		}
+		ctes = append(ctes,
+			`entry_buckets AS (
+	SELECT DISTINCT actor, `+bucketExpr+` AS bucket
+	FROM matched
+	WHERE (step_mask & 1) <> 0
+)`,
+			`b_base AS (
+	SELECT eb.bucket, m.actor, m.occurred_at, m.id, m.step_mask, `+mBucketExpr+` AS ev_bucket
+	FROM entry_buckets eb
+	JOIN matched m
+	  ON m.actor = eb.actor
+	 AND m.occurred_at >= eb.bucket`+upperBound+`
+)`,
+		)
+		ctes = append(ctes, buildFunnelStepCTEs(
+			`b_base`, `b`, `bucket, actor`,
+			`CASE WHEN (step_mask & 1) <> 0 AND ev_bucket = bucket THEN occurred_at END`,
+			numSteps, winArg,
+		)...)
+		query = `WITH ` + strings.Join(ctes, ",\n") + `
+SELECT NULL::timestamptz AS bucket, ` + countList + `
+FROM o_actors
+UNION ALL
+SELECT bucket, ` + countList + `
+FROM b_actors
+GROUP BY bucket
+ORDER BY bucket ASC NULLS FIRST`
 	}
 
-	var (
-		currentActor string
-		hasActor     bool
-		actorEvents  []matchedEvent
-	)
+	overallCounts := make([]int64, numSteps)
+	var buckets []journey.EvaluatedBucket
+	if norm.Grain != "" {
+		buckets = make([]journey.EvaluatedBucket, 0)
+	}
 
-	flushActor := func() {
-		if len(actorEvents) == 0 {
-			return
+	if norm.Grain == "" {
+		dest := make([]any, numSteps)
+		for i := range overallCounts {
+			dest[i] = &overallCounts[i]
 		}
-		overallMax := evalFunnelSequence(actorEvents, numSteps, windowDur, time.Time{}, "")
-		for i := 0; i <= overallMax; i++ {
-			overallCounts[i]++
+		if err := s.pool.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
+			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel: %w", err)
 		}
-		if norm.Grain == "" || overallMax < 0 {
-			return
+	} else {
+		rows, err := s.pool.Query(ctx, query, args...)
+		if err != nil {
+			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel: %w", err)
 		}
-		// Collect distinct entry buckets (where step 0 occurred) for this actor.
-		var entryBuckets []time.Time
-		for _, ev := range actorEvents {
-			if ev.mask&1 == 0 {
-				continue
+		defer rows.Close()
+
+		rowCounts := make([]int64, numSteps)
+		dest := make([]any, numSteps+1)
+		for rows.Next() {
+			var b *time.Time
+			dest[0] = &b
+			for i := range rowCounts {
+				rowCounts[i] = 0
+				dest[i+1] = &rowCounts[i]
 			}
-			b := truncateBucket(ev.occurredAt, norm.Grain)
-			if len(entryBuckets) == 0 || !entryBuckets[len(entryBuckets)-1].Equal(b) {
-				entryBuckets = append(entryBuckets, b)
+			if err := rows.Scan(dest...); err != nil {
+				return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel scan: %w", err)
+			}
+			if b == nil {
+				copy(overallCounts, rowCounts)
+			} else {
+				buckets = append(buckets, journey.EvaluatedBucket{
+					Bucket: b.UTC(),
+					Steps:  journey.ComputeEvaluatedSteps(steps, rowCounts),
+				})
 			}
 		}
-		if len(entryBuckets) == 1 {
-			b := entryBuckets[0]
-			bc := bucketCounts[b]
-			if bc == nil {
-				bc = make([]int64, numSteps)
-				bucketCounts[b] = bc
-			}
-			for i := 0; i <= overallMax; i++ {
-				bc[i]++
-			}
-			return
-		}
-		for _, b := range entryBuckets {
-			bMax := evalFunnelSequence(actorEvents, numSteps, windowDur, b, norm.Grain)
-			if bMax < 0 {
-				continue
-			}
-			bc := bucketCounts[b]
-			if bc == nil {
-				bc = make([]int64, numSteps)
-				bucketCounts[b] = bc
-			}
-			for i := 0; i <= bMax; i++ {
-				bc[i]++
-			}
+		if err := rows.Err(); err != nil {
+			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel rows: %w", err)
 		}
 	}
 
-	for rows.Next() {
-		var actor string
-		var occurredAt time.Time
-		var mask int
-		if err := rows.Scan(&actor, &occurredAt, &mask); err != nil {
-			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel scan: %w", err)
-		}
-		occurredAt = occurredAt.UTC()
-		if hasActor && actor != currentActor {
-			flushActor()
-			actorEvents = actorEvents[:0]
-		}
-		currentActor = actor
-		hasActor = true
-		actorEvents = append(actorEvents, matchedEvent{occurredAt: occurredAt, mask: mask})
-	}
-	if err := rows.Err(); err != nil {
-		return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel rows: %w", err)
-	}
-	flushActor()
-
-	res := journey.EvaluatedFunnel{
+	return journey.EvaluatedFunnel{
 		Slug:          slug,
 		Name:          name,
 		WindowSeconds: windowSec,
@@ -348,65 +370,53 @@ ORDER BY actor ASC, occurred_at ASC, id ASC`
 		To:            norm.To,
 		Grain:         norm.Grain,
 		Steps:         journey.ComputeEvaluatedSteps(steps, overallCounts),
-	}
-
-	if norm.Grain != "" {
-		bucketTimes := make([]time.Time, 0, len(bucketCounts))
-		for b := range bucketCounts {
-			bucketTimes = append(bucketTimes, b)
-		}
-		slices.SortFunc(bucketTimes, time.Time.Compare)
-		res.Buckets = make([]journey.EvaluatedBucket, len(bucketTimes))
-		for i, b := range bucketTimes {
-			res.Buckets[i] = journey.EvaluatedBucket{
-				Bucket: b,
-				Steps:  journey.ComputeEvaluatedSteps(steps, bucketCounts[b]),
-			}
-		}
-	}
-
-	return res, nil
+		Buckets:       buckets,
+	}, nil
 }
 
-func evalFunnelSequence(events []matchedEvent, numSteps int, window time.Duration, filterBucket time.Time, grain string) int {
-	var startTimes [journey.MaxFunnelSteps]time.Time
-	var hasStep [journey.MaxFunnelSteps]bool
-	maxStep := -1
+// buildFunnelStepCTEs emits strict ordered step-evaluation CTEs using SQL
+// window functions (ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) so each
+// event can advance at most one step strictly after an earlier matched event,
+// preserving exact timestamp-tie, overlapping-step, and re-entry window semantics.
+func buildFunnelStepCTEs(baseCTE, prefix, keyCols, s0Expr string, numSteps int, winArg string) []string {
+	ctes := make([]string, 0, numSteps+1)
+	ctes = append(ctes, fmt.Sprintf(`%s_s0 AS (
+	SELECT %s, occurred_at, id, step_mask, (%s) AS s0
+	FROM %s
+)`, prefix, keyCols, s0Expr, baseCTE))
 
-	for _, ev := range events {
-		for s := numSteps - 1; s >= 1; s-- {
-			if ev.mask&(1<<s) == 0 || !hasStep[s-1] {
-				continue
-			}
-			t0 := startTimes[s-1]
-			if window > 0 && ev.occurredAt.Sub(t0) > window {
-				continue
-			}
-			if !hasStep[s] || t0.After(startTimes[s]) {
-				startTimes[s] = t0
-				hasStep[s] = true
-			}
-			if s > maxStep {
-				maxStep = s
-			}
+	carryCols := []string{"s0"}
+	for i := 1; i < numSteps; i++ {
+		prevCTE := fmt.Sprintf("%s_s%d", prefix, i-1)
+		curCTE := fmt.Sprintf("%s_s%d", prefix, i)
+		prevCol := fmt.Sprintf("prev_s%d", i-1)
+		carry := strings.Join(carryCols, ", ")
+		var winClause string
+		if winArg != "" {
+			winClause = fmt.Sprintf(" AND occurred_at <= %s + (%s * interval '1 second')", prevCol, winArg)
 		}
-		if ev.mask&1 != 0 {
-			if filterBucket.IsZero() || truncateBucket(ev.occurredAt, grain).Equal(filterBucket) {
-				startTimes[0] = ev.occurredAt
-				hasStep[0] = true
-				if maxStep < 0 {
-					maxStep = 0
-				}
-			}
-		}
+		ctes = append(ctes, fmt.Sprintf(`%s AS (
+	SELECT %s, occurred_at, id, step_mask, %s,
+		CASE WHEN (step_mask & %d) <> 0 AND %s IS NOT NULL%s
+			THEN %s
+		END AS s%d
+	FROM (
+		SELECT %s, occurred_at, id, step_mask, %s,
+			max(s%d) OVER (PARTITION BY %s ORDER BY occurred_at ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS %s
+		FROM %s
+	) t
+)`, curCTE, keyCols, carry, 1<<i, prevCol, winClause, prevCol, i, keyCols, carry, i-1, keyCols, prevCol, prevCTE))
+		carryCols = append(carryCols, fmt.Sprintf("s%d", i))
 	}
-	return maxStep
-}
 
-func truncateBucket(t time.Time, grain string) time.Time {
-	t = t.UTC()
-	if grain == "hour" {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, time.UTC)
+	boolExprs := make([]string, numSteps)
+	for i := 0; i < numSteps; i++ {
+		boolExprs[i] = fmt.Sprintf("bool_or(s%d IS NOT NULL) AS r%d", i, i)
 	}
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	ctes = append(ctes, fmt.Sprintf(`%s_actors AS (
+	SELECT %s, %s
+	FROM %s_s%d
+	GROUP BY %s
+)`, prefix, keyCols, strings.Join(boolExprs, ", "), prefix, numSteps-1, keyCols))
+	return ctes
 }

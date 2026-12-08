@@ -46,6 +46,10 @@
       "types": "./dist/polls.d.ts",
       "import": "./dist/polls.js"
     },
+    "./analytics": {
+      "types": "./dist/analytics.d.ts",
+      "import": "./dist/analytics.js"
+    },
     "./locales/*": {
       "types": "./dist/locales/*.d.ts",
       "import": "./dist/locales/*.js"
