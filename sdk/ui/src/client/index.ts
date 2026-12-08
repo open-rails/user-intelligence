@@ -32,3 +32,15 @@ export {
   type PollsClientOptions,
   type PollSubject,
 } from "../polls.js"
+export {
+  createEmailAnalyticsClient,
+  type EmailAnalyticsChannel,
+  type EmailAnalyticsClient,
+  type EmailAnalyticsClientOptions,
+  type EmailAnalyticsQueryOptions,
+  type EmailAnalyticsRange,
+  type EmailAnalyticsSummary,
+  type EmailAnalyticsTotals,
+  type EmailCategoryAnalytics,
+  type EmailFailureSummary,
+} from "../analytics.js"

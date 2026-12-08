@@ -65,6 +65,7 @@ func (o *Outbox) Run(ctx context.Context) error {
 type claimed struct {
 	scope, id, channel, category, address string
 	messageID, userID                     *string
+	trackingToken, trackedURL             *string
 	content                               content
 	attempts                              int
 }
@@ -80,14 +81,14 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 	now := o.cfg.Now().UTC()
 	rows, err := o.cfg.Pool.Query(ctx, `UPDATE `+o.table+` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
 WHERE (scope,id) IN (SELECT scope,id FROM `+o.table+` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts`, now, now.Add(lease), batch, o.channels)
+RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts,tracking_token,tracked_url`, now, now.Add(lease), batch, o.channels)
 	if err != nil {
 		return 0, err
 	}
 	sends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
 		var c claimed
 		var data []byte
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.address, &data, &c.attempts)
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.address, &data, &c.attempts, &c.trackingToken, &c.trackedURL)
 		if err == nil {
 			err = json.Unmarshal(data, &c.content)
 		}
@@ -118,12 +119,26 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	}
 	m.To.Name = c.content.ToName
 	sender := o.cfg.Email
+	sendCtx := ctx
 	if c.channel == ChannelSMS {
 		sender, m.To.Phone = o.cfg.SMS, c.address
 	} else {
 		m.To.Email = c.address
+		if o.tracker != nil && c.trackingToken != nil && *c.trackingToken != "" {
+			pixelURL := o.tracker.openURL(*c.trackingToken)
+			sendCtx = withTrackingPixel(ctx, pixelURL)
+			fields := make([]message.Field, len(m.Fields), len(m.Fields)+1)
+			copy(fields, m.Fields)
+			fields = append(fields, message.Field{Key: FieldTrackingPixel, Value: pixelURL, Type: message.FieldData})
+			m.Fields = fields
+			if c.trackedURL != nil && *c.trackedURL != "" && m.Link != nil {
+				linkCopy := *m.Link
+				linkCopy.URL = o.tracker.clickURL(*c.trackingToken)
+				m.Link = &linkCopy
+			}
+		}
 	}
-	err := sender.Send(ctx, m)
+	err := sender.Send(sendCtx, m)
 	// The outcome is recorded even when ctx ended during the send.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()

@@ -29,9 +29,13 @@ type Record struct {
 	Status   string
 	Attempts int
 	// Error is why the last attempt failed; empty after a send.
-	Error     string
-	SentAt    *time.Time
-	CreatedAt time.Time
+	Error      string
+	SentAt     *time.Time
+	OpenedAt   *time.Time
+	OpenCount  int
+	ClickedAt  *time.Time
+	ClickCount int
+	CreatedAt  time.Time
 }
 
 // ListOptions select one user's records, newest first.
@@ -62,7 +66,7 @@ func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
 		before = &opts.Before
 	}
 	rows, err := o.cfg.Pool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,sensitive,coalesce(address,''),content,
-status,attempts,coalesce(error,''),sent_at,created_at FROM `+o.table+`
+status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,id DESC LIMIT $4`,
 		o.cfg.Scope, strings.TrimSpace(opts.UserID), before, opts.Limit)
 	if err != nil {
@@ -72,7 +76,7 @@ WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORD
 		var r Record
 		var data []byte
 		err := row.Scan(&r.ID, &r.MessageID, &r.UserID, &r.Channel, &r.Category, &r.Sensitive, &r.Address, &data,
-			&r.Status, &r.Attempts, &r.Error, &r.SentAt, &r.CreatedAt)
+			&r.Status, &r.Attempts, &r.Error, &r.SentAt, &r.OpenedAt, &r.OpenCount, &r.ClickedAt, &r.ClickCount, &r.CreatedAt)
 		if err == nil && data != nil {
 			var c content
 			if err = json.Unmarshal(data, &c); err == nil {
