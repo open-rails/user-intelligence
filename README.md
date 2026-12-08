@@ -48,6 +48,8 @@ mux.Handle("/api/inbox/", http.StripPrefix("/api/inbox", in.Handler(identify)))
 | `POST /me/feedback` | The signed-in user's answer, `{prompt, subject, text}`: 201 with `{id, prompt, subject, text, created_at}`. |
 | `POST /notifications/{producer}` | A remote producer's batch, `{"mutations": [...]}`, signed with its `Webhook` secret; it applies in the webhook's `Scope`. |
 | `GET` / `POST /unsubscribe/{token}` | Marketing email's one-click unsubscribe, with `Config.Unsubscribe`: a POST clears the person's marketing flag, a GET shows the form that posts. |
+| `GET /t/o/{token}.gif` | Signed email open-tracking pixel (1×1 transparent GIF, `Cache-Control: no-store`), mounted when `Config.Outbox` configures `TrackingBaseURL` and `TrackingSecret`. |
+| `GET /t/c/{token}` | Signed email CTA click redirect (`302` to the server-stored `Link.URL`, ignoring query params), mounted when `Config.Outbox` configures tracking. |
 
 - `Viewer.Scope` is the tenant's inbox namespace. `Viewer.UserID` is the user's UUID, set only when the user signed in themselves: an API key, personal access token or delegated token never reads a user's inbox. The `/me` routes act on that user only; another user's notification is 404. The producer route never calls `identify`: its signature is its credential.
 - A notification is `{id, kind, data, origin{system,scope,id}, severity, status, action_requested, created_at, updated_at, read_at, dismissed_at, resolved_at, revision}`; `revision` is what `Store.Transition` takes. Errors are `{"error": {"code", "message"}}` with codes `unauthenticated`, `forbidden`, `not_found`, `invalid_request`, `conflict`, `malformed_batch`, `invalid_signature`, `stale_timestamp`, `payload_too_large`, `unsupported_media_type` and `internal_error`.
@@ -158,6 +160,8 @@ go out.Run(ctx)
 - `List` is a user's messages, newest first; `EraseUser`, `EraseUserTx` and `EraseAddress` delete them (call them in the host's account erasure).
 - `Run` deletes the sent and failed records older than `Retain` (90 days), in every scope: when it starts, then about hourly, in batches that replicas share. A queued or sending message is never deleted by age.
 - With `Notices`, a non-sensitive message to a user whose ID is a UUID is also an inbox notice (`message:<ID>`, kind its category, data its content), committed with the queued send; under one ID, its sends on both channels are one notice.
+- Setting `Config.TrackingBaseURL` and `Config.TrackingSecret` (with optional `TrackingPreviousSecrets` for rotation) enables HMAC-signed open-pixel (`/t/o/{token}.gif`) and CTA click-redirect (`/t/c/{token}`) tracking for non-sensitive emails; sensitive messages and SMS are never tracked, and wrapping the SMTP transport with `outbox.WrapSMTPTransport` injects the 1×1 open pixel into rendered HTML emails automatically.
+- `Outbox.Summary(ctx, opts)` and `Outbox.AnalyticsHandler(identifyOperator, ...)` (also exposed via `Inbox.EmailAnalyticsHandler`) provide operator-facing per-category delivery counts, open/click rates, recent failures, and optional re-subscribe/recovery conversion attribution against `journey_events` (`Config.JourneySchema`) or a custom `AttributionQuery`.
 
 ## Erasure
 
@@ -186,9 +190,10 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 | Import | Contents |
 | --- | --- |
-| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, the English messages, and everything below. |
-| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`. |
-| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `InboxError` and the wire types; no React. |
+| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, the English messages, and everything below. |
+| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useJourneyTracker`, `useEmailAnalytics`, `Poll`, `EmailAnalyticsDashboard`. |
+| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `createEmailAnalyticsClient`, `InboxError` and the wire types; no React. |
+| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` and the email analytics wire types; no React. |
 | `@openrails/user-intelligence-ui/locales/{de,es,ja,ko,zh}` | Message bundles for `messages`. |
 | `@openrails/user-intelligence-ui/styles.css` | The stylesheet, scoped under `.uii`; import it once. |
 

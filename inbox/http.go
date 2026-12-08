@@ -15,6 +15,7 @@ import (
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
 )
 
 // Notification is one item as its recipient sees it.
@@ -100,6 +101,8 @@ const (
 //	POST           /me/feedback                       {prompt, subject, text}: one answer
 //	POST           /notifications/{producer}          a remote producer's signed batch
 //	GET | POST     /unsubscribe/{token}               marketing email's one-click unsubscribe (Config.Unsubscribe)
+//	GET            /t/o/{token}.gif                   signed email open-tracking pixel (Config.Outbox with tracking)
+//	GET            /t/c/{token}                       signed email CTA click redirect (Config.Outbox with tracking)
 //
 // The /me routes act on the signed-in user only; identify runs once per such
 // request and must not be nil. The producer route authenticates by the
@@ -131,10 +134,25 @@ func (in *Inbox) Handler(identify Identify) http.Handler {
 		mux.HandleFunc("GET /unsubscribe/{token}", h.unsubscribeForm)
 		mux.HandleFunc("POST /unsubscribe/{token}", h.unsubscribe)
 	}
+	if in.cfg.Outbox != nil && in.cfg.Outbox.TrackingEnabled() {
+		th := in.cfg.Outbox.TrackingHandler()
+		mux.Handle("GET /t/o/{token}", th)
+		mux.Handle("GET /t/c/{token}", th)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
 	return mux
+}
+
+// EmailAnalyticsHandler serves the operator-facing outbox email delivery and
+// recovery funnel routes (GET /summary) behind the host's staff/operator
+// authentication. Panics if Config.Outbox is nil or identify is nil.
+func (in *Inbox) EmailAnalyticsHandler(identify outbox.IdentifyOperator, opts ...outbox.AnalyticsHandlerOption) http.Handler {
+	if in.cfg.Outbox == nil {
+		panic("inbox: EmailAnalyticsHandler needs Config.Outbox")
+	}
+	return in.cfg.Outbox.AnalyticsHandler(identify, opts...)
 }
 
 type handler struct {

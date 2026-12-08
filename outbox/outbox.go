@@ -61,14 +61,29 @@ type Config struct {
 	Logger *slog.Logger
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// TrackingBaseURL and TrackingSecret enable signed open-pixel and CTA
+	// click-redirect tracking for non-sensitive emails. Both must be set
+	// together; leaving both empty disables tracking. Sensitive messages and
+	// SMS messages are never tracked.
+	TrackingBaseURL string
+	TrackingSecret  string
+	// TrackingPreviousSecrets lists older tracking signing secrets accepted
+	// during verification while rotating keys.
+	TrackingPreviousSecrets []string
+	// JourneySchema, when set, names the PostgreSQL schema containing
+	// journey_events used by Summary for re-subscribe / recovery conversion
+	// attribution unless overridden per call.
+	JourneySchema string
 }
 
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
-	cfg   Config
-	table string
-	log   *slog.Logger
-	wake  chan struct{}
+	cfg          Config
+	table        string
+	journeyTable string
+	tracker      *tracker
+	log          *slog.Logger
+	wake         chan struct{}
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -98,7 +113,19 @@ func New(cfg Config) (*Outbox, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	o := &Outbox{cfg: cfg, table: name + ".outbox", log: cfg.Logger, wake: make(chan struct{}, 1)}
+	tr, err := newTracker(cfg.TrackingBaseURL, cfg.TrackingSecret, cfg.TrackingPreviousSecrets)
+	if err != nil {
+		return nil, err
+	}
+	var journeyTable string
+	if cfg.JourneySchema != "" {
+		jname, err := pgmigrate.Identifier(cfg.JourneySchema)
+		if err != nil {
+			return nil, fmt.Errorf("outbox: journey schema: %w", err)
+		}
+		journeyTable = jname + ".journey_events"
+	}
+	o := &Outbox{cfg: cfg, table: name + ".outbox", journeyTable: journeyTable, tracker: tr, log: cfg.Logger, wake: make(chan struct{}, 1)}
 	if o.log == nil {
 		o.log = slog.Default()
 	}
@@ -270,11 +297,23 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 	if err != nil {
 		return "", nil, err
 	}
+	var trackingToken, trackedURL *string
+	if o.tracker != nil && channel == ChannelEmail {
+		tok, err := newRawTrackingToken()
+		if err != nil {
+			return "", nil, err
+		}
+		trackingToken = &tok
+		if m.Link != nil && isSafeRedirectURL(m.Link.URL) {
+			u := m.Link.URL
+			trackedURL = &u
+		}
+	}
 	now := o.cfg.Now().UTC()
 	var id string
-	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
-VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
+VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8,$9,$10) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", data, nil
 	}
