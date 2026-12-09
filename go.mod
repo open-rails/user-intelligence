@@ -10,6 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/helpers v1.28.0
 	github.com/open-rails/migratekit v1.13.0
+	golang.org/x/text v0.42.0
 )
 
 require github.com/stretchr/testify v1.12.1 // indirect
@@ -19,5 +20,4 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	golang.org/x/sync v0.23.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
 )

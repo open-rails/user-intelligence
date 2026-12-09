@@ -12,13 +12,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 )
 
@@ -34,14 +38,38 @@ type Config struct {
 	Pool   *pgxpool.Pool
 	Schema string
 	// Scope is the default tenant namespace messages are recorded in, as the
-	// inbox's. May be empty for a multi-scope outbox used through ForScope
-	// and EraseUserTx; Run and Process always work across every scope.
+	// inbox's. When Scope is non-empty and ProcessAllScopes is false (the
+	// default), Run and Process only claim and expire rows in Scope so hosts
+	// sharing one outbox table never send each other's messages. Leave Scope
+	// empty (or set ProcessAllScopes: true) for a dedicated multi-scope worker.
 	Scope string
+	// ProcessAllScopes, when true, allows Run and Process to claim and expire
+	// rows across every scope even when Scope is non-empty. Keep false (the
+	// default) whenever multiple sites share one outbox table with different
+	// mailers, brands, or tracking secrets.
+	ProcessAllScopes bool
 	// Email and SMS are the direct senders (helpers' message/email and
-	// message/twilio); nil turns the channel off. With neither, the outbox
-	// sends nothing but still lists, erases and expires records.
+	// message/twilio); nil turns the channel off. With neither (and no
+	// SMSSender), the outbox sends nothing but still lists, erases and expires
+	// records.
 	Email message.Sender
 	SMS   message.Sender
+	// SMSSender is an optional vendor-neutral SMS transport (alternative to
+	// SMS) adapted via NewSMSSender using SMSMaxLength and SMSDomain. Set at
+	// most one of SMS or SMSSender.
+	SMSSender SMSSender
+	// SMSMaxLength bounds the rendered SMS body length (in GSM-7 septets or
+	// UTF-16 code units); 0 defaults to DefaultSMSMaxLength (160).
+	SMSMaxLength int
+	// SMSDomain is the site host appended as "@domain #code" for WebOTP SMS
+	// messages sent through SMSSender and accounted for during length checks.
+	SMSDomain string
+	// DefaultLocale is the default BCP-47 language tag used when a message and
+	// its brand specify none (empty defaults to "en").
+	DefaultLocale string
+	// BrandLocale maps a message's Brand key to its default BCP-47 language
+	// tag when the message itself specifies no locale.
+	BrandLocale map[string]string
 	// Notices, when set, also shows each non-sensitive message to a user in
 	// their inbox: inbox.Inbox.Publisher on this database, so the notice
 	// commits with the queued send. The notice's kind is the category and
@@ -78,12 +106,16 @@ type Config struct {
 
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
-	cfg          Config
-	table        string
-	journeyTable string
-	tracker      *tracker
-	log          *slog.Logger
-	wake         chan struct{}
+	cfg           Config
+	table         string
+	journeyTable  string
+	tracker       *tracker
+	log           *slog.Logger
+	wake          chan struct{}
+	smsMaxLength  int
+	smsDomain     string
+	defaultLocale string
+	brandLocale   map[string]string
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -113,6 +145,45 @@ func New(cfg Config) (*Outbox, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.SMS != nil && cfg.SMSSender != nil {
+		return nil, errors.New("outbox: set SMS or SMSSender, not both")
+	}
+	smsMaxLength := cfg.SMSMaxLength
+	if smsMaxLength == 0 {
+		smsMaxLength = DefaultSMSMaxLength
+	}
+	if smsMaxLength < 1 || smsMaxLength > MaxSMSLength {
+		return nil, fmt.Errorf("outbox: SMSMaxLength must be 1-%d", MaxSMSLength)
+	}
+	smsDomain := strings.TrimSpace(cfg.SMSDomain)
+	if strings.ContainsAny(smsDomain, " \t\r\n\x00") {
+		return nil, fmt.Errorf("outbox: invalid SMSDomain %q", cfg.SMSDomain)
+	}
+	if cfg.SMSSender != nil {
+		adapted, err := NewSMSSender(cfg.SMSSender, WithSMSMaxLength(smsMaxLength), WithSMSDomain(smsDomain))
+		if err != nil {
+			return nil, err
+		}
+		cfg.SMS = adapted
+	}
+	defaultLocale, err := locale.Parse(cfg.DefaultLocale)
+	if err != nil {
+		return nil, fmt.Errorf("outbox: DefaultLocale: %w", err)
+	}
+	if defaultLocale == "" {
+		defaultLocale = locale.Default
+	}
+	brandLocale := make(map[string]string, len(cfg.BrandLocale))
+	for brand, raw := range cfg.BrandLocale {
+		if strings.TrimSpace(brand) == "" {
+			return nil, errors.New("outbox: BrandLocale key must not be empty")
+		}
+		tag, err := locale.Parse(raw)
+		if err != nil || tag == "" {
+			return nil, fmt.Errorf("outbox: BrandLocale[%q]: %w", brand, locale.ErrInvalid)
+		}
+		brandLocale[brand] = tag
+	}
 	tr, err := newTracker(cfg.TrackingBaseURL, cfg.TrackingSecret, cfg.TrackingPreviousSecrets)
 	if err != nil {
 		return nil, err
@@ -125,7 +196,18 @@ func New(cfg Config) (*Outbox, error) {
 		}
 		journeyTable = jname + ".journey_events"
 	}
-	o := &Outbox{cfg: cfg, table: name + ".outbox", journeyTable: journeyTable, tracker: tr, log: cfg.Logger, wake: make(chan struct{}, 1)}
+	o := &Outbox{
+		cfg:           cfg,
+		table:         name + ".outbox",
+		journeyTable:  journeyTable,
+		tracker:       tr,
+		log:           cfg.Logger,
+		wake:          make(chan struct{}, 1),
+		smsMaxLength:  smsMaxLength,
+		smsDomain:     smsDomain,
+		defaultLocale: defaultLocale,
+		brandLocale:   brandLocale,
+	}
 	if o.log == nil {
 		o.log = slog.Default()
 	}
@@ -205,7 +287,7 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 	if c.o.cfg.Scope == "" {
 		return errors.New("outbox: a scope is required")
 	}
-	m, err := addressed(c.name, m)
+	m, err := c.o.addressed(c.name, m)
 	if err != nil {
 		return err
 	}
@@ -215,21 +297,36 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 	return c.queue(ctx, m)
 }
 
-// addressed validates m and keeps only channel's address in its To.
-func addressed(channel string, m message.Message) (message.Message, error) {
+func (o *Outbox) resolveLocale(msgLocale, brand string) string {
+	return locale.Resolve(msgLocale, o.brandLocale[brand], o.defaultLocale)
+}
+
+// addressed validates m, resolves its locale, enforces channel-specific safety
+// bounds (E.164 phone and SMS length), and keeps only channel's address in To.
+func (o *Outbox) addressed(channel string, m message.Message) (message.Message, error) {
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
-	to := message.Recipient{UserID: m.To.UserID, Name: m.To.Name}
+	to := message.Recipient{UserID: canonicalUserID(m.To.UserID), Name: m.To.Name}
 	if channel == ChannelEmail {
 		to.Email = strings.TrimSpace(m.To.Email)
+		if to.Email == "" {
+			return m, message.ErrNoAddress
+		}
 	} else {
 		to.Phone = strings.TrimSpace(m.To.Phone)
-	}
-	if to.Email == "" && to.Phone == "" {
-		return m, message.ErrNoAddress
+		if to.Phone == "" {
+			return m, message.ErrNoAddress
+		}
+		if !ValidE164(to.Phone) {
+			return m, ErrInvalidPhone
+		}
+		if err := checkSMSBody(FormatSMS(m, o.smsDomain), o.smsMaxLength); err != nil {
+			return m, err
+		}
 	}
 	m.To = to
+	m.Locale = o.resolveLocale(m.Locale, m.Brand)
 	return m, nil
 }
 
@@ -278,7 +375,7 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 	case m.Sensitive:
 		return errors.New("outbox: a sensitive message is sent at once, never queued")
 	}
-	m, err := addressed(channel, m)
+	m, err := o.addressed(channel, m)
 	if err != nil {
 		return err
 	}
@@ -313,7 +410,7 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
 VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8,$9,$10) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
+		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", data, nil
 	}
@@ -330,7 +427,7 @@ func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string)
 		return errors.New("outbox: a user and an ID prefix are required")
 	}
 	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status='queued' AND starts_with(message_id,$3)`,
-		o.cfg.Scope, strings.TrimSpace(userID), prefix)
+		o.cfg.Scope, canonicalUserID(userID), prefix)
 	return err
 }
 
@@ -360,24 +457,94 @@ func (c *channel) sendNow(ctx context.Context, m message.Message) error {
 	defer cancel()
 	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
 VALUES ($1,$2,$3,$4,$5,true,$6,1,$7,$8,$9,$9) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
-		c.o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, status, text(reason), sentAt, now)
+		c.o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), c.name, m.Category, status, text(reason), sentAt, now)
 	if rerr != nil {
 		c.o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", c.name, "status", status, "error", rerr)
 	}
 	return err
 }
 
-// outcome is what the record of a sensitive send keeps of its error: the
-// refusal's reason, never the provider's text, which can quote the address.
+var (
+	emailRedactRE = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	phoneRedactRE = regexp.MustCompile(`(^|[\s<(\["':=])(\+[1-9](?:[\s.\-]?\d){6,14})\b`)
+)
+
+// sanitizeErrorText strips invalid UTF-8/NUL bytes and redacts email addresses
+// and international phone numbers so recipient PII never reaches logs,
+// outbox.error, or FailureSummary.
+func sanitizeErrorText(s string) string {
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
+	s = emailRedactRE.ReplaceAllString(s, "[redacted-email]")
+	s = phoneRedactRE.ReplaceAllString(s, "${1}[redacted-phone]")
+	return strings.TrimSpace(s)
+}
+
+// isPermanentError reports whether err is a permanent delivery or validation
+// failure that should not be retried.
+func isPermanentError(err error) bool {
+	return message.IsRefused(err) ||
+		errors.Is(err, message.ErrNoAddress) ||
+		errors.Is(err, ErrInvalidPhone) ||
+		errors.Is(err, ErrSMSTooLong)
+}
+
+// outcome classifies a delivery error into a short, PII-free reason safe for
+// persistence in outbox.error, structured logs, and FailureSummary aggregation.
+// Raw provider text (which often quotes recipient emails or phone numbers) is
+// never stored.
 func outcome(err error) string {
 	var r *message.Refused
 	if errors.As(err, &r) {
-		return "refused: " + r.Reason
+		reason := sanitizeErrorText(r.Reason)
+		if reason == "" {
+			return "refused"
+		}
+		return "refused: " + reason
 	}
-	if errors.Is(err, message.ErrNoAddress) {
+	switch {
+	case errors.Is(err, message.ErrNoAddress):
 		return "no address"
+	case errors.Is(err, ErrInvalidPhone):
+		return "invalid phone"
+	case errors.Is(err, ErrSMSTooLong):
+		return "sms too long"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "failed"
 	}
-	return "failed"
+}
+
+// canonicalUserID trims v and, when it parses as a valid UUID, normalizes it
+// to canonical lowercase hyphenated form so case differences never miss
+// lookups, cancellations, or GDPR erasures. Non-UUID IDs are returned trimmed.
+func canonicalUserID(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if u, err := uuid.Parse(v); err == nil {
+		return u.String()
+	}
+	return v
+}
+
+// boundedText prepares an error string for the error column: valid UTF-8
+// without NUL, redacted, within 1024 bytes.
+func boundedText(s string) string {
+	s = sanitizeErrorText(s)
+	if len(s) > 1024 {
+		s = s[:1024]
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	if s == "" {
+		return "failed"
+	}
+	return s
 }
 
 // text is v, or nil for SQL NULL when it is empty.

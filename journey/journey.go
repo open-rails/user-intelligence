@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/google/uuid"
 )
 
 // EventKind identifies one canonical step in the buying funnel.
@@ -121,7 +121,9 @@ const (
 // Bounds enforced on event fields.
 const (
 	MaxScopeBytes             = 512
+	MinVisitorTokenBytes      = 16
 	MaxVisitorTokenBytes      = 256
+	MaxVisitorLinksPerUser    = 64
 	MaxExternalIDBytes        = 256
 	MaxPathBytes              = 512
 	MaxProductKeyBytes        = 128
@@ -198,6 +200,12 @@ type Event struct {
 // analytics pipeline). The Postgres store remains the primary source of truth.
 type Sink interface {
 	Write(ctx context.Context, events []Event) error
+}
+
+// ErasableSink is an optional interface that a Sink implementation may satisfy
+// so downstream mirrors also erase a user's events during GDPR account erasure.
+type ErasableSink interface {
+	EraseUser(ctx context.Context, scope, userID string) error
 }
 
 // FunnelParams filters a funnel conversion query.
@@ -295,21 +303,23 @@ func ValidateScope(scope string) (string, error) {
 }
 
 // ValidateVisitorToken validates and trims an opaque first-party visitor token.
+// Tokens must be high-entropy identifiers of 16-256 valid UTF-8 bytes without
+// whitespace or NUL so short/predictable values cannot be squatted or guessed.
 func ValidateVisitorToken(token string) (string, error) {
 	token = strings.TrimSpace(token)
-	if token == "" || len(token) > MaxVisitorTokenBytes || !utf8.ValidString(token) || strings.ContainsRune(token, 0) {
-		return "", fmt.Errorf("%w: visitor token must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxVisitorTokenBytes)
+	if len(token) < MinVisitorTokenBytes || len(token) > MaxVisitorTokenBytes || !utf8.ValidString(token) || strings.ContainsRune(token, 0) || strings.ContainsAny(token, " \t\r\n") {
+		return "", fmt.Errorf("%w: visitor token must be %d-%d valid UTF-8 bytes without whitespace", ErrInvalid, MinVisitorTokenBytes, MaxVisitorTokenBytes)
 	}
 	return token, nil
 }
 
-// ValidateUserID canonicalizes a non-empty user UUID via helpers/notify.CanonicalID.
+// ValidateUserID canonicalizes a non-empty user UUID to lowercase hyphenated form.
 func ValidateUserID(id string) (string, error) {
-	c, err := hnotify.CanonicalID(id)
-	if err != nil {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
 		return "", fmt.Errorf("%w: user ID must be a nonzero UUID", ErrInvalid)
 	}
-	return c, nil
+	return u.String(), nil
 }
 
 // NormalizeCountry validates an optional ISO-3166-1 alpha-2 country code.

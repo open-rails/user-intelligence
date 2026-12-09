@@ -38,9 +38,16 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
 
 // In the page's language, or the browser's.
 export function relativeTime(iso: string, now = Date.now()): string {
+  const ms = new Date(iso).getTime()
+  if (Number.isNaN(ms)) return iso
   const locale = typeof document !== "undefined" ? document.documentElement.lang || undefined : undefined
-  const fmt = new Intl.RelativeTimeFormat(locale, { numeric: "auto" })
-  const diff = (new Date(iso).getTime() - now) / 1000
+  let fmt: Intl.RelativeTimeFormat
+  try {
+    fmt = new Intl.RelativeTimeFormat(locale, { numeric: "auto" })
+  } catch {
+    fmt = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
+  }
+  const diff = (ms - now) / 1000
   for (const [unit, secs] of UNITS) {
     if (Math.abs(diff) >= secs) return fmt.format(Math.round(diff / secs), unit)
   }

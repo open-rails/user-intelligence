@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -306,12 +307,25 @@ func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, "body must be {\"prompt\", \"subject\", \"text\"}")
 		return
 	}
+	notifyStore, err := h.inbox.Store(scope)
+	if err != nil {
+		h.internal(w, r, "store", err)
+		return
+	}
 	store, err := h.inbox.Feedback(scope)
 	if err != nil {
 		h.internal(w, r, "feedback store", err)
 		return
 	}
-	a, err := store.Record(r.Context(), feedback.Input{CustomerID: me, Prompt: in.Prompt, Subject: in.Subject, Text: in.Text, Producer: feedback.ProducerCustomer})
+	var a feedback.Answer
+	err = pgx.BeginFunc(r.Context(), h.inbox.cfg.Pool, func(tx pgx.Tx) error {
+		if err := notifyStore.CheckNotErasedTx(r.Context(), tx, notify.User(me)); err != nil {
+			return err
+		}
+		var rerr error
+		a, rerr = store.RecordTx(r.Context(), tx, feedback.Input{CustomerID: me, Prompt: in.Prompt, Subject: in.Subject, Text: in.Text, Producer: feedback.ProducerCustomer})
+		return rerr
+	})
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -392,6 +406,8 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, notify.ErrNotFound):
 		reply(w, http.StatusNotFound, CodeNotFound, "no such notification")
+	case errors.Is(err, notify.ErrRecipientErased):
+		reply(w, http.StatusForbidden, CodeForbidden, "account has been erased")
 	case errors.Is(err, hnotify.ErrInvalid), errors.Is(err, feedback.ErrInvalid):
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 	case errors.Is(err, hnotify.ErrConflict):

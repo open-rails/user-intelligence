@@ -25,6 +25,7 @@ type Record struct {
 	Body      string
 	Fields    []message.Field
 	Link      *message.Link
+	Locale    string
 	// Status is queued, sending, sent or failed.
 	Status   string
 	Attempts int
@@ -68,7 +69,7 @@ func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
 	rows, err := o.cfg.Pool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,sensitive,coalesce(address,''),content,
 status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,id DESC LIMIT $4`,
-		o.cfg.Scope, strings.TrimSpace(opts.UserID), before, opts.Limit)
+		o.cfg.Scope, canonicalUserID(opts.UserID), before, opts.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +81,7 @@ WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORD
 		if err == nil && data != nil {
 			var c content
 			if err = json.Unmarshal(data, &c); err == nil {
-				r.Title, r.Body, r.Fields, r.Link = c.Title, c.Body, c.Fields, c.Link
+				r.Title, r.Body, r.Fields, r.Link, r.Locale = c.Title, c.Body, c.Fields, c.Link, c.Locale
 			}
 		}
 		return r, err
@@ -96,7 +97,7 @@ func (o *Outbox) EraseUser(ctx context.Context, userID string) error {
 	if strings.TrimSpace(userID) == "" {
 		return errors.New("outbox: a user ID is required")
 	}
-	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, o.cfg.Scope, strings.TrimSpace(userID))
+	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, o.cfg.Scope, canonicalUserID(userID))
 	return err
 }
 
@@ -110,10 +111,11 @@ func (o *Outbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if !validScope(scope) {
 		return errors.New("outbox: a scope is required")
 	}
-	if strings.TrimSpace(userID) == "" {
+	uid := canonicalUserID(userID)
+	if uid == "" {
 		return errors.New("outbox: a user ID is required")
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, scope, strings.TrimSpace(userID))
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, scope, uid)
 	return err
 }
 
@@ -124,5 +126,23 @@ func (o *Outbox) EraseAddress(ctx context.Context, address string) error {
 		return errors.New("outbox: a scope is required")
 	}
 	_, err := o.cfg.Pool.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address=$2`, o.cfg.Scope, strings.TrimSpace(address))
+	return err
+}
+
+// EraseAddressTx deletes the messages sent to an address in scope in the
+// caller's transaction, such as address-only rows sent before the person had
+// an account.
+func (o *Outbox) EraseAddressTx(ctx context.Context, tx pgx.Tx, scope, address string) error {
+	if tx == nil {
+		return errors.New("outbox: a transaction is required")
+	}
+	if !validScope(scope) {
+		return errors.New("outbox: a scope is required")
+	}
+	addr := strings.TrimSpace(address)
+	if addr == "" {
+		return errors.New("outbox: an address is required")
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address=$2`, scope, addr)
 	return err
 }

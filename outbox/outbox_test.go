@@ -610,3 +610,123 @@ func TestMultiScopeIsolationAndEraseUserTx(t *testing.T) {
 		t.Fatalf("other user in scopeA was touched: %+v", otherRecs)
 	}
 }
+
+// A scoped worker (Config.Scope != "" and ProcessAllScopes == false) claims
+// ONLY its own scope's rows so sites sharing one crm.outbox table never hijack
+// each other's messages. Setting ProcessAllScopes: true explicitly opts into
+// processing every scope.
+func TestScopedWorkerNeverClaimsOtherScope(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	spyA := &spySender{}
+	spyB := &spySender{}
+
+	outA, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Scope: "doujins", Email: spyA})
+	outB, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Scope: "hentai0", Email: spyB})
+
+	mA := receipt("msg_a")
+	mA.To.Name = "Alice Doujins"
+	mB := receipt("msg_b")
+	mB.To.Name = "Bob Hentai0"
+	must(t, outA.Email().Send(ctx, mA))
+	must(t, outB.Email().Send(ctx, mB))
+
+	// Worker A must claim ONLY doujins' row, never hentai0's.
+	n, err := outA.Process(ctx)
+	must(t, err)
+	if n != 1 || len(spyA.sent) != 1 || spyA.sent[0].ID != "msg_a" {
+		t.Fatalf("worker A claimed %d, sent %+v, want only msg_a", n, spyA.sent)
+	}
+	if got := list(t, outB); len(got) != 1 || got[0].Status != "queued" {
+		t.Fatalf("worker A touched scope B: %+v", got)
+	}
+
+	// Worker B claims hentai0's row.
+	n, err = outB.Process(ctx)
+	must(t, err)
+	if n != 1 || len(spyB.sent) != 1 || spyB.sent[0].ID != "msg_b" {
+		t.Fatalf("worker B claimed %d, sent %+v, want only msg_b", n, spyB.sent)
+	}
+
+	// ProcessAllScopes: true claims rows across every scope.
+	spyAll := &spySender{}
+	allWorker, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Scope: "doujins", ProcessAllScopes: true, Email: spyAll})
+	must(t, outA.Email().Send(ctx, receipt("msg_all_a")))
+	must(t, outB.Email().Send(ctx, receipt("msg_all_b")))
+	n, err = allWorker.Process(ctx)
+	must(t, err)
+	if n != 2 || len(spyAll.sent) != 2 {
+		t.Fatalf("ProcessAllScopes worker claimed %d, sent %+v, want 2", n, spyAll.sent)
+	}
+}
+
+// A corrupt content JSON row fails only itself without stalling healthy rows
+// claimed in the same batch.
+func TestCorruptContentRowDoesNotPoisonBatch(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	spy := &spySender{}
+	o, clk := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: spy})
+
+	must(t, o.Email().Send(ctx, receipt("healthy_1")))
+	// Insert a row whose content JSON does not match the content struct (e.g. title is an array).
+	table := pgx.Identifier{schema, "outbox"}.Sanitize()
+	_, err := pool.Exec(ctx,
+		`INSERT INTO `+table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at)
+VALUES ('site','corrupt_1',$1,'email','openrails.receipt',false,'ana@example.com','{"title":["corrupt"]}'::jsonb,'queued',0,$2,$2,$2)`,
+		ana, clk.Now(),
+	)
+	must(t, err)
+	must(t, o.Email().Send(ctx, receipt("healthy_2")))
+
+	n, err := o.Process(ctx)
+	must(t, err)
+	if n != 3 {
+		t.Fatalf("claimed %d, want 3", n)
+	}
+	if len(spy.sent) != 2 {
+		t.Fatalf("healthy rows delivered = %d, want 2", len(spy.sent))
+	}
+	var status, errText string
+	must(t, pool.QueryRow(ctx, `SELECT status, coalesce(error,'') FROM `+table+` WHERE scope='site' AND message_id='corrupt_1'`).Scan(&status, &errText))
+	if status != "failed" || errText != "corrupt content" {
+		t.Fatalf("corrupt row = (%q, %q), want (failed, corrupt content)", status, errText)
+	}
+	// Next Process claims nothing (no infinite retry loop).
+	if n, err := o.Process(ctx); err != nil || n != 0 {
+		t.Fatalf("second pass claimed %d: %v", n, err)
+	}
+}
+
+// Uppercase UUID user_id is canonicalized to lowercase on insert so EraseUserTx
+// never misses it, and EraseAddressTx erases address-only rows atomically.
+func TestUUIDCanonicalizationAndEraseAddressTx(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	spy := &spySender{}
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: spy})
+
+	m := receipt("upper_uid")
+	m.To.UserID = strings.ToUpper(ana)
+	must(t, o.Email().Send(ctx, m))
+
+	addrOnly := receipt("addr_only")
+	addrOnly.To = message.Recipient{Email: "preaccount@example.com"}
+	must(t, o.Email().Send(ctx, addrOnly))
+
+	recs := list(t, o)
+	if len(recs) != 1 || recs[0].UserID != ana {
+		t.Fatalf("uppercase UUID was not canonicalized: %+v", recs)
+	}
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if err := o.EraseUserTx(ctx, tx, "site", ana); err != nil {
+			return err
+		}
+		return o.EraseAddressTx(ctx, tx, "site", "preaccount@example.com")
+	}))
+	var left int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "outbox"}.Sanitize()).Scan(&left))
+	if left != 0 {
+		t.Fatalf("%d records survived erasure", left)
+	}
+}

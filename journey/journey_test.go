@@ -38,7 +38,7 @@ func TestValidateAndHashVisitor(t *testing.T) {
 		OccurredAt:   ts,
 		Kind:         KindCTAClicked,
 		UserID:       strings.ToUpper(testUserA),
-		VisitorToken: " tok-123 ",
+		VisitorToken: " visitor-token-0123456789 ",
 		Country:      " us ",
 		DeviceClass:  "Mobile",
 		Path:         " /pricing ",
@@ -62,11 +62,11 @@ func TestValidateAndHashVisitor(t *testing.T) {
 	if ev.Scope != "site-a" || ev.UserID != testUserA || ev.Country != "US" || ev.DeviceClass != DeviceMobile {
 		t.Fatalf("unexpected normalized event: %+v", ev)
 	}
-	wantHash := HashVisitor("site-a", "tok-123")
+	wantHash := HashVisitor("site-a", "visitor-token-0123456789")
 	if ev.VisitorHash != wantHash || len(ev.VisitorHash) != 64 {
 		t.Fatalf("hash = %q, want %q", ev.VisitorHash, wantHash)
 	}
-	if HashVisitor("site-a", "tok-123") == HashVisitor("site-b", "tok-123") {
+	if HashVisitor("site-a", "visitor-token-0123456789") == HashVisitor("site-b", "visitor-token-0123456789") {
 		t.Fatal("visitor hash must be scope-salted")
 	}
 	if ev.OccurredAt.Location() != time.UTC || ev.OccurredAt.Nanosecond()%1000 != 0 {
@@ -79,7 +79,7 @@ func TestValidateRejectsInvalidInputs(t *testing.T) {
 		return EventInput{
 			Scope:        "site-a",
 			Kind:         KindPageViewed,
-			VisitorToken: "vis-1",
+			VisitorToken: "visitor-token-0001",
 		}
 	}
 
@@ -87,6 +87,9 @@ func TestValidateRejectsInvalidInputs(t *testing.T) {
 		"empty scope":           func(in *EventInput) { in.Scope = "  " },
 		"unknown kind":          func(in *EventInput) { in.Kind = "survey_submitted" },
 		"no identity":           func(in *EventInput) { in.VisitorToken = ""; in.UserID = "" },
+		"short visitor 1 char":  func(in *EventInput) { in.VisitorToken = "1" },
+		"short visitor 15 byte": func(in *EventInput) { in.VisitorToken = "short-15-bytes!" },
+		"visitor whitespace":    func(in *EventInput) { in.VisitorToken = "visitor token with spaces" },
 		"invalid user uuid":     func(in *EventInput) { in.UserID = "not-a-uuid" },
 		"bad country 3 letters": func(in *EventInput) { in.Country = "USA" },
 		"bad country digits":    func(in *EventInput) { in.Country = "12" },

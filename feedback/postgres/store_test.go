@@ -273,7 +273,7 @@ func TestEraseCustomerBlanksText(t *testing.T) {
 	}
 	erasedAt := *page.Answers[0].ErasedAt
 	for _, x := range page.Answers {
-		if x.Text != "" || x.ErasedAt == nil || *x.Subject != *subscription || x.Prompt != "cancellation" {
+		if x.Text != "" || x.ErasedAt == nil || x.Subject != nil || x.Prompt != "cancellation" {
 			t.Fatalf("erased answer %+v", x)
 		}
 	}

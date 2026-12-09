@@ -1,5 +1,5 @@
 import { Popover } from "@base-ui/react/popover"
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
 import { rootProps } from "../appearance.js"
 import { useNotificationUnread } from "../react/inbox.js"
 import { NotificationInbox } from "./inbox.js"
@@ -15,9 +15,13 @@ export type NotificationBellProps = NotificationInboxProps
 export function NotificationBell({ client, className, onError, appearance, messages, ...inbox }: NotificationBellProps) {
   const t = useMessages(messages)
   const unread = useNotificationUnread(client)
+  const onErrorRef = useRef(onError)
   useEffect(() => {
-    if (unread.error) onError?.(unread.error)
-  }, [unread.error, onError])
+    onErrorRef.current = onError
+  }, [onError])
+  useEffect(() => {
+    if (unread.error) onErrorRef.current?.(unread.error)
+  }, [unread.error])
   if (unread.signedOut) return null
   return (
     <Popover.Root

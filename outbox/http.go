@@ -277,7 +277,7 @@ func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions,
 		case "90d":
 			opts.Since = now.Add(-90 * 24 * time.Hour)
 		case "all":
-			// No lower bound.
+			opts.Since = now.Add(-MaxSummaryRange)
 		default:
 			return SummaryOptions{}, errors.New("range must be one of 7d, 30d, 90d, all")
 		}
@@ -295,6 +295,14 @@ func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions,
 			return SummaryOptions{}, errors.New("before must be an RFC3339 timestamp")
 		}
 		opts.Before = t.UTC()
+	}
+	if !opts.Since.IsZero() && !opts.Before.IsZero() {
+		if !opts.Since.Before(opts.Before) {
+			return SummaryOptions{}, errors.New("since must be before before")
+		}
+		if opts.Before.Sub(opts.Since) > MaxSummaryRange {
+			return SummaryOptions{}, errors.New("time range must not exceed 365 days")
+		}
 	}
 	if v := strings.TrimSpace(q.Get("attribution_window_days")); v != "" {
 		days, err := strconv.Atoi(v)
@@ -314,6 +322,9 @@ func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions,
 		}
 		if len(events) == 0 {
 			return SummaryOptions{}, errors.New("conversion_events must not be empty")
+		}
+		if len(events) > MaxConversionEvents {
+			return SummaryOptions{}, errors.New("at most 20 conversion_events are allowed")
 		}
 		opts.ConversionEvents = events
 	}

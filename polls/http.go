@@ -10,8 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-
-	hnotify "github.com/open-rails/helpers/notify"
+	"time"
 )
 
 // Viewer is who a polls HTTP request belongs to, as determined by the host.
@@ -34,6 +33,10 @@ type Store interface {
 	Vote(ctx context.Context, in VoteInput) (Question, error)
 }
 
+// HeaderVisitorID is the preferred HTTP header for anonymous visitor tokens on
+// poll read and vote requests (avoiding URL query-string logging).
+const HeaderVisitorID = "X-Visitor-Id"
+
 // MaxVoteBodyBytes bounds POST /questions/{id}/vote request bodies.
 const MaxVoteBodyBytes = 8 << 10
 
@@ -41,7 +44,7 @@ const MaxVoteBodyBytes = 8 << 10
 const (
 	CodeUnauthenticated = "unauthenticated"
 	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = hnotify.CodeInvalidRequest
+	CodeInvalidRequest  = "invalid_request"
 	CodeInvalidOption   = "invalid_option"
 	CodeTooManyChoices  = "too_many_choices"
 	CodePollClosed      = "poll_closed"
@@ -63,6 +66,15 @@ func WithLogger(log *slog.Logger) HandlerOption {
 	}
 }
 
+// WithNow overrides the clock used by Handler (for testing scheduled/draft polls).
+func WithNow(now func() time.Time) HandlerOption {
+	return func(h *httpHandler) {
+		if now != nil {
+			h.now = now
+		}
+	}
+}
+
 // Handler serves the customer poll routes relative to where the host mounts it
 // (http.StripPrefix):
 //
@@ -76,7 +88,7 @@ func Handler(store Store, identify Identify, opts ...HandlerOption) http.Handler
 	if identify == nil {
 		panic("polls: Handler needs an Identify function")
 	}
-	h := &httpHandler{store: store, identify: identify, log: slog.Default()}
+	h := &httpHandler{store: store, identify: identify, log: slog.Default(), now: time.Now}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(h)
@@ -96,6 +108,7 @@ type httpHandler struct {
 	store    Store
 	identify Identify
 	log      *slog.Logger
+	now      func() time.Time
 }
 
 type listQuestionsResponse struct {
@@ -132,6 +145,13 @@ func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Vie
 	return v, true
 }
 
+func visitorIDFromRequest(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get(HeaderVisitorID)); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(r.URL.Query().Get("visitor_id"))
+}
+
 func viewerRefFromRequest(v Viewer, visitorParam string) ViewerRef {
 	if v.UserID != "" {
 		return ViewerRef{UserID: v.UserID}
@@ -164,7 +184,7 @@ func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
 		Scope:    v.Scope,
 		Language: q.Get("language"),
 		Subject:  subj,
-		Viewer:   viewerRefFromRequest(v, q.Get("visitor_id")),
+		Viewer:   viewerRefFromRequest(v, visitorIDFromRequest(r)),
 	})
 	if err != nil {
 		h.fail(w, r, err)
@@ -182,9 +202,17 @@ func (h *httpHandler) getQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, viewerRefFromRequest(v, r.URL.Query().Get("visitor_id")))
+	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, viewerRefFromRequest(v, visitorIDFromRequest(r)))
 	if err != nil {
 		h.fail(w, r, err)
+		return
+	}
+	now := h.now().UTC()
+	// Hide unpublished drafts (!IsActive && ClosesAt == nil) and future-scheduled
+	// polls (LiveAt > now) from customer GET /questions/{id}, while still
+	// allowing closed polls (ClosesAt != nil) to show final results.
+	if (!q.IsActive && q.ClosesAt == nil) || q.LiveAt.After(now) {
+		replyError(w, http.StatusNotFound, CodeNotFound, ErrNotFound.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, q)
@@ -230,6 +258,9 @@ func (h *httpHandler) vote(w http.ResponseWriter, r *http.Request) {
 		in.UserID = v.UserID
 	} else {
 		visitorID := strings.TrimSpace(req.VisitorID)
+		if visitorID == "" {
+			visitorID = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
+		}
 		if visitorID == "" {
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or visitor_id")
 			return

@@ -3,7 +3,6 @@ package journey
 import (
 	"errors"
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -19,6 +18,12 @@ const (
 	MaxFunnelDescriptionBytes = 1024
 	MaxFunnelStepNameBytes    = 128
 	MaxFunnelCTABytes         = 128
+	// MaxFunnelWindowSeconds bounds conversion windows to the 180-day linked retention ceiling.
+	MaxFunnelWindowSeconds = 180 * 24 * 3600
+	// MaxFunnelRange bounds overall / daily funnel query windows.
+	MaxFunnelRange = 366 * 24 * time.Hour
+	// MaxHourlyFunnelRange bounds hourly time-bucketed funnel queries.
+	MaxHourlyFunnelRange = 31 * 24 * time.Hour
 )
 
 // ErrNotFound indicates that a requested named funnel does not exist in scope.
@@ -184,8 +189,8 @@ func ValidateFunnelDefinition(def FunnelDefinition) (FunnelDefinition, error) {
 	if err != nil {
 		return FunnelDefinition{}, err
 	}
-	if def.WindowSeconds < 0 || def.WindowSeconds > math.MaxInt32 {
-		return FunnelDefinition{}, fmt.Errorf("%w: window_seconds must be >= 0", ErrInvalid)
+	if def.WindowSeconds < 0 || def.WindowSeconds > MaxFunnelWindowSeconds {
+		return FunnelDefinition{}, fmt.Errorf("%w: window_seconds must be 0-%d", ErrInvalid, MaxFunnelWindowSeconds)
 	}
 	steps, err := ValidateFunnelSteps(def.Steps)
 	if err != nil {
@@ -231,15 +236,24 @@ func ValidateEvaluateFunnelParams(p EvaluateFunnelParams) (EvaluateFunnelParams,
 			return EvaluateFunnelParams{}, err
 		}
 	}
-	if p.WindowSeconds < 0 || p.WindowSeconds > math.MaxInt32 {
-		return EvaluateFunnelParams{}, fmt.Errorf("%w: window_seconds must be >= 0", ErrInvalid)
-	}
-	if !p.From.IsZero() && !p.To.IsZero() && !p.From.Before(p.To) {
-		return EvaluateFunnelParams{}, fmt.Errorf("%w: from must precede to", ErrInvalid)
+	if p.WindowSeconds < 0 || p.WindowSeconds > MaxFunnelWindowSeconds {
+		return EvaluateFunnelParams{}, fmt.Errorf("%w: window_seconds must be 0-%d", ErrInvalid, MaxFunnelWindowSeconds)
 	}
 	grain := strings.ToLower(strings.TrimSpace(p.Grain))
 	if grain != "" && grain != "hour" && grain != "day" {
 		return EvaluateFunnelParams{}, fmt.Errorf("%w: grain must be hour, day, or empty", ErrInvalid)
+	}
+	if !p.From.IsZero() && !p.To.IsZero() {
+		if !p.From.Before(p.To) {
+			return EvaluateFunnelParams{}, fmt.Errorf("%w: from must precede to", ErrInvalid)
+		}
+		span := p.To.Sub(p.From)
+		if grain == "hour" && span > MaxHourlyFunnelRange {
+			return EvaluateFunnelParams{}, fmt.Errorf("%w: hourly funnel range must not exceed 31 days", ErrInvalid)
+		}
+		if span > MaxFunnelRange {
+			return EvaluateFunnelParams{}, fmt.Errorf("%w: funnel range must not exceed 366 days", ErrInvalid)
+		}
 	}
 	country, err := NormalizeCountry(p.Country)
 	if err != nil {

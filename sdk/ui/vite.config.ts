@@ -25,6 +25,7 @@ export default defineConfig({
         journey: src("journey.ts"),
         polls: src("polls.ts"),
         analytics: src("analytics.ts"),
+        behavior: src("behavior.ts"),
         ...Object.fromEntries(LOCALES.map((l) => [`locales/${l}`, src(`locales/${l}.ts`)])),
       },
       formats: ["es"],

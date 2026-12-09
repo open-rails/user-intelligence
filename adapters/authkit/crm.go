@@ -1,0 +1,573 @@
+// Package authkit wires User Intelligence's CRM surface (customer inbox and
+// feedback, click-funnel journey tracking, and multi-select polls) to AuthKit
+// identity, directory lookups, and account-purge erasure.
+//
+// It lives in its own Go module (github.com/open-rails/user-intelligence/adapters/authkit)
+// so the core github.com/open-rails/user-intelligence module remains completely
+// independent of AuthKit.
+package authkit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/authkit"
+	"github.com/open-rails/authkit/iam"
+	"github.com/open-rails/authkit/verify"
+	"github.com/open-rails/helpers/message"
+	hnotify "github.com/open-rails/helpers/notify"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
+	"github.com/open-rails/user-intelligence/inbox"
+	"github.com/open-rails/user-intelligence/journey"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
+	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/polls"
+	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
+)
+
+// DefaultSchema is the default PostgreSQL schema holding User Intelligence's
+// notifications, feedback, journey, and polls tables.
+const DefaultSchema = "crm"
+
+// UserDirectory resolves AuthKit accounts by ID, including soft-deleted
+// accounts. *authkit.UsersClient satisfies this interface (obtained from
+// (*authkit.Client).Users() or (*authkit.TenantClient).Users()).
+type UserDirectory interface {
+	GetMany(ctx context.Context, ids []string) (map[string]iam.User, error)
+}
+
+var _ UserDirectory = (*authkit.UsersClient)(nil)
+
+// Migrate applies User Intelligence's four CRM migration chains
+// (notifications, feedback, journey, polls) to schema. An empty schema defaults
+// to DefaultSchema.
+func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	if pool == nil {
+		return errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
+	}
+	schema = resolveSchema(schema)
+	if err := notifypg.Migrate(ctx, pool, schema); err != nil {
+		return err
+	}
+	if err := feedbackpg.Migrate(ctx, pool, schema); err != nil {
+		return err
+	}
+	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
+		return err
+	}
+	return pollspg.Migrate(ctx, pool, schema)
+}
+
+// Validate checks, reading only, that all four CRM migration chains ran
+// unchanged in schema. An empty schema defaults to DefaultSchema.
+func Validate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	if pool == nil {
+		return errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
+	}
+	schema = resolveSchema(schema)
+	if err := notifypg.Validate(ctx, pool, schema); err != nil {
+		return err
+	}
+	if err := feedbackpg.Validate(ctx, pool, schema); err != nil {
+		return err
+	}
+	if err := journeypg.Validate(ctx, pool, schema); err != nil {
+		return err
+	}
+	return pollspg.Validate(ctx, pool, schema)
+}
+
+// Config configures an AuthKit-backed User Intelligence CRM surface.
+type Config struct {
+	// Pool reaches the PostgreSQL database migrated with Migrate. Required.
+	Pool *pgxpool.Pool
+	// Schema is the PostgreSQL schema name. Empty defaults to DefaultSchema ("crm").
+	Schema string
+	// Scope is the User Intelligence tenant namespace shared by inbox,
+	// feedback, journey, and polls (typically the AuthKit account tenant ID).
+	// Required.
+	Scope string
+	// AppID is this deployment's application identifier (typically the site's
+	// AuthKit issuer). Reads show tenant-wide notices and this app's notices.
+	AppID string
+	// Users resolves AuthKit accounts for inbox delivery filtering. Pass
+	// tenantClient.Users() or client.Users(). Required.
+	Users UserDirectory
+	// Producers declares the notification producers admitted by the inbox.
+	Producers []inbox.Producer
+	// QuietUpdates keeps a notice read when a publication updates its content.
+	QuietUpdates bool
+	// Outbox optionally queues email/SMS sends for producer Rules and erases
+	// user outbox records atomically during EraseUser.
+	Outbox *outbox.Outbox
+	// Erasers registers additional UserEraser stores invoked atomically inside
+	// EraseUser alongside the journey and polls stores.
+	Erasers []inbox.UserEraser
+	// Contacts supplies recipient addresses for outbox delivery.
+	Contacts message.Contacts
+	// RecipientContacts supplies recipient profiles (verified phone + locale)
+	// for outbox delivery. Set at most one of Contacts or RecipientContacts.
+	RecipientContacts inbox.RecipientContacts
+	// DefaultLocale is the host's default BCP-47 language tag (empty -> "en").
+	DefaultLocale string
+	// BrandLocale maps notice brand keys to default BCP-47 language tags.
+	BrandLocale map[string]string
+	// Renderer optionally localizes or formats notices for outbox delivery.
+	Renderer inbox.Renderer
+	// BrandFrom maps notice brand keys to email From addresses.
+	BrandFrom map[string]message.Address
+	// Greeting optionally formats an email greeting line for a recipient name.
+	Greeting func(name, locale string) string
+	// Unsubscribe signs one-click marketing unsubscribe links.
+	Unsubscribe *inbox.Unsubscribe
+	// TrustedProxies lists ingress proxy IPs or CIDRs whose edge country
+	// headers (CF-IPCountry, X-Country-Code) are trusted on JourneyHandler.
+	// Ignored when DirectPeerIP is true.
+	TrustedProxies []string
+	// DirectPeerIP disables trusting proxy country headers regardless of
+	// TrustedProxies.
+	DirectPeerIP bool
+	// Logger records server failures; nil defaults to slog.Default().
+	Logger *slog.Logger
+}
+
+// CRM is an AuthKit-backed User Intelligence runtime combining customer
+// inbox/feedback, click-funnel journey tracking, and multi-select polls in one
+// PostgreSQL schema and tenant scope.
+type CRM struct {
+	in             *inbox.Inbox
+	journey        *journeypg.Store
+	polls          *pollspg.Store
+	scope          string
+	trustedProxies []netip.Prefix
+	log            *slog.Logger
+}
+
+// New builds an AuthKit-backed User Intelligence CRM runtime. It neither
+// migrates nor opens database connections.
+func New(cfg Config) (*CRM, error) {
+	if cfg.Pool == nil {
+		return nil, errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
+	}
+	if isNilUserDirectory(cfg.Users) {
+		return nil, errors.New("user-intelligence/authkit: an AuthKit user directory is required")
+	}
+	scope, err := journey.ValidateScope(cfg.Scope)
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: scope: %w", err)
+	}
+	schema := resolveSchema(cfg.Schema)
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+
+	var trustedProxies []netip.Prefix
+	if !cfg.DirectPeerIP {
+		trustedProxies, err = ParseTrustedProxies(cfg.TrustedProxies)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	journeyStore, err := journeypg.New(cfg.Pool, journeypg.Config{
+		Schema: schema,
+		Logger: log,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: journey store: %w", err)
+	}
+	pollsStore, err := pollspg.New(cfg.Pool, pollspg.Config{
+		Schema: schema,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: polls store: %w", err)
+	}
+
+	erasers := make([]inbox.UserEraser, 0, 2+len(cfg.Erasers))
+	erasers = append(erasers, journeyStore, pollsStore)
+	for _, e := range cfg.Erasers {
+		if e != nil {
+			erasers = append(erasers, e)
+		}
+	}
+
+	in, err := inbox.New(inbox.Config{
+		Pool:              cfg.Pool,
+		Schema:            schema,
+		AppID:             cfg.AppID,
+		Directory:         Directory(cfg.Users),
+		QuietUpdates:      cfg.QuietUpdates,
+		Producers:         cfg.Producers,
+		Outbox:            cfg.Outbox,
+		Erasers:           erasers,
+		Contacts:          cfg.Contacts,
+		RecipientContacts: cfg.RecipientContacts,
+		DefaultLocale:     cfg.DefaultLocale,
+		BrandLocale:       cfg.BrandLocale,
+		Renderer:          cfg.Renderer,
+		BrandFrom:         cfg.BrandFrom,
+		Greeting:          cfg.Greeting,
+		Unsubscribe:       cfg.Unsubscribe,
+		Logger:            log,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: %w", err)
+	}
+	if _, err := in.Store(scope); err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: %w", err)
+	}
+
+	return &CRM{
+		in:             in,
+		journey:        journeyStore,
+		polls:          pollsStore,
+		scope:          scope,
+		trustedProxies: trustedProxies,
+		log:            log,
+	}, nil
+}
+
+// Scope returns the tenant scope shared by inbox, feedback, journey, and polls.
+func (c *CRM) Scope() string { return c.scope }
+
+// Inbox returns the underlying User Intelligence inbox runtime.
+func (c *CRM) Inbox() *inbox.Inbox { return c.in }
+
+// Publisher returns the in-process notification publisher for a declared
+// producer in this runtime's scope.
+func (c *CRM) Publisher(name string) (hnotify.Publisher, error) {
+	return c.in.Publisher(c.scope, name)
+}
+
+// Journey returns the PostgreSQL store for click-funnel events and named funnels.
+func (c *CRM) Journey() *journeypg.Store { return c.journey }
+
+// Polls returns the PostgreSQL store for single- and multi-select user polls.
+func (c *CRM) Polls() *pollspg.Store { return c.polls }
+
+// EraseUser atomically erases a user's inbox, feedback text, journey events and
+// visitor links, poll votes, and any configured outbox or extra erasers in a
+// single transaction, fencing later publications. It is idempotent.
+func (c *CRM) EraseUser(ctx context.Context, userID string) error {
+	return c.in.EraseUser(ctx, c.scope, userID)
+}
+
+// Handler serves the signed-in user's inbox routes (/me/notifications...,
+// /me/feedback) and public unsubscribe (/unsubscribe/{token}), mounted with its
+// prefix stripped behind the host's AuthKit verification and rate limits.
+// Only the user's own sign-in reads /me/*: an API key, personal access token,
+// or delegated token is 401.
+func (c *CRM) Handler() http.Handler {
+	return c.in.Handler(InboxIdentify(c.scope))
+}
+
+// JourneyHandler serves browser click-funnel routes (POST /events,
+// POST /identify), mounted with its prefix stripped behind optional AuthKit
+// verification and per-IP rate limits. Country headers are only honored when
+// RemoteAddr matches Config.TrustedProxies (and DirectPeerIP is false). Raw IPs
+// and raw User-Agent strings are never persisted.
+func (c *CRM) JourneyHandler() http.Handler {
+	return journey.Handler(c.journey, JourneyIdentify(c.scope, c.trustedProxies), journey.WithLogger(c.log))
+}
+
+// PollsHandler serves customer poll routes (GET /questions, GET /questions/{id},
+// POST /questions/{id}/vote), mounted with its prefix stripped behind optional
+// AuthKit verification and per-IP rate limits.
+func (c *CRM) PollsHandler() http.Handler {
+	return polls.Handler(c.polls, PollsIdentify(c.scope), polls.WithLogger(c.log))
+}
+
+// Directory reports AuthKit accounts to notify: a live account is active, a
+// soft-deleted account (restorable until purged) receives only withdrawals, and
+// a purged or unknown account is absent. It reads on AuthKit's own connection,
+// not the publisher's transaction.
+func Directory(users UserDirectory) notify.Directory {
+	return func(ctx context.Context, _ pgx.Tx, recipients []notify.Recipient) (map[notify.Recipient]notify.RecipientState, error) {
+		if isNilUserDirectory(users) {
+			return nil, errors.New("user-intelligence/authkit: an AuthKit user directory is required")
+		}
+		if len(recipients) == 0 {
+			return map[notify.Recipient]notify.RecipientState{}, nil
+		}
+		ids := make([]string, 0, len(recipients))
+		for _, r := range recipients {
+			ids = append(ids, r.ID)
+		}
+		accounts, err := users.GetMany(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[notify.Recipient]notify.RecipientState, len(recipients))
+		for _, r := range recipients {
+			u, ok := accounts[r.ID]
+			switch {
+			case !ok:
+			case u.DeletedAt != nil:
+				out[r] = notify.RecipientDeleted
+			default:
+				out[r] = notify.RecipientActive
+			}
+		}
+		return out, nil
+	}
+}
+
+// InboxIdentify returns an inbox.Identify backed by AuthKit's verified request
+// claims. Only the user's own sign-in (claims.IsUser()) is admitted; missing
+// claims, API keys, personal access tokens, and delegated tokens return
+// inbox.ErrUnauthenticated.
+func InboxIdentify(scope string) inbox.Identify {
+	return func(r *http.Request) (inbox.Viewer, error) {
+		claims, ok := verify.ClaimsFromContext(r.Context())
+		if !ok || !claims.IsUser() {
+			return inbox.Viewer{}, inbox.ErrUnauthenticated
+		}
+		return inbox.Viewer{Scope: scope, UserID: claims.UserID}, nil
+	}
+}
+
+// JourneyIdentify returns a journey.Identify backed by optional AuthKit user
+// claims, trusted-proxy edge country derivation, and coarse device-class
+// classification. Non-user credentials never attribute events to a user.
+func JourneyIdentify(scope string, trustedProxies []netip.Prefix) journey.Identify {
+	proxies := slices.Clone(trustedProxies)
+	return func(r *http.Request) (journey.Viewer, error) {
+		v := journey.Viewer{
+			Scope:       scope,
+			Country:     CountryFromRequest(r, proxies),
+			DeviceClass: DeviceClassFromUA(r.UserAgent()),
+		}
+		if claims, ok := verify.ClaimsFromContext(r.Context()); ok && claims.IsUser() {
+			v.UserID = claims.UserID
+		}
+		return v, nil
+	}
+}
+
+// PollsIdentify returns a polls.Identify backed by optional AuthKit user
+// claims. Non-user credentials never attribute votes to a user.
+func PollsIdentify(scope string) polls.Identify {
+	return func(r *http.Request) (polls.Viewer, error) {
+		v := polls.Viewer{Scope: scope}
+		if claims, ok := verify.ClaimsFromContext(r.Context()); ok && claims.IsUser() {
+			v.UserID = claims.UserID
+		}
+		return v, nil
+	}
+}
+
+// PurgeConfig configures standalone AuthKit account-purge erasure without
+// constructing a full CRM runtime (for example, when wiring AuthKit's
+// Deps.OnPurge before the AuthKit client exists).
+type PurgeConfig struct {
+	// Pool reaches the migrated CRM schema. Required.
+	Pool *pgxpool.Pool
+	// Schema is the PostgreSQL schema name. Empty defaults to DefaultSchema ("crm").
+	Schema string
+	// Scope is the User Intelligence tenant namespace. Required by EraseUser.
+	// In OnPurge, an empty Scope falls back to d.TenantID.String().
+	Scope string
+	// Outbox optionally erases user outbox records in the same transaction.
+	Outbox *outbox.Outbox
+	// Erasers registers additional UserEraser stores invoked alongside journey
+	// and polls in the same transaction.
+	Erasers []inbox.UserEraser
+	// Logger records store errors; nil defaults to slog.Default().
+	Logger *slog.Logger
+}
+
+// EraseUser atomically erases a user's inbox, feedback text, journey events and
+// visitor links, poll votes, and any configured outbox or extra erasers in a
+// single transaction, fencing later publications. It is idempotent.
+func EraseUser(ctx context.Context, cfg PurgeConfig, userID string) error {
+	if cfg.Pool == nil {
+		return errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
+	}
+	scope, err := journey.ValidateScope(cfg.Scope)
+	if err != nil {
+		return fmt.Errorf("user-intelligence/authkit: scope: %w", err)
+	}
+	schema := resolveSchema(cfg.Schema)
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+
+	journeyStore, err := journeypg.New(cfg.Pool, journeypg.Config{
+		Schema: schema,
+		Logger: log,
+	})
+	if err != nil {
+		return fmt.Errorf("user-intelligence/authkit: journey store: %w", err)
+	}
+	pollsStore, err := pollspg.New(cfg.Pool, pollspg.Config{
+		Schema: schema,
+	})
+	if err != nil {
+		return fmt.Errorf("user-intelligence/authkit: polls store: %w", err)
+	}
+
+	erasers := make([]inbox.UserEraser, 0, 2+len(cfg.Erasers))
+	erasers = append(erasers, journeyStore, pollsStore)
+	for _, e := range cfg.Erasers {
+		if e != nil {
+			erasers = append(erasers, e)
+		}
+	}
+
+	in, err := inbox.New(inbox.Config{
+		Pool:    cfg.Pool,
+		Schema:  schema,
+		Outbox:  cfg.Outbox,
+		Erasers: erasers,
+		Logger:  log,
+	})
+	if err != nil {
+		return fmt.Errorf("user-intelligence/authkit: %w", err)
+	}
+	return in.EraseUser(ctx, scope, userID)
+}
+
+// OnPurge returns an AuthKit Deps.OnPurge hook that atomically erases a purged
+// account's CRM data (inbox, feedback text, journey events/links, poll votes,
+// and any configured outbox or extra erasers) and fences later publications.
+// When cfg.Scope is empty, the hook uses d.TenantID.String(). It is idempotent.
+func OnPurge(cfg PurgeConfig) func(context.Context, iam.UserDeletion) error {
+	return func(ctx context.Context, d iam.UserDeletion) error {
+		runCfg := cfg
+		if strings.TrimSpace(runCfg.Scope) == "" {
+			if d.TenantID.IsZero() {
+				return errors.New("user-intelligence/authkit: purge scope is required")
+			}
+			runCfg.Scope = d.TenantID.String()
+		}
+		return EraseUser(ctx, runCfg, d.UserID)
+	}
+}
+
+// ParseTrustedProxies parses CIDR prefixes and bare IPv4/IPv6 addresses for
+// CountryFromRequest. Blank entries are skipped; malformed entries return an
+// error.
+func ParseTrustedProxies(entries []string) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(entry); err == nil {
+			addr := prefix.Addr()
+			if addr.Is4In6() {
+				bits := prefix.Bits() - 96
+				if bits >= 0 {
+					prefix = netip.PrefixFrom(addr.Unmap(), bits)
+				}
+			}
+			out = append(out, prefix.Masked())
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		return nil, fmt.Errorf("user-intelligence/authkit: invalid trusted proxy %q (expected IP or CIDR)", raw)
+	}
+	return out, nil
+}
+
+// CountryFromRequest extracts a normalized ISO-3166-1 alpha-2 country code from
+// edge proxy headers when r.RemoteAddr matches trustedProxies.
+//
+// CF-IPCountry is checked first; when present, unknown ("XX"), Tor ("T1"), or
+// invalid values return "" without falling back to X-Country-Code. When
+// CF-IPCountry is absent, X-Country-Code is checked for non-Cloudflare proxies.
+// Untrusted peers or empty trustedProxies always return "".
+func CountryFromRequest(r *http.Request, trustedProxies []netip.Prefix) string {
+	if r == nil || !isTrustedPeer(r.RemoteAddr, trustedProxies) {
+		return ""
+	}
+	if cf := strings.TrimSpace(r.Header.Get("CF-IPCountry")); cf != "" {
+		return normalizeCountryHeader(cf)
+	}
+	if xcc := strings.TrimSpace(r.Header.Get("X-Country-Code")); xcc != "" {
+		return normalizeCountryHeader(xcc)
+	}
+	return ""
+}
+
+// DeviceClassFromUA classifies a User-Agent header into a coarse device class.
+// Raw User-Agent strings are never persisted.
+func DeviceClassFromUA(ua string) journey.DeviceClass {
+	lower := strings.ToLower(strings.TrimSpace(ua))
+	if lower == "" {
+		return journey.DeviceUnknown
+	}
+	for _, needle := range []string{"mobile", "android", "iphone", "ipad", "ipod", "windows phone"} {
+		if strings.Contains(lower, needle) {
+			return journey.DeviceMobile
+		}
+	}
+	return journey.DeviceDesktop
+}
+
+func resolveSchema(schema string) string {
+	if strings.TrimSpace(schema) == "" {
+		return DefaultSchema
+	}
+	return schema
+}
+
+func isNilUserDirectory(u UserDirectory) bool {
+	if u == nil {
+		return true
+	}
+	if c, ok := u.(*authkit.UsersClient); ok && c == nil {
+		return true
+	}
+	return false
+}
+
+func isTrustedPeer(remoteAddr string, trustedProxies []netip.Prefix) bool {
+	if len(trustedProxies) == 0 {
+		return false
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCountryHeader(raw string) string {
+	if raw == "" || strings.EqualFold(raw, "XX") || strings.EqualFold(raw, "T1") {
+		return ""
+	}
+	norm, err := journey.NormalizeCountry(raw)
+	if err != nil {
+		return ""
+	}
+	return norm
+}

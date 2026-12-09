@@ -1,16 +1,75 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback and the messages sent to them. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM and unified customer core of a site's customers: their inbox, feedback, outbound email/SMS, customer profiles, behavioral event plane, buying-funnel journeys, and polls. The core module is completely independent of the host's authentication system — the host proves who a customer is and gives this library a stable UUID.
 
 | Package | What it holds |
 | --- | --- |
-| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS and the host's server-side access. |
-| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
+| `github.com/open-rails/user-intelligence` | Root migration facade: `Migrate`, `MigrateDB`, and `Validate` running all 7 PostgreSQL schema chains in one call. |
+| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS, and the host's server-side access. |
+| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding, and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
-| `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
-| `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
+| `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries, tracks email opens/clicks, serves operator analytics, and keeps the record; a sensitive message is sent at once and kept without address or content. |
+| `journey` / `journey/postgres` | Passive high-intent buying-funnel telemetry (`POST /events`, `POST /identify`), first-link-wins anonymous visitor stitching, funnel conversion queries, objective drop-off classification, retention pruning, and erasure. |
+| `polls` / `polls/postgres` | Single-select and multi-select polls (`max_choices >= 1`), optional external subject attachment, authenticated or privacy-preserving anonymous voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure. |
+| `profiles` / `profiles/postgres` | Unified customer profiles: bounded non-PII JSONB traits, billing state snapshot, per-channel and per-topic opt-in consent, proactive outreach guardrails (`CanSendProactive`), rolling 30-day send counters, and erasure tombstones fencing future writes. |
+| `behavior` / `behavior/postgres` | Unified customer behavioral event plane absorbing content interactions (views, progress, completions, favorites, reactions, searches, reports) and buying-funnel events, with high-entropy 32-byte SHA-256 visitor hashing, PII-stripped JSONB properties, `POST /events` + `POST /identify` HTTP handler, user memory timelines (`ListByUser`), recent-subject aggregation (`RecentSubjects`), erasure, and bounded `SKIP LOCKED` retention pruning. |
+| `server` / `cmd/user-intelligence-server` | Standalone external HTTP service with scope-bound API key auth (`service`, `ingest`, `admin`), `X-UI-Expected-Scope` / `X-UI-Bound-Scope` scope-binding guard, `/livez` + `/readyz` probes, atomic cross-subsystem GDPR erasure (`DELETE /v1/profiles/{user_id}`), and REST endpoints for every subsystem. |
+| `client` | Thin, zero-PostgreSQL Go remote client SDK (`github.com/open-rails/user-intelligence/client`) with scope-binding verification, typed `*APIError`, and no-redirect HTTP transport. |
+| `webhook` | Stdlib-only, zero-PostgreSQL HMAC-SHA256 signed outbound webhook dispatcher and verifier (`X-UI-Timestamp`, `X-UI-Signature: v1=...`, replay protection, SSRF-safe dialer, no redirects). |
+| `adapters/authkit` | Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit identity, directory lookups, and `Deps.OnPurge` erasure to User Intelligence without coupling the core module to AuthKit. |
+| `sdk/ui` | `@openrails/user-intelligence-ui`: browser clients, React hooks, and components for the inbox, feedback, behavior event plane, journey tracker, polls, and email analytics. |
+
+## Deployment Modes
+
+User Intelligence supports two deployment modes — matching how `openrails` runs as an external billing-server while keeping embedded stores usable locally:
+
+### 1. Standalone / Hosted Intelligence Server (Recommended for multi-service & SaaS hosts)
+
+Run `cmd/user-intelligence-server` as an external service backed by its own PostgreSQL database. Host backends talk to it over HTTP using the thin, zero-PostgreSQL Go client (`github.com/open-rails/user-intelligence/client`), verify signed outbound webhooks with `github.com/open-rails/user-intelligence/webhook`, and send browser telemetry directly with `@openrails/user-intelligence-ui`.
+
+```bash
+DATABASE_URL="postgres://user:pass@localhost:5432/userintel?sslmode=disable" \
+UI_SCHEMA="crm" \
+UI_LISTEN_ADDR=":8090" \
+UI_AUTO_MIGRATE="true" \
+UI_API_KEYS='[{"scope":"site-main","role":"service","secret":"ui_svc_..."},{"scope":"site-main","role":"ingest","secret":"ui_ing_..."},{"scope":"site-main","role":"admin","secret":"ui_adm_..."}]' \
+go run ./cmd/user-intelligence-server
+```
+
+`UI_API_KEYS` accepts either a JSON array of `server.APIKey` objects (`secret` or pre-hashed `secret_hash`) or comma-separated `scope:role:secret` entries.
+
+Every authenticated request verifies its bearer API key with constant-time SHA-256 comparison, checks `X-UI-Expected-Scope` against the key's bound scope (`403 scope_mismatch` before executing any handler), and echoes `X-UI-Bound-Scope: <scope>` on responses.
+
+```go
+uiClient, err := client.New(client.Config{
+	BaseURL:       "https://intelligence.example.com",
+	APIKey:        os.Getenv("UI_SERVICE_KEY"),
+	ExpectedScope: "site-main",
+})
+_, err = uiClient.UpsertProfile(ctx, client.ProfileUpsert{
+	UserID:  userID,
+	Traits:  map[string]any{"tier": "pro"},
+	Billing: &profiles.Billing{Status: "active", PlanKey: "pro_monthly", Active: true},
+	Consent: &profiles.Consent{EmailMarketing: true, ProactiveOutreach: true},
+})
+// Atomic cross-subsystem GDPR erasure in one PostgreSQL transaction:
+err = uiClient.EraseUser(ctx, userID, client.WithEraseEmail(email))
+```
+
+Signed outbound webhooks to host backends use HMAC-SHA256 over `"<unix-timestamp>.<bodyBytes>"` (`X-UI-Timestamp`, `X-UI-Signature: v1=<hex>`, `X-UI-Event`, `X-UI-Delivery-Id`, `X-UI-Scope`):
+
+```go
+if err := webhook.Verify(endpointSecret, r.Header, rawBody, webhook.DefaultMaxSkew); err != nil {
+	http.Error(w, "invalid signature", http.StatusUnauthorized)
+	return
+}
+```
+
+### 2. Embedded Library Mode (Local / In-Process)
+
+Hosts that prefer running User Intelligence in-process against their own PostgreSQL pool apply all seven schema chains in one call with `userintelligence.Migrate(ctx, pool, "crm")` and wire the `*/postgres` stores and HTTP handlers (`inbox.Inbox.Handler`, `behavior.Handler`, `journey.Handler`, `polls.Handler`, `polls.AdminHandler`, `outbox.Outbox.AnalyticsHandler`) directly onto their own router.
 
 ## Mounting the inbox
 
@@ -125,9 +184,10 @@ in, err := inbox.New(inbox.Config{Pool: pool, Schema: "crm", Directory: accounts
 go out.Run(ctx)
 ```
 
-- A rule key is an exact kind (such as `"openrails.payment_method_failed"`), a prefix wildcard (`"openrails.*"` matching `"openrails.<event>"`), or `"*"` for every kind from that producer. Exact matches take precedence over prefix wildcards, longer prefix wildcards over shorter ones, and prefix wildcards over `"*"`.
-- A sent notice's `data` holds its words: `{"title", "body", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone, but `livemode`: a notice marked `"livemode": false` (OpenRails' notice of a fact on a test PSP) is shown in the inbox and never emailed or texted. Its kind is the message's category. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. `Config.BrandFrom` sets a per-brand email `From` address (overriding `Producer.From` and the transport default). `Config.Greeting`, when set, prepends a greeting paragraph to emails using the recipient's `Name` from `Contacts` and the notice's `locale`; when nil, the body is sent unchanged (`Recipient.Name` is still copied onto the queued message). A notice no sender could send, such as one without a title, is refused (`invalid_request`).
-- `Contacts` is the host's directory, a Helpers `message.Contacts` (AuthKit's `Client.Contacts()`): it returns each recipient's name, email and phone, asked with the producer's `Contacts` scope (`message.Scope{Tenant, Issuer}`, defaulting `Tenant` to the notice's origin scope) so a host serving several merchants reads each from its own directory and issuer. It is read outside the applying transaction (before row locks are taken); a channel without an address is skipped.
+- A rule key is an exact kind (such as `"openrails.payment_method_failed"`), a prefix wildcard (`"openrails.*"` matching `"openrails.<event>"`), or `"*"` for every kind from that producer. Exact matches take precedence over prefix wildcards, longer prefix wildcards over shorter ones, and prefix wildcards over `"*"`. SMS is strictly off by default: no SMS is sent unless a matching rule sets `SMS: true`.
+- A sent notice's `data` holds its words: `{"title", "body", "sms", "fields": [{"key", "label", "value"}], "link": {"label", "url"}, "locale", "brand"}`; any other key is the inbox's alone, but `livemode`: a notice marked `"livemode": false` (OpenRails' notice of a fact on a test PSP) is shown in the inbox and never emailed or texted. Its kind is the message's category. Optional `"sms"` supplies a concise plain-text override for SMS delivery when the email `body` is longer than the SMS length bound. `brand` picks the email's look (`email.Config.Brands`), such as the merchant's or the site's key. `Config.BrandFrom` sets a per-brand email `From` address (overriding `Producer.From` and the transport default). `Config.Greeting`, when set, prepends a greeting paragraph to emails using the recipient's `Name` from `Contacts` and the resolved BCP-47 locale; when nil, the body is sent unchanged (`Recipient.Name` is still copied onto the queued message). A notice no sender could send, such as one without a title or an SMS exceeding `SMSMaxLength`, is refused (`invalid_request`).
+- `Contacts` is the host's directory, a Helpers `message.Contacts` (AuthKit's `Client.Contacts()`): it returns each recipient's name, email and verified E.164 phone, asked with the producer's `Contacts` scope (`message.Scope{Tenant, Issuer}`, defaulting `Tenant` to the notice's origin scope) so a host serving several merchants reads each from its own directory and issuer. Hosts whose directory also tracks `PhoneVerified` or per-customer BCP-47 `Language` pass `Config.RecipientContacts` (or implement `inbox.RecipientContacts` on `Config.Contacts`). Contacts are read outside the applying transaction (before row locks are taken); a channel without an address (or an SMS recipient without a verified E.164 phone) is skipped cleanly.
+- Per-customer language resolves in order: `Recipient.Language` (from `RecipientContacts`) → notice `data.locale` → `Config.BrandLocale[brand]` → `Producer.DefaultLocale` → `Config.DefaultLocale` → `"en"`. The resolved BCP-47 tag is passed to `Config.Greeting`, stored on the outbox record (`Record.Locale`), and handed to email and SMS senders. Hosts that localize billing or site copy supply `Config.Renderer` (`inbox.Renderer`), which receives the resolved locale for each channel and automatically falls back from customer language → brand/producer/host default → `"en"` → original notice words when a translation is absent.
 - The sends commit with the notice, so the outbox is on the inbox's database. They are queued in the notice's inbox scope (`Outbox.ForScope(scope)`) under the ID `notice:<item ID>:<sequence>`.
 - Give no rules to the producer the outbox's `Notices` publishes as: its messages are already sent.
 
@@ -141,18 +201,20 @@ A rule is transactional unless it says `Marketing`: a receipt, a failed payment 
 
 ## Sending email and SMS
 
-A library that tells a person something (AuthKit's codes, OpenRails' receipts) takes a `message.Sender` from `github.com/open-rails/helpers/message` and never imports User Intelligence. A host wires a direct sender (`message/email` over SMTP, `message/twilio`) or this outbox, which sends through them and keeps a record per person.
+A library that tells a person something (AuthKit's codes, OpenRails' receipts) takes a `message.Sender` from `github.com/open-rails/helpers/message` and never imports User Intelligence. A host wires a direct sender (`message/email` over SMTP, `message/twilio`, or any provider implementing the vendor-neutral `outbox.SMSSender` interface) into this outbox, which sends through them and keeps a record per person.
 
 ```go
 server, err := smtp.New(smtp.Config{Host: host, Username: user, Password: pass, From: "Shop <support@shop.example>"})
 mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"}})
+// Wire helpers/message/twilio on Config.SMS, or any provider (Twilio, SNS, custom) on Config.SMSSender:
 notices, err := in.Publisher("site", "messages") // optional: messages to a user also show in the inbox
-out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMS: sms, Notices: notices})
+out, err := outbox.New(outbox.Config{Pool: pool, Schema: "crm", Scope: "site", Email: mail, SMSSender: twilioAdapter, SMSMaxLength: outbox.DefaultSMSMaxLength, Notices: notices})
 go out.Run(ctx)
 // out.Email() and out.SMS() are message.Senders: hand each to a library's email or SMS sender
 ```
 
 - Each channel is its own sender, nil without its direct sender: `Email()` sends to `To.Email`, `SMS()` to `To.Phone` (without it, `message.ErrNoAddress`), and its `CheckHealth` is its direct sender's alone, so an SMS outage never closes a library's email. Both queue in the one outbox.
+- SMS enforces safety bounds before queuing or sending: `To.Phone` must be valid E.164 (`outbox.ErrInvalidPhone`), and the rendered plain-text body (`outbox.FormatSMS`) must fit within `Config.SMSMaxLength` (`outbox.DefaultSMSMaxLength`, 160 GSM-7 septets / UTF-16 code units, up to `outbox.MaxSMSLength`; exceeding it returns `outbox.ErrSMSTooLong`). Hosts wiring a custom SMS gateway implement `outbox.SMSSender` (`Send(ctx, outbox.SMSMessage) error`, `CheckHealth(ctx) error`) directly via `Config.SMSSender` or wrap it with `outbox.NewSMSSender`. Direct `Outbox` sends resolve `Message.Locale` via `Message.Locale` → `Config.BrandLocale[brand]` → `Config.DefaultLocale` → `"en"`.
 - An outbox needs no sender. Without one it sends nothing (`Email()` and `SMS()` are nil, `QueueTx` refuses) but lists, erases and expires: build it whenever its schema exists, so a host whose mail was removed still erases what was sent before.
 - `Send` writes the channel's row and returns; `Run` sends them, at once after a local `Send` and every `Poll` (five seconds) for other processes' and retries. A process claims only the sends on channels it has a sender for, across every scope; the rest wait for one that has. `ForScope(scope)` returns a scoped handle on the same pool, senders and worker wake channel (so a multi-tenant host may omit `Config.Scope` or keep it as a default). A message with an `ID` is queued once per scope, ID and channel. A queued message keeps everything it is sent with, its `Brand`, `From`, `ReplyTo`, `To.Name` and `Unsubscribe` included. `QueueTx` queues in the host's transaction (never a sensitive message, and never as a notice); `CancelTx` deletes a user's queued messages by ID prefix.
 - A failed attempt is retried after 30 seconds, doubling to two hours, up to `MaxAttempts` (ten); a refusal (`message.IsRefused`) fails it at once. A worker that dies mid-send leaves its claim for five minutes, then the send is due again: delivery is at least once.
@@ -163,19 +225,74 @@ go out.Run(ctx)
 - Setting `Config.TrackingBaseURL` and `Config.TrackingSecret` (with optional `TrackingPreviousSecrets` for rotation) enables HMAC-signed open-pixel (`/t/o/{token}.gif`) and CTA click-redirect (`/t/c/{token}`) tracking for non-sensitive emails; sensitive messages and SMS are never tracked, and wrapping the SMTP transport with `outbox.WrapSMTPTransport` injects the 1×1 open pixel into rendered HTML emails automatically.
 - `Outbox.Summary(ctx, opts)` and `Outbox.AnalyticsHandler(identifyOperator, ...)` (also exposed via `Inbox.EmailAnalyticsHandler`) provide operator-facing per-category delivery counts, open/click rates, recent failures, and optional re-subscribe/recovery conversion attribution against `journey_events` (`Config.JourneySchema`) or a custom `AttributionQuery`.
 
+## Customer profiles
+
+`profiles` and `profiles/postgres` maintain one unified profile per `(scope, user_id)` holding bounded non-PII JSONB `Traits` (<= 8 KiB, rejecting PII/IP/credential keys), a `Billing` snapshot (`Status`, `PlanKey`, `Active`, `UpdatedAt`), per-channel and per-topic opt-in `Consent` (`EmailMarketing`, `SMSMarketing`, `ProactiveOutreach`, `Topics`), and rolling 30-day proactive outreach counters (`LastProactiveAt`, `ProactiveCount30d`).
+
+```go
+store, err := profilespg.New(pool, profilespg.Config{Schema: "crm"})
+_, err = store.UpsertTraits(ctx, "site", userID, map[string]any{"locale": "en", "tier": "pro"})
+_, err = store.SetConsent(ctx, "site", userID, profiles.Consent{
+	EmailMarketing:    true,
+	ProactiveOutreach: true,
+	Topics:            map[string]bool{"recommendations": true},
+})
+p, err := store.Get(ctx, "site", userID)
+if ok, reason := profiles.CanSendProactive(p, "recommendations", time.Now(), 24*time.Hour, 4); ok {
+	_, err = store.RecordProactiveSend(ctx, "site", userID, time.Now())
+}
+```
+
+- `UpsertTraits` merges keys (passing `nil` removes a key). `GetMany` batch-loads up to 1000 profiles in one query.
+- `CanSendProactive(p, topic, now, cooldown, max30d)` enforces `!erased`, `ProactiveOutreach` opt-in, strict per-topic opt-in, cooldown window, and 30-day send cap.
+- `EraseUserTx` clears traits, billing, consent, and counters and stamps `erased_at = now()` (creating a tombstone even if no profile existed yet), fencing all future writes with `profiles.ErrErased`.
+
+## Behavioral event plane
+
+`behavior` and `behavior/postgres` provide the unified customer behavioral ingestion plane for content interactions (`content_viewed`, `content_progress`, `content_completed`, `content_favorited`, `content_reacted`, `search_performed`, `content_reported`), buying-funnel events (`page_viewed`, `cta_clicked`, `checkout_started`, `checkout_completed`), and extensible custom kinds (`^[a-z][a-z0-9_.]{1,63}$`).
+
+```go
+bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: "crm"})
+mux.Handle("/api/behavior/", http.StripPrefix("/api/behavior", behavior.Handler(bstore, identifyBehavior)))
+events, err := bstore.ListByUser(ctx, "site", userID, behavior.ListOptions{SubjectSystem: "contentkit", Limit: 50})
+recent, err := bstore.RecentSubjects(ctx, "site", userID, "contentkit", nil, 20)
+```
+
+- High-entropy first-party `visitor_id` tokens (>= 16 bytes, no whitespace or control characters) are hashed server-side to 32-byte scope-salted SHA-256 `VisitorHash`; raw tokens, raw IPs, raw User-Agents, emails, phones, and credentials are stripped recursively from `Properties` (bounded <= 4 KiB).
+- `behavior.Handler` serves `POST /events` (202 Accepted, strict JSON decoding, server-derived auth identity) and `POST /identify` (204 No Content, authenticated only, first-link-wins visitor stitching with 30-day backfill).
+- `EraseUserTx` atomically deletes `behavior_visitor_links RETURNING visitor_hash` and deletes every `behavior_events` row matching `user_id` or any deleted `visitor_hash`. `Prune` sweeps expired unlinked (30d) and linked (180d) events in bounded `FOR UPDATE SKIP LOCKED` batches (up to 1000).
+
+## Journeys, polls, and AuthKit adapter
+
+- **`journey` / `journey/postgres`**: Passive buying-funnel telemetry (`POST /events`, `POST /identify`), server-only billing ingestion (`IngestBillingEvent`), named funnels, objective drop-off classification, and erasure.
+- **`polls` / `polls/postgres`**: Single- and multi-select polls (`max_choices >= 1`), optional external `Subject` attachment, authenticated or hashed-visitor voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure.
+- **`adapters/authkit`**: Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit sessions, `UsersClient` directory lookups, trusted-proxy country derivation, and `OnPurge` erasure without adding AuthKit to the root `go.mod`.
+
 ## Erasure
 
-`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications, blanks the text of their feedback (whose rows stay with `erased_at`) and, when `Config.Outbox` is set, deletes their outbox records in `scope` (`Outbox.EraseUserTx`). Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
+`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications, blanks the text of their feedback (whose rows stay with `erased_at`), deletes their email and SMS outbox records when `Config.Outbox` is set, and runs any registered `Config.Erasers` (`journey`, `polls`, `profiles`, `behavior`) in the same transaction. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `outbox.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_outbox`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback` and `outbox`. Applied migrations never change; `Validate` checks a schema without writing.
+Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`) applies all seven migratekit migration chains to a host-named schema, conventionally `crm`, in one call:
+
+| Ledger App | Package | Tables |
+| --- | --- | --- |
+| `crm_notifications` | `notify/postgres` | `notifications`, `notification_recipients`, `notification_app_erasures` |
+| `crm_feedback` | `feedback/postgres` | `feedback` |
+| `crm_outbox` | `outbox` | `outbox` |
+| `crm_journey` | `journey/postgres` | `journey_events`, `journey_visitor_links`, `journey_funnels` |
+| `crm_polls` | `polls/postgres` | `poll_questions`, `poll_options`, `poll_votes` |
+| `crm_profiles` | `profiles/postgres` | `profiles` |
+| `crm_behavior` | `behavior/postgres` | `behavior_events`, `behavior_visitor_links` |
+
+Each package also exposes its own `Migrate`, `MigrateDB`, and `Validate` functions if a host only runs a subset. Applied migrations never change; `userintelligence.Validate(ctx, pool, schema)` checks all seven chains read-only without creating the schema.
 
 ## UI package
 
-`@openrails/user-intelligence-ui` (`sdk/ui`) is the inbox and the feedback box in the browser. It needs no auth library: the client takes the handler's base URL and the host's authenticating `fetch` or headers.
+`@openrails/user-intelligence-ui` (`sdk/ui`) provides browser clients, React hooks, and themeable components. It needs no auth library: each client takes the handler's base URL and the host's authenticating `fetch` or headers.
 
-Install it with `npm install @openrails/user-intelligence-ui`; the components need React 19, the `/client` entry nothing. It shares the Go module's version: a `vX.Y.Z` tag on master publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
+Install it with `npm install @openrails/user-intelligence-ui`; the components need React 19, the `/client`, `/journey`, `/polls`, and `/analytics` entries nothing. It shares the Go module's version: a `vX.Y.Z` tag on master publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
 
 ```tsx
 import "@openrails/user-intelligence-ui/styles.css"
@@ -190,10 +307,12 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 | Import | Contents |
 | --- | --- |
-| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, the English messages, and everything below. |
+| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `Poll`, the English messages, and everything below. |
 | `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useJourneyTracker`, `useEmailAnalytics`, `Poll`, `EmailAnalyticsDashboard`. |
-| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `createEmailAnalyticsClient`, `InboxError` and the wire types; no React. |
-| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` and the email analytics wire types; no React. |
+| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `createJourneyTracker`, `createPollsClient`, `createEmailAnalyticsClient`, `InboxError`, and the wire types; no React. |
+| `@openrails/user-intelligence-ui/journey` | `createJourneyTracker` and buying-funnel tracker types; no React. |
+| `@openrails/user-intelligence-ui/polls` | `createPollsClient` and poll wire types; no React. |
+| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` and email analytics wire types; no React. |
 | `@openrails/user-intelligence-ui/locales/{de,es,ja,ko,zh}` | Message bundles for `messages`. |
 | `@openrails/user-intelligence-ui/styles.css` | The stylesheet, scoped under `.uii`; import it once. |
 

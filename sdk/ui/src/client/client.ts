@@ -1,14 +1,8 @@
-import { InboxError, readInboxError } from "./errors.js"
+import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./errors.js"
+import { resolveClientHeaders, type BaseClientOptions } from "./headers.js"
 import type { FeedbackAnswer, FeedbackInput, NotificationItem, NotificationListOptions, NotificationPage } from "./types.js"
 
-export interface InboxClientOptions {
-  /** Where the host mounted the inbox handler, such as "/api/inbox" or an absolute URL. */
-  baseUrl: string
-  /** The host's authenticating fetch; globalThis.fetch by default. */
-  fetch?: typeof fetch
-  /** Headers for every request, such as Authorization; a function is read per request. */
-  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
-}
+export type InboxClientOptions = BaseClientOptions
 
 export interface InboxClient {
   list(options?: NotificationListOptions, signal?: AbortSignal): Promise<NotificationPage>
@@ -42,10 +36,13 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
     path: string,
     { signal, query, body }: { signal?: AbortSignal; query?: URLSearchParams; body?: unknown } = {}
   ): Promise<T> => {
-    const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-    const headers = new Headers(extra)
-    headers.set("Accept", "application/json")
-    if (body !== undefined) headers.set("Content-Type", "application/json")
+    let headers: Headers
+    try {
+      ;({ headers } = await resolveClientHeaders(options, body !== undefined))
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw toInboxError(error)
+    }
     const search = query?.toString()
     const url = base + path + (search ? `?${search}` : "")
     let res: Response
@@ -56,7 +53,7 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
       throw new InboxError(0, "network_error", error instanceof Error ? error.message : String(error))
     }
     if (!res.ok) throw await readInboxError(res)
-    return (await res.json()) as T
+    return readInboxJSON<T>(res)
   }
   const item = (id: string) => `/me/notifications/${encodeURIComponent(id)}`
   const change = async (id: string, operation: "read" | "dismiss", on: boolean, signal?: AbortSignal) => {
