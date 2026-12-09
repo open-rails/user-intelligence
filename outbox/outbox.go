@@ -66,6 +66,9 @@ type Config struct {
 	// Profiles optionally supplies customer profiles for per-channel consent
 	// enforcement on marketing and outreach sends.
 	Profiles ProfileReader
+	// Contacts optionally resolves recipient addresses on demand for Dispatch
+	// when DispatchRequest.Destination is empty.
+	Contacts ContactResolver
 	// SMSMaxLength bounds the rendered SMS body length (in GSM-7 septets or
 	// UTF-16 code units); 0 defaults to DefaultSMSMaxLength (160).
 	SMSMaxLength int
@@ -115,9 +118,11 @@ type Config struct {
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
 	cfg           Config
+	rawSchema     string
 	table         string
 	suppressions  string
 	journeyTable  string
+	eventsTable   string
 	tracker       *tracker
 	log           *slog.Logger
 	wake          chan struct{}
@@ -208,18 +213,22 @@ func New(cfg Config) (*Outbox, error) {
 		return nil, err
 	}
 	var journeyTable string
+	eventsTable := name + ".behavior_events"
 	if cfg.JourneySchema != "" {
 		jname, err := pgmigrate.Identifier(cfg.JourneySchema)
 		if err != nil {
 			return nil, fmt.Errorf("outbox: journey schema: %w", err)
 		}
 		journeyTable = jname + ".journey_events"
+		eventsTable = jname + ".behavior_events"
 	}
 	o := &Outbox{
 		cfg:           cfg,
+		rawSchema:     cfg.Schema,
 		table:         name + ".outbox",
 		suppressions:  name + ".suppressions",
 		journeyTable:  journeyTable,
+		eventsTable:   eventsTable,
 		tracker:       tr,
 		log:           cfg.Logger,
 		wake:          make(chan struct{}, 1),

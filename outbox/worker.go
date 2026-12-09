@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/user-intelligence/profiles"
 )
 
 const (
@@ -65,6 +66,7 @@ type claimed struct {
 	messageID, userID                                     *string
 	trackingToken, trackedURL                             *string
 	rawContent                                            []byte
+	rawGuardrails                                         []byte
 	content                                               content
 	attempts                                              int
 }
@@ -77,12 +79,12 @@ func (o *Outbox) claimQuery(now time.Time) (string, []any) {
 	if o.scopeFiltered() {
 		return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
 WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE scope=$5 AND due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url`,
+RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url,guardrails`,
 			[]any{now, now.Add(lease), batch, o.channels, o.cfg.Scope}
 	}
 	return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
 WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url`,
+RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url,guardrails`,
 		[]any{now, now.Add(lease), batch, o.channels}
 }
 
@@ -114,7 +116,7 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 	}
 	sends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
 		var c claimed
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL)
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails)
 		return c, err
 	})
 	if err != nil {
@@ -174,6 +176,92 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 		return err
 	}
 
+	var policy *GuardrailPolicy
+	if len(c.rawGuardrails) > 0 {
+		var gp GuardrailPolicy
+		if err := json.Unmarshal(c.rawGuardrails, &gp); err != nil {
+			o.log.WarnContext(ctx, "outbox: failed to decode guardrails policy", "scope", c.scope, "id", c.id, "error", err)
+		} else {
+			policy = &gp
+		}
+	}
+
+	// Send-time re-enforcement of outreach proactive/topic consent,
+	// abort_if_event, and quiet_hours to eliminate TOCTOU races across
+	// overnight quiet-hours holds or retry backoffs.
+	var (
+		userTZ    string
+		profileOK bool
+		prof      profiles.Profile
+	)
+	needProfile := o.cfg.Profiles != nil && uid != "" &&
+		(c.classification == ClassificationOutreach || (policy != nil && policy.QuietHours != nil && c.classification != ClassificationTransactional))
+	if needProfile {
+		p, perr := o.cfg.Profiles.Get(ctx, c.scope, uid)
+		switch {
+		case perr == nil:
+			prof = p
+			userTZ = p.Timezone
+			profileOK = true
+		case errors.Is(perr, profiles.ErrNotFound):
+			profileOK = false
+		default:
+			return perr
+		}
+	}
+
+	if c.classification == ClassificationOutreach && o.cfg.Profiles != nil && uid != "" {
+		var topic string
+		if policy != nil {
+			topic = policy.Topic
+		}
+		var blockReason string
+		if !profileOK {
+			blockReason = profiles.ReasonNotOptedIn
+		} else if ok, reason := profiles.CanSendChannel(prof, c.channel, topic, o.cfg.Now().UTC(), 0, 0); !ok {
+			blockReason = reason
+		}
+		if blockReason != "" {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			now := o.cfg.Now().UTC()
+			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
+				c.scope, c.id, c.attempts, boundedText(blockReason), now)
+			return err
+		}
+	}
+
+	if policy != nil && policy.AbortIfEvent != nil && uid != "" {
+		matched, aerr := o.hasAbortEvent(ctx, c.scope, uid, *policy.AbortIfEvent)
+		if aerr != nil {
+			return aerr
+		}
+		if matched {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			now := o.cfg.Now().UTC()
+			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
+				c.scope, c.id, c.attempts, "aborted: abort_if_event", now)
+			return err
+		}
+	}
+
+	if policy != nil && policy.QuietHours != nil && c.classification != ClassificationTransactional {
+		now := o.cfg.Now().UTC()
+		if inQuiet, nextAllowed := EvaluateQuietHours(now, userTZ, *policy.QuietHours); inQuiet {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			if policy.QuietHours.Action == QuietHoursActionAbort {
+				_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
+					c.scope, c.id, c.attempts, "aborted: quiet_hours", now)
+				return err
+			}
+			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$4,attempts=GREATEST(attempts-1,0),updated_at=$5`+where,
+				c.scope, c.id, c.attempts, nextAllowed, now)
+			return err
+		}
+	}
+
 	m := message.Message{Category: c.category, Title: c.content.Title, Body: c.content.Body, Fields: c.content.Fields,
 		Link: c.content.Link, Locale: o.resolveLocale(c.content.Locale, c.content.Brand), From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand,
 		Unsubscribe: c.content.Unsubscribe}
@@ -217,6 +305,13 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	switch {
 	case err == nil:
 		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='sent',due_at=NULL,sent_at=$4,error=NULL,updated_at=$4`+where, c.scope, c.id, c.attempts, now)
+		if err == nil && c.classification == ClassificationOutreach && uid != "" {
+			if rec, ok := o.cfg.Profiles.(ProactiveRecorder); ok {
+				if _, rerr := rec.RecordProactiveSend(sctx, c.scope, uid, now); rerr != nil {
+					o.log.WarnContext(ctx, "outbox: record proactive send failed", "scope", c.scope, "id", c.id, "error", rerr)
+				}
+			}
+		}
 		return err
 	case errors.Is(err, ErrDiscordDMClosed):
 		o.log.InfoContext(ctx, "outbox: suppressing recipient after discord dm closed (50007)", "scope", c.scope, "category", c.category, "channel", c.channel, "attempts", c.attempts)

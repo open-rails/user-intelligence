@@ -233,6 +233,14 @@ func (s *Server) initPostgresStores() error {
 		polls:    pollsPG,
 		outbox:   s.outbox,
 	}
+	s.pgMerger = &pgAtomicMerger{
+		pool:     s.pool,
+		schema:   s.schema,
+		profiles: profPG,
+		behavior: behPG,
+		polls:    pollsPG,
+		outbox:   s.outbox,
+	}
 	return nil
 }
 

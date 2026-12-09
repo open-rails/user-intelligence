@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	parityScope   = "site-a"
-	parityAliceID = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
-	parityBobID   = "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
-	paritySvcKey  = "ui_svc_parity_secret_key_001"
+	parityScope     = "site-a"
+	parityAliceID   = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	parityBobID     = "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
+	parityCharlieID = "9b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"
+	paritySvcKey    = "ui_svc_parity_secret_key_001"
 )
 
 // parityMemoryStore implements all server & embedded in-memory store contracts
@@ -46,17 +47,20 @@ type parityMemoryStore struct {
 	feedback     []feedback.Answer
 	questions    map[string]polls.Question
 	suppressions []client.Suppression
+	deliveries   []outbox.DeliverySummary
+	delivUsers   map[string]string // deliveryID -> userID
 	pruned       int
 }
 
 func newParityMemoryStore(now func() time.Time) *parityMemoryStore {
 	return &parityMemoryStore{
-		now:       now,
-		profiles:  map[string]profiles.Profile{},
-		erased:    map[string]bool{},
-		behLinks:  map[string]string{},
-		catalog:   map[string]catalog.Item{},
-		questions: map[string]polls.Question{},
+		now:        now,
+		profiles:   map[string]profiles.Profile{},
+		erased:     map[string]bool{},
+		behLinks:   map[string]string{},
+		catalog:    map[string]catalog.Item{},
+		questions:  map[string]polls.Question{},
+		delivUsers: map[string]string{},
 	}
 }
 
@@ -990,6 +994,185 @@ func (s parityServerDeliverability) LiftSuppression(ctx context.Context, scope s
 	})
 }
 
+func (m *parityMemoryStore) QuerySegments(_ context.Context, scope string, q profiles.SegmentQuery) (profiles.SegmentPage, error) {
+	q, err := profiles.ValidateSegmentQuery(q)
+	if err != nil {
+		return profiles.SegmentPage{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []profiles.Profile
+	for _, p := range m.profiles {
+		if p.Scope != scope || p.ErasedAt != nil {
+			continue
+		}
+		if q.BillingActive != nil && p.Billing.Active != *q.BillingActive {
+			continue
+		}
+		if q.ConsentChannel == "proactive" && !p.Consent.ProactiveOutreach {
+			continue
+		}
+		if q.ConsentChannel == "email" && !p.Consent.EmailMarketing {
+			continue
+		}
+		if q.ConsentChannel == "sms" && !p.Consent.SMSMarketing {
+			continue
+		}
+		if q.ConsentChannel == "discord_dm" && !p.Consent.DiscordDM {
+			continue
+		}
+		traitMatch := true
+		for tk, tv := range q.TraitsEquals {
+			if p.Traits[tk] != tv {
+				traitMatch = false
+				break
+			}
+		}
+		if !traitMatch {
+			continue
+		}
+		items = append(items, p)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].UserID < items[j].UserID })
+	if len(items) > q.Limit {
+		items = items[:q.Limit]
+	}
+	if items == nil {
+		items = []profiles.Profile{}
+	}
+	return profiles.SegmentPage{Items: items}, nil
+}
+
+func (m *parityMemoryStore) MergeProfiles(_ context.Context, scope, srcUID, tgtUID string) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sk, tk := scope+":"+srcUID, scope+":"+tgtUID
+	if m.erased[tk] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	src, hasSrc := m.profiles[sk]
+	tgt, hasTgt := m.profiles[tk]
+	if hasSrc && src.MergedIntoUserID == tgtUID {
+		return tgt, nil
+	}
+	now := m.now().UTC()
+	out := tgt
+	if !hasTgt {
+		out = profiles.Profile{Scope: scope, UserID: tgtUID, CreatedAt: now}
+	}
+	mergedTraits := map[string]any{}
+	for k, v := range src.Traits {
+		mergedTraits[k] = v
+	}
+	for k, v := range tgt.Traits {
+		mergedTraits[k] = v
+	}
+	if len(mergedTraits) > 0 {
+		out.Traits = mergedTraits
+	}
+	if hasSrc && hasTgt {
+		out.Consent.EmailMarketing = src.Consent.EmailMarketing && tgt.Consent.EmailMarketing
+		out.Consent.SMSMarketing = src.Consent.SMSMarketing && tgt.Consent.SMSMarketing
+		out.Consent.DiscordDM = src.Consent.DiscordDM && tgt.Consent.DiscordDM
+		out.Consent.ProactiveOutreach = src.Consent.ProactiveOutreach && tgt.Consent.ProactiveOutreach
+	} else if hasSrc {
+		out.Consent = src.Consent
+	}
+	if out.Timezone == "" {
+		out.Timezone = src.Timezone
+	}
+	out.UpdatedAt = now
+	m.profiles[tk] = out
+	m.erased[sk] = true
+	m.profiles[sk] = profiles.Profile{
+		Scope:            scope,
+		UserID:           srcUID,
+		MergedIntoUserID: tgtUID,
+		ErasedAt:         &now,
+		UpdatedAt:        now,
+	}
+	return out, nil
+}
+
+func (m *parityMemoryStore) Dispatch(_ context.Context, scope string, req outbox.DispatchRequest) (outbox.DispatchResult, error) {
+	ch := strings.ToLower(strings.TrimSpace(req.Channel))
+	if !outbox.ValidDispatchChannel(ch) {
+		return outbox.DispatchResult{}, outbox.ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.profiles[scope+":"+req.UserID]
+	if !ok || p.ErasedAt != nil {
+		return outbox.DispatchResult{Decision: outbox.DecisionSuppressed, Reason: profiles.ReasonNotOptedIn}, nil
+	}
+	cls := req.Classification
+	if cls == "" {
+		cls = outbox.ClassificationOutreach
+	}
+	if cls != outbox.ClassificationTransactional {
+		if ch == outbox.ChannelInbox {
+			if ok, reason := profiles.CanSendProactive(p, "", m.now().UTC(), 0, 0); !ok {
+				return outbox.DispatchResult{Decision: outbox.DecisionSuppressed, Reason: reason}, nil
+			}
+		} else if ok, reason := profiles.CanSendChannel(p, ch, "", m.now().UTC(), 0, 0); !ok {
+			return outbox.DispatchResult{Decision: outbox.DecisionSuppressed, Reason: reason}, nil
+		}
+	}
+	for _, s := range m.suppressions {
+		if s.Scope == scope && s.Channel == ch && s.UserID == req.UserID && s.LiftedAt == nil {
+			if outbox.SuppressionBlocks(cls, false, s.Reason) {
+				return outbox.DispatchResult{Decision: outbox.DecisionSuppressed, Reason: s.Reason}, nil
+			}
+		}
+	}
+	id := uuid.NewString()
+	now := m.now().UTC()
+	m.deliveries = append([]outbox.DeliverySummary{{
+		ID:             id,
+		Channel:        ch,
+		Category:       req.Category,
+		Classification: cls,
+		Status:         outbox.StatusQueued,
+		ExperimentKey:  req.ExperimentKey,
+		CreatedAt:      now,
+	}}, m.deliveries...)
+	m.delivUsers[id] = scope + ":" + req.UserID
+	return outbox.DispatchResult{
+		Decision:      outbox.DecisionQueued,
+		DeliveryID:    id,
+		ExperimentKey: req.ExperimentKey,
+	}, nil
+}
+
+func (m *parityMemoryStore) ListDeliverySummaries(_ context.Context, scope, userID string, limit int) ([]outbox.DeliverySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := scope + ":" + userID
+	out := []outbox.DeliverySummary{}
+	for _, d := range m.deliveries {
+		if m.delivUsers[d.ID] == key {
+			out = append(out, d)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *parityMemoryStore) IsSuppressedLedger(_ context.Context, scope, channel, classification string, sensitive bool, userID, _ string) (bool, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.suppressions {
+		if s.Scope == scope && s.Channel == channel && s.UserID == userID && s.LiftedAt == nil {
+			if outbox.SuppressionBlocks(classification, sensitive, s.Reason) {
+				return true, s.Reason, nil
+			}
+		}
+	}
+	return false, "", nil
+}
+
 // paritySnapshot captures deterministic contract outputs from running
 // runClientParitySuite so embedded and remote runs can be compared directly.
 type paritySnapshot struct {
@@ -1014,6 +1197,17 @@ type paritySnapshot struct {
 	ErasedSups       int
 	ErasedBehavior   int
 	ErasedFeedback   string
+	SegmentUserIDs   []string
+	DispSupDecision  string
+	DispSupReason    string
+	DispQDecision    string
+	CtxEmailSup      bool
+	CtxDiscordElig   bool
+	CtxDeliveryCount int
+	CtxRecCount      int
+	MergedTimezone   string
+	MergedSMSConsent bool
+	MergedLegacy     any
 }
 
 func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) paritySnapshot {
@@ -1271,6 +1465,109 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("LiftSuppression: lifted=%d, err=%v", liftedCount, err)
 	}
 
+	// 8c. QuerySegments.
+	activeTrue := true
+	segPage, err := c.QuerySegments(ctx, profiles.SegmentQuery{
+		BillingActive:  &activeTrue,
+		ConsentChannel: "proactive",
+		TraitsEquals:   map[string]any{"tier": "pro"},
+		Limit:          10,
+	})
+	if err != nil || len(segPage.Items) != 1 || segPage.Items[0].UserID != parityAliceID {
+		t.Fatalf("QuerySegments: %+v, err=%v", segPage, err)
+	}
+	segIDs := make([]string, len(segPage.Items))
+	for i, p := range segPage.Items {
+		segIDs[i] = p.UserID
+	}
+
+	// Re-opt Alice into email + discord_dm + proactive consent after the
+	// deliverability test above; hard_bounce on email remains active (only
+	// unsubscribe is lifted by re-consenting) while discord_dm is now eligible.
+	if _, err := c.UpsertProfile(ctx, client.ProfileUpsert{
+		UserID: parityAliceID,
+		Consent: &profiles.Consent{
+			EmailMarketing:    true,
+			DiscordDM:         true,
+			ProactiveOutreach: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertProfile re-consent Alice: %v", err)
+	}
+
+	// 8d. DispatchOutreach (suppressed email vs queued discord_dm).
+	dispSup, err := c.DispatchOutreach(ctx, client.DispatchOutreachRequest{
+		ID:             "parity-sup-email",
+		UserID:         parityAliceID,
+		Channel:        client.ChannelEmail,
+		Category:       "outreach.checkin",
+		Classification: outbox.ClassificationOutreach,
+		Destination:    "alice@example.com",
+		Title:          "Checkin",
+		Body:           "Hello",
+	})
+	if err != nil || dispSup.Decision != client.DecisionSuppressed || dispSup.Reason != outbox.ReasonHardBounce {
+		t.Fatalf("DispatchOutreach suppressed email: %+v, err=%v", dispSup, err)
+	}
+	dispQueued, err := c.DispatchOutreach(ctx, client.DispatchOutreachRequest{
+		ID:             "parity-queued-dm",
+		UserID:         parityAliceID,
+		Channel:        client.ChannelDiscordDM,
+		Category:       "outreach.checkin",
+		Classification: outbox.ClassificationOutreach,
+		Destination:    "123456789012345678",
+		Title:          "Checkin",
+		Body:           "Hello",
+	})
+	if err != nil || dispQueued.Decision != client.DecisionQueued {
+		t.Fatalf("DispatchOutreach queued discord_dm: %+v, err=%v", dispQueued, err)
+	}
+
+	// 8e. GetOutreachContext (zero-PII bundle).
+	ctxBundle, err := c.GetOutreachContext(ctx, parityAliceID, client.OutreachContextOptions{
+		RecommendationsLimit:  5,
+		RecentEventsLimit:     5,
+		RecentDeliveriesLimit: 5,
+	})
+	if err != nil || ctxBundle.Profile.UserID != parityAliceID || len(ctxBundle.RecentDeliveries) != 1 {
+		t.Fatalf("GetOutreachContext: %+v, err=%v", ctxBundle, err)
+	}
+
+	// 8f. MergeProfiles (Charlie -> Bob; stricter opt-out wins, timezone fallback, idempotent retry).
+	if _, err := c.UpsertProfile(ctx, client.ProfileUpsert{
+		UserID:   parityCharlieID,
+		Traits:   map[string]any{"legacy": "yes"},
+		Timezone: "Europe/London",
+		Consent: &profiles.Consent{
+			EmailMarketing:    true,
+			SMSMarketing:      false,
+			DiscordDM:         true,
+			ProactiveOutreach: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertProfile Charlie: %v", err)
+	}
+	if _, err := c.UpsertProfile(ctx, client.ProfileUpsert{
+		UserID: parityBobID,
+		Traits: map[string]any{"main": "yes"},
+		Consent: &profiles.Consent{
+			EmailMarketing:    true,
+			SMSMarketing:      true,
+			DiscordDM:         true,
+			ProactiveOutreach: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertProfile Bob: %v", err)
+	}
+	mergedBob, err := c.MergeProfiles(ctx, parityCharlieID, parityBobID)
+	if err != nil || mergedBob.UserID != parityBobID || mergedBob.Timezone != "Europe/London" || mergedBob.Consent.SMSMarketing {
+		t.Fatalf("MergeProfiles: %+v, err=%v", mergedBob, err)
+	}
+	mergedBobRetry, err := c.MergeProfiles(ctx, parityCharlieID, parityBobID)
+	if err != nil || mergedBobRetry.UserID != parityBobID {
+		t.Fatalf("MergeProfiles idempotent retry: %+v, err=%v", mergedBobRetry, err)
+	}
+
 	// 9. EraseUser verified across profiles, suppressions, behavior, and feedback.
 	if err := c.EraseUser(ctx, parityAliceID,
 		client.WithEraseEmail("alice@example.com"),
@@ -1317,6 +1614,17 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		ErasedSups:       len(erasedSups),
 		ErasedBehavior:   len(erasedBeh.Events),
 		ErasedFeedback:   erasedFB.Answers[0].Text,
+		SegmentUserIDs:   segIDs,
+		DispSupDecision:  dispSup.Decision,
+		DispSupReason:    dispSup.Reason,
+		DispQDecision:    dispQueued.Decision,
+		CtxEmailSup:      ctxBundle.Eligibility["email"].Suppressed,
+		CtxDiscordElig:   ctxBundle.Eligibility["discord_dm"].Eligible,
+		CtxDeliveryCount: len(ctxBundle.RecentDeliveries),
+		CtxRecCount:      len(ctxBundle.Recommendations),
+		MergedTimezone:   mergedBob.Timezone,
+		MergedSMSConsent: mergedBob.Consent.SMSMarketing,
+		MergedLegacy:     mergedBob.Traits["legacy"],
 	}
 }
 
@@ -1337,6 +1645,8 @@ func TestEmbeddedVsRemoteParity(t *testing.T) {
 			Polls:          pl,
 			PollsAdmin:     pl,
 			Deliverability: parityDeliverability{m: store},
+			Outreach:       store,
+			ProfileMerger:  store,
 		}, embedded.WithNow(nowFn))
 		if err != nil {
 			t.Fatalf("embedded.NewWithStores: %v", err)
@@ -1368,6 +1678,8 @@ func TestEmbeddedVsRemoteParity(t *testing.T) {
 			Polls:          pl,
 			PollsAdmin:     pl,
 			Deliverability: parityServerDeliverability{d: parityDeliverability{m: store}},
+			Outreach:       store,
+			ProfileMerger:  store,
 			Now:            nowFn,
 		})
 		if err != nil {

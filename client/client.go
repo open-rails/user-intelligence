@@ -151,6 +151,11 @@ type Backend interface {
 	RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error)
 	ListSuppressions(ctx context.Context, opts ListSuppressionsOptions) ([]Suppression, error)
 	LiftSuppression(ctx context.Context, req LiftSuppressionRequest) (int64, error)
+
+	DispatchOutreach(ctx context.Context, req DispatchOutreachRequest) (DispatchOutreachResult, error)
+	GetOutreachContext(ctx context.Context, userID string, opts OutreachContextOptions) (OutreachContext, error)
+	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
+	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
 }
 
 // Client is a safe-for-concurrent-use unified handle for User Intelligence,
