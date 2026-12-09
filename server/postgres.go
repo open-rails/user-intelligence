@@ -33,9 +33,12 @@ type PostgresConfig struct {
 	Keys         []APIKey
 	AppID        string
 	Intelligence recommend.Engine
-	Outbox       *outbox.Outbox
-	Inbox        *inbox.Inbox
-	Logger       *slog.Logger
+	Outbox            *outbox.Outbox
+	Inbox             *inbox.Inbox
+	OpenRailsWebhooks []OpenRailsWebhookConfig
+	AuthKitWebhooks   []AuthKitWebhookConfig
+	WebhookMaxSkew    time.Duration
+	Logger            *slog.Logger
 	MaxBodyBytes int64
 	Now          func() time.Time
 }
@@ -51,9 +54,12 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		Schema:       cfg.Schema,
 		Keys:         cfg.Keys,
 		Intelligence: cfg.Intelligence,
-		Outbox:       cfg.Outbox,
-		Inbox:        cfg.Inbox,
-		Logger:       cfg.Logger,
+		Outbox:            cfg.Outbox,
+		Inbox:             cfg.Inbox,
+		OpenRailsWebhooks: cfg.OpenRailsWebhooks,
+		AuthKitWebhooks:   cfg.AuthKitWebhooks,
+		WebhookMaxSkew:    cfg.WebhookMaxSkew,
+		Logger:            cfg.Logger,
 		MaxBodyBytes: cfg.MaxBodyBytes,
 		Now:          cfg.Now,
 	})

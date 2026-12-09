@@ -96,6 +96,15 @@ type Config struct {
 	Inbox         *inbox.Inbox
 	Outbox        *outbox.Outbox
 
+	// Optional Standard Webhooks receivers. Each signing secret binds
+	// cryptographically to a fixed tenant scope; payload scope fields are
+	// never trusted.
+	OpenRailsWebhooks []OpenRailsWebhookConfig
+	AuthKitWebhooks   []AuthKitWebhookConfig
+	// WebhookMaxSkew bounds Standard Webhooks timestamp replay tolerance;
+	// <= 0 defaults to 5m.
+	WebhookMaxSkew time.Duration
+
 	// Logger records internal handler errors; nil uses slog.Default().
 	Logger *slog.Logger
 	// MaxBodyBytes bounds JSON request bodies; <= 0 defaults to 1 MiB.
@@ -120,8 +129,11 @@ type Server struct {
 	pollsAdmin   polls.AdminStore
 	inbox        *inbox.Inbox
 	outbox       *outbox.Outbox
-	pgEraser     *pgAtomicEraser
-	log          *slog.Logger
+	pgEraser          *pgAtomicEraser
+	openrailsWebhooks []compiledWebhookScope
+	authkitWebhooks   []compiledWebhookScope
+	webhookMaxSkew    time.Duration
+	log               *slog.Logger
 	maxBodyBytes int64
 	now          func() time.Time
 	mux          *http.ServeMux
@@ -132,6 +144,14 @@ type Server struct {
 // cfg.Pool and cfg.Schema (default "crm").
 func New(cfg Config) (*Server, error) {
 	compiled, err := compileAPIKeys(cfg.Keys)
+	if err != nil {
+		return nil, err
+	}
+	orWebhooks, err := compileOpenRailsWebhooks(cfg.OpenRailsWebhooks)
+	if err != nil {
+		return nil, err
+	}
+	akWebhooks, err := compileAuthKitWebhooks(cfg.AuthKitWebhooks)
 	if err != nil {
 		return nil, err
 	}
@@ -165,9 +185,12 @@ func New(cfg Config) (*Server, error) {
 		journeyFun:   cfg.JourneyFunnel,
 		polls:        cfg.Polls,
 		pollsAdmin:   cfg.PollsAdmin,
-		inbox:        cfg.Inbox,
-		outbox:       cfg.Outbox,
-		log:          log,
+		inbox:             cfg.Inbox,
+		outbox:            cfg.Outbox,
+		openrailsWebhooks: orWebhooks,
+		authkitWebhooks:   akWebhooks,
+		webhookMaxSkew:    cfg.WebhookMaxSkew,
+		log:               log,
 		maxBodyBytes: maxBody,
 		now:          now,
 	}
@@ -210,6 +233,10 @@ func (s *Server) buildMux() {
 	// Unauthenticated health probes.
 	mux.HandleFunc("GET /livez", s.handleLivez)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
+
+	// Signed Standard Webhooks receivers (authenticated via per-scope HMAC-SHA256 secrets).
+	mux.HandleFunc("POST /v1/webhooks/openrails", s.handleOpenRailsWebhook)
+	mux.HandleFunc("POST /v1/webhooks/authkit", s.handleAuthKitWebhook)
 
 	// Profiles + atomic cross-subsystem GDPR erasure.
 	mux.Handle("PUT /v1/profiles/{user_id}", s.guard(s.handleUpsertProfile, RoleService, RoleAdmin))
@@ -532,15 +559,19 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 		}
 	}
 
-	if s.pgEraser != nil {
-		if err := s.pgEraser.eraseUser(r.Context(), key.scope, userID, email, phone); err != nil {
-			s.internal(w, r, "erase_user", err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusNoContent)
+	if err := s.eraseUser(r.Context(), key.scope, userID, email, phone); err != nil {
+		s.internal(w, r, "erase_user", err)
 		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone string) error {
+	if s.pgEraser != nil {
+		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone)
 	}
 
 	// Non-pool mode (e.g., unit tests with injected in-memory stores):
@@ -555,20 +586,16 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 		}
 		seen[candidate] = struct{}{}
 		if eraser, ok := candidate.(UserEraser); ok {
-			return eraser.EraseUser(r.Context(), key.scope, userID)
+			return eraser.EraseUser(ctx, scope, userID)
 		}
 		return nil
 	}
 	for _, st := range []any{s.profiles, s.behavior, s.journey, s.feedback, s.polls, s.pollsAdmin} {
 		if err := eraseStore(st); err != nil {
-			s.internal(w, r, "erase_user", err)
-			return
+			return err
 		}
 	}
-
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) failProfiles(w http.ResponseWriter, r *http.Request, err error) {
