@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"io/fs"
 
@@ -27,6 +28,11 @@ var chain = func() pgmigrate.Chain {
 // The pool needs DDL permission.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	return chain.Migrate(ctx, pool, schema)
+}
+
+// MigrateDB is Migrate for a host's database/sql DDL connection.
+func MigrateDB(ctx context.Context, db *sql.DB, schema string) error {
+	return chain.MigrateDB(ctx, db, schema)
 }
 
 // Validate checks with reads only that schema ran every outbox migration

@@ -1,16 +1,22 @@
 # User Intelligence
 
-User Intelligence is the CRM of a site's customers: their inbox, their feedback and the messages sent to them. It is independent of the host's authentication system. The host proves who a customer is and gives this library a stable ID.
+User Intelligence is the CRM and unified customer core of a site's customers: their inbox, feedback, outbound email/SMS, customer profiles, behavioral event plane, buying-funnel journeys, and polls. The core module is completely independent of the host's authentication system — the host proves who a customer is and gives this library a stable UUID.
 
 | Package | What it holds |
 | --- | --- |
-| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS and the host's server-side access. |
-| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
+| `github.com/open-rails/user-intelligence` | Root migration facade: `Migrate`, `MigrateDB`, and `Validate` running all 7 PostgreSQL schema chains in one call. |
+| `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS, and the host's server-side access. |
+| `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding, and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
 | `feedback` | Customer feedback: free-text answers to a prompt about a subject, the `Input` to record and the `Answer` stored. |
 | `feedback/postgres` | The answers on the host's PostgreSQL pool: append-only, listed by customer, prompt, subject and time, erasure. |
-| `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries and keeps the record; a sensitive message is sent at once and kept without address or content. |
-| `sdk/ui` | `@openrails/user-intelligence-ui`: the inbox's browser client, React hooks and components. |
+| `outbox` | User Intelligence's message queue (`github.com/open-rails/helpers/message`): `Email()` and `SMS()` are its `message.Sender`s; it sends each message through the host's direct email or SMS sender, retries, tracks email opens/clicks, serves operator analytics, and keeps the record; a sensitive message is sent at once and kept without address or content. |
+| `journey` / `journey/postgres` | Passive high-intent buying-funnel telemetry (`POST /events`, `POST /identify`), first-link-wins anonymous visitor stitching, funnel conversion queries, objective drop-off classification, retention pruning, and erasure. |
+| `polls` / `polls/postgres` | Single-select and multi-select polls (`max_choices >= 1`), optional external subject attachment, authenticated or privacy-preserving anonymous voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure. |
+| `profiles` / `profiles/postgres` | Unified customer profiles: bounded non-PII JSONB traits, billing state snapshot, per-channel and per-topic opt-in consent, proactive outreach guardrails (`CanSendProactive`), rolling 30-day send counters, and erasure tombstones fencing future writes. |
+| `behavior` / `behavior/postgres` | Unified customer behavioral event plane absorbing content interactions (views, progress, completions, favorites, reactions, searches, reports) and buying-funnel events, with high-entropy 32-byte SHA-256 visitor hashing, PII-stripped JSONB properties, `POST /events` + `POST /identify` HTTP handler, user memory timelines (`ListByUser`), recent-subject aggregation (`RecentSubjects`), erasure, and bounded `SKIP LOCKED` retention pruning. |
+| `adapters/authkit` | Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit identity, directory lookups, and `Deps.OnPurge` erasure to User Intelligence without coupling the core module to AuthKit. |
+| `sdk/ui` | `@openrails/user-intelligence-ui`: browser clients, React hooks, and components for the inbox, feedback, journey tracker, polls, and email analytics. |
 
 ## Mounting the inbox
 
@@ -166,19 +172,74 @@ go out.Run(ctx)
 - Setting `Config.TrackingBaseURL` and `Config.TrackingSecret` (with optional `TrackingPreviousSecrets` for rotation) enables HMAC-signed open-pixel (`/t/o/{token}.gif`) and CTA click-redirect (`/t/c/{token}`) tracking for non-sensitive emails; sensitive messages and SMS are never tracked, and wrapping the SMTP transport with `outbox.WrapSMTPTransport` injects the 1×1 open pixel into rendered HTML emails automatically.
 - `Outbox.Summary(ctx, opts)` and `Outbox.AnalyticsHandler(identifyOperator, ...)` (also exposed via `Inbox.EmailAnalyticsHandler`) provide operator-facing per-category delivery counts, open/click rates, recent failures, and optional re-subscribe/recovery conversion attribution against `journey_events` (`Config.JourneySchema`) or a custom `AttributionQuery`.
 
+## Customer profiles
+
+`profiles` and `profiles/postgres` maintain one unified profile per `(scope, user_id)` holding bounded non-PII JSONB `Traits` (<= 8 KiB, rejecting PII/IP/credential keys), a `Billing` snapshot (`Status`, `PlanKey`, `Active`, `UpdatedAt`), per-channel and per-topic opt-in `Consent` (`EmailMarketing`, `SMSMarketing`, `ProactiveOutreach`, `Topics`), and rolling 30-day proactive outreach counters (`LastProactiveAt`, `ProactiveCount30d`).
+
+```go
+store, err := profilespg.New(pool, profilespg.Config{Schema: "crm"})
+_, err = store.UpsertTraits(ctx, "site", userID, map[string]any{"locale": "en", "tier": "pro"})
+_, err = store.SetConsent(ctx, "site", userID, profiles.Consent{
+	EmailMarketing:    true,
+	ProactiveOutreach: true,
+	Topics:            map[string]bool{"recommendations": true},
+})
+p, err := store.Get(ctx, "site", userID)
+if ok, reason := profiles.CanSendProactive(p, "recommendations", time.Now(), 24*time.Hour, 4); ok {
+	_, err = store.RecordProactiveSend(ctx, "site", userID, time.Now())
+}
+```
+
+- `UpsertTraits` merges keys (passing `nil` removes a key). `GetMany` batch-loads up to 1000 profiles in one query.
+- `CanSendProactive(p, topic, now, cooldown, max30d)` enforces `!erased`, `ProactiveOutreach` opt-in, strict per-topic opt-in, cooldown window, and 30-day send cap.
+- `EraseUserTx` clears traits, billing, consent, and counters and stamps `erased_at = now()` (creating a tombstone even if no profile existed yet), fencing all future writes with `profiles.ErrErased`.
+
+## Behavioral event plane
+
+`behavior` and `behavior/postgres` provide the unified customer behavioral ingestion plane for content interactions (`content_viewed`, `content_progress`, `content_completed`, `content_favorited`, `content_reacted`, `search_performed`, `content_reported`), buying-funnel events (`page_viewed`, `cta_clicked`, `checkout_started`, `checkout_completed`), and extensible custom kinds (`^[a-z][a-z0-9_.]{1,63}$`).
+
+```go
+bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: "crm"})
+mux.Handle("/api/behavior/", http.StripPrefix("/api/behavior", behavior.Handler(bstore, identifyBehavior)))
+events, err := bstore.ListByUser(ctx, "site", userID, behavior.ListOptions{SubjectSystem: "contentkit", Limit: 50})
+recent, err := bstore.RecentSubjects(ctx, "site", userID, "contentkit", nil, 20)
+```
+
+- High-entropy first-party `visitor_id` tokens (>= 16 bytes, no whitespace or control characters) are hashed server-side to 32-byte scope-salted SHA-256 `VisitorHash`; raw tokens, raw IPs, raw User-Agents, emails, phones, and credentials are stripped recursively from `Properties` (bounded <= 4 KiB).
+- `behavior.Handler` serves `POST /events` (202 Accepted, strict JSON decoding, server-derived auth identity) and `POST /identify` (204 No Content, authenticated only, first-link-wins visitor stitching with 30-day backfill).
+- `EraseUserTx` atomically deletes `behavior_visitor_links RETURNING visitor_hash` and deletes every `behavior_events` row matching `user_id` or any deleted `visitor_hash`. `Prune` sweeps expired unlinked (30d) and linked (180d) events in bounded `FOR UPDATE SKIP LOCKED` batches (up to 1000).
+
+## Journeys, polls, and AuthKit adapter
+
+- **`journey` / `journey/postgres`**: Passive buying-funnel telemetry (`POST /events`, `POST /identify`), server-only billing ingestion (`IngestBillingEvent`), named funnels, objective drop-off classification, and erasure.
+- **`polls` / `polls/postgres`**: Single- and multi-select polls (`max_choices >= 1`), optional external `Subject` attachment, authenticated or hashed-visitor voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure.
+- **`adapters/authkit`**: Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit sessions, `UsersClient` directory lookups, trusted-proxy country derivation, and `OnPurge` erasure without adding AuthKit to the root `go.mod`.
+
 ## Erasure
 
-`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications, blanks the text of their feedback (whose rows stay with `erased_at`) and, when `Config.Outbox` is set, deletes their email and SMS outbox records in `scope` (`Outbox.EraseUserTx`). Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
+`Inbox.EraseUserTx(ctx, tx, scope, id)` erases what User Intelligence holds of a user in one step: it deletes their inbox, fences delayed publications, blanks the text of their feedback (whose rows stay with `erased_at`), deletes their email and SMS outbox records when `Config.Outbox` is set, and runs any registered `Config.Erasers` (`journey`, `polls`, `profiles`, `behavior`) in the same transaction. Call it in the host's account erasure; `Inbox.EraseUser` opens its own transaction. `Store.EraseAppRecipient` erases one app's notifications and leaves tenant-wide ones and feedback. A withdrawal keeps only its sequence, not the content. Erasure also clears the person's marketing flag.
 
 ## Schema
 
-`notify/postgres.Migrate`, `feedback/postgres.Migrate` and `outbox.Migrate` apply migratekit migrations (ledger apps `crm_notifications`, `crm_feedback` and `crm_outbox`) to a schema the host names, conventionally `crm`; the inbox needs the first two in its schema. The tables are `notifications`, `notification_recipients` (which also holds the marketing flag), `notification_app_erasures`, `feedback` and `outbox`. Applied migrations never change; `Validate` checks a schema without writing.
+Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`) applies all seven migratekit migration chains to a host-named schema, conventionally `crm`, in one call:
+
+| Ledger App | Package | Tables |
+| --- | --- | --- |
+| `crm_notifications` | `notify/postgres` | `notifications`, `notification_recipients`, `notification_app_erasures` |
+| `crm_feedback` | `feedback/postgres` | `feedback` |
+| `crm_outbox` | `outbox` | `outbox` |
+| `crm_journey` | `journey/postgres` | `journey_events`, `journey_visitor_links`, `journey_funnels` |
+| `crm_polls` | `polls/postgres` | `poll_questions`, `poll_options`, `poll_votes` |
+| `crm_profiles` | `profiles/postgres` | `profiles` |
+| `crm_behavior` | `behavior/postgres` | `behavior_events`, `behavior_visitor_links` |
+
+Each package also exposes its own `Migrate`, `MigrateDB`, and `Validate` functions if a host only runs a subset. Applied migrations never change; `userintelligence.Validate(ctx, pool, schema)` checks all seven chains read-only without creating the schema.
 
 ## UI package
 
-`@openrails/user-intelligence-ui` (`sdk/ui`) is the inbox and the feedback box in the browser. It needs no auth library: the client takes the handler's base URL and the host's authenticating `fetch` or headers.
+`@openrails/user-intelligence-ui` (`sdk/ui`) provides browser clients, React hooks, and themeable components. It needs no auth library: each client takes the handler's base URL and the host's authenticating `fetch` or headers.
 
-Install it with `npm install @openrails/user-intelligence-ui`; the components need React 19, the `/client` entry nothing. It shares the Go module's version: a `vX.Y.Z` tag on master publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
+Install it with `npm install @openrails/user-intelligence-ui`; the components need React 19, the `/client`, `/journey`, `/polls`, and `/analytics` entries nothing. It shares the Go module's version: a `vX.Y.Z` tag on master publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
 
 ```tsx
 import "@openrails/user-intelligence-ui/styles.css"
@@ -193,10 +254,12 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 | Import | Contents |
 | --- | --- |
-| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, the English messages, and everything below. |
+| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `Poll`, the English messages, and everything below. |
 | `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useJourneyTracker`, `useEmailAnalytics`, `Poll`, `EmailAnalyticsDashboard`. |
-| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `createEmailAnalyticsClient`, `InboxError` and the wire types; no React. |
-| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` and the email analytics wire types; no React. |
+| `@openrails/user-intelligence-ui/client` | `createInboxClient` (with `submitFeedback`), `createJourneyTracker`, `createPollsClient`, `createEmailAnalyticsClient`, `InboxError`, and the wire types; no React. |
+| `@openrails/user-intelligence-ui/journey` | `createJourneyTracker` and buying-funnel tracker types; no React. |
+| `@openrails/user-intelligence-ui/polls` | `createPollsClient` and poll wire types; no React. |
+| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` and email analytics wire types; no React. |
 | `@openrails/user-intelligence-ui/locales/{de,es,ja,ko,zh}` | Message bundles for `messages`. |
 | `@openrails/user-intelligence-ui/styles.css` | The stylesheet, scoped under `.uii`; import it once. |
 
