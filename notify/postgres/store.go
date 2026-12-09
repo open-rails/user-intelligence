@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -68,6 +69,7 @@ type Change struct {
 // isolation boundaries; authorization remains with the host.
 type Store struct {
 	pool                           *pgxpool.Pool
+	schemaName                     string
 	scope, appID                   string
 	directory                      notify.Directory
 	quietUpdates                   bool
@@ -75,6 +77,7 @@ type Store struct {
 	changed                        func(context.Context, pgx.Tx, []Change) error
 	onMarketingTx                  func(context.Context, pgx.Tx, string, bool) error
 	table, recipients, appErasures string
+	hasDiscord                     atomic.Bool
 }
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -86,7 +89,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
 		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
+	return &Store{pool: pool, schemaName: cfg.Schema, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 
@@ -111,6 +114,32 @@ type held struct {
 	discordUserID     string
 }
 
+// hasDiscordColumnTx reports whether migration 0003_recipient_channels has
+// added notification_recipients.discord_user_id in s.schemaName. It caches
+// true atomically so migrated schemas pay zero extra queries while pre-0003
+// schemas (such as rolling upgrades from 0001/0002) continue working cleanly.
+func (s *Store) hasDiscordColumnTx(ctx context.Context, tx pgx.Tx) (bool, error) {
+	if s.hasDiscord.Load() {
+		return true, nil
+	}
+	var ok bool
+	err := tx.QueryRow(ctx,
+		`SELECT EXISTS(
+			SELECT 1
+			FROM pg_catalog.pg_attribute a
+			JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = 'notification_recipients' AND a.attname = 'discord_user_id' AND NOT a.attisdropped
+		)`, s.schemaName).Scan(&ok)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		s.hasDiscord.Store(true)
+	}
+	return ok, nil
+}
+
 // lock takes a real row lock on a canonical recipient, so an older
 // repeatable-read snapshot fails with a serialization error when erasure
 // changed the row after its snapshot. An advisory lock cannot do that.
@@ -118,7 +147,15 @@ func (s *Store) lock(ctx context.Context, tx pgx.Tx, r notify.Recipient) (h held
 	if _, err = tx.Exec(ctx, `INSERT INTO `+s.recipients+`(scope,audience,recipient) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, s.scope, r.Audience, r.ID); err != nil {
 		return h, err
 	}
-	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing,coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing, &h.discordUserID)
+	hasDiscord, err := s.hasDiscordColumnTx(ctx, tx)
+	if err != nil {
+		return h, err
+	}
+	if hasDiscord {
+		err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing,coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing, &h.discordUserID)
+		return h, err
+	}
+	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing)
 	return h, err
 }
 
@@ -519,9 +556,20 @@ func (s *Store) EraseRecipientTx(ctx context.Context, tx pgx.Tx, r notify.Recipi
 	if _, err := s.lock(ctx, tx, r); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL,discord_user_id=NULL
-WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
+	hasDiscord, err := s.hasDiscordColumnTx(ctx, tx)
+	if err != nil {
 		return err
+	}
+	if hasDiscord {
+		if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL,discord_user_id=NULL
+WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL
+WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec(ctx, `DELETE FROM `+s.table+` WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID)
 	return err
