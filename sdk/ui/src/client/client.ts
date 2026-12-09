@@ -1,14 +1,8 @@
 import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./errors.js"
+import { resolveClientHeaders, type BaseClientOptions } from "./headers.js"
 import type { FeedbackAnswer, FeedbackInput, NotificationItem, NotificationListOptions, NotificationPage } from "./types.js"
 
-export interface InboxClientOptions {
-  /** Where the host mounted the inbox handler, such as "/api/inbox" or an absolute URL. */
-  baseUrl: string
-  /** The host's authenticating fetch; globalThis.fetch by default. */
-  fetch?: typeof fetch
-  /** Headers for every request, such as Authorization; a function is read per request. */
-  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
-}
+export type InboxClientOptions = BaseClientOptions
 
 export interface InboxClient {
   list(options?: NotificationListOptions, signal?: AbortSignal): Promise<NotificationPage>
@@ -44,14 +38,11 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
   ): Promise<T> => {
     let headers: Headers
     try {
-      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-      headers = new Headers(extra)
+      ;({ headers } = await resolveClientHeaders(options, body !== undefined))
     } catch (error) {
       if (signal?.aborted) throw error
       throw toInboxError(error)
     }
-    headers.set("Accept", "application/json")
-    if (body !== undefined) headers.set("Content-Type", "application/json")
     const search = query?.toString()
     const url = base + path + (search ? `?${search}` : "")
     let res: Response

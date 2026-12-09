@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	hnotify "github.com/open-rails/helpers/notify"
 )
 
 // Viewer is who a behavior HTTP request belongs to, as determined by the host.
@@ -45,7 +43,7 @@ const (
 const (
 	CodeUnauthenticated = "unauthenticated"
 	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = hnotify.CodeInvalidRequest
+	CodeInvalidRequest  = "invalid_request"
 	CodeTooLarge        = "payload_too_large"
 	CodeUnsupported     = "unsupported_media_type"
 	CodeInternal        = "internal_error"

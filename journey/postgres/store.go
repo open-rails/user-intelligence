@@ -952,7 +952,8 @@ func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
 		return err
 	}
 	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return s.eraseUserTx(ctx, tx, scope, uid)
+		_, err := s.eraseUserTx(ctx, tx, scope, uid)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -965,38 +966,62 @@ func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
 // transaction. If the configured Sink implements journey.ErasableSink, it is
 // also invoked.
 func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	_, err := s.EraseUserReturningHashesTx(ctx, tx, scope, userID)
+	return err
+}
+
+// EraseUserReturningHashesTx performs EraseUserTx and returns the deleted
+// 64-char hex visitor hashes so cross-subsystem GDPR erasure can also purge
+// anonymous pre-login poll votes in the same transaction.
+func (s *Store) EraseUserReturningHashesTx(ctx context.Context, tx pgx.Tx, scope, userID string) ([]string, error) {
 	if tx == nil {
-		return fmt.Errorf("%w: transaction required", journey.ErrInvalid)
+		return nil, fmt.Errorf("%w: transaction required", journey.ErrInvalid)
 	}
 	scope, err := journey.ValidateScope(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	uid, err := journey.ValidateUserID(userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.eraseUserTx(ctx, tx, scope, uid); err != nil {
-		return err
+	hashes, err := s.eraseUserTx(ctx, tx, scope, uid)
+	if err != nil {
+		return nil, err
 	}
-	return s.eraseSink(ctx, scope, uid)
+	if err := s.eraseSink(ctx, scope, uid); err != nil {
+		return nil, err
+	}
+	return hashes, nil
 }
 
-func (s *Store) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, uid string) error {
+func (s *Store) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, uid string) ([]string, error) {
+	linkRows, err := tx.Query(ctx,
+		`DELETE FROM `+s.links+` WHERE scope=$1 AND user_id=$2 RETURNING visitor_hash`,
+		scope, uid,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("journey: erase visitor links: %w", err)
+	}
+	hashes, err := pgx.CollectRows(linkRows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("journey: collect erased visitor hashes: %w", err)
+	}
 	if _, err := tx.Exec(ctx,
-		`WITH deleted_links AS (
-	DELETE FROM `+s.links+`
-	WHERE scope=$1 AND user_id=$2
-	RETURNING visitor_hash
-)
-DELETE FROM `+s.events+`
-WHERE scope=$1
-  AND (user_id=$2 OR visitor_hash IN (SELECT visitor_hash FROM deleted_links))`,
+		`DELETE FROM `+s.events+` WHERE scope=$1 AND user_id=$2`,
 		scope, uid,
 	); err != nil {
-		return fmt.Errorf("journey: erase user data: %w", err)
+		return nil, fmt.Errorf("journey: erase user data: %w", err)
 	}
-	return nil
+	if len(hashes) > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM `+s.events+` WHERE scope=$1 AND visitor_hash = ANY($2::text[])`,
+			scope, hashes,
+		); err != nil {
+			return nil, fmt.Errorf("journey: erase visitor data: %w", err)
+		}
+	}
+	return hashes, nil
 }
 
 func (s *Store) eraseSink(ctx context.Context, scope, uid string) error {

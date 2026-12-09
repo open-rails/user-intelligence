@@ -1,0 +1,574 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/client"
+	"github.com/open-rails/user-intelligence/feedback"
+	"github.com/open-rails/user-intelligence/journey"
+	"github.com/open-rails/user-intelligence/polls"
+	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/server"
+)
+
+const (
+	aliceID   = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	scopeMain = "site-main"
+	svcSecret = "ui_svc_secret_wire_test_1"
+)
+
+// Minimal in-memory backend implementing server store interfaces for E2E wire tests.
+type wireStore struct {
+	mu        sync.Mutex
+	profiles  map[string]profiles.Profile
+	erased    map[string]bool
+	behavior  []behavior.Event
+	behLinks  map[string]string
+	feedback  []feedback.Answer
+	journey   []journey.Event
+	questions map[string]polls.Question
+	votes     map[string]map[string][]string
+}
+
+func newWireStore() *wireStore {
+	return &wireStore{
+		profiles:  map[string]profiles.Profile{},
+		erased:    map[string]bool{},
+		behLinks:  map[string]string{},
+		questions: map[string]polls.Question{},
+		votes:     map[string]map[string][]string{},
+	}
+}
+
+func (w *wireStore) Get(_ context.Context, scope, userID string) (profiles.Profile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	p, ok := w.profiles[scope+":"+userID]
+	if !ok {
+		return profiles.Profile{}, profiles.ErrNotFound
+	}
+	return p, nil
+}
+
+func (w *wireStore) UpsertTraits(_ context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := scope + ":" + userID
+	if w.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	now := time.Now().UTC()
+	p := w.profiles[k]
+	p.Scope = scope
+	p.UserID = userID
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = now
+	}
+	p.UpdatedAt = now
+	if len(traits) > 0 {
+		if p.Traits == nil {
+			p.Traits = map[string]any{}
+		}
+		for tk, tv := range traits {
+			p.Traits[tk] = tv
+		}
+	}
+	w.profiles[k] = p
+	return p, nil
+}
+
+func (w *wireStore) UpdateBilling(_ context.Context, scope, userID string, b profiles.Billing) (profiles.Profile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := scope + ":" + userID
+	if w.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	p := w.profiles[k]
+	p.Scope = scope
+	p.UserID = userID
+	p.Billing = b
+	p.UpdatedAt = time.Now().UTC()
+	w.profiles[k] = p
+	return p, nil
+}
+
+func (w *wireStore) SetConsent(_ context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := scope + ":" + userID
+	if w.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	p := w.profiles[k]
+	p.Scope = scope
+	p.UserID = userID
+	p.Consent = c
+	p.UpdatedAt = time.Now().UTC()
+	w.profiles[k] = p
+	return p, nil
+}
+
+func (w *wireStore) EraseUser(_ context.Context, scope, userID string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := scope + ":" + userID
+	now := time.Now().UTC()
+	w.erased[k] = true
+	p := w.profiles[k]
+	p.Scope = scope
+	p.UserID = userID
+	p.Traits = nil
+	p.Billing = profiles.Billing{}
+	p.Consent = profiles.Consent{}
+	p.ErasedAt = &now
+	w.profiles[k] = p
+	return nil
+}
+
+func (w *wireStore) Record(_ context.Context, in behavior.EventInput) (behavior.Event, error) {
+	ev, err := behavior.Validate(in)
+	if err != nil {
+		return behavior.Event{}, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ev.ID = uuid.NewString()
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now().UTC()
+	}
+	w.behavior = append(w.behavior, ev)
+	return ev, nil
+}
+
+func (w *wireStore) RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error) {
+	out := make([]behavior.Event, 0, len(inputs))
+	for _, in := range inputs {
+		ev, err := w.Record(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func (w *wireStore) Identify(_ context.Context, scope, userID, visitorToken string) (int64, error) {
+	h := behavior.HashVisitor(scope, visitorToken)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.behLinks[scope+":"+hex.EncodeToString(h)] = userID
+	var n int64
+	for i := range w.behavior {
+		if w.behavior[i].Scope == scope && w.behavior[i].UserID == "" && bytes.Equal(w.behavior[i].VisitorHash, h) {
+			w.behavior[i].UserID = userID
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (w *wireStore) ListByUser(_ context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(w.behavior) - 1; i >= 0; i-- {
+		ev := w.behavior[i]
+		if ev.Scope != scope || ev.UserID != userID {
+			continue
+		}
+		out = append(out, ev)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (w *wireStore) RecentSubjects(_ context.Context, scope, userID, _ string, _ []behavior.Kind, _ int) ([]behavior.RecentSubject, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.RecentSubject{}
+	for _, ev := range w.behavior {
+		if ev.Scope == scope && ev.UserID == userID && ev.Subject != nil {
+			out = append(out, behavior.RecentSubject{
+				Subject:        *ev.Subject,
+				LastKind:       ev.Kind,
+				EventCount:     1,
+				LastOccurredAt: ev.OccurredAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+type wireFeedback struct{ w *wireStore }
+
+func (f wireFeedback) Record(_ context.Context, _ string, in feedback.Input) (feedback.Answer, error) {
+	in, err := feedback.Validate(in)
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	ans := feedback.Answer{
+		ID:         uuid.NewString(),
+		CustomerID: in.CustomerID,
+		Prompt:     in.Prompt,
+		Subject:    in.Subject,
+		Text:       in.Text,
+		Producer:   in.Producer,
+		CreatedAt:  time.Now().UTC(),
+	}
+	f.w.feedback = append(f.w.feedback, ans)
+	return ans, nil
+}
+
+func (f wireFeedback) List(_ context.Context, _ string, opts feedback.ListOptions) (feedback.Page, error) {
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	out := []feedback.Answer{}
+	for _, a := range f.w.feedback {
+		if opts.Prompt != "" && a.Prompt != opts.Prompt {
+			continue
+		}
+		out = append(out, a)
+	}
+	return feedback.Page{Answers: out}, nil
+}
+
+type wireJourney struct{ w *wireStore }
+
+func (j wireJourney) Record(_ context.Context, in journey.EventInput) (journey.Event, error) {
+	ev, err := journey.Validate(in)
+	if err != nil {
+		return journey.Event{}, err
+	}
+	j.w.mu.Lock()
+	defer j.w.mu.Unlock()
+	ev.ID = uuid.NewString()
+	ev.OccurredAt = time.Now().UTC()
+	j.w.journey = append(j.w.journey, ev)
+	return ev, nil
+}
+
+func (j wireJourney) Identify(_ context.Context, _, _, _ string) (int64, error) { return 1, nil }
+
+func (j wireJourney) EvaluateFunnel(_ context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+	norm, err := journey.ValidateEvaluateFunnelParams(p)
+	if err != nil {
+		return journey.EvaluatedFunnel{}, err
+	}
+	return journey.EvaluatedFunnel{
+		Steps: journey.ComputeEvaluatedSteps(norm.Steps, []int64{5, 2}),
+	}, nil
+}
+
+type wirePolls struct{ w *wireStore }
+
+func (p wirePolls) CreateQuestion(_ context.Context, in polls.CreateQuestionInput) (polls.Question, error) {
+	in, err := polls.ValidateCreateQuestion(in)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	qid := uuid.NewString()
+	opts := make([]polls.Option, len(in.Options))
+	for i, o := range in.Options {
+		opts[i] = polls.Option{ID: uuid.NewString(), QuestionID: qid, Label: o.Label, Position: i}
+	}
+	now := time.Now().UTC()
+	q := polls.Question{
+		ID: qid, Scope: in.Scope, Question: in.Question, Language: in.Language,
+		MaxChoices: in.MaxChoices, IsActive: *in.IsActive, LiveAt: now,
+		Options: opts, ViewerChoices: []string{}, CreatedAt: now, UpdatedAt: now,
+	}
+	p.w.questions[qid] = q
+	return q, nil
+}
+
+func (p wirePolls) CloseQuestion(_ context.Context, scope, qid string) (polls.Question, error) {
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	q, ok := p.w.questions[qid]
+	if !ok || q.Scope != scope {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	now := time.Now().UTC()
+	q.IsActive = false
+	q.ClosesAt = &now
+	p.w.questions[qid] = q
+	return q, nil
+}
+
+func (p wirePolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	out := []polls.Question{}
+	for _, q := range p.w.questions {
+		if q.Scope == opts.Scope {
+			out = append(out, q)
+		}
+	}
+	return out, nil
+}
+
+func (p wirePolls) GetQuestion(_ context.Context, scope, qid string, _ polls.ViewerRef) (polls.Question, error) {
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	q, ok := p.w.questions[qid]
+	if !ok || q.Scope != scope {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	return q, nil
+}
+
+func (p wirePolls) Vote(_ context.Context, in polls.VoteInput) (polls.Question, error) {
+	v, err := polls.ValidateVote(in)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	q := p.w.questions[v.QuestionID]
+	q.TotalVoters++
+	for i := range q.Options {
+		if slices.Contains(v.OptionIDs, q.Options[i].ID) {
+			q.Options[i].VoteCount++
+			q.TotalVotes++
+			q.Options[i].VoterShare = polls.ComputeVoterShare(q.Options[i].VoteCount, q.TotalVoters)
+		}
+	}
+	q.ViewerChoices = append([]string(nil), v.OptionIDs...)
+	p.w.questions[q.ID] = q
+	return q, nil
+}
+
+func TestClientEndToEndWithServer(t *testing.T) {
+	store := newWireStore()
+	pl := wirePolls{w: store}
+	srv, err := server.New(server.Config{
+		Keys: []server.APIKey{
+			{Scope: scopeMain, Secret: svcSecret, Role: server.RoleService, Name: "wire-service"},
+		},
+		Profiles:      store,
+		Behavior:      store,
+		Feedback:      wireFeedback{w: store},
+		Journey:       wireJourney{w: store},
+		JourneyFunnel: wireJourney{w: store},
+		Polls:         pl,
+		PollsAdmin:    pl,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	c, err := client.New(client.Config{
+		BaseURL:       ts.URL,
+		APIKey:        svcSecret,
+		ExpectedScope: scopeMain,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Ready probe.
+	if err := c.Ready(ctx); err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+
+	// Profiles upsert + get.
+	prof, err := c.UpsertProfile(ctx, client.ProfileUpsert{
+		UserID:  aliceID,
+		Traits:  map[string]any{"plan": "pro"},
+		Billing: &profiles.Billing{Status: "active", PlanKey: "pro", Active: true},
+		Consent: &profiles.Consent{EmailMarketing: true, ProactiveOutreach: true},
+	})
+	if err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if prof.UserID != aliceID || prof.Traits["plan"] != "pro" || !prof.Billing.Active {
+		t.Fatalf("unexpected profile: %+v", prof)
+	}
+	gotProf, err := c.GetProfile(ctx, aliceID)
+	if err != nil || gotProf.UserID != aliceID {
+		t.Fatalf("GetProfile: %+v, err=%v", gotProf, err)
+	}
+
+	// Behavior single + identify + batch + list + summary.
+	visTok := "wire_visitor_token_1234567890"
+	recorded, err := c.RecordBehavior(ctx, behavior.EventInput{
+		Kind:         behavior.KindContentViewed,
+		VisitorToken: visTok,
+		Subject:      &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"},
+	})
+	if err != nil || len(recorded) != 1 {
+		t.Fatalf("RecordBehavior single: %+v, err=%v", recorded, err)
+	}
+	backfilled, err := c.IdentifyBehavior(ctx, visTok, aliceID)
+	if err != nil || backfilled != 1 {
+		t.Fatalf("IdentifyBehavior: backfilled=%d err=%v", backfilled, err)
+	}
+	batch, err := c.RecordBehavior(ctx,
+		behavior.EventInput{Kind: behavior.KindContentCompleted, UserID: aliceID, Subject: &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"}},
+		behavior.EventInput{Kind: behavior.KindSearchPerformed, UserID: aliceID},
+	)
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("RecordBehavior batch: %+v, err=%v", batch, err)
+	}
+	page, err := c.ListUserBehavior(ctx, aliceID, client.BehaviorListOptions{Limit: 10})
+	if err != nil || len(page.Events) != 3 {
+		t.Fatalf("ListUserBehavior: %+v, err=%v", page, err)
+	}
+	summary, err := c.UserBehaviorSummary(ctx, aliceID, client.BehaviorSummaryOptions{SubjectSystem: "contentkit"})
+	if err != nil || summary.TotalEvents != 3 {
+		t.Fatalf("UserBehaviorSummary: %+v, err=%v", summary, err)
+	}
+
+	// Feedback record + list.
+	ans, err := c.RecordFeedback(ctx, feedback.Input{
+		CustomerID: aliceID,
+		Prompt:     "cancellation",
+		Text:       "Will come back next quarter",
+	})
+	if err != nil || ans.Text != "Will come back next quarter" {
+		t.Fatalf("RecordFeedback: %+v, err=%v", ans, err)
+	}
+	fbPage, err := c.ListFeedback(ctx, feedback.ListOptions{Prompt: "cancellation"})
+	if err != nil || len(fbPage.Answers) != 1 {
+		t.Fatalf("ListFeedback: %+v, err=%v", fbPage, err)
+	}
+
+	// Journey record + identify + evaluate funnel.
+	jAcc, err := c.RecordJourney(ctx, client.JourneyEventRequest{
+		Kind:      journey.KindPageViewed,
+		VisitorID: visTok,
+		Path:      "/pricing",
+	}, "")
+	if err != nil || jAcc.ID == "" {
+		t.Fatalf("RecordJourney: %+v, err=%v", jAcc, err)
+	}
+	if err := c.IdentifyJourney(ctx, visTok, aliceID); err != nil {
+		t.Fatalf("IdentifyJourney: %v", err)
+	}
+	funnel, err := c.EvaluateJourneyFunnel(ctx, journey.EvaluateFunnelParams{
+		Steps: []journey.FunnelStepDef{
+			{Name: "Pricing", Kind: journey.KindPageViewed},
+			{Name: "CTA", Kind: journey.KindCTAClicked},
+		},
+	})
+	if err != nil || len(funnel.Steps) != 2 {
+		t.Fatalf("EvaluateJourneyFunnel: %+v, err=%v", funnel, err)
+	}
+
+	// Polls create + list + get + vote + close.
+	q, err := c.CreatePoll(ctx, polls.CreateQuestionInput{
+		Question: "Next feature?",
+		Options:  []polls.OptionInput{{Label: "Dark mode"}, {Label: "Mobile app"}},
+	})
+	if err != nil || len(q.Options) != 2 {
+		t.Fatalf("CreatePoll: %+v, err=%v", q, err)
+	}
+	listed, err := c.ListPolls(ctx, polls.ViewerRef{UserID: aliceID})
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListPolls: %+v, err=%v", listed, err)
+	}
+	loaded, err := c.GetPoll(ctx, q.ID, polls.ViewerRef{UserID: aliceID})
+	if err != nil || loaded.ID != q.ID {
+		t.Fatalf("GetPoll: %+v, err=%v", loaded, err)
+	}
+	voted, err := c.VotePoll(ctx, q.ID, []string{q.Options[0].ID}, polls.ViewerRef{UserID: aliceID})
+	if err != nil || voted.TotalVoters != 1 {
+		t.Fatalf("VotePoll: %+v, err=%v", voted, err)
+	}
+	closed, err := c.ClosePoll(ctx, q.ID)
+	if err != nil || closed.IsActive {
+		t.Fatalf("ClosePoll: %+v, err=%v", closed, err)
+	}
+
+	// EraseUser.
+	if err := c.EraseUser(ctx, aliceID, client.WithEraseEmail("alice@example.com")); err != nil {
+		t.Fatalf("EraseUser: %v", err)
+	}
+
+	// Scope mismatch rejected by server (403 scope_mismatch -> ErrScopeMismatch).
+	wrongScopeClient, err := client.New(client.Config{
+		BaseURL:       ts.URL,
+		APIKey:        svcSecret,
+		ExpectedScope: "other-scope",
+	})
+	if err != nil {
+		t.Fatalf("client.New wrongScope: %v", err)
+	}
+	_, err = wrongScopeClient.GetProfile(ctx, aliceID)
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden || apiErr.Code != "scope_mismatch" || !errors.Is(err, client.ErrScopeMismatch) {
+		t.Fatalf("expected 403 scope_mismatch APIError, got %v", err)
+	}
+}
+
+func TestClientRejectsMismatchedBoundScopeAndRedirects(t *testing.T) {
+	// Server returns 200 OK but with a different X-UI-Bound-Scope header.
+	badScopeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(client.HeaderBoundScope, "wrong-tenant")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"scope":"wrong-tenant","user_id":"` + aliceID + `"}`))
+	}))
+	defer badScopeSrv.Close()
+
+	c, err := client.New(client.Config{
+		BaseURL:       badScopeSrv.URL,
+		APIKey:        svcSecret,
+		ExpectedScope: scopeMain,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.GetProfile(context.Background(), aliceID)
+	var scopeErr *client.ScopeMismatchError
+	if !errors.As(err, &scopeErr) || !errors.Is(err, client.ErrScopeMismatch) || scopeErr.Actual != "wrong-tenant" {
+		t.Fatalf("expected ScopeMismatchError, got %v", err)
+	}
+
+	// Redirects must never be followed.
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redir.Close()
+
+	rc, err := client.New(client.Config{BaseURL: redir.URL, APIKey: svcSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rc.GetProfile(context.Background(), aliceID)
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 APIError, got %v", err)
+	}
+	if followed {
+		t.Fatal("client followed HTTP redirect")
+	}
+}

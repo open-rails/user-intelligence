@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/google/uuid"
 )
 
 // Bounds enforced on customer profiles and mutations.
@@ -126,13 +126,13 @@ func ValidateScope(scope string) (string, error) {
 	return scope, nil
 }
 
-// ValidateUserID canonicalizes a non-empty user UUID via helpers/notify.CanonicalID.
+// ValidateUserID canonicalizes a non-empty user UUID to lowercase hyphenated form.
 func ValidateUserID(id string) (string, error) {
-	c, err := hnotify.CanonicalID(id)
-	if err != nil {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
 		return "", fmt.Errorf("%w: user ID must be a nonzero UUID", ErrInvalid)
 	}
-	return c, nil
+	return u.String(), nil
 }
 
 // ValidateTopicKey validates a consent topic key (1-64 bytes matching ^[a-z][a-z0-9_.-]{0,63}$).

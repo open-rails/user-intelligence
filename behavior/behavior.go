@@ -19,7 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/google/uuid"
 )
 
 // Kind identifies a behavioral event type. Any lowercase snake_case or dotted
@@ -132,6 +132,17 @@ type RecentSubject struct {
 	LastOccurredAt time.Time `json:"last_occurred_at"`
 }
 
+// UserSummary aggregates a user's recent behavioral activity across event kinds
+// and distinct subjects for LLM context, recommendation, and outreach pipelines.
+type UserSummary struct {
+	Scope          string          `json:"scope"`
+	UserID         string          `json:"user_id"`
+	TotalEvents    int64           `json:"total_events"`
+	KindCounts     map[Kind]int64  `json:"kind_counts"`
+	RecentSubjects []RecentSubject `json:"recent_subjects"`
+	LastOccurredAt *time.Time      `json:"last_occurred_at,omitempty"`
+}
+
 // PruneOptions configures bounded retention pruning in Store.Prune.
 type PruneOptions struct {
 	Now            time.Time
@@ -184,13 +195,13 @@ func ValidateScope(scope string) (string, error) {
 	return scope, nil
 }
 
-// ValidateUserID canonicalizes a non-empty user UUID via helpers/notify.CanonicalID.
+// ValidateUserID canonicalizes a non-empty user UUID to lowercase hyphenated form.
 func ValidateUserID(id string) (string, error) {
-	c, err := hnotify.CanonicalID(id)
-	if err != nil {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
 		return "", fmt.Errorf("%w: user ID must be a nonzero UUID", ErrInvalid)
 	}
-	return c, nil
+	return u.String(), nil
 }
 
 // ValidateVisitorToken strictly validates a high-entropy opaque first-party

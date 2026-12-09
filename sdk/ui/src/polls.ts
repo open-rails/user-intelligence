@@ -1,4 +1,5 @@
 import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./client/errors.js"
+import { resolveClientHeaders, type BaseClientOptions } from "./client/headers.js"
 
 /** External subject a poll may attach to, such as a ContentKit post or channel. */
 export interface PollSubject {
@@ -46,17 +47,9 @@ export interface PollListOptions {
   visitorId?: string
 }
 
-export interface PollsClientOptions {
-  /** Base URL where the polls HTTP handler is mounted, such as "/api/polls". */
-  baseUrl: string
-  /** Returns the signed-in user's bearer access token, or null/undefined when anonymous. */
-  getAccessToken?: () => string | null | undefined | Promise<string | null | undefined>
+export interface PollsClientOptions extends BaseClientOptions {
   /** Returns an opaque first-party visitor_id for anonymous voting and viewer_choices. */
   getVisitorId?: () => string | null | undefined | Promise<string | null | undefined>
-  /** Extra headers for every request; a function is read per request. */
-  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
-  /** Custom fetch implementation; defaults to globalThis.fetch. */
-  fetch?: typeof fetch
 }
 
 export interface PollsClient {
@@ -95,19 +88,8 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
     signal?: AbortSignal
   ): Promise<{ headers: Headers; authenticated: boolean }> => {
     try {
-      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-      const headers = new Headers(extra)
-      headers.set("Accept", "application/json")
-      if (hasBody) headers.set("Content-Type", "application/json")
-      let authenticated = headers.has("Authorization")
-      if (options.getAccessToken) {
-        const token = await options.getAccessToken()
-        if (token && token.trim() !== "") {
-          headers.set("Authorization", `Bearer ${token.trim()}`)
-          authenticated = true
-        }
-      }
-      return { headers, authenticated }
+      const { headers, userAuthenticated } = await resolveClientHeaders(options, hasBody)
+      return { headers, authenticated: userAuthenticated }
     } catch (error) {
       if (signal?.aborted) throw error
       throw toInboxError(error)

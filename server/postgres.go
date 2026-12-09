@@ -1,0 +1,293 @@
+package server
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	"github.com/open-rails/user-intelligence/feedback"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
+	"github.com/open-rails/user-intelligence/inbox"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
+	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
+	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
+	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
+)
+
+// PostgresConfig configures a standalone Server backed automatically by all
+// PostgreSQL User Intelligence stores in one call.
+type PostgresConfig struct {
+	Pool         *pgxpool.Pool
+	Schema       string // default "crm"
+	Keys         []APIKey
+	AppID        string
+	Outbox       *outbox.Outbox
+	Inbox        *inbox.Inbox
+	Logger       *slog.Logger
+	MaxBodyBytes int64
+	Now          func() time.Time
+}
+
+// NewPostgres builds a standalone Server automatically wired to PostgreSQL
+// stores for profiles, behavior, feedback, journey, polls, inbox, and outbox.
+func NewPostgres(cfg PostgresConfig) (*Server, error) {
+	if cfg.Pool == nil {
+		return nil, errors.New("server: PostgreSQL pool is required")
+	}
+	return New(Config{
+		Pool:         cfg.Pool,
+		Schema:       cfg.Schema,
+		Keys:         cfg.Keys,
+		Outbox:       cfg.Outbox,
+		Inbox:        cfg.Inbox,
+		Logger:       cfg.Logger,
+		MaxBodyBytes: cfg.MaxBodyBytes,
+		Now:          cfg.Now,
+	})
+}
+
+func (s *Server) initPostgresStores() error {
+	var (
+		profPG  *profilespg.Store
+		behPG   *behaviorpg.Store
+		jrnPG   *journeypg.Store
+		pollsPG *pollspg.Store
+		err     error
+	)
+
+	if s.profiles == nil {
+		profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init profiles store: %w", err)
+		}
+		s.profiles = profPG
+	} else if st, ok := s.profiles.(*profilespg.Store); ok {
+		profPG = st
+	}
+
+	if s.behavior == nil {
+		behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init behavior store: %w", err)
+		}
+		s.behavior = behPG
+	} else if st, ok := s.behavior.(*behaviorpg.Store); ok {
+		behPG = st
+	}
+
+	if s.feedback == nil {
+		s.feedback = &pgFeedbackStore{pool: s.pool, schema: s.schema}
+	}
+
+	if s.journey == nil {
+		jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init journey store: %w", err)
+		}
+		s.journey = jrnPG
+		if s.journeyFun == nil {
+			s.journeyFun = jrnPG
+		}
+	} else if st, ok := s.journey.(*journeypg.Store); ok {
+		jrnPG = st
+	}
+
+	if s.polls == nil {
+		pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init polls store: %w", err)
+		}
+		s.polls = pollsPG
+		if s.pollsAdmin == nil {
+			s.pollsAdmin = pollsPG
+		}
+	} else if st, ok := s.polls.(*pollspg.Store); ok {
+		pollsPG = st
+	}
+
+	if s.outbox == nil {
+		s.outbox, err = outbox.New(outbox.Config{
+			Pool:          s.pool,
+			Schema:        s.schema,
+			JourneySchema: s.schema,
+			Logger:        s.log,
+			Now:           s.now,
+		})
+		if err != nil {
+			return fmt.Errorf("server: init outbox: %w", err)
+		}
+	}
+
+	if s.inbox == nil {
+		s.inbox, err = inbox.New(inbox.Config{
+			Pool:   s.pool,
+			Schema: s.schema,
+			Outbox: s.outbox,
+			Logger: s.log,
+		})
+		if err != nil {
+			return fmt.Errorf("server: init inbox: %w", err)
+		}
+	}
+
+	// Ensure atomic cross-subsystem GDPR erasure always has Postgres stores for
+	// every migrated User Intelligence table even if a caller overrode one handler.
+	if profPG == nil {
+		if profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now}); err != nil {
+			return err
+		}
+	}
+	if behPG == nil {
+		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
+			return err
+		}
+	}
+	if jrnPG == nil {
+		if jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
+			return err
+		}
+	}
+	if pollsPG == nil {
+		if pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, Now: s.now}); err != nil {
+			return err
+		}
+	}
+
+	s.pgEraser = &pgAtomicEraser{
+		pool:     s.pool,
+		schema:   s.schema,
+		profiles: profPG,
+		behavior: behPG,
+		journey:  jrnPG,
+		polls:    pollsPG,
+		outbox:   s.outbox,
+	}
+	return nil
+}
+
+type pgFeedbackStore struct {
+	pool   *pgxpool.Pool
+	schema string
+}
+
+func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error) {
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	notifyStore, err := notifypg.New(s.pool, notifypg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	valid, err := feedback.Validate(in)
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	var ans feedback.Answer
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := notifyStore.CheckNotErasedTx(ctx, tx, notify.User(valid.CustomerID)); err != nil {
+			return err
+		}
+		var rerr error
+		ans, rerr = fbStore.RecordTx(ctx, tx, valid)
+		return rerr
+	})
+	return ans, err
+}
+
+func (s *pgFeedbackStore) List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error) {
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Page{}, err
+	}
+	return fbStore.List(ctx, opts)
+}
+
+type pgAtomicEraser struct {
+	pool     *pgxpool.Pool
+	schema   string
+	profiles *profilespg.Store
+	behavior *behaviorpg.Store
+	journey  *journeypg.Store
+	polls    *pollspg.Store
+	outbox   *outbox.Outbox
+}
+
+func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, phone string) error {
+	notifyStore, err := notifypg.New(e.pool, notifypg.Config{Schema: e.schema, Scope: scope})
+	if err != nil {
+		return fmt.Errorf("server: init notify store for erasure: %w", err)
+	}
+	fbStore, err := feedbackpg.New(e.pool, feedbackpg.Config{Schema: e.schema, Scope: scope})
+	if err != nil {
+		return fmt.Errorf("server: init feedback store for erasure: %w", err)
+	}
+
+	return pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+		if err := e.profiles.EraseUserTx(ctx, tx, scope, userID); err != nil {
+			return err
+		}
+
+		behHashes, err := e.behavior.EraseUserReturningHashesTx(ctx, tx, scope, userID)
+		if err != nil {
+			return err
+		}
+
+		jrnHexHashes, err := e.journey.EraseUserReturningHashesTx(ctx, tx, scope, userID)
+		if err != nil {
+			return err
+		}
+
+		if err := notifyStore.EraseRecipientTx(ctx, tx, notify.User(userID)); err != nil {
+			return err
+		}
+
+		if err := fbStore.EraseCustomerTx(ctx, tx, userID); err != nil {
+			return err
+		}
+
+		if err := e.polls.EraseUserTx(ctx, tx, scope, userID); err != nil {
+			return err
+		}
+
+		visitorHashes := make([][]byte, 0, len(behHashes)+len(jrnHexHashes))
+		visitorHashes = append(visitorHashes, behHashes...)
+		for _, hexHash := range jrnHexHashes {
+			if decoded, derr := hex.DecodeString(hexHash); derr == nil && len(decoded) == 32 {
+				visitorHashes = append(visitorHashes, decoded)
+			}
+		}
+		if len(visitorHashes) > 0 {
+			if err := e.polls.EraseVisitorHashesTx(ctx, tx, scope, visitorHashes); err != nil {
+				return err
+			}
+		}
+
+		if e.outbox != nil {
+			if err := e.outbox.EraseUserTx(ctx, tx, scope, userID); err != nil {
+				return err
+			}
+			if email = strings.TrimSpace(email); email != "" {
+				if err := e.outbox.EraseAddressTx(ctx, tx, scope, email); err != nil {
+					return err
+				}
+			}
+			if phone = strings.TrimSpace(phone); phone != "" {
+				if err := e.outbox.EraseAddressTx(ctx, tx, scope, phone); err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	})
+}
