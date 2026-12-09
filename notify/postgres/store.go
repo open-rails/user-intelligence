@@ -42,6 +42,9 @@ type Config struct {
 	// that showed or withdrew a notice, such as to send it. Its error refuses
 	// the batch.
 	Changed func(ctx context.Context, tx pgx.Tx, changes []Change) error
+	// OnMarketingTx, when set, runs inside SetMarketing / SetMarketingTx in
+	// the same transaction after marketing consent is updated.
+	OnMarketingTx func(ctx context.Context, tx pgx.Tx, userID string, optedIn bool) error
 }
 
 // Change is a notice a batch showed anew or withdrew. An update of a shown
@@ -56,6 +59,9 @@ type Change struct {
 	// Marketing is whether the recipient opted in to marketing
 	// (Store.SetMarketing), read under the batch's lock.
 	Marketing bool
+	// DiscordUserID is the recipient's linked Discord user snowflake
+	// (Store.SetDiscordUserID), read under the batch's lock.
+	DiscordUserID string
 }
 
 // Store retains notices and actionable items. Scope and recipients are data
@@ -67,6 +73,7 @@ type Store struct {
 	quietUpdates                   bool
 	prepare                        func(context.Context, []notify.Mutation) (context.Context, error)
 	changed                        func(context.Context, pgx.Tx, []Change) error
+	onMarketingTx                  func(context.Context, pgx.Tx, string, bool) error
 	table, recipients, appErasures string
 }
 
@@ -79,7 +86,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
 		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed,
+	return &Store{pool: pool, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 
@@ -99,7 +106,10 @@ func scan(row pgx.Row) (notify.Item, error) {
 }
 
 // held is a locked recipient's state.
-type held struct{ erased, marketing bool }
+type held struct {
+	erased, marketing bool
+	discordUserID     string
+}
 
 // lock takes a real row lock on a canonical recipient, so an older
 // repeatable-read snapshot fails with a serialization error when erasure
@@ -108,7 +118,7 @@ func (s *Store) lock(ctx context.Context, tx pgx.Tx, r notify.Recipient) (h held
 	if _, err = tx.Exec(ctx, `INSERT INTO `+s.recipients+`(scope,audience,recipient) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, s.scope, r.Audience, r.ID); err != nil {
 		return h, err
 	}
-	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing)
+	err = tx.QueryRow(ctx, `SELECT erased_at IS NOT NULL,marketing,coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3 FOR UPDATE`, s.scope, r.Audience, r.ID).Scan(&h.erased, &h.marketing, &h.discordUserID)
 	return h, err
 }
 
@@ -116,24 +126,40 @@ func (s *Store) lock(ctx context.Context, tx pgx.Tx, r notify.Recipient) (h held
 // when that last changed. Opting in an erased user is notify.ErrRecipientErased;
 // opting one out does nothing.
 func (s *Store) SetMarketing(ctx context.Context, userID string, optedIn bool) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return s.SetMarketingTx(ctx, tx, userID, optedIn)
+	})
+}
+
+// SetMarketingTx records marketing consent inside tx. Opting in an erased user
+// is notify.ErrRecipientErased; opting one out does nothing.
+func (s *Store) SetMarketingTx(ctx context.Context, tx pgx.Tx, userID string, optedIn bool) error {
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
+	}
 	r, err := notify.ValidateRecipient(notify.User(userID))
 	if err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		h, err := s.lock(ctx, tx, r)
-		switch {
-		case err != nil:
-			return err
-		case h.erased && optedIn:
-			return notify.ErrRecipientErased
-		case h.erased:
-			return nil
-		}
-		_, err = tx.Exec(ctx, `UPDATE `+s.recipients+` SET marketing=$4,marketing_set_at=clock_timestamp()
-WHERE scope=$1 AND audience=$2 AND recipient=$3 AND (marketing<>$4 OR marketing_set_at IS NULL)`, s.scope, r.Audience, r.ID, optedIn)
+	h, err := s.lock(ctx, tx, r)
+	switch {
+	case err != nil:
 		return err
-	})
+	case h.erased && optedIn:
+		return notify.ErrRecipientErased
+	case h.erased:
+		return nil
+	}
+	if _, err = tx.Exec(ctx, `UPDATE `+s.recipients+` SET marketing=$4,marketing_set_at=clock_timestamp()
+WHERE scope=$1 AND audience=$2 AND recipient=$3 AND (marketing<>$4 OR marketing_set_at IS NULL)`, s.scope, r.Audience, r.ID, optedIn); err != nil {
+		return err
+	}
+	if s.onMarketingTx != nil {
+		if err := s.onMarketingTx(ctx, tx, r.ID, optedIn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Marketing is a user's marketing consent; zero until SetMarketing.
@@ -149,6 +175,110 @@ func (s *Store) Marketing(ctx context.Context, userID string) (notify.Consent, e
 		return c, nil
 	}
 	return c, err
+}
+
+// MarketingTx reads a user's marketing consent inside tx.
+func (s *Store) MarketingTx(ctx context.Context, tx pgx.Tx, userID string) (notify.Consent, error) {
+	var c notify.Consent
+	if tx == nil {
+		return c, fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
+	}
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return c, err
+	}
+	err = tx.QueryRow(ctx, `SELECT marketing,marketing_set_at FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+		s.scope, r.Audience, r.ID).Scan(&c.OptedIn, &c.SetAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, nil
+	}
+	return c, err
+}
+
+func validDiscordSnowflake(id string) bool {
+	if len(id) < 17 || len(id) > 22 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// SetDiscordUserID links (or clears when empty) a user's 17-22 digit Discord
+// user snowflake on notification_recipients. Setting a non-empty snowflake on
+// an erased user returns notify.ErrRecipientErased.
+func (s *Store) SetDiscordUserID(ctx context.Context, userID, discordUserID string) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return s.SetDiscordUserIDTx(ctx, tx, userID, discordUserID)
+	})
+}
+
+// SetDiscordUserIDTx links (or clears when empty) a user's Discord user
+// snowflake inside tx.
+func (s *Store) SetDiscordUserIDTx(ctx context.Context, tx pgx.Tx, userID, discordUserID string) error {
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
+	}
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return err
+	}
+	snowflake := strings.TrimSpace(discordUserID)
+	var val *string
+	if snowflake != "" {
+		if !validDiscordSnowflake(snowflake) {
+			return fmt.Errorf("%w: discord_user_id must be a 17-22 digit snowflake", hnotify.ErrInvalid)
+		}
+		val = &snowflake
+	}
+	h, err := s.lock(ctx, tx, r)
+	switch {
+	case err != nil:
+		return err
+	case h.erased && val != nil:
+		return notify.ErrRecipientErased
+	case h.erased:
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+s.recipients+` SET discord_user_id=$4 WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+		s.scope, r.Audience, r.ID, val)
+	return err
+}
+
+// DiscordUserID returns a user's linked Discord user snowflake, or "" if none.
+func (s *Store) DiscordUserID(ctx context.Context, userID string) (string, error) {
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return "", err
+	}
+	var snowflake string
+	err = s.pool.QueryRow(ctx, `SELECT coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+		s.scope, r.Audience, r.ID).Scan(&snowflake)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return snowflake, err
+}
+
+// DiscordUserIDTx returns a user's linked Discord user snowflake inside tx, or "" if none.
+func (s *Store) DiscordUserIDTx(ctx context.Context, tx pgx.Tx, userID string) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
+	}
+	r, err := notify.ValidateRecipient(notify.User(userID))
+	if err != nil {
+		return "", err
+	}
+	var snowflake string
+	err = tx.QueryRow(ctx, `SELECT coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+		s.scope, r.Audience, r.ID).Scan(&snowflake)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return snowflake, err
 }
 
 type cursor struct {
@@ -389,7 +519,7 @@ func (s *Store) EraseRecipientTx(ctx context.Context, tx pgx.Tx, r notify.Recipi
 	if _, err := s.lock(ctx, tx, r); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL
+	if _, err := tx.Exec(ctx, `UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()),marketing=false,marketing_set_at=NULL,discord_user_id=NULL
 WHERE scope=$1 AND audience=$2 AND recipient=$3`, s.scope, r.Audience, r.ID); err != nil {
 		return err
 	}

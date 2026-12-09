@@ -16,6 +16,7 @@ import (
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/profiles"
 )
 
 func validCategory(c string) bool {
@@ -85,23 +86,32 @@ func (in *Inbox) checkRules(rules map[string]Rule) error {
 	if len(rules) == 0 {
 		return nil
 	}
-	if in.cfg.Outbox == nil || (in.cfg.Contacts == nil && in.cfg.RecipientContacts == nil) {
+	if in.cfg.Outbox == nil {
 		return errors.New("rules need an Outbox and Contacts or RecipientContacts")
 	}
+	needsContacts := false
 	for kind, r := range rules {
 		if err := checkRuleKey(kind); err != nil {
 			return err
 		}
+		if r.Email || r.SMS {
+			needsContacts = true
+		}
 		switch {
-		case !r.Email && !r.SMS:
-			return fmt.Errorf("kind %q: a rule sends by email, SMS or both", kind)
+		case !r.Email && !r.SMS && !r.DiscordDM:
+			return fmt.Errorf("kind %q: a rule sends by email, SMS, Discord DM or a combination", kind)
 		case r.Email && in.cfg.Outbox.Email() == nil:
 			return fmt.Errorf("kind %q: the outbox has no email sender", kind)
 		case r.SMS && in.cfg.Outbox.SMS() == nil:
 			return fmt.Errorf("kind %q: the outbox has no SMS sender", kind)
+		case r.DiscordDM && in.cfg.Outbox.DiscordDM() == nil:
+			return fmt.Errorf("kind %q: the outbox has no Discord DM sender", kind)
 		case r.Marketing && r.Email && in.unsubscribe == nil:
 			return fmt.Errorf("kind %q: marketing email needs Config.Unsubscribe", kind)
 		}
+	}
+	if needsContacts && in.cfg.Contacts == nil && in.cfg.RecipientContacts == nil {
+		return errors.New("rules need an Outbox and Contacts or RecipientContacts")
 	}
 	return nil
 }
@@ -255,8 +265,8 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 				users[cs] = append(users[cs], m.Recipient.ID)
 			}
 		}
-		if len(users) == 0 {
-			return ctx, nil
+		if len(users) == 0 || (in.cfg.Contacts == nil && in.cfg.RecipientContacts == nil) {
+			return context.WithValue(ctx, contactsKey{}, map[message.Scope]map[string]Recipient{}), nil
 		}
 		books, err := in.lookupRecipients(ctx, users)
 		if err != nil {
@@ -314,11 +324,13 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			return err
 		}
 		type pending struct {
-			m            message.Message
-			smsBody      string
-			rule         Rule
-			origin       notify.OriginScope
-			contactScope message.Scope
+			m             message.Message
+			smsBody       string
+			rule          Rule
+			origin        notify.OriginScope
+			contactScope  message.Scope
+			marketing     bool
+			discordUserID string
 		}
 		var sends []pending
 		for _, c := range changes {
@@ -338,23 +350,58 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if err != nil {
 				return err
 			}
-			if !live || rule.Marketing && !c.Marketing {
+			if !live {
 				continue
 			}
-			sends = append(sends, pending{m: m, smsBody: smsBody, rule: rule, origin: origin, contactScope: in.contactScope(origin)})
+			if rule.Marketing && in.cfg.Profiles == nil && !c.Marketing {
+				continue
+			}
+			sends = append(sends, pending{
+				m:             m,
+				smsBody:       smsBody,
+				rule:          rule,
+				origin:        origin,
+				contactScope:  in.contactScope(origin),
+				marketing:     c.Marketing,
+				discordUserID: c.DiscordUserID,
+			})
 		}
 		if len(sends) == 0 {
 			return nil
 		}
 		books, ok := ctx.Value(contactsKey{}).(map[message.Scope]map[string]Recipient)
 		if !ok {
-			return errors.New("inbox: contacts were not prepared outside the transaction")
+			if in.cfg.Contacts != nil || in.cfg.RecipientContacts != nil {
+				return errors.New("inbox: contacts were not prepared outside the transaction")
+			}
+			books = map[message.Scope]map[string]Recipient{}
 		}
 		for _, p := range sends {
 			to := books[p.contactScope][p.m.To.UserID]
 			fallbackLoc := in.fallbackLocale(p.origin, p.m.Brand)
 			resolvedLoc := in.resolveLocale(to.Language, p.m.Locale, fallbackLoc)
-			if p.rule.Email && strings.TrimSpace(to.Email) != "" {
+			classification := outbox.ClassificationTransactional
+			emailAllowed, smsAllowed, discordAllowed := true, true, true
+			if p.rule.Marketing {
+				classification = outbox.ClassificationMarketing
+				emailAllowed, smsAllowed, discordAllowed = p.marketing, p.marketing, p.marketing
+				if in.cfg.Profiles != nil {
+					prof, perr := in.cfg.Profiles.GetTx(ctx, tx, scope, p.m.To.UserID)
+					if perr != nil && !errors.Is(perr, profiles.ErrNotFound) {
+						return perr
+					}
+					if perr == nil {
+						if prof.ErasedAt != nil {
+							emailAllowed, smsAllowed, discordAllowed = false, false, false
+						} else {
+							emailAllowed = prof.Consent.EmailMarketing || (prof.Consent.ConsentedAt == nil && prof.Consent.ConsentSource == "" && p.marketing)
+							smsAllowed = prof.Consent.SMSMarketing
+							discordAllowed = prof.Consent.DiscordDM
+						}
+					}
+				}
+			}
+			if p.rule.Email && emailAllowed && strings.TrimSpace(to.Email) != "" {
 				m := p.m
 				m.To.Email = strings.TrimSpace(to.Email)
 				m.To.Name = to.Name
@@ -377,11 +424,12 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 				if p.rule.Marketing {
 					m.Unsubscribe = in.unsubscribe.link(scope, m.To.UserID)
 				}
+				m = outbox.WithClassification(m, classification)
 				if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelEmail, m); err != nil {
 					return err
 				}
 			}
-			if p.rule.SMS {
+			if p.rule.SMS && smsAllowed {
 				phone := strings.TrimSpace(to.Phone)
 				if to.PhoneVerified && outbox.ValidE164(phone) {
 					m := p.m
@@ -398,9 +446,39 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 					if err != nil {
 						return err
 					}
+					m = outbox.WithClassification(m, classification)
 					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
 						if errors.Is(err, outbox.ErrSMSTooLong) || errors.Is(err, outbox.ErrInvalidPhone) {
 							in.log.WarnContext(ctx, "inbox: skipping invalid sms for recipient",
+								"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
+							continue
+						}
+						return err
+					}
+				}
+			}
+			if p.rule.DiscordDM && discordAllowed {
+				discordID := strings.TrimSpace(to.DiscordUserID)
+				if discordID == "" {
+					discordID = strings.TrimSpace(p.discordUserID)
+				}
+				if discordID != "" && outbox.ValidDiscordUserID(discordID) {
+					m := p.m
+					m.To.Email = ""
+					m.To.Phone = ""
+					m.To.Name = to.Name
+					m.From = nil
+					m.ReplyTo = nil
+					m.Unsubscribe = ""
+					m, err = in.render(ctx, outbox.ChannelDiscordDM, resolvedLoc, fallbackLoc, to, m)
+					if err != nil {
+						return err
+					}
+					m = outbox.WithDiscordUserID(m, discordID)
+					m = outbox.WithClassification(m, classification)
+					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelDiscordDM, m); err != nil {
+						if errors.Is(err, outbox.ErrDiscordDMTooLong) || errors.Is(err, outbox.ErrInvalidDiscordUserID) {
+							in.log.WarnContext(ctx, "inbox: skipping invalid discord dm for recipient",
 								"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
 							continue
 						}

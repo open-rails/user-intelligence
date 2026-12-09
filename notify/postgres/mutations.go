@@ -143,6 +143,7 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, batch []notify.Mutation, l
 		}
 		if c != nil {
 			c.Marketing = state[in.Recipient].marketing
+			c.DiscordUserID = state[in.Recipient].discordUserID
 			changes = append(changes, *c)
 		}
 	}

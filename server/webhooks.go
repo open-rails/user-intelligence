@@ -394,7 +394,7 @@ func (s *Server) handleAuthKitWebhook(w http.ResponseWriter, r *http.Request) {
 		if payload.Phone != nil {
 			phone = strings.TrimSpace(*payload.Phone)
 		}
-		if err := s.eraseUser(r.Context(), boundScope, userID, email, phone); err != nil {
+		if err := s.eraseUser(r.Context(), boundScope, userID, email, phone, ""); err != nil {
 			s.internal(w, r, "authkit_webhook_erase", err)
 			return
 		}

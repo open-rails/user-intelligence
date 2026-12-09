@@ -23,6 +23,8 @@ const (
 	MaxPlanKeyBytes       = 128
 	MaxTopicKeyBytes      = 64
 	MaxConsentTopics      = 64
+	MaxConsentSourceBytes = 128
+	MaxTimezoneBytes      = 64
 	MaxGetMany            = 1000
 
 	// ProactiveWindow is the rolling lookback window for ProactiveCount30d.
@@ -50,8 +52,11 @@ type Billing struct {
 type Consent struct {
 	EmailMarketing    bool            `json:"email_marketing"`
 	SMSMarketing      bool            `json:"sms_marketing"`
+	DiscordDM         bool            `json:"discord_dm"`
 	ProactiveOutreach bool            `json:"proactive_outreach"`
 	Topics            map[string]bool `json:"topics,omitempty"`
+	ConsentedAt       *time.Time      `json:"consented_at,omitempty"`
+	ConsentSource     string          `json:"consent_source,omitempty"`
 }
 
 // Profile is one customer's unified profile record within a tenant scope.
@@ -61,6 +66,8 @@ type Profile struct {
 	Traits            map[string]any `json:"traits,omitempty"`
 	Billing           Billing        `json:"billing"`
 	Consent           Consent        `json:"consent"`
+	Timezone          string         `json:"timezone,omitempty"`
+	MergedIntoUserID  string         `json:"merged_into_user_id,omitempty"`
 	LastProactiveAt   *time.Time     `json:"last_proactive_at,omitempty"`
 	ProactiveCount30d int            `json:"proactive_count_30d"`
 	CreatedAt         time.Time      `json:"created_at"`
@@ -68,13 +75,15 @@ type Profile struct {
 	ErasedAt          *time.Time     `json:"erased_at,omitempty"`
 }
 
-// Guardrail refusal reasons returned by CanSendProactive.
+// Guardrail refusal reasons returned by CanSendProactive and CanSendChannel.
 const (
-	ReasonErased            = "erased"
-	ReasonNotOptedIn        = "not_opted_in"
-	ReasonTopicNotConsented = "topic_not_consented"
-	ReasonCooldownActive    = "cooldown_active"
-	ReasonMonthlyCapReached = "monthly_cap_reached"
+	ReasonErased             = "erased"
+	ReasonNotOptedIn         = "not_opted_in"
+	ReasonTopicNotConsented  = "topic_not_consented"
+	ReasonCooldownActive     = "cooldown_active"
+	ReasonMonthlyCapReached  = "monthly_cap_reached"
+	ReasonChannelNotOptedIn  = "channel_not_opted_in"
+	ReasonUnsupportedChannel = "unsupported_channel"
 )
 
 // CanSendProactive evaluates whether a proactive outreach message may be sent
@@ -113,6 +122,52 @@ func CanSendProactive(p Profile, topic string, now time.Time, cooldown time.Dura
 		return false, ReasonMonthlyCapReached
 	}
 	return true, ""
+}
+
+// CanSendChannel evaluates CanSendProactive plus explicit per-channel opt-in:
+// "email" requires Consent.EmailMarketing, "sms" requires Consent.SMSMarketing,
+// and "discord_dm" requires Consent.DiscordDM.
+func CanSendChannel(p Profile, channel, topic string, now time.Time, cooldown time.Duration, max30d int) (bool, string) {
+	if ok, reason := CanSendProactive(p, topic, now, cooldown, max30d); !ok {
+		return false, reason
+	}
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "email":
+		if !p.Consent.EmailMarketing {
+			return false, ReasonChannelNotOptedIn
+		}
+	case "sms":
+		if !p.Consent.SMSMarketing {
+			return false, ReasonChannelNotOptedIn
+		}
+	case "discord_dm":
+		if !p.Consent.DiscordDM {
+			return false, ReasonChannelNotOptedIn
+		}
+	default:
+		return false, ReasonUnsupportedChannel
+	}
+	return true, ""
+}
+
+// ValidateTimezone trims and validates an IANA timezone identifier (such as
+// "America/New_York" or "UTC"). Empty input returns "", nil. "Local" is
+// rejected because its meaning depends on the server host's environment.
+func ValidateTimezone(tz string) (string, error) {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return "", nil
+	}
+	if len(tz) > MaxTimezoneBytes || !utf8.ValidString(tz) || strings.ContainsRune(tz, 0) {
+		return "", fmt.Errorf("%w: timezone must be <= %d valid UTF-8 bytes", ErrInvalid, MaxTimezoneBytes)
+	}
+	if strings.EqualFold(tz, "local") {
+		return "", fmt.Errorf("%w: timezone %q is not an explicit IANA timezone", ErrInvalid, tz)
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return "", fmt.Errorf("%w: invalid IANA timezone %q", ErrInvalid, tz)
+	}
+	return tz, nil
 }
 
 var topicKeyRe = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
@@ -168,6 +223,10 @@ var forbiddenTraitKeys = map[string]struct{}{
 	"phone":            {},
 	"phone_number":     {},
 	"mobile":           {},
+	"discord_id":       {},
+	"discord_user_id":  {},
+	"discord_handle":   {},
+	"discord_username": {},
 	"ssn":              {},
 	"social_security":  {},
 	"tax_id":           {},
@@ -300,8 +359,20 @@ func ValidateBilling(b Billing) (Billing, error) {
 	return b, nil
 }
 
-// ValidateConsent checks Consent topic keys and bounds, returning a cloned copy.
+// ValidateConsent checks Consent topic keys, source, timestamp, and bounds,
+// returning a cloned copy.
 func ValidateConsent(c Consent) (Consent, error) {
+	c.ConsentSource = strings.TrimSpace(c.ConsentSource)
+	if len(c.ConsentSource) > MaxConsentSourceBytes || !utf8.ValidString(c.ConsentSource) || strings.ContainsRune(c.ConsentSource, 0) {
+		return Consent{}, fmt.Errorf("%w: consent_source must be <= %d valid UTF-8 bytes", ErrInvalid, MaxConsentSourceBytes)
+	}
+	if c.ConsentedAt != nil {
+		if c.ConsentedAt.IsZero() {
+			return Consent{}, fmt.Errorf("%w: consented_at must be nonzero when set", ErrInvalid)
+		}
+		ts := c.ConsentedAt.UTC().Truncate(time.Microsecond)
+		c.ConsentedAt = &ts
+	}
 	if len(c.Topics) == 0 {
 		c.Topics = nil
 		return c, nil

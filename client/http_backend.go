@@ -88,7 +88,7 @@ func (b *httpBackend) GetProfile(ctx context.Context, userID string) (profiles.P
 
 func (b *httpBackend) EraseUser(ctx context.Context, userID string, params EraseParams) error {
 	var body any
-	if params.Email != "" || params.Phone != "" {
+	if params.Email != "" || params.Phone != "" || params.DiscordUserID != "" {
 		body = params
 	}
 	return b.do(ctx, http.MethodDelete, "/v1/profiles/"+url.PathEscape(userID), true, nil, body, nil)
@@ -374,6 +374,58 @@ func (b *httpBackend) Search(ctx context.Context, query recommend.SearchQuery) (
 	var out recommend.SearchResult
 	err := b.do(ctx, http.MethodPost, "/v1/search", true, nil, query, &out)
 	return out, err
+}
+
+func (b *httpBackend) RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error) {
+	var body any
+	if len(events) == 1 {
+		body = events[0]
+	} else {
+		body = map[string]any{"events": events}
+	}
+	var out DeliverabilityIngestResult
+	err := b.do(ctx, http.MethodPost, "/v1/deliverability/events", true, nil, body, &out)
+	return out, err
+}
+
+func (b *httpBackend) ListSuppressions(ctx context.Context, opts ListSuppressionsOptions) ([]Suppression, error) {
+	q := url.Values{}
+	if ch := strings.TrimSpace(opts.Channel); ch != "" {
+		q.Set("channel", ch)
+	}
+	if uid := strings.TrimSpace(opts.UserID); uid != "" {
+		q.Set("user_id", uid)
+	}
+	if reason := strings.TrimSpace(opts.Reason); reason != "" {
+		q.Set("reason", reason)
+	}
+	if opts.IncludeLifted {
+		q.Set("include_lifted", "true")
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	path := "/v1/suppressions"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var resp struct {
+		Suppressions []Suppression `json:"suppressions"`
+	}
+	if err := b.do(ctx, http.MethodGet, path, true, nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Suppressions, nil
+}
+
+func (b *httpBackend) LiftSuppression(ctx context.Context, req LiftSuppressionRequest) (int64, error) {
+	var resp struct {
+		Lifted int64 `json:"lifted"`
+	}
+	if err := b.do(ctx, http.MethodPost, "/v1/suppressions/lift", true, nil, req, &resp); err != nil {
+		return 0, err
+	}
+	return resp.Lifted, nil
 }
 
 func (b *httpBackend) do(ctx context.Context, method, path string, authed bool, extraHeaders map[string]string, reqBody any, dst any) error {

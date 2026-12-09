@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/profiles"
 )
 
 const unsubscribeTokenV2 byte = 2
@@ -142,8 +145,11 @@ func macV2(key, payload []byte) []byte {
 	return h.Sum(nil)[:16]
 }
 
-// unsubscribe clears the marketing flag a link names: a mail client's
-// one-click POST (RFC 8058) or the form unsubscribeForm shows.
+// unsubscribe clears the marketing flag a link names in a single PostgreSQL
+// transaction: checking stale-after-opt-in against GREATEST(marketing_set_at,
+// profiles.consented_at), clearing notification_recipients.marketing, revoking
+// profiles email consent, recording an unsubscribe suppression, and cancelling
+// queued marketing/outreach email rows in the outbox.
 func (h *handler) unsubscribe(w http.ResponseWriter, r *http.Request) {
 	scope, user, issuedAt, ok := h.inbox.unsubscribe.verify(r.PathValue("token"))
 	if !ok {
@@ -152,18 +158,55 @@ func (h *handler) unsubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := h.inbox.Store(scope)
 	if err == nil {
-		if h.inbox.unsubscribe.ignoreStaleAfterOptIn && !issuedAt.IsZero() {
-			consent, cerr := store.Marketing(r.Context(), user)
-			if cerr != nil {
-				err = cerr
-			} else if consent.OptedIn && consent.SetAt != nil && issuedAt.Before(*consent.SetAt) {
-				page(w, http.StatusOK, "You are unsubscribed and will receive no more marketing email.", false)
-				return
+		err = pgx.BeginFunc(r.Context(), h.inbox.cfg.Pool, func(tx pgx.Tx) error {
+			if h.inbox.unsubscribe.ignoreStaleAfterOptIn && !issuedAt.IsZero() {
+				consent, cerr := store.MarketingTx(r.Context(), tx, user)
+				if cerr != nil {
+					return cerr
+				}
+				optedIn := consent.OptedIn
+				var latestOptIn *time.Time
+				if consent.OptedIn && consent.SetAt != nil {
+					t := consent.SetAt.UTC()
+					latestOptIn = &t
+				}
+				if h.inbox.cfg.Profiles != nil {
+					prof, perr := h.inbox.cfg.Profiles.GetTx(r.Context(), tx, scope, user)
+					if perr != nil && !errors.Is(perr, profiles.ErrNotFound) {
+						return perr
+					}
+					if perr == nil && prof.ErasedAt == nil && prof.Consent.EmailMarketing {
+						optedIn = true
+						if prof.Consent.ConsentedAt != nil {
+							t := prof.Consent.ConsentedAt.UTC()
+							if latestOptIn == nil || t.After(*latestOptIn) {
+								latestOptIn = &t
+							}
+						}
+					}
+				}
+				if optedIn && latestOptIn != nil && issuedAt.Before(*latestOptIn) {
+					return nil
+				}
 			}
-		}
-		if err == nil {
-			err = store.SetMarketing(r.Context(), user, false)
-		}
+			if err := store.SetMarketingTx(r.Context(), tx, user, false); err != nil {
+				return err
+			}
+			if h.inbox.cfg.Profiles != nil {
+				if err := h.inbox.cfg.Profiles.RevokeChannelConsentTx(r.Context(), tx, scope, user, outbox.ChannelEmail, "one_click_unsubscribe"); err != nil {
+					return err
+				}
+			}
+			if h.inbox.cfg.Outbox != nil {
+				if err := h.inbox.cfg.Outbox.SuppressTx(r.Context(), tx, scope, outbox.ChannelEmail, user, "", outbox.ReasonUnsubscribe, "one_click_unsubscribe"); err != nil {
+					return err
+				}
+				if _, err := h.inbox.cfg.Outbox.CancelQueuedTx(r.Context(), tx, scope, outbox.ChannelEmail, user, "", []string{outbox.ClassificationMarketing, outbox.ClassificationOutreach}, outbox.ReasonUnsubscribe); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	}
 	if err != nil {
 		h.inbox.log.ErrorContext(r.Context(), "inbox request failed", "op", "unsubscribe", "error", err)

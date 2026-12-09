@@ -103,8 +103,9 @@ type Config struct {
 
 // EraseParams configures optional address erasure passed to Backend.EraseUser.
 type EraseParams struct {
-	Email string `json:"email,omitempty"`
-	Phone string `json:"phone,omitempty"`
+	Email         string `json:"email,omitempty"`
+	Phone         string `json:"phone,omitempty"`
+	DiscordUserID string `json:"discord_user_id,omitempty"`
 }
 
 // PollListParams holds parsed filter options passed to Backend.ListPolls.
@@ -146,6 +147,10 @@ type Backend interface {
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
+
+	RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error)
+	ListSuppressions(ctx context.Context, opts ListSuppressionsOptions) ([]Suppression, error)
+	LiftSuppression(ctx context.Context, req LiftSuppressionRequest) (int64, error)
 }
 
 // Client is a safe-for-concurrent-use unified handle for User Intelligence,
@@ -186,13 +191,14 @@ func (c *Client) Ready(ctx context.Context) error {
 
 // --- Profiles ---
 
-// ProfileUpsert updates traits, billing snapshot, and/or consent flags on a
-// customer profile via PUT /v1/profiles/{user_id}.
+// ProfileUpsert updates traits, billing snapshot, consent flags, and/or IANA
+// timezone on a customer profile via PUT /v1/profiles/{user_id}.
 type ProfileUpsert struct {
-	UserID  string            `json:"-"`
-	Traits  map[string]any    `json:"traits,omitempty"`
-	Billing *profiles.Billing `json:"billing,omitempty"`
-	Consent *profiles.Consent `json:"consent,omitempty"`
+	UserID   string            `json:"-"`
+	Traits   map[string]any    `json:"traits,omitempty"`
+	Billing  *profiles.Billing `json:"billing,omitempty"`
+	Consent  *profiles.Consent `json:"consent,omitempty"`
+	Timezone string            `json:"timezone,omitempty"`
 }
 
 // UpsertProfile creates or updates a customer profile.
@@ -225,6 +231,12 @@ func WithEraseEmail(email string) EraseOption {
 // WithErasePhone also erases outbox records addressed to phone in the same transaction.
 func WithErasePhone(phone string) EraseOption {
 	return func(p *EraseParams) { p.Phone = strings.TrimSpace(phone) }
+}
+
+// WithEraseDiscordUserID also erases outbox and suppression records addressed
+// to discordUserID in the same transaction.
+func WithEraseDiscordUserID(discordUserID string) EraseOption {
+	return func(p *EraseParams) { p.DiscordUserID = strings.TrimSpace(discordUserID) }
 }
 
 // EraseUser triggers atomic cross-subsystem GDPR erasure.
