@@ -1,5 +1,12 @@
 export { createInboxClient, type InboxClient, type InboxClientOptions } from "./client.js"
-export { InboxError, readInboxError, toInboxError, type InboxErrorCode } from "./errors.js"
+export {
+  InboxError,
+  UserIntelligenceError,
+  readInboxError,
+  toInboxError,
+  type InboxErrorCode,
+} from "./errors.js"
+export type { BaseClientOptions } from "./headers.js"
 export { FEEDBACK_MAX_LENGTH } from "./types.js"
 export type {
   FeedbackAnswer,
@@ -44,3 +51,11 @@ export {
   type EmailCategoryAnalytics,
   type EmailFailureSummary,
 } from "../analytics.js"
+export {
+  createBehaviorClient,
+  type BehaviorClient,
+  type BehaviorClientOptions,
+  type BehaviorEventInput,
+  type BehaviorRecordResult,
+  type BehaviorSubject,
+} from "../behavior.js"

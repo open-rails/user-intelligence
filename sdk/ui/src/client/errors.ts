@@ -27,6 +27,10 @@ export class InboxError extends Error {
   }
 }
 
+/** Alias for InboxError for standalone / multi-subsystem User Intelligence clients. */
+export const UserIntelligenceError = InboxError
+export type UserIntelligenceError = InboxError
+
 /** Reads the {"error":{"code","message"}} envelope of a failed response. */
 export async function readInboxError(res: Response): Promise<InboxError> {
   let body: unknown

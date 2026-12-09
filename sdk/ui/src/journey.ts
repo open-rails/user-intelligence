@@ -1,3 +1,5 @@
+import type { BaseClientOptions } from "./client/headers.js"
+
 export type JourneyEventKind = "page_viewed" | "cta_clicked" | "auth_started" | "auth_completed"
 
 export interface JourneyAttribution {
@@ -14,17 +16,11 @@ export interface JourneyStorage {
   removeItem(key: string): void
 }
 
-export interface JourneyTrackerOptions {
-  /** Base URL where the journey HTTP handler is mounted, such as "/api/journey". */
-  baseUrl: string
-  /** Returns the signed-in user's bearer access token, or null/undefined when anonymous. */
-  getAccessToken?: () => string | null | undefined | Promise<string | null | undefined>
+export interface JourneyTrackerOptions extends BaseClientOptions {
   /** First-party storage for visitor_id; defaults to sessionStorage with in-memory fallback. */
   storage?: JourneyStorage
   /** Storage key for visitor_id; defaults to "openrails.journey.visitor_id". */
   storageKey?: string
-  /** Custom fetch implementation; defaults to globalThis.fetch. */
-  fetch?: typeof fetch
 }
 
 export interface TrackPageViewInput {
@@ -172,10 +168,17 @@ export function createJourneyTracker(options: JourneyTrackerOptions): JourneyTra
   }
 
   const buildHeaders = async (): Promise<Headers> => {
-    const headers = new Headers({
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    })
+    let headers = new Headers()
+    if (options.headers) {
+      try {
+        const extra = typeof options.headers === "function" ? await options.headers() : options.headers
+        headers = new Headers(extra)
+      } catch {
+        // Never throw from custom header retrieval during passive tracking.
+      }
+    }
+    headers.set("Accept", "application/json")
+    headers.set("Content-Type", "application/json")
     if (options.getAccessToken) {
       try {
         const token = await options.getAccessToken()
@@ -185,6 +188,9 @@ export function createJourneyTracker(options: JourneyTrackerOptions): JourneyTra
       } catch {
         // Never throw from token retrieval during passive tracking.
       }
+    }
+    if (!headers.has("Authorization") && options.apiKey && options.apiKey.trim() !== "") {
+      headers.set("Authorization", `Bearer ${options.apiKey.trim()}`)
     }
     return headers
   }

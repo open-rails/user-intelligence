@@ -15,8 +15,61 @@ User Intelligence is the CRM and unified customer core of a site's customers: th
 | `polls` / `polls/postgres` | Single-select and multi-select polls (`max_choices >= 1`), optional external subject attachment, authenticated or privacy-preserving anonymous voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure. |
 | `profiles` / `profiles/postgres` | Unified customer profiles: bounded non-PII JSONB traits, billing state snapshot, per-channel and per-topic opt-in consent, proactive outreach guardrails (`CanSendProactive`), rolling 30-day send counters, and erasure tombstones fencing future writes. |
 | `behavior` / `behavior/postgres` | Unified customer behavioral event plane absorbing content interactions (views, progress, completions, favorites, reactions, searches, reports) and buying-funnel events, with high-entropy 32-byte SHA-256 visitor hashing, PII-stripped JSONB properties, `POST /events` + `POST /identify` HTTP handler, user memory timelines (`ListByUser`), recent-subject aggregation (`RecentSubjects`), erasure, and bounded `SKIP LOCKED` retention pruning. |
+| `server` / `cmd/user-intelligence-server` | Standalone external HTTP service with scope-bound API key auth (`service`, `ingest`, `admin`), `X-UI-Expected-Scope` / `X-UI-Bound-Scope` scope-binding guard, `/livez` + `/readyz` probes, atomic cross-subsystem GDPR erasure (`DELETE /v1/profiles/{user_id}`), and REST endpoints for every subsystem. |
+| `client` | Thin, zero-PostgreSQL Go remote client SDK (`github.com/open-rails/user-intelligence/client`) with scope-binding verification, typed `*APIError`, and no-redirect HTTP transport. |
+| `webhook` | Stdlib-only, zero-PostgreSQL HMAC-SHA256 signed outbound webhook dispatcher and verifier (`X-UI-Timestamp`, `X-UI-Signature: v1=...`, replay protection, SSRF-safe dialer, no redirects). |
 | `adapters/authkit` | Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit identity, directory lookups, and `Deps.OnPurge` erasure to User Intelligence without coupling the core module to AuthKit. |
-| `sdk/ui` | `@openrails/user-intelligence-ui`: browser clients, React hooks, and components for the inbox, feedback, journey tracker, polls, and email analytics. |
+| `sdk/ui` | `@openrails/user-intelligence-ui`: browser clients, React hooks, and components for the inbox, feedback, behavior event plane, journey tracker, polls, and email analytics. |
+
+## Deployment Modes
+
+User Intelligence supports two deployment modes — matching how `openrails` runs as an external billing-server while keeping embedded stores usable locally:
+
+### 1. Standalone / Hosted Intelligence Server (Recommended for multi-service & SaaS hosts)
+
+Run `cmd/user-intelligence-server` as an external service backed by its own PostgreSQL database. Host backends talk to it over HTTP using the thin, zero-PostgreSQL Go client (`github.com/open-rails/user-intelligence/client`), verify signed outbound webhooks with `github.com/open-rails/user-intelligence/webhook`, and send browser telemetry directly with `@openrails/user-intelligence-ui`.
+
+```bash
+DATABASE_URL="postgres://user:pass@localhost:5432/userintel?sslmode=disable" \
+UI_SCHEMA="crm" \
+UI_LISTEN_ADDR=":8090" \
+UI_AUTO_MIGRATE="true" \
+UI_API_KEYS='[{"scope":"site-main","role":"service","secret":"ui_svc_..."},{"scope":"site-main","role":"ingest","secret":"ui_ing_..."},{"scope":"site-main","role":"admin","secret":"ui_adm_..."}]' \
+go run ./cmd/user-intelligence-server
+```
+
+`UI_API_KEYS` accepts either a JSON array of `server.APIKey` objects (`secret` or pre-hashed `secret_hash`) or comma-separated `scope:role:secret` entries.
+
+Every authenticated request verifies its bearer API key with constant-time SHA-256 comparison, checks `X-UI-Expected-Scope` against the key's bound scope (`403 scope_mismatch` before executing any handler), and echoes `X-UI-Bound-Scope: <scope>` on responses.
+
+```go
+uiClient, err := client.New(client.Config{
+	BaseURL:       "https://intelligence.example.com",
+	APIKey:        os.Getenv("UI_SERVICE_KEY"),
+	ExpectedScope: "site-main",
+})
+_, err = uiClient.UpsertProfile(ctx, client.ProfileUpsert{
+	UserID:  userID,
+	Traits:  map[string]any{"tier": "pro"},
+	Billing: &profiles.Billing{Status: "active", PlanKey: "pro_monthly", Active: true},
+	Consent: &profiles.Consent{EmailMarketing: true, ProactiveOutreach: true},
+})
+// Atomic cross-subsystem GDPR erasure in one PostgreSQL transaction:
+err = uiClient.EraseUser(ctx, userID, client.WithEraseEmail(email))
+```
+
+Signed outbound webhooks to host backends use HMAC-SHA256 over `"<unix-timestamp>.<bodyBytes>"` (`X-UI-Timestamp`, `X-UI-Signature: v1=<hex>`, `X-UI-Event`, `X-UI-Delivery-Id`, `X-UI-Scope`):
+
+```go
+if err := webhook.Verify(endpointSecret, r.Header, rawBody, webhook.DefaultMaxSkew); err != nil {
+	http.Error(w, "invalid signature", http.StatusUnauthorized)
+	return
+}
+```
+
+### 2. Embedded Library Mode (Local / In-Process)
+
+Hosts that prefer running User Intelligence in-process against their own PostgreSQL pool apply all seven schema chains in one call with `userintelligence.Migrate(ctx, pool, "crm")` and wire the `*/postgres` stores and HTTP handlers (`inbox.Inbox.Handler`, `behavior.Handler`, `journey.Handler`, `polls.Handler`, `polls.AdminHandler`, `outbox.Outbox.AnalyticsHandler`) directly onto their own router.
 
 ## Mounting the inbox
 

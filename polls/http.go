@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	hnotify "github.com/open-rails/helpers/notify"
 )
 
 // Viewer is who a polls HTTP request belongs to, as determined by the host.
@@ -46,7 +44,7 @@ const MaxVoteBodyBytes = 8 << 10
 const (
 	CodeUnauthenticated = "unauthenticated"
 	CodeNotFound        = "not_found"
-	CodeInvalidRequest  = hnotify.CodeInvalidRequest
+	CodeInvalidRequest  = "invalid_request"
 	CodeInvalidOption   = "invalid_option"
 	CodeTooManyChoices  = "too_many_choices"
 	CodePollClosed      = "poll_closed"

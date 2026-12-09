@@ -1,4 +1,5 @@
 import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./client/errors.js"
+import { resolveClientHeaders, type BaseClientOptions } from "./client/headers.js"
 
 /** Supported preset lookback ranges for the email analytics summary endpoint. */
 export type EmailAnalyticsRange = "7d" | "30d" | "90d" | "all"
@@ -72,16 +73,7 @@ export interface EmailAnalyticsQueryOptions {
   recentFailuresLimit?: number
 }
 
-export interface EmailAnalyticsClientOptions {
-  /** Where the host mounted outbox.AnalyticsHandler, such as "/api/admin/email-analytics". */
-  baseUrl: string
-  /** Returns the operator's bearer token when authenticating via Authorization header. */
-  getAccessToken?: () => string | null | undefined | Promise<string | null | undefined>
-  /** Extra headers for every request; a function is read per request. */
-  headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
-  /** Custom fetch implementation; defaults to globalThis.fetch. */
-  fetch?: typeof fetch
-}
+export type EmailAnalyticsClientOptions = BaseClientOptions
 
 export interface EmailAnalyticsClient {
   /** Fetches the operator delivery, open/click engagement, and recovery funnel summary. */
@@ -106,15 +98,7 @@ export function createEmailAnalyticsClient(options: EmailAnalyticsClientOptions)
 
   const buildHeaders = async (signal?: AbortSignal): Promise<Headers> => {
     try {
-      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-      const headers = new Headers(extra)
-      headers.set("Accept", "application/json")
-      if (options.getAccessToken) {
-        const token = await options.getAccessToken()
-        if (token && token.trim() !== "") {
-          headers.set("Authorization", `Bearer ${token.trim()}`)
-        }
-      }
+      const { headers } = await resolveClientHeaders(options, false)
       return headers
     } catch (error) {
       if (signal?.aborted) throw error

@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/open-rails/helpers/notify"
 )
 
 const (
@@ -126,13 +125,13 @@ func Validate(in Input) (Input, error) {
 	return in, nil
 }
 
-// CustomerID returns a customer ID in its stored spelling (notify.CanonicalID).
+// CustomerID returns a customer ID in its canonical lowercase UUID spelling.
 func CustomerID(id string) (string, error) {
-	id, err := notify.CanonicalID(id)
-	if err != nil {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
 		return "", fmt.Errorf("%w: customer ID must be a nonzero UUID", ErrInvalid)
 	}
-	return id, nil
+	return u.String(), nil
 }
 
 // ValidateSubject accepts nil or a whole reference.

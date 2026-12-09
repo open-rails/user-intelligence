@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/google/uuid"
 )
 
 // EventKind identifies one canonical step in the buying funnel.
@@ -313,13 +313,13 @@ func ValidateVisitorToken(token string) (string, error) {
 	return token, nil
 }
 
-// ValidateUserID canonicalizes a non-empty user UUID via helpers/notify.CanonicalID.
+// ValidateUserID canonicalizes a non-empty user UUID to lowercase hyphenated form.
 func ValidateUserID(id string) (string, error) {
-	c, err := hnotify.CanonicalID(id)
-	if err != nil {
+	u, err := uuid.Parse(id)
+	if err != nil || u == uuid.Nil {
 		return "", fmt.Errorf("%w: user ID must be a nonzero UUID", ErrInvalid)
 	}
-	return c, nil
+	return u.String(), nil
 }
 
 // NormalizeCountry validates an optional ISO-3166-1 alpha-2 country code.

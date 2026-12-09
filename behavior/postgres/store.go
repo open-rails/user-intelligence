@@ -496,16 +496,25 @@ ORDER BY a.last_occurred_at DESC, a.subject_system ASC, a.subject_type ASC, a.su
 // any of the deleted visitor hashes inside the host's account-erasure
 // transaction. Satisfies inbox.UserEraser.
 func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+	_, err := s.EraseUserReturningHashesTx(ctx, tx, scope, userID)
+	return err
+}
+
+// EraseUserReturningHashesTx performs EraseUserTx and returns the deleted
+// 32-byte visitor hashes so callers (such as standalone cross-subsystem GDPR
+// erasure) can also erase anonymous pre-login poll votes in the same
+// transaction.
+func (s *Store) EraseUserReturningHashesTx(ctx context.Context, tx pgx.Tx, scope, userID string) ([][]byte, error) {
 	if tx == nil {
-		return fmt.Errorf("%w: transaction required", behavior.ErrInvalid)
+		return nil, fmt.Errorf("%w: transaction required", behavior.ErrInvalid)
 	}
 	scope, err := behavior.ValidateScope(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	uid, err := behavior.ValidateUserID(userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	linkRows, err := tx.Query(ctx,
@@ -513,28 +522,28 @@ func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string
 		scope, uid,
 	)
 	if err != nil {
-		return fmt.Errorf("behavior: erase visitor links: %w", err)
+		return nil, fmt.Errorf("behavior: erase visitor links: %w", err)
 	}
 	hashes, err := pgx.CollectRows(linkRows, pgx.RowTo[[]byte])
 	if err != nil {
-		return fmt.Errorf("behavior: collect erased visitor hashes: %w", err)
+		return nil, fmt.Errorf("behavior: collect erased visitor hashes: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM `+s.events+` WHERE scope=$1 AND user_id=$2`,
 		scope, uid,
 	); err != nil {
-		return fmt.Errorf("behavior: erase user events: %w", err)
+		return nil, fmt.Errorf("behavior: erase user events: %w", err)
 	}
 	if len(hashes) > 0 {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM `+s.events+` WHERE scope=$1 AND visitor_hash = ANY($2::bytea[])`,
 			scope, hashes,
 		); err != nil {
-			return fmt.Errorf("behavior: erase visitor events: %w", err)
+			return nil, fmt.Errorf("behavior: erase visitor events: %w", err)
 		}
 	}
-	return nil
+	return hashes, nil
 }
 
 // Prune deletes expired unlinked events (default 30d), expired user-linked

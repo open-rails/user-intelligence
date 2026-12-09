@@ -1,0 +1,974 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/feedback"
+	"github.com/open-rails/user-intelligence/journey"
+	"github.com/open-rails/user-intelligence/polls"
+	"github.com/open-rails/user-intelligence/profiles"
+)
+
+const (
+	testUserAlice = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	testScopeA    = "site-alpha"
+	testScopeB    = "site-beta"
+	testSvcKey    = "ui_svc_alpha_secret_123"
+	testIngestKey = "ui_ing_alpha_secret_456"
+	testAdminKey  = "ui_adm_alpha_secret_789"
+	testBetaKey   = "ui_svc_beta_secret_000"
+)
+
+// --- In-memory mock stores ---
+
+type memProfileStore struct {
+	mu      sync.Mutex
+	items   map[string]profiles.Profile
+	erased  map[string]bool
+	calls   int
+	nowFunc func() time.Time
+}
+
+func newMemProfileStore() *memProfileStore {
+	return &memProfileStore{
+		items:   map[string]profiles.Profile{},
+		erased:  map[string]bool{},
+		nowFunc: time.Now,
+	}
+}
+
+func (m *memProfileStore) key(scope, userID string) string { return scope + ":" + userID }
+
+func (m *memProfileStore) Get(_ context.Context, scope, userID string) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	p, ok := m.items[m.key(scope, userID)]
+	if !ok {
+		return profiles.Profile{}, profiles.ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *memProfileStore) UpsertTraits(_ context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	k := m.key(scope, userID)
+	if m.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	clean, err := profiles.ValidateTraits(traits)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	now := m.nowFunc().UTC()
+	p, ok := m.items[k]
+	if !ok {
+		p = profiles.Profile{Scope: scope, UserID: userID, CreatedAt: now}
+	}
+	if p.Traits == nil && len(clean) > 0 {
+		p.Traits = map[string]any{}
+	}
+	for tk, tv := range clean {
+		if tv == nil {
+			delete(p.Traits, tk)
+		} else {
+			p.Traits[tk] = tv
+		}
+	}
+	p.UpdatedAt = now
+	m.items[k] = p
+	return p, nil
+}
+
+func (m *memProfileStore) UpdateBilling(_ context.Context, scope, userID string, b profiles.Billing) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	k := m.key(scope, userID)
+	if m.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	vb, err := profiles.ValidateBilling(b)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	now := m.nowFunc().UTC()
+	p, ok := m.items[k]
+	if !ok {
+		p = profiles.Profile{Scope: scope, UserID: userID, CreatedAt: now}
+	}
+	p.Billing = vb
+	p.UpdatedAt = now
+	m.items[k] = p
+	return p, nil
+}
+
+func (m *memProfileStore) SetConsent(_ context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	k := m.key(scope, userID)
+	if m.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	vc, err := profiles.ValidateConsent(c)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	now := m.nowFunc().UTC()
+	p, ok := m.items[k]
+	if !ok {
+		p = profiles.Profile{Scope: scope, UserID: userID, CreatedAt: now}
+	}
+	p.Consent = vc
+	p.UpdatedAt = now
+	m.items[k] = p
+	return p, nil
+}
+
+func (m *memProfileStore) EraseUser(_ context.Context, scope, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := m.key(scope, userID)
+	now := m.nowFunc().UTC()
+	m.erased[k] = true
+	p := m.items[k]
+	p.Scope = scope
+	p.UserID = userID
+	p.Traits = nil
+	p.Billing = profiles.Billing{}
+	p.Consent = profiles.Consent{}
+	p.ErasedAt = &now
+	p.UpdatedAt = now
+	m.items[k] = p
+	return nil
+}
+
+type memBehaviorStore struct {
+	mu     sync.Mutex
+	events []behavior.Event
+	links  map[string]string // scope:hexhash -> userID
+	erased []string
+}
+
+func newMemBehaviorStore() *memBehaviorStore {
+	return &memBehaviorStore{links: map[string]string{}}
+}
+
+func (m *memBehaviorStore) Record(_ context.Context, in behavior.EventInput) (behavior.Event, error) {
+	ev, err := behavior.Validate(in)
+	if err != nil {
+		return behavior.Event{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ev.ID = uuid.NewString()
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now().UTC()
+	}
+	if ev.UserID == "" && len(ev.VisitorHash) > 0 {
+		if uid, ok := m.links[ev.Scope+":"+hex.EncodeToString(ev.VisitorHash)]; ok {
+			ev.UserID = uid
+		}
+	}
+	m.events = append(m.events, ev)
+	return ev, nil
+}
+
+func (m *memBehaviorStore) RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error) {
+	out := make([]behavior.Event, 0, len(inputs))
+	for _, in := range inputs {
+		ev, err := m.Record(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func (m *memBehaviorStore) Identify(_ context.Context, scope, userID, visitorToken string) (int64, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return 0, err
+	}
+	uid, err := behavior.ValidateUserID(userID)
+	if err != nil {
+		return 0, err
+	}
+	tok, err := behavior.ValidateVisitorToken(visitorToken)
+	if err != nil {
+		return 0, err
+	}
+	h := behavior.HashVisitor(scope, tok)
+	hexH := hex.EncodeToString(h)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.links[scope+":"+hexH] = uid
+	var n int64
+	for i := range m.events {
+		if m.events[i].Scope == scope && m.events[i].UserID == "" && bytes.Equal(m.events[i].VisitorHash, h) {
+			m.events[i].UserID = uid
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *memBehaviorStore) ListByUser(_ context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]behavior.Event, 0)
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if ev.Scope != scope || ev.UserID != userID {
+			continue
+		}
+		if len(opts.Kinds) > 0 && !slices.Contains(opts.Kinds, ev.Kind) {
+			continue
+		}
+		if opts.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != opts.SubjectSystem) {
+			continue
+		}
+		if !opts.Before.IsZero() && !ev.OccurredAt.Before(opts.Before) {
+			continue
+		}
+		out = append(out, ev)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *memBehaviorStore) RecentSubjects(_ context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bySubj := map[behavior.Subject]*behavior.RecentSubject{}
+	for _, ev := range m.events {
+		if ev.Scope != scope || ev.UserID != userID || ev.Subject == nil {
+			continue
+		}
+		if system != "" && ev.Subject.System != system {
+			continue
+		}
+		if len(kinds) > 0 && !slices.Contains(kinds, ev.Kind) {
+			continue
+		}
+		rs, ok := bySubj[*ev.Subject]
+		if !ok {
+			rs = &behavior.RecentSubject{Subject: *ev.Subject}
+			bySubj[*ev.Subject] = rs
+		}
+		rs.EventCount++
+		if ev.OccurredAt.After(rs.LastOccurredAt) {
+			rs.LastOccurredAt = ev.OccurredAt
+			rs.LastKind = ev.Kind
+			rs.LastValue = ev.Value
+		}
+	}
+	out := make([]behavior.RecentSubject, 0, len(bySubj))
+	for _, rs := range bySubj {
+		out = append(out, *rs)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memBehaviorStore) EraseUser(_ context.Context, scope, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erased = append(m.erased, scope+":"+userID)
+	kept := m.events[:0]
+	for _, ev := range m.events {
+		if ev.Scope == scope && ev.UserID == userID {
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	m.events = kept
+	return nil
+}
+
+type memFeedbackStore struct {
+	mu      sync.Mutex
+	answers []feedback.Answer
+	scopes  []string
+	erased  []string
+}
+
+func (m *memFeedbackStore) Record(_ context.Context, scope string, in feedback.Input) (feedback.Answer, error) {
+	in, err := feedback.Validate(in)
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := in.ID
+	if id == "" {
+		id = uuid.NewString()
+	}
+	created := in.CreatedAt
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	ans := feedback.Answer{
+		ID:         id,
+		CustomerID: in.CustomerID,
+		Prompt:     in.Prompt,
+		Subject:    in.Subject,
+		Text:       in.Text,
+		Producer:   in.Producer,
+		CreatedAt:  created,
+	}
+	m.answers = append(m.answers, ans)
+	m.scopes = append(m.scopes, scope)
+	return ans, nil
+}
+
+func (m *memFeedbackStore) List(_ context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []feedback.Answer{}
+	for i := len(m.answers) - 1; i >= 0; i-- {
+		if m.scopes[i] != scope {
+			continue
+		}
+		a := m.answers[i]
+		if opts.Prompt != "" && a.Prompt != opts.Prompt {
+			continue
+		}
+		if opts.CustomerID != "" && a.CustomerID != opts.CustomerID {
+			continue
+		}
+		if opts.Subject != nil && (a.Subject == nil || *a.Subject != *opts.Subject) {
+			continue
+		}
+		out = append(out, a)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return feedback.Page{Answers: out}, nil
+}
+
+func (m *memFeedbackStore) EraseUser(_ context.Context, scope, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erased = append(m.erased, scope+":"+userID)
+	now := time.Now().UTC()
+	for i := range m.answers {
+		if m.scopes[i] == scope && m.answers[i].CustomerID == userID {
+			m.answers[i].Text = ""
+			m.answers[i].Subject = nil
+			m.answers[i].ErasedAt = &now
+		}
+	}
+	return nil
+}
+
+type memJourneyStore struct {
+	mu     sync.Mutex
+	events []journey.Event
+	links  int
+	erased []string
+}
+
+func (m *memJourneyStore) Record(_ context.Context, in journey.EventInput) (journey.Event, error) {
+	ev, err := journey.Validate(in)
+	if err != nil {
+		return journey.Event{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ev.ID = uuid.NewString()
+	ev.OccurredAt = time.Now().UTC()
+	m.events = append(m.events, ev)
+	return ev, nil
+}
+
+func (m *memJourneyStore) Identify(_ context.Context, _, _, _ string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.links++
+	return 1, nil
+}
+
+func (m *memJourneyStore) EvaluateFunnel(_ context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+	norm, err := journey.ValidateEvaluateFunnelParams(p)
+	if err != nil {
+		return journey.EvaluatedFunnel{}, err
+	}
+	counts := make([]int64, len(norm.Steps))
+	for i := range counts {
+		counts[i] = int64(10 - i*3)
+	}
+	return journey.EvaluatedFunnel{
+		Slug:          norm.Slug,
+		WindowSeconds: norm.WindowSeconds,
+		Steps:         journey.ComputeEvaluatedSteps(norm.Steps, counts),
+	}, nil
+}
+
+func (m *memJourneyStore) EraseUser(_ context.Context, scope, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erased = append(m.erased, scope+":"+userID)
+	return nil
+}
+
+type memPollsStore struct {
+	mu        sync.Mutex
+	questions map[string]polls.Question
+	votes     map[string]map[string][]string // qid -> actor -> optionIDs
+	erased    []string
+}
+
+func newMemPollsStore() *memPollsStore {
+	return &memPollsStore{
+		questions: map[string]polls.Question{},
+		votes:     map[string]map[string][]string{},
+	}
+}
+
+func (m *memPollsStore) CreateQuestion(_ context.Context, in polls.CreateQuestionInput) (polls.Question, error) {
+	in, err := polls.ValidateCreateQuestion(in)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	qid := in.ID
+	if qid == "" {
+		qid = uuid.NewString()
+	}
+	now := time.Now().UTC()
+	liveAt := in.LiveAt
+	if liveAt.IsZero() {
+		liveAt = now
+	}
+	opts := make([]polls.Option, len(in.Options))
+	for i, o := range in.Options {
+		oid := o.ID
+		if oid == "" {
+			oid = uuid.NewString()
+		}
+		opts[i] = polls.Option{ID: oid, QuestionID: qid, Label: o.Label, ImageKey: o.ImageKey, Position: i}
+	}
+	q := polls.Question{
+		ID:              qid,
+		Scope:           in.Scope,
+		Question:        in.Question,
+		Language:        in.Language,
+		MaxChoices:      in.MaxChoices,
+		AllowVoteChange: in.AllowVoteChange,
+		IsActive:        *in.IsActive,
+		LiveAt:          liveAt,
+		ClosesAt:        in.ClosesAt,
+		Subject:         in.Subject,
+		Options:         opts,
+		ViewerChoices:   []string{},
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	m.questions[qid] = q
+	return q, nil
+}
+
+func (m *memPollsStore) CloseQuestion(_ context.Context, scope, questionID string) (polls.Question, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q, ok := m.questions[questionID]
+	if !ok || q.Scope != scope {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	now := time.Now().UTC()
+	q.IsActive = false
+	q.ClosesAt = &now
+	m.questions[questionID] = q
+	return q, nil
+}
+
+func (m *memPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []polls.Question{}
+	for _, q := range m.questions {
+		if q.Scope != opts.Scope {
+			continue
+		}
+		if !opts.IncludeInactive && !q.IsActive {
+			continue
+		}
+		out = append(out, m.withViewerChoices(q, opts.Viewer))
+	}
+	return out, nil
+}
+
+func (m *memPollsStore) GetQuestion(_ context.Context, scope, questionID string, viewer polls.ViewerRef) (polls.Question, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q, ok := m.questions[questionID]
+	if !ok || q.Scope != scope {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	return m.withViewerChoices(q, viewer), nil
+}
+
+func (m *memPollsStore) Vote(_ context.Context, in polls.VoteInput) (polls.Question, error) {
+	v, err := polls.ValidateVote(in)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q, ok := m.questions[v.QuestionID]
+	if !ok || q.Scope != v.Scope {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	actor := "u:" + v.UserID
+	if v.UserID == "" {
+		actor = "v:" + hex.EncodeToString(v.VisitorHash)
+	}
+	if m.votes[q.ID] == nil {
+		m.votes[q.ID] = map[string][]string{}
+	}
+	if _, existed := m.votes[q.ID][actor]; !existed {
+		q.TotalVoters++
+	}
+	m.votes[q.ID][actor] = v.OptionIDs
+	for i := range q.Options {
+		if slices.Contains(v.OptionIDs, q.Options[i].ID) {
+			q.Options[i].VoteCount++
+			q.TotalVotes++
+			q.Options[i].VoterShare = polls.ComputeVoterShare(q.Options[i].VoteCount, q.TotalVoters)
+		}
+	}
+	m.questions[q.ID] = q
+	q.ViewerChoices = append([]string(nil), v.OptionIDs...)
+	return q, nil
+}
+
+func (m *memPollsStore) withViewerChoices(q polls.Question, viewer polls.ViewerRef) polls.Question {
+	var actor string
+	if viewer.UserID != "" {
+		actor = "u:" + viewer.UserID
+	} else if viewer.VisitorToken != "" {
+		actor = "v:" + hex.EncodeToString(polls.HashVisitor(q.Scope, viewer.VisitorToken))
+	}
+	if actor != "" {
+		if ch, ok := m.votes[q.ID][actor]; ok {
+			q.ViewerChoices = append([]string(nil), ch...)
+		}
+	}
+	return q
+}
+
+func (m *memPollsStore) EraseUser(_ context.Context, scope, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erased = append(m.erased, scope+":"+userID)
+	return nil
+}
+
+// --- Test Harness ---
+
+type testEnv struct {
+	srv      *httptest.Server
+	profiles *memProfileStore
+	behavior *memBehaviorStore
+	feedback *memFeedbackStore
+	journey  *memJourneyStore
+	polls    *memPollsStore
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	prof := newMemProfileStore()
+	beh := newMemBehaviorStore()
+	fb := &memFeedbackStore{}
+	jrn := &memJourneyStore{}
+	pl := newMemPollsStore()
+
+	adminDigest := sha256.Sum256([]byte(testAdminKey))
+	s, err := New(Config{
+		Keys: []APIKey{
+			{Scope: testScopeA, Secret: testSvcKey, Role: RoleService, Name: "alpha-service"},
+			{Scope: testScopeA, Secret: testIngestKey, Role: RoleIngest, Name: "alpha-ingest"},
+			{Scope: testScopeA, SecretHash: hex.EncodeToString(adminDigest[:]), Role: RoleAdmin, Name: "alpha-admin"},
+			{Scope: testScopeB, Secret: testBetaKey, Role: RoleService, Name: "beta-service"},
+		},
+		Profiles:      prof,
+		Behavior:      beh,
+		Feedback:      fb,
+		Journey:       jrn,
+		JourneyFunnel: jrn,
+		Polls:         pl,
+		PollsAdmin:    pl,
+	})
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	return &testEnv{
+		srv:      ts,
+		profiles: prof,
+		behavior: beh,
+		feedback: fb,
+		journey:  jrn,
+		polls:    pl,
+	}
+}
+
+func doReq(t *testing.T, method, url, token string, headers map[string]string, body any) *http.Response {
+	t.Helper()
+	var rdr *bytes.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s %s: %v", method, url, err)
+	}
+	return resp
+}
+
+func decodeErrorCode(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	return env.Error.Code
+}
+
+func TestHealthAuthRolesAndScopeBinding(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Unauthenticated /livez and /readyz return 200.
+	for _, path := range []string{"/livez", "/readyz"} {
+		resp := doReq(t, http.MethodGet, env.srv.URL+path, "", nil, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	// Missing API key -> 401.
+	resp := doReq(t, http.MethodGet, env.srv.URL+"/v1/profiles/"+testUserAlice, "", nil, nil)
+	code := decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || code != CodeUnauthenticated {
+		t.Fatalf("missing key: status=%d code=%q", resp.StatusCode, code)
+	}
+
+	// Invalid API key -> 401.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/profiles/"+testUserAlice, "wrong-key", nil, nil)
+	code = decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || code != CodeUnauthenticated {
+		t.Fatalf("bad key: status=%d code=%q", resp.StatusCode, code)
+	}
+
+	// Wrong role (ingest key calling profiles) -> 403 forbidden.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/profiles/"+testUserAlice, testIngestKey, nil, nil)
+	code = decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || code != CodeForbidden {
+		t.Fatalf("wrong role: status=%d code=%q", resp.StatusCode, code)
+	}
+	if got := resp.Header.Get(HeaderBoundScope); got != testScopeA {
+		t.Fatalf("X-UI-Bound-Scope = %q, want %q", got, testScopeA)
+	}
+
+	// X-UI-Expected-Scope mismatch -> 403 scope_mismatch BEFORE hitting store!
+	callsBefore := env.profiles.calls
+	resp = doReq(t, http.MethodPut, env.srv.URL+"/v1/profiles/"+testUserAlice, testSvcKey, map[string]string{
+		HeaderExpectedScope: testScopeB,
+	}, map[string]any{"traits": map[string]any{"tier": "pro"}})
+	code = decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || code != CodeScopeMismatch {
+		t.Fatalf("scope mismatch: status=%d code=%q", resp.StatusCode, code)
+	}
+	if got := resp.Header.Get(HeaderBoundScope); got != testScopeA {
+		t.Fatalf("X-UI-Bound-Scope on mismatch = %q, want %q", got, testScopeA)
+	}
+	if env.profiles.calls != callsBefore {
+		t.Fatalf("profile store was called despite scope mismatch")
+	}
+
+	// Pre-hashed admin key authenticates and echoes X-UI-Bound-Scope.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/feedback", testAdminKey, map[string]string{
+		HeaderExpectedScope: testScopeA,
+	}, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin key GET /v1/feedback = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get(HeaderBoundScope); got != testScopeA {
+		t.Fatalf("X-UI-Bound-Scope = %q, want %q", got, testScopeA)
+	}
+}
+
+func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Profiles upsert + get.
+	resp := doReq(t, http.MethodPut, env.srv.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"traits":  map[string]any{"locale": "en", "tier": "pro"},
+		"billing": map[string]any{"status": "active", "plan_key": "pro_monthly", "active": true},
+		"consent": map[string]any{"email_marketing": true, "proactive_outreach": true, "topics": map[string]bool{"tips": true}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile = %d, want 200", resp.StatusCode)
+	}
+	var p profiles.Profile
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		t.Fatalf("decode profile: %v", err)
+	}
+	resp.Body.Close()
+	if p.Scope != testScopeA || p.Traits["tier"] != "pro" || !p.Billing.Active || !p.Consent.ProactiveOutreach {
+		t.Fatalf("unexpected profile: %+v", p)
+	}
+
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET profile = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 2. Behavior single (ingest key anonymous) + identify + batch + list + summary.
+	visitorTok := "visitor_token_high_entropy_012345"
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+		"kind":       "content_viewed",
+		"visitor_id": visitorTok,
+		"subject":    map[string]any{"system": "contentkit", "type": "post", "id": "post_1"},
+		"surface":    "web",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST behavior single = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Identify stitches anonymous event to Alice.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
+		"user_id":       testUserAlice,
+		"visitor_token": visitorTok,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST behavior identify = %d, want 200", resp.StatusCode)
+	}
+	var idResp struct {
+		Backfilled int64 `json:"backfilled"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&idResp)
+	resp.Body.Close()
+	if idResp.Backfilled != 1 {
+		t.Fatalf("backfilled = %d, want 1", idResp.Backfilled)
+	}
+
+	// Batch record with service key.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"kind": "content_completed", "user_id": testUserAlice, "subject": map[string]any{"system": "contentkit", "type": "post", "id": "post_1"}},
+			{"kind": "search_performed", "user_id": testUserAlice, "properties": map[string]any{"query": "go"}},
+		},
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST behavior batch = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// List user behavior.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/behavior/users/"+testUserAlice+"/events?limit=2", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET behavior events = %d, want 200", resp.StatusCode)
+	}
+	var listResp struct {
+		Events     []behavior.Event `json:"events"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listResp)
+	resp.Body.Close()
+	if len(listResp.Events) != 2 || listResp.NextCursor == "" {
+		t.Fatalf("unexpected behavior list: len=%d next_cursor=%q", len(listResp.Events), listResp.NextCursor)
+	}
+
+	// Behavior summary.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/behavior/users/"+testUserAlice+"/summary?subject_system=contentkit", testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET behavior summary = %d, want 200", resp.StatusCode)
+	}
+	var summary behavior.UserSummary
+	_ = json.NewDecoder(resp.Body).Decode(&summary)
+	resp.Body.Close()
+	if summary.TotalEvents != 2 || len(summary.RecentSubjects) != 1 || summary.RecentSubjects[0].EventCount != 2 {
+		t.Fatalf("unexpected behavior summary: %+v", summary)
+	}
+
+	// 3. Feedback record + list.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
+		"customer_id": testUserAlice,
+		"prompt":      "cancellation",
+		"subject":     map[string]any{"system": "openrails", "type": "subscription", "id": "sub_1"},
+		"text":        "Too expensive right now",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST feedback = %d, want 201", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/feedback?prompt=cancellation&subject_system=openrails&subject_type=subscription&subject_id=sub_1", testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET feedback = %d, want 200", resp.StatusCode)
+	}
+	var fbPage feedback.Page
+	_ = json.NewDecoder(resp.Body).Decode(&fbPage)
+	resp.Body.Close()
+	if len(fbPage.Answers) != 1 || fbPage.Answers[0].Text != "Too expensive right now" {
+		t.Fatalf("unexpected feedback page: %+v", fbPage)
+	}
+
+	// 4. Journey events + identify + funnels.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/events", testIngestKey, nil, map[string]any{
+		"kind":       "page_viewed",
+		"visitor_id": visitorTok,
+		"path":       "/pricing",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST journey event = %d, want 202", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/identify", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, map[string]any{"visitor_id": visitorTok})
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST journey identify = %d, want 204", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
+		"steps": []map[string]any{
+			{"name": "Landing", "kind": "page_viewed", "path": "/pricing"},
+			{"name": "CTA", "kind": "cta_clicked"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST journey funnels = %d, want 200", resp.StatusCode)
+	}
+	var evalRes journey.EvaluatedFunnel
+	_ = json.NewDecoder(resp.Body).Decode(&evalRes)
+	resp.Body.Close()
+	if len(evalRes.Steps) != 2 || evalRes.Steps[0].Actors != 10 {
+		t.Fatalf("unexpected funnel evaluation: %+v", evalRes)
+	}
+
+	// 5. Polls admin create -> customer list/vote -> admin close.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/admin/polls/questions", testAdminKey, nil, map[string]any{
+		"question":    "Favorite language?",
+		"max_choices": 1,
+		"options":     []map[string]any{{"label": "Go"}, {"label": "TypeScript"}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST admin polls = %d, want 201", resp.StatusCode)
+	}
+	var q polls.Question
+	_ = json.NewDecoder(resp.Body).Decode(&q)
+	resp.Body.Close()
+	if len(q.Options) != 2 {
+		t.Fatalf("expected 2 poll options, got %+v", q)
+	}
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/polls/questions/"+q.ID+"/vote", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, map[string]any{"option_ids": []string{q.Options[0].ID}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST poll vote = %d, want 200", resp.StatusCode)
+	}
+	var voted polls.Question
+	_ = json.NewDecoder(resp.Body).Decode(&voted)
+	resp.Body.Close()
+	if voted.TotalVoters != 1 || len(voted.ViewerChoices) != 1 || voted.ViewerChoices[0] != q.Options[0].ID {
+		t.Fatalf("unexpected voted poll: %+v", voted)
+	}
+
+	// 6. DELETE /v1/profiles/{user_id} erases across every configured store.
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE profile = %d, want 204", resp.StatusCode)
+	}
+	if len(env.behavior.erased) != 1 || len(env.feedback.erased) != 1 || len(env.journey.erased) != 1 || len(env.polls.erased) != 1 {
+		t.Fatalf("expected all subsystem stores to be erased: beh=%d fb=%d jrn=%d polls=%d",
+			len(env.behavior.erased), len(env.feedback.erased), len(env.journey.erased), len(env.polls.erased))
+	}
+
+	// Subsequent profile upsert must be fenced (403).
+	resp = doReq(t, http.MethodPut, env.srv.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"traits": map[string]any{"tier": "revived"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PUT erased profile = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestParseAPIKeysEnv(t *testing.T) {
+	keys, err := ParseAPIKeysEnv(`[{"scope":"site-a","role":"service","secret":"sec1"},{"scope":"site-b","role":"ingest","secret":"sec2"}]`)
+	if err != nil || len(keys) != 2 || keys[0].Scope != "site-a" || keys[1].Role != RoleIngest {
+		t.Fatalf("JSON ParseAPIKeysEnv: keys=%+v err=%v", keys, err)
+	}
+
+	keys, err = ParseAPIKeysEnv("site-a:service:sec1, site-a:admin:sec2")
+	if err != nil || len(keys) != 2 || keys[0].Secret != "sec1" || keys[1].Role != RoleAdmin {
+		t.Fatalf("CSV ParseAPIKeysEnv: keys=%+v err=%v", keys, err)
+	}
+
+	if _, err := ParseAPIKeysEnv("malformed-entry"); err == nil || !strings.Contains(err.Error(), "scope:role:secret") {
+		t.Fatalf("expected format error, got %v", err)
+	}
+}
