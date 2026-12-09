@@ -74,7 +74,7 @@ test("createPollsClient lists questions with filters, loads one question, and su
   const client = createPollsClient({
     baseUrl: "/api/polls/",
     getAccessToken: () => token,
-    getVisitorId: () => "vis-anon-1",
+    getAnonymousId: () => "anon-1",
     fetch: mockFetch,
   })
 
@@ -89,19 +89,19 @@ test("createPollsClient lists questions with filters, loads one question, and su
     "/api/polls/questions?language=en&subject_system=contentkit&subject_type=post&subject_id=post_42"
   )
   assert.equal(calls[0]?.headers.get("Authorization"), null)
-  assert.equal(calls[0]?.headers.get("X-Anonymous-Id"), "vis-anon-1")
+  assert.equal(calls[0]?.headers.get("X-Anonymous-Id"), "anon-1")
 
   // Anonymous getQuestion sends X-Anonymous-Id header and never puts anonymous_id in the URL.
   const anonLoaded = await client.getQuestion(sampleQuestion.id)
   assert.equal(anonLoaded.total_voters, 2)
   assert.equal(calls[1]?.url, `/api/polls/questions/${sampleQuestion.id}`)
-  assert.equal(calls[1]?.headers.get("X-Anonymous-Id"), "vis-anon-1")
+  assert.equal(calls[1]?.headers.get("X-Anonymous-Id"), "anon-1")
 
   // Anonymous vote sends anonymous_id in the JSON body.
   await client.vote(sampleQuestion.id, ["0193a6f2-0000-7000-8000-000000000011"])
   assert.deepEqual(calls[2]?.body, {
     option_ids: ["0193a6f2-0000-7000-8000-000000000011"],
-    anonymous_id: "vis-anon-1",
+    anonymous_id: "anon-1",
   })
 
   // Signed-in requests omit X-Anonymous-Id header and omit anonymous_id from URL and vote body.

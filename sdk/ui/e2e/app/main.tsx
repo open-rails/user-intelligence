@@ -9,9 +9,12 @@ import {
   NotificationBell,
   NotificationInbox,
   createEmailAnalyticsClient,
+  createEventTracker,
   createInboxClient,
+  useEventTracker,
   useNotificationInbox,
   useNotificationUnread,
+  type EventTracker,
   type InboxClient,
 } from "../../src/index.js"
 
@@ -35,7 +38,7 @@ const session = {
 
 declare global {
   interface Window {
-    uii: { client: InboxClient; signIn(id: string): void; signOut(): void }
+    uii: { client: InboxClient; events: EventTracker; signIn(id: string): void; signOut(): void }
   }
 }
 
@@ -75,6 +78,11 @@ function Feedback({ client }: { client: InboxClient }) {
   )
 }
 
+function EventsAutoIdentify({ tracker, userId }: { tracker: EventTracker; userId: string | null }) {
+  useEventTracker(tracker, { userId, authenticated: Boolean(userId) })
+  return <output data-testid="events-anonymous-id">{tracker.getAnonymousId()}</output>
+}
+
 function App() {
   const current = useSyncExternalStore(session.subscribe, session.get)
   // One client per signed-in user.
@@ -94,10 +102,19 @@ function App() {
       }),
     [current]
   )
-  window.uii = { client, signIn: (id) => session.set(id), signOut: () => session.set(null) }
+  const eventsTracker = useMemo(
+    () =>
+      createEventTracker({
+        baseUrl: "/api/v1",
+        headers: (): Record<string, string> => (current ? { Authorization: `Bearer ${current}` } : {}),
+      }),
+    [current]
+  )
+  window.uii = { client, events: eventsTracker, signIn: (id) => session.set(id), signOut: () => session.set(null) }
   return (
     <main>
       <output data-testid="session-user">{current ?? ""}</output>
+      {params.has("events") && <EventsAutoIdentify tracker={eventsTracker} userId={current} />}
       {params.has("notifications") && <Probe client={client} />}
       {params.has("unread-probe") && <UnreadProbe client={client} />}
       {params.has("feedback") && <Feedback key={current} client={client} />}

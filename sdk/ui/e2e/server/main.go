@@ -155,6 +155,30 @@ func main() {
 		return outbox.Operator{Scope: scope}, nil
 	}
 	mux.Handle("/api/admin/email-analytics/", http.StripPrefix("/api/admin/email-analytics", in.EmailAnalyticsHandler(identifyOperator)))
+	identifyEvents := func(r *http.Request) (behavior.Viewer, error) {
+		if user, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && user != "" {
+			return behavior.Viewer{Scope: scope, UserID: user}, nil
+		}
+		return behavior.Viewer{Scope: scope}, nil
+	}
+	mux.Handle("/api/v1/", http.StripPrefix("/api/v1", behavior.Handler(bstore, identifyEvents)))
+	mux.HandleFunc("GET /__fixture/events", func(w http.ResponseWriter, r *http.Request) {
+		user := strings.TrimSpace(r.URL.Query().Get("user"))
+		if user == "" {
+			http.Error(w, "user query parameter is required", http.StatusBadRequest)
+			return
+		}
+		events, err := bstore.ListByUser(r.Context(), scope, user, behavior.ListOptions{Limit: 100})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if events == nil {
+			events = []behavior.Event{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(events)
+	})
 	mux.HandleFunc("POST /__fixture/email", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID        string
