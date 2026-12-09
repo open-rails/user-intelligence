@@ -191,20 +191,20 @@ func TestBaselineRankingsPopularityAndFallback(t *testing.T) {
 	// Record one favorite on g_fav (weight 3.0) and one view on g_views (weight 1.0),
 	// plus an old event outside the 7d window.
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Scope: testScope, Event: behavior.KindContentFavorited, UserID: testAliceID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_fav"}, OccurredAt: now.Add(-2 * time.Hour),
 	})
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindContentViewed, UserID: testBobID,
+		Scope: testScope, Event: behavior.KindContentViewed, UserID: testBobID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_views"}, OccurredAt: now.Add(-2 * time.Hour),
 	})
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindCheckoutCompleted, UserID: testBobID,
+		Scope: testScope, Event: behavior.KindCheckoutCompleted, UserID: testBobID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_views"}, OccurredAt: now.Add(-20 * 24 * time.Hour),
 	})
 	// Inactive item events must never surface in rankings.
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindCheckoutCompleted, UserID: testAliceID,
+		Scope: testScope, Event: behavior.KindCheckoutCompleted, UserID: testAliceID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_inactive"}, OccurredAt: now.Add(-1 * time.Hour),
 	})
 
@@ -249,13 +249,13 @@ func TestBaselineRecommendAffinityExcludeAndColdStart(t *testing.T) {
 
 	// Alice favorited g_seen (mecha + sci-fi + studio-x).
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Scope: testScope, Event: behavior.KindContentFavorited, UserID: testAliceID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_seen"}, OccurredAt: now.Add(-1 * time.Hour),
 	})
 	// Bob made g_popular_romance popular globally.
 	for i := 0; i < 4; i++ {
 		beh.add(behavior.EventInput{
-			Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testBobID,
+			Scope: testScope, Event: behavior.KindContentFavorited, UserID: testBobID,
 			Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_popular_romance"}, OccurredAt: now.Add(-1 * time.Hour),
 		})
 	}
@@ -313,7 +313,7 @@ func TestBaselineSearchPersonalizedBoost(t *testing.T) {
 
 	// Alice loves mecha/sora.
 	beh.add(behavior.EventInput{
-		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Scope: testScope, Event: behavior.KindContentFavorited, UserID: testAliceID,
 		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_seed"}, OccurredAt: now.Add(-30 * time.Minute),
 	})
 

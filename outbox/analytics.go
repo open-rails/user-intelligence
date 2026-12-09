@@ -2,8 +2,10 @@ package outbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -31,20 +33,25 @@ const (
 	MaxSummaryRange = 365 * 24 * time.Hour
 )
 
-// DefaultConversionEvents are the journey event kinds or properties.event_type
-// values counted as re-subscribe / recovery conversions when
-// SummaryOptions.ConversionEvents is empty.
+// DefaultConversionEvents are the behavioral event kinds (or checkout_paid
+// properties.event_type values) counted as re-subscribe / recovery conversions
+// when SummaryOptions.ConversionEvents is empty.
 var DefaultConversionEvents = []string{
 	"checkout_paid",
 	"subscription_started",
 	"subscription_renewed",
+	"commerce.purchase",
+	"commerce.subscription_started",
+	"commerce.subscription_renewed",
 }
 
-// ConversionEvent is one user conversion timestamp supplied by a custom
-// AttributionQuery implementation.
+// ConversionEvent is one user conversion timestamp and optional monetary value
+// supplied by a custom AttributionQuery implementation.
 type ConversionEvent struct {
-	UserID     string
-	OccurredAt time.Time
+	UserID        string
+	OccurredAt    time.Time
+	Value         *float64
+	ValueCurrency string
 }
 
 // AttributionRequest describes the window and conversion event names requested
@@ -57,7 +64,7 @@ type AttributionRequest struct {
 }
 
 // AttributionQuery supplies conversion events from an external source (such as
-// a host's subscription table) when journey_events is not on the same database.
+// a host's subscription table) when behavior_events is not on the same database.
 type AttributionQuery interface {
 	Conversions(ctx context.Context, req AttributionRequest) ([]ConversionEvent, error)
 }
@@ -81,17 +88,21 @@ type SummaryOptions struct {
 	// Category, when non-empty, restricts the summary to one category.
 	Category string
 	// AttributionWindow is how long after sent_at a conversion is attributed to
-	// a sent non-sensitive message. Defaults to DefaultAttributionWindow (14d).
+	// the most recent sent non-sensitive message. Defaults to DefaultAttributionWindow (14d).
 	AttributionWindow time.Duration
-	// ConversionEvents lists the journey event kinds (or checkout_paid
+	// ConversionEvents lists the behavior event kinds (or checkout_paid
 	// properties->>'event_type' values) counted as conversions. Defaults to
 	// DefaultConversionEvents when empty.
 	ConversionEvents []string
-	// JourneySchema, when non-empty, joins against {JourneySchema}.journey_events
-	// for conversion attribution. Overrides Config.JourneySchema.
+	// EventsSchema, when non-empty, joins against {EventsSchema}.behavior_events
+	// for last-touch conversion and revenue attribution. Takes precedence over
+	// JourneySchema and Config.JourneySchema.
+	EventsSchema string
+	// JourneySchema is a backwards-compatible alias for EventsSchema that joins
+	// against {JourneySchema}.behavior_events when EventsSchema is empty.
 	JourneySchema string
 	// Attribution, when non-nil, supplies conversion events from a custom source
-	// instead of {JourneySchema}.journey_events.
+	// instead of {EventsSchema}.behavior_events.
 	Attribution AttributionQuery
 	// RecentFailuresLimit bounds RecentFailures; defaults to 10, max 50.
 	RecentFailuresLimit int
@@ -112,42 +123,44 @@ type Analytics struct {
 
 // AnalyticsTotals aggregates all outbox records in the query window.
 type AnalyticsTotals struct {
-	Queued              int64   `json:"queued"`
-	Sending             int64   `json:"sending"`
-	Sent                int64   `json:"sent"`
-	Failed              int64   `json:"failed"`
-	UniqueUsers         int64   `json:"unique_users"`
-	TrackableSent       int64   `json:"trackable_sent"`
-	Opened              int64   `json:"opened"`
-	TotalOpens          int64   `json:"total_opens"`
-	OpenRate            float64 `json:"open_rate"`
-	Clicked             int64   `json:"clicked"`
-	TotalClicks         int64   `json:"total_clicks"`
-	ClickRate           float64 `json:"click_rate"`
-	Converted           int64   `json:"converted"`
-	ConvertedAfterClick int64   `json:"converted_after_click"`
-	ConversionRate      float64 `json:"conversion_rate"`
+	Queued              int64              `json:"queued"`
+	Sending             int64              `json:"sending"`
+	Sent                int64              `json:"sent"`
+	Failed              int64              `json:"failed"`
+	UniqueUsers         int64              `json:"unique_users"`
+	TrackableSent       int64              `json:"trackable_sent"`
+	Opened              int64              `json:"opened"`
+	TotalOpens          int64              `json:"total_opens"`
+	OpenRate            float64            `json:"open_rate"`
+	Clicked             int64              `json:"clicked"`
+	TotalClicks         int64              `json:"total_clicks"`
+	ClickRate           float64            `json:"click_rate"`
+	Converted           int64              `json:"converted"`
+	ConvertedAfterClick int64              `json:"converted_after_click"`
+	ConversionRate      float64            `json:"conversion_rate"`
+	AttributedRevenue   map[string]float64 `json:"attributed_revenue,omitempty"`
 }
 
 // CategoryAnalytics aggregates one (category, channel) pair.
 type CategoryAnalytics struct {
-	Category            string  `json:"category"`
-	Channel             string  `json:"channel"`
-	Queued              int64   `json:"queued"`
-	Sending             int64   `json:"sending"`
-	Sent                int64   `json:"sent"`
-	Failed              int64   `json:"failed"`
-	UniqueUsers         int64   `json:"unique_users"`
-	TrackableSent       int64   `json:"trackable_sent"`
-	Opened              int64   `json:"opened"`
-	TotalOpens          int64   `json:"total_opens"`
-	OpenRate            float64 `json:"open_rate"`
-	Clicked             int64   `json:"clicked"`
-	TotalClicks         int64   `json:"total_clicks"`
-	ClickRate           float64 `json:"click_rate"`
-	Converted           int64   `json:"converted"`
-	ConvertedAfterClick int64   `json:"converted_after_click"`
-	ConversionRate      float64 `json:"conversion_rate"`
+	Category            string             `json:"category"`
+	Channel             string             `json:"channel"`
+	Queued              int64              `json:"queued"`
+	Sending             int64              `json:"sending"`
+	Sent                int64              `json:"sent"`
+	Failed              int64              `json:"failed"`
+	UniqueUsers         int64              `json:"unique_users"`
+	TrackableSent       int64              `json:"trackable_sent"`
+	Opened              int64              `json:"opened"`
+	TotalOpens          int64              `json:"total_opens"`
+	OpenRate            float64            `json:"open_rate"`
+	Clicked             int64              `json:"clicked"`
+	TotalClicks         int64              `json:"total_clicks"`
+	ClickRate           float64            `json:"click_rate"`
+	Converted           int64              `json:"converted"`
+	ConvertedAfterClick int64              `json:"converted_after_click"`
+	ConversionRate      float64            `json:"conversion_rate"`
+	AttributedRevenue   map[string]float64 `json:"attributed_revenue,omitempty"`
 }
 
 // FailureSummary groups recent delivery failures by category, channel, and
@@ -161,8 +174,8 @@ type FailureSummary struct {
 }
 
 // Summary aggregates delivery counts, open/click engagement, recent failures,
-// and optional recovery/re-subscribe conversion attribution for this outbox's
-// scope.
+// and optional last-touch recovery/re-subscribe conversion & revenue attribution
+// for this outbox's scope.
 func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, error) {
 	if o.cfg.Scope == "" {
 		return Analytics{}, errors.New("outbox: a scope is required")
@@ -201,13 +214,20 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 	if err != nil {
 		return Analytics{}, err
 	}
-	journeyTable := o.journeyTable
-	if strings.TrimSpace(opts.JourneySchema) != "" {
-		jname, err := pgmigrate.Identifier(opts.JourneySchema)
+
+	eventsSchema := strings.TrimSpace(opts.EventsSchema)
+	if eventsSchema == "" {
+		eventsSchema = strings.TrimSpace(opts.JourneySchema)
+	}
+	var eventsTable string
+	if eventsSchema != "" {
+		ename, err := pgmigrate.Identifier(eventsSchema)
 		if err != nil {
-			return Analytics{}, fmt.Errorf("%w: journey schema: %v", ErrInvalid, err)
+			return Analytics{}, fmt.Errorf("%w: events schema: %v", ErrInvalid, err)
 		}
-		journeyTable = jname + ".journey_events"
+		eventsTable = ename + ".behavior_events"
+	} else if o.journeyTable != "" {
+		eventsTable = strings.TrimSuffix(o.journeyTable, ".journey_events") + ".behavior_events"
 	}
 
 	out := Analytics{
@@ -244,7 +264,29 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		where += ` AND o.category = ` + arg(cat)
 	}
 
-	var baseCTE string
+	scopedCTE := `WITH scoped AS MATERIALIZED (
+	SELECT
+		o.id,
+		o.scope,
+		o.category,
+		o.channel,
+		o.status,
+		o.sensitive,
+		o.user_id,
+		CASE
+			WHEN o.user_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+			THEN o.user_id::uuid
+		END AS user_uuid,
+		o.sent_at,
+		o.opened_at,
+		o.open_count,
+		o.clicked_at,
+		o.click_count
+	FROM ` + o.table + ` o
+	WHERE ` + where + `
+)`
+
+	var attrCTEs string
 	switch {
 	case opts.Attribution != nil:
 		out.AttributionEnabled = true
@@ -264,146 +306,208 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		}
 		convUsers := make([]string, 0, len(events))
 		convTimes := make([]time.Time, 0, len(events))
+		convVals := make([]*float64, 0, len(events))
+		convCurrs := make([]string, 0, len(events))
 		for _, ev := range events {
-			uid := strings.TrimSpace(ev.UserID)
+			uid := canonicalUserID(ev.UserID)
 			if uid == "" || ev.OccurredAt.IsZero() {
 				continue
 			}
+			var val *float64
+			if ev.Value != nil {
+				if math.IsNaN(*ev.Value) || math.IsInf(*ev.Value, 0) {
+					return Analytics{}, fmt.Errorf("%w: conversion value must be finite", ErrInvalid)
+				}
+				v := *ev.Value
+				val = &v
+			}
+			curr := strings.ToUpper(strings.TrimSpace(ev.ValueCurrency))
+			if curr == "" {
+				curr = "UNKNOWN"
+			}
 			convUsers = append(convUsers, uid)
 			convTimes = append(convTimes, ev.OccurredAt.UTC())
+			convVals = append(convVals, val)
+			convCurrs = append(convCurrs, curr)
 		}
 		usersArg := arg(convUsers)
 		timesArg := arg(convTimes)
+		valsArg := arg(convVals)
+		currsArg := arg(convCurrs)
 		winArg := arg(window.Seconds())
-		baseCTE = `WITH conversions AS (
-	SELECT u AS user_id, t AS occurred_at
-	FROM unnest(` + usersArg + `::text[], ` + timesArg + `::timestamptz[]) AS x(u, t)
+		attrCTEs = `,
+conversions AS (
+	SELECT u AS user_id, t AS occurred_at, v AS value, c AS currency
+	FROM unnest(` + usersArg + `::text[], ` + timesArg + `::timestamptz[], ` + valsArg + `::double precision[], ` + currsArg + `::text[]) AS x(u, t, v, c)
 ),
-base AS (
+attributed AS (
 	SELECT
-		o.category,
-		o.channel,
-		o.status,
-		o.sensitive,
-		o.user_id,
-		o.opened_at,
-		o.open_count,
-		o.clicked_at,
-		o.click_count,
-		conv.conv_after_send,
-		conv.conv_after_click
-	FROM ` + o.table + ` o
-	LEFT JOIN LATERAL (
-		SELECT
-			min(c.occurred_at) FILTER (WHERE c.occurred_at >= o.sent_at) AS conv_after_send,
-			min(c.occurred_at) FILTER (WHERE o.clicked_at IS NOT NULL AND c.occurred_at >= o.clicked_at) AS conv_after_click
-		FROM conversions c
-		WHERE o.status = 'sent'
-		  AND NOT o.sensitive
-		  AND o.user_id IS NOT NULL
-		  AND c.user_id = o.user_id
-		  AND c.occurred_at >= o.sent_at
-		  AND c.occurred_at <= o.sent_at + make_interval(secs => ` + winArg + `)
-	) conv ON true
-	WHERE ` + where + `
+		s.id AS outbox_id,
+		s.category,
+		s.channel,
+		s.user_id,
+		(s.clicked_at IS NOT NULL AND c.occurred_at >= s.clicked_at) AS after_click,
+		c.value,
+		c.currency
+	FROM conversions c
+	JOIN LATERAL (
+		SELECT o2.id
+		FROM ` + o.table + ` o2
+		WHERE o2.scope = $1
+		  AND o2.status = 'sent'
+		  AND NOT o2.sensitive
+		  AND o2.user_id = c.user_id
+		  AND o2.sent_at <= c.occurred_at
+		  AND c.occurred_at <= o2.sent_at + make_interval(secs => ` + winArg + `)
+		ORDER BY o2.sent_at DESC, o2.id DESC
+		LIMIT 1
+	) lt ON true
+	JOIN scoped s ON s.id = lt.id
 )`
-	case journeyTable != "":
+	case eventsTable != "":
 		out.AttributionEnabled = true
 		eventsArg := arg(convEvents)
 		winArg := arg(window.Seconds())
-		baseCTE = `WITH scoped AS (
+		attrCTEs = `,
+eligible_users AS (
 	SELECT
-		o.scope,
-		o.category,
-		o.channel,
-		o.status,
-		o.sensitive,
-		o.user_id,
-		CASE
-			WHEN o.user_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-			THEN o.user_id::uuid
-		END AS user_uuid,
-		o.sent_at,
-		o.opened_at,
-		o.open_count,
-		o.clicked_at,
-		o.click_count
-	FROM ` + o.table + ` o
-	WHERE ` + where + `
+		user_uuid,
+		min(sent_at) AS min_sent_at,
+		max(sent_at) AS max_sent_at
+	FROM scoped
+	WHERE status = 'sent' AND NOT sensitive AND user_uuid IS NOT NULL
+	GROUP BY user_uuid
 ),
-base AS (
+conversions AS (
 	SELECT
+		e.user_id::text AS user_id,
+		e.occurred_at,
+		e.value,
+		COALESCE(NULLIF(e.value_currency, ''), 'UNKNOWN') AS currency
+	FROM eligible_users eu
+	JOIN ` + eventsTable + ` e
+	  ON e.scope = $1
+	 AND e.user_id = eu.user_uuid
+	 AND e.occurred_at >= eu.min_sent_at
+	 AND e.occurred_at <= eu.max_sent_at + make_interval(secs => ` + winArg + `)
+	 AND (
+	     e.kind = ANY(` + eventsArg + `::text[])
+	     OR (e.kind = 'checkout_paid' AND COALESCE(e.properties->>'event_type', '') = ANY(` + eventsArg + `::text[]))
+	 )
+),
+attributed AS (
+	SELECT
+		s.id AS outbox_id,
 		s.category,
 		s.channel,
-		s.status,
-		s.sensitive,
 		s.user_id,
-		s.opened_at,
-		s.open_count,
-		s.clicked_at,
-		s.click_count,
-		conv.conv_after_send,
-		conv.conv_after_click
-	FROM scoped s
-	LEFT JOIN LATERAL (
-		SELECT
-			min(j.occurred_at) FILTER (WHERE j.occurred_at >= s.sent_at) AS conv_after_send,
-			min(j.occurred_at) FILTER (WHERE s.clicked_at IS NOT NULL AND j.occurred_at >= s.clicked_at) AS conv_after_click
-		FROM ` + journeyTable + ` j
-		WHERE s.status = 'sent'
-		  AND NOT s.sensitive
-		  AND s.user_uuid IS NOT NULL
-		  AND j.scope = s.scope
-		  AND j.user_id IS NOT NULL
-		  AND j.user_id = s.user_uuid
-		  AND (
-		      j.kind = ANY(` + eventsArg + `::text[])
-		      OR (j.kind = 'checkout_paid' AND COALESCE(j.properties->>'event_type', '') = ANY(` + eventsArg + `::text[]))
-		  )
-		  AND j.occurred_at >= s.sent_at
-		  AND j.occurred_at <= s.sent_at + make_interval(secs => ` + winArg + `)
-	) conv ON true
+		(s.clicked_at IS NOT NULL AND c.occurred_at >= s.clicked_at) AS after_click,
+		c.value,
+		c.currency
+	FROM conversions c
+	JOIN LATERAL (
+		SELECT o2.id
+		FROM ` + o.table + ` o2
+		WHERE o2.scope = $1
+		  AND o2.status = 'sent'
+		  AND NOT o2.sensitive
+		  AND o2.user_id = c.user_id
+		  AND o2.sent_at <= c.occurred_at
+		  AND c.occurred_at <= o2.sent_at + make_interval(secs => ` + winArg + `)
+		ORDER BY o2.sent_at DESC, o2.id DESC
+		LIMIT 1
+	) lt ON true
+	JOIN scoped s ON s.id = lt.id
 )`
 	default:
-		baseCTE = `WITH base AS (
+		attrCTEs = `,
+attributed AS (
 	SELECT
-		o.category,
-		o.channel,
-		o.status,
-		o.sensitive,
-		o.user_id,
-		o.opened_at,
-		o.open_count,
-		o.clicked_at,
-		o.click_count,
-		NULL::timestamptz AS conv_after_send,
-		NULL::timestamptz AS conv_after_click
-	FROM ` + o.table + ` o
-	WHERE ` + where + `
+		NULL::uuid AS outbox_id,
+		''::text AS category,
+		''::text AS channel,
+		NULL::text AS user_id,
+		false AS after_click,
+		NULL::double precision AS value,
+		''::text AS currency
+	WHERE false
 )`
 	}
 
-	aggQuery := baseCTE + `
+	aggQuery := scopedCTE + attrCTEs + `,
+delivery AS (
+	SELECT
+		(GROUPING(s.category, s.channel) = 3) AS is_total,
+		COALESCE(s.category, '') AS category,
+		COALESCE(s.channel, '') AS channel,
+		COUNT(*) FILTER (WHERE s.status = 'queued')::bigint AS queued,
+		COUNT(*) FILTER (WHERE s.status = 'sending')::bigint AS sending,
+		COUNT(*) FILTER (WHERE s.status = 'sent')::bigint AS sent,
+		COUNT(*) FILTER (WHERE s.status = 'failed')::bigint AS failed,
+		COUNT(DISTINCT s.user_id) FILTER (WHERE s.status = 'sent' AND s.user_id IS NOT NULL)::bigint AS unique_users,
+		COUNT(DISTINCT s.user_id) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.user_id IS NOT NULL)::bigint AS eligible_users,
+		COUNT(*) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.channel = 'email')::bigint AS trackable_sent,
+		COUNT(*) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.channel = 'email' AND s.opened_at IS NOT NULL)::bigint AS opened,
+		COALESCE(SUM(s.open_count) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.channel = 'email'), 0)::bigint AS total_opens,
+		COUNT(*) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.channel = 'email' AND s.clicked_at IS NOT NULL)::bigint AS clicked,
+		COALESCE(SUM(s.click_count) FILTER (WHERE s.status = 'sent' AND NOT s.sensitive AND s.channel = 'email'), 0)::bigint AS total_clicks
+	FROM scoped s
+	GROUP BY GROUPING SETS ((), (s.category, s.channel))
+),
+conv_counts AS (
+	SELECT
+		(GROUPING(a.category, a.channel) = 3) AS is_total,
+		COALESCE(a.category, '') AS category,
+		COALESCE(a.channel, '') AS channel,
+		COUNT(DISTINCT a.user_id)::bigint AS converted,
+		COUNT(DISTINCT a.user_id) FILTER (WHERE a.after_click)::bigint AS converted_after_click
+	FROM attributed a
+	GROUP BY GROUPING SETS ((), (a.category, a.channel))
+),
+rev_by_curr AS (
+	SELECT
+		(GROUPING(a.category, a.channel) = 3) AS is_total,
+		COALESCE(a.category, '') AS category,
+		COALESCE(a.channel, '') AS channel,
+		a.currency,
+		SUM(a.value)::double precision AS revenue
+	FROM attributed a
+	WHERE a.value IS NOT NULL
+	GROUP BY GROUPING SETS ((a.currency), (a.category, a.channel, a.currency))
+),
+rev_agg AS (
+	SELECT
+		is_total,
+		category,
+		channel,
+		jsonb_object_agg(currency, revenue) AS attributed_revenue
+	FROM rev_by_curr
+	GROUP BY is_total, category, channel
+)
 SELECT
-	(GROUPING(b.category, b.channel) = 3) AS is_total,
-	COALESCE(b.category, '') AS category,
-	COALESCE(b.channel, '') AS channel,
-	COUNT(*) FILTER (WHERE b.status = 'queued')::bigint AS queued,
-	COUNT(*) FILTER (WHERE b.status = 'sending')::bigint AS sending,
-	COUNT(*) FILTER (WHERE b.status = 'sent')::bigint AS sent,
-	COUNT(*) FILTER (WHERE b.status = 'failed')::bigint AS failed,
-	COUNT(DISTINCT b.user_id) FILTER (WHERE b.status = 'sent' AND b.user_id IS NOT NULL)::bigint AS unique_users,
-	COUNT(DISTINCT b.user_id) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.user_id IS NOT NULL)::bigint AS eligible_users,
-	COUNT(*) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.channel = 'email')::bigint AS trackable_sent,
-	COUNT(*) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.channel = 'email' AND b.opened_at IS NOT NULL)::bigint AS opened,
-	COALESCE(SUM(b.open_count) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.channel = 'email'), 0)::bigint AS total_opens,
-	COUNT(*) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.channel = 'email' AND b.clicked_at IS NOT NULL)::bigint AS clicked,
-	COALESCE(SUM(b.click_count) FILTER (WHERE b.status = 'sent' AND NOT b.sensitive AND b.channel = 'email'), 0)::bigint AS total_clicks,
-	COUNT(DISTINCT b.user_id) FILTER (WHERE b.conv_after_send IS NOT NULL)::bigint AS converted,
-	COUNT(DISTINCT b.user_id) FILTER (WHERE b.conv_after_click IS NOT NULL)::bigint AS converted_after_click
-FROM base b
-GROUP BY GROUPING SETS ((), (b.category, b.channel))
-ORDER BY is_total DESC, sent DESC, failed DESC, category ASC, channel ASC`
+	d.is_total,
+	d.category,
+	d.channel,
+	d.queued,
+	d.sending,
+	d.sent,
+	d.failed,
+	d.unique_users,
+	d.eligible_users,
+	d.trackable_sent,
+	d.opened,
+	d.total_opens,
+	d.clicked,
+	d.total_clicks,
+	COALESCE(cc.converted, 0)::bigint AS converted,
+	COALESCE(cc.converted_after_click, 0)::bigint AS converted_after_click,
+	ra.attributed_revenue
+FROM delivery d
+LEFT JOIN conv_counts cc
+  ON cc.is_total = d.is_total AND cc.category = d.category AND cc.channel = d.channel
+LEFT JOIN rev_agg ra
+  ON ra.is_total = d.is_total AND ra.category = d.category AND ra.channel = d.channel
+ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel ASC`
 
 	rows, err := o.cfg.Pool.Query(ctx, aggQuery, args...)
 	if err != nil {
@@ -429,15 +533,25 @@ ORDER BY is_total DESC, sent DESC, failed DESC, category ASC, channel ASC`
 			totalClicks   int64
 			converted     int64
 			convClick     int64
+			revRaw        []byte
 		)
 		if err := rows.Scan(
 			&isTotal, &category, &channel,
 			&queued, &sending, &sent, &failed,
 			&uniqueUsers, &eligibleUsers, &trackableSent,
 			&opened, &totalOpens, &clicked, &totalClicks,
-			&converted, &convClick,
+			&converted, &convClick, &revRaw,
 		); err != nil {
 			return Analytics{}, err
+		}
+		var attrRev map[string]float64
+		if len(revRaw) > 0 {
+			if err := json.Unmarshal(revRaw, &attrRev); err != nil {
+				return Analytics{}, fmt.Errorf("outbox: decode attributed_revenue: %w", err)
+			}
+			if len(attrRev) == 0 {
+				attrRev = nil
+			}
 		}
 		openRate := safeRate(opened, trackableSent)
 		clickRate := safeRate(clicked, trackableSent)
@@ -459,6 +573,7 @@ ORDER BY is_total DESC, sent DESC, failed DESC, category ASC, channel ASC`
 				Converted:           converted,
 				ConvertedAfterClick: convClick,
 				ConversionRate:      convRate,
+				AttributedRevenue:   attrRev,
 			}
 			continue
 		}
@@ -480,6 +595,7 @@ ORDER BY is_total DESC, sent DESC, failed DESC, category ASC, channel ASC`
 			Converted:           converted,
 			ConvertedAfterClick: convClick,
 			ConversionRate:      convRate,
+			AttributedRevenue:   attrRev,
 		})
 	}
 	if err := rows.Err(); err != nil {

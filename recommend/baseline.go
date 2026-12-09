@@ -143,7 +143,7 @@ func keyForSubject(sub *behavior.Subject) itemKey {
 }
 
 func (b *Baseline) weightForEvent(ev behavior.Event, now time.Time) float64 {
-	w, ok := b.weights[ev.Kind]
+	w, ok := b.weights[ev.Event]
 	if !ok {
 		w = 0.5
 	}

@@ -88,39 +88,50 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 
 	// 2. Seed anonymous behavior event + identify -> links visitor_hash to Alice.
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
-		"kind":       "content_viewed",
-		"visitor_id": visitorTok,
-		"subject":    map[string]any{"system": "contentkit", "type": "post", "id": "post_99"},
+		"event":        "content_viewed",
+		"anonymous_id": visitorTok,
+		"subject":      map[string]any{"system": "contentkit", "type": "post", "id": "post_99"},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST behavior event = %d", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
-		"user_id":       testUserAlice,
-		"visitor_token": visitorTok,
+		"user_id":      testUserAlice,
+		"anonymous_id": visitorTok,
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST behavior identify = %d", resp.StatusCode)
 	}
 
-	// 3. Seed journey event + identify.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/events", testIngestKey, nil, map[string]any{
-		"kind":       "page_viewed",
-		"visitor_id": visitorTok,
-		"path":       "/pricing",
+	// 3. Seed funnel event into unified behavior stream and evaluate funnel.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+		"event":        "page_viewed",
+		"anonymous_id": visitorTok,
+		"path":         "/pricing",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST journey event = %d", resp.StatusCode)
+		t.Fatalf("POST funnel behavior event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/identify", testSvcKey, map[string]string{
-		HeaderUserID: testUserAlice,
-	}, map[string]any{"visitor_id": visitorTok})
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
+		"steps": []map[string]any{
+			{"name": "Pricing", "event": "page_viewed", "path": "/pricing"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST journey funnels = %d", resp.StatusCode)
+	}
+	var funnelOut struct {
+		Steps []struct {
+			Actors int64 `json:"actors"`
+		} `json:"steps"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&funnelOut)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("POST journey identify = %d", resp.StatusCode)
+	if len(funnelOut.Steps) != 1 || funnelOut.Steps[0].Actors != 1 {
+		t.Fatalf("expected 1 funnel actor before erasure, got %+v", funnelOut)
 	}
 
 	// 4. Seed feedback.
@@ -210,7 +221,14 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("expected poll anonymous visitor vote erased, got voters=%d votes=%d", pollAfter.TotalVoters, pollAfter.TotalVotes)
 	}
 
-	// Verify journey_events row count is 0 in schema.
+	// Verify behavior_events and legacy journey_events row counts are both 0 in schema.
+	var behCount int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM `+pgx.Identifier{schema, "behavior_events"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&behCount); err != nil {
+		t.Fatal(err)
+	}
+	if behCount != 0 {
+		t.Fatalf("expected 0 behavior_events after erasure, got %d", behCount)
+	}
 	var jrnCount int
 	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM `+pgx.Identifier{schema, "journey_events"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&jrnCount); err != nil {
 		t.Fatal(err)

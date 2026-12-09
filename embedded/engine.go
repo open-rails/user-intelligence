@@ -10,7 +10,6 @@ package embedded
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -75,6 +74,13 @@ type FeedbackStore interface {
 	List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error)
 }
 
+// SearchAnalyticsStore is the optional search analytics interface satisfied by
+// *behavior/postgres.Store.
+type SearchAnalyticsStore interface {
+	SearchNoResults(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
+	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
+}
+
 // JourneyFunnelStore is the optional funnel evaluation interface.
 // *journey/postgres.Store implements JourneyFunnelStore directly.
 type JourneyFunnelStore interface {
@@ -122,7 +128,6 @@ type Stores struct {
 	Behavior      BehaviorStore
 	Catalog       catalog.Store
 	Feedback      FeedbackStore
-	Journey       journey.Recorder
 	JourneyFunnel JourneyFunnelStore
 	Polls         polls.Store
 	PollsAdmin    polls.AdminStore
@@ -178,7 +183,6 @@ type Engine struct {
 	behavior   BehaviorStore
 	catalog    catalog.Store
 	feedback   FeedbackStore
-	journey    journey.Recorder
 	journeyFun JourneyFunnelStore
 	polls      polls.Store
 	pollsAdmin polls.AdminStore
@@ -323,7 +327,6 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		behavior:       behPG,
 		catalog:        catPG,
 		feedback:       &pgFeedbackStore{pool: deps.Postgres, schema: schema},
-		journey:        jrnPG,
 		journeyFun:     jrnPG,
 		polls:          pollsPG,
 		pollsAdmin:     pollsPG,
@@ -336,7 +339,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		pgJourney:      jrnPG,
 		pgPolls:        pollsPG,
 		pruneEvery:     cfg.PruneInterval,
-		pruners:        []pruner{behPG, jrnPG},
+		pruners:        []pruner{behPG},
 	}, nil
 }
 
@@ -352,7 +355,6 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		behavior:   stores.Behavior,
 		catalog:    stores.Catalog,
 		feedback:   stores.Feedback,
-		journey:    stores.Journey,
 		journeyFun: stores.JourneyFunnel,
 		polls:      stores.Polls,
 		pollsAdmin: stores.PollsAdmin,
@@ -372,11 +374,6 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 			e.pollsAdmin = admin
 		}
 	}
-	if e.journeyFun == nil {
-		if jf, ok := e.journey.(JourneyFunnelStore); ok {
-			e.journeyFun = jf
-		}
-	}
 	if e.recommend == nil && e.catalog != nil {
 		var br recommend.BehaviorReader
 		if r, ok := e.behavior.(recommend.BehaviorReader); ok {
@@ -385,9 +382,6 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		e.recommend = recommend.NewBaseline(e.catalog, br, recommend.WithNow(e.now))
 	}
 	if p, ok := e.behavior.(pruner); ok {
-		e.pruners = append(e.pruners, p)
-	}
-	if p, ok := e.journey.(pruner); ok {
 		e.pruners = append(e.pruners, p)
 	}
 	return e, nil
@@ -404,19 +398,19 @@ func (e *Engine) Scope(scope string) *client.Client {
 }
 
 // Typed subsystem accessors.
-func (e *Engine) Profiles() ProfileStore      { return e.profiles }
-func (e *Engine) Behavior() BehaviorStore     { return e.behavior }
-func (e *Engine) Catalog() catalog.Store      { return e.catalog }
-func (e *Engine) Feedback() FeedbackStore     { return e.feedback }
-func (e *Engine) Journey() journey.Recorder   { return e.journey }
-func (e *Engine) Polls() polls.Store          { return e.polls }
-func (e *Engine) PollsAdmin() polls.AdminStore { return e.pollsAdmin }
-func (e *Engine) Recommend() recommend.Engine { return e.recommend }
-func (e *Engine) Inbox() *inbox.Inbox                  { return e.inbox }
-func (e *Engine) Outbox() *outbox.Outbox               { return e.outbox }
-func (e *Engine) Deliverability() DeliverabilityStore  { return e.deliverability }
+func (e *Engine) Profiles() ProfileStore           { return e.profiles }
+func (e *Engine) Behavior() BehaviorStore          { return e.behavior }
+func (e *Engine) Catalog() catalog.Store           { return e.catalog }
+func (e *Engine) Feedback() FeedbackStore          { return e.feedback }
+func (e *Engine) JourneyFunnel() JourneyFunnelStore { return e.journeyFun }
+func (e *Engine) Polls() polls.Store               { return e.polls }
+func (e *Engine) PollsAdmin() polls.AdminStore     { return e.pollsAdmin }
+func (e *Engine) Recommend() recommend.Engine      { return e.recommend }
+func (e *Engine) Inbox() *inbox.Inbox              { return e.inbox }
+func (e *Engine) Outbox() *outbox.Outbox           { return e.outbox }
+func (e *Engine) Deliverability() DeliverabilityStore { return e.deliverability }
 
-// Start launches background retention pruners (behavior & journey) in goroutines
+// Start launches the background retention pruner (behavior) in a goroutine
 // until Close is called or ctx is cancelled. Start is idempotent.
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
@@ -515,9 +509,10 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err != nil {
 		return err
 	}
-	jrnHexHashes, err := e.pgJourney.EraseUserReturningHashesTx(ctx, tx, scope, uid)
-	if err != nil {
-		return err
+	if e.pgJourney != nil {
+		if err := e.pgJourney.EraseUserTx(ctx, tx, scope, uid); err != nil {
+			return err
+		}
 	}
 	storedDiscordID, err := notifyStore.DiscordUserIDTx(ctx, tx, uid)
 	if err != nil {
@@ -532,16 +527,8 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err := e.pgPolls.EraseUserTx(ctx, tx, scope, uid); err != nil {
 		return err
 	}
-
-	visitorHashes := make([][]byte, 0, len(behHashes)+len(jrnHexHashes))
-	visitorHashes = append(visitorHashes, behHashes...)
-	for _, hexHash := range jrnHexHashes {
-		if decoded, derr := hex.DecodeString(hexHash); derr == nil && len(decoded) == 32 {
-			visitorHashes = append(visitorHashes, decoded)
-		}
-	}
-	if len(visitorHashes) > 0 {
-		if err := e.pgPolls.EraseVisitorHashesTx(ctx, tx, scope, visitorHashes); err != nil {
+	if len(behHashes) > 0 {
+		if err := e.pgPolls.EraseVisitorHashesTx(ctx, tx, scope, behHashes); err != nil {
 			return err
 		}
 	}

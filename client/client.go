@@ -128,12 +128,12 @@ type Backend interface {
 	IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error)
 	ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error)
 	UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error)
+	SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
+	SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
 
 	RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error)
 	ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error)
 
-	RecordJourney(ctx context.Context, req JourneyEventRequest, userID string) (JourneyAccepted, error)
-	IdentifyJourney(ctx context.Context, visitorToken, userID string) error
 	EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
 
 	ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) ([]polls.Question, error)
@@ -323,6 +323,31 @@ func (c *Client) UserBehaviorSummary(ctx context.Context, userID string, opts Be
 	return c.backend.UserBehaviorSummary(ctx, uid, opts)
 }
 
+// SearchNoResults returns the top normalized zero-result search queries.
+func (c *Client) SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	out, err := c.backend.SearchNoResults(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []behavior.NoResultQuery{}
+	}
+	return out, nil
+}
+
+// SearchAnalytics returns aggregated search volume, zero-result rate, CTR,
+// average click position, MRR, and top zero-result queries.
+func (c *Client) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	out, err := c.backend.SearchAnalytics(ctx, opts)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+	if out.TopNoResultQueries == nil {
+		out.TopNoResultQueries = []behavior.NoResultQuery{}
+	}
+	return out, nil
+}
+
 // --- Feedback ---
 
 // RecordFeedback records one customer feedback answer.
@@ -340,33 +365,6 @@ func (c *Client) ListFeedback(ctx context.Context, opts feedback.ListOptions) (f
 }
 
 // --- Journey ---
-
-// JourneyEventRequest is one browser/edge buying-funnel event.
-type JourneyEventRequest struct {
-	Kind        journey.EventKind   `json:"kind"`
-	VisitorID   string              `json:"visitor_id,omitempty"`
-	Path        string              `json:"path,omitempty"`
-	ProductKey  string              `json:"product_key,omitempty"`
-	Attribution journey.Attribution `json:"attribution,omitempty"`
-	Properties  map[string]any      `json:"properties,omitempty"`
-}
-
-// JourneyAccepted is the server acknowledgement from RecordJourney.
-type JourneyAccepted struct {
-	ID         string    `json:"id"`
-	OccurredAt time.Time `json:"occurred_at"`
-}
-
-// RecordJourney records one buying-funnel event.
-// Pass a non-empty userID to attribute the event to a signed-in user.
-func (c *Client) RecordJourney(ctx context.Context, req JourneyEventRequest, userID string) (JourneyAccepted, error) {
-	return c.backend.RecordJourney(ctx, req, strings.TrimSpace(userID))
-}
-
-// IdentifyJourney stitches an anonymous visitorToken to userID.
-func (c *Client) IdentifyJourney(ctx context.Context, visitorToken, userID string) error {
-	return c.backend.IdentifyJourney(ctx, strings.TrimSpace(visitorToken), strings.TrimSpace(userID))
-}
 
 // EvaluateJourneyFunnel evaluates a saved or inline buying funnel.
 func (c *Client) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {

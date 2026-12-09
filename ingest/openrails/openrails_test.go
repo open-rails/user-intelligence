@@ -34,13 +34,15 @@ func (m *mockSink) RecordBehavior(ctx context.Context, events ...behavior.EventI
 	out := make([]behavior.Event, len(events))
 	for i, e := range events {
 		out[i] = behavior.Event{
-			Kind:       e.Kind,
-			UserID:     e.UserID,
-			Subject:    e.Subject,
-			Surface:    e.Surface,
-			Value:      e.Value,
-			Properties: e.Properties,
-			OccurredAt: e.OccurredAt,
+			Event:          e.Event,
+			UserID:         e.UserID,
+			Subject:        e.Subject,
+			Surface:        e.Surface,
+			Value:          e.Value,
+			ValueCurrency:  e.ValueCurrency,
+			IdempotencyKey: e.IdempotencyKey,
+			Properties:     e.Properties,
+			OccurredAt:     e.OccurredAt,
 		}
 	}
 	return out, nil
@@ -420,8 +422,14 @@ func TestMapAndIngestAllCommerceEvents(t *testing.T) {
 			}
 
 			b := sink.behaviors[0]
-			if b.Kind != tc.wantKind {
-				t.Errorf("behavior.Kind = %q, want %q", b.Kind, tc.wantKind)
+			if b.Event != tc.wantKind {
+				t.Errorf("behavior.Event = %q, want %q", b.Event, tc.wantKind)
+			}
+			if b.IdempotencyKey != tc.event.ID {
+				t.Errorf("behavior.IdempotencyKey = %q, want %q", b.IdempotencyKey, tc.event.ID)
+			}
+			if b.Value != nil && tc.event.Currency != "" && b.ValueCurrency != strings.ToUpper(strings.TrimSpace(tc.event.Currency)) {
+				t.Errorf("behavior.ValueCurrency = %q, want %q", b.ValueCurrency, strings.ToUpper(strings.TrimSpace(tc.event.Currency)))
 			}
 			if b.UserID != userID {
 				t.Errorf("behavior.UserID = %q, want %q", b.UserID, userID)
@@ -554,8 +562,8 @@ func TestIngestEventEdgeCases(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("MapEvent failed: ok=%v err=%v", ok, err)
 		}
-		if mapped.Behavior.Value == nil || *mapped.Behavior.Value != 1999 {
-			t.Fatalf("Value = %v, want 1999", mapped.Behavior.Value)
+		if mapped.Behavior.Value == nil || *mapped.Behavior.Value != 1999 || mapped.Behavior.ValueCurrency != "USD" || mapped.Behavior.IdempotencyKey != "evt_num" {
+			t.Fatalf("unexpected mapped behavior: %+v", mapped.Behavior)
 		}
 	})
 }

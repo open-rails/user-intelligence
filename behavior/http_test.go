@@ -65,9 +65,10 @@ func TestHandlerEventsAndIdentify(t *testing.T) {
 		return w
 	}
 
-	// 1. Anonymous POST /events with high-entropy visitor_id succeeds (202).
-	currentViewer = Viewer{Scope: "site-one"}
-	w := post("/events", `{"kind":"content_viewed","visitor_id":"`+vtok+`","subject":{"system":"contentkit","type":"content","id":"cnt_1"},"surface":"web","value":1,"properties":{"tag":"art","ip":"1.2.3.4"}}`, "application/json")
+	// 1. Anonymous POST /events with high-entropy anonymous_id succeeds (202)
+	//    and sets SkipVisitorLinkResolve=true and SignedIn=false.
+	currentViewer = Viewer{Scope: "site-one", Country: "JP", DeviceClass: DeviceMobile}
+	w := post("/events", `{"event":"content_viewed","anonymous_id":"`+vtok+`","item_id":"cnt_1","idempotency_key":"idem_1","request_id":"req_1","position":2,"surface":"web","value":1,"value_currency":"usd","path":"/items/1","utm_source":"google","properties":{"tag":"art","ip":"1.2.3.4"}}`, "application/json")
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("anon POST /events = %d (%s), want 202", w.Code, w.Body.String())
 	}
@@ -75,44 +76,56 @@ func TestHandlerEventsAndIdentify(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp["id"] == "" {
 		t.Fatalf("unexpected 202 body: %s", w.Body.String())
 	}
-	if rec.lastEvent.Scope != "site-one" || rec.lastEvent.UserID != "" || rec.lastEvent.VisitorToken != vtok {
+	if rec.lastEvent.Scope != "site-one" || rec.lastEvent.UserID != "" || rec.lastEvent.AnonymousID != vtok {
 		t.Fatalf("unexpected recorded input: %+v", rec.lastEvent)
+	}
+	if !rec.lastEvent.SkipVisitorLinkResolve || rec.lastEvent.SignedIn {
+		t.Fatalf("anonymous browser event must set SkipVisitorLinkResolve=true and SignedIn=false: %+v", rec.lastEvent)
+	}
+	if rec.lastEvent.Country != "JP" || rec.lastEvent.DeviceClass != DeviceMobile || rec.lastEvent.ItemID != "cnt_1" || rec.lastEvent.IdempotencyKey != "idem_1" || rec.lastEvent.RequestID != "req_1" {
+		t.Fatalf("missing unified fields on recorded input: %+v", rec.lastEvent)
 	}
 
 	// 2. Strict JSON rejects unknown fields (including spoofed user_id or scope!).
-	w = post("/events", `{"kind":"page_viewed","visitor_id":"`+vtok+`","user_id":"`+alice+`"}`, "application/json")
+	w = post("/events", `{"event":"page_viewed","anonymous_id":"`+vtok+`","user_id":"`+alice+`"}`, "application/json")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("spoofed user_id = %d, want 400", w.Code)
 	}
-	w = post("/events", `{"kind":"page_viewed","visitor_id":"`+vtok+`","scope":"other"}`, "application/json")
+	w = post("/events", `{"event":"page_viewed","anonymous_id":"`+vtok+`","scope":"other"}`, "application/json")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("spoofed scope = %d, want 400", w.Code)
 	}
 
-	// 3. Low-entropy / short / whitespace visitor_id rejected with 400.
+	// 3. Server-only checkout_session_id rejected with 400 on browser POST /events.
+	w = post("/events", `{"event":"checkout_started","anonymous_id":"`+vtok+`","checkout_session_id":"cs_spoof"}`, "application/json")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("checkout_session_id from browser = %d, want 400", w.Code)
+	}
+
+	// 4. Low-entropy / short / whitespace anonymous_id rejected with 400.
 	for _, bad := range []string{"short", "vis_0123456789ab space", " " + vtok} {
-		w = post("/events", `{"kind":"page_viewed","visitor_id":"`+bad+`"}`, "application/json")
+		w = post("/events", `{"event":"page_viewed","anonymous_id":"`+bad+`"}`, "application/json")
 		if w.Code != http.StatusBadRequest {
-			t.Errorf("bad visitor_id %q = %d, want 400", bad, w.Code)
+			t.Errorf("bad anonymous_id %q = %d, want 400", bad, w.Code)
 		}
 	}
 
-	// 4. Non-JSON Content-Type rejected with 415.
-	w = post("/events", `{"kind":"page_viewed","visitor_id":"`+vtok+`"}`, "text/plain")
+	// 5. Non-JSON Content-Type rejected with 415.
+	w = post("/events", `{"event":"page_viewed","anonymous_id":"`+vtok+`"}`, "text/plain")
 	if w.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("text/plain = %d, want 415", w.Code)
 	}
 
-	// 5. POST /identify rejects unauthenticated requests with 401.
+	// 6. POST /identify rejects unauthenticated requests with 401.
 	currentViewer = Viewer{Scope: "site-one"}
-	w = post("/identify", `{"visitor_id":"`+vtok+`"}`, "application/json")
+	w = post("/identify", `{"anonymous_id":"`+vtok+`"}`, "application/json")
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("anon POST /identify = %d, want 401", w.Code)
 	}
 
-	// 6. Authenticated POST /identify succeeds with 204 and passes (scope, userID, visitorToken).
+	// 7. Authenticated POST /identify succeeds with 204 and passes (scope, userID, anonymousID).
 	currentViewer = Viewer{Scope: "site-one", UserID: strings.ToUpper(alice)}
-	w = post("/identify", `{"visitor_id":"`+vtok+`"}`, "application/json")
+	w = post("/identify", `{"anonymous_id":"`+vtok+`"}`, "application/json")
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("auth POST /identify = %d (%s), want 204", w.Code, w.Body.String())
 	}
@@ -120,16 +133,16 @@ func TestHandlerEventsAndIdentify(t *testing.T) {
 		t.Fatalf("unexpected Identify args: scope=%q user=%q tok=%q", rec.lastIdentifyScope, rec.lastIdentifyUser, rec.lastIdentifyTok)
 	}
 
-	// 7. Authenticated POST /events uses server-derived UserID even without visitor_id.
-	w = post("/events", `{"kind":"checkout_started","surface":"checkout"}`, "application/json")
+	// 8. Authenticated POST /events uses server-derived UserID and sets SignedIn=true, SkipVisitorLinkResolve=false.
+	w = post("/events", `{"event":"checkout_started","surface":"checkout"}`, "application/json")
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("auth POST /events = %d (%s), want 202", w.Code, w.Body.String())
 	}
-	if rec.lastEvent.UserID != alice || rec.lastEvent.VisitorToken != "" {
+	if rec.lastEvent.UserID != alice || rec.lastEvent.AnonymousID != "" || !rec.lastEvent.SignedIn || rec.lastEvent.SkipVisitorLinkResolve {
 		t.Fatalf("unexpected auth event input: %+v", rec.lastEvent)
 	}
 
-	// 8. Unknown route returns 404 JSON.
+	// 9. Unknown route returns 404 JSON.
 	w = post("/unknown", `{}`, "application/json")
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown route = %d, want 404", w.Code)

@@ -216,7 +216,7 @@ func (s *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPara
 	stepConds := make([]string, numSteps)
 	maskParts := make([]string, numSteps)
 	for i, st := range steps {
-		parts := []string{`kind=` + arg(string(st.Kind))}
+		parts := []string{`kind=` + arg(string(st.Event))}
 		if st.Path != "" {
 			if strings.HasSuffix(st.Path, "*") {
 				parts = append(parts, `starts_with(path,`+arg(strings.TrimSuffix(st.Path, "*"))+`)`)
@@ -243,7 +243,7 @@ func (s *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPara
 		winArg = arg(windowSec)
 	}
 
-	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || visitor_hash END`
+	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || encode(visitor_hash, 'hex') END`
 	countExprs := make([]string, numSteps)
 	for i := 0; i < numSteps; i++ {
 		countExprs[i] = fmt.Sprintf(`count(*) FILTER (WHERE r%d)::bigint`, i)

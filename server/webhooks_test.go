@@ -140,7 +140,7 @@ func TestOpenRailsWebhookEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListByUser alpha: %v", err)
 		}
-		if len(events) != 1 || events[0].Kind != openrails.KindCommerceSubscriptionStarted || events[0].Scope != testScopeA {
+		if len(events) != 1 || events[0].Event != openrails.KindCommerceSubscriptionStarted || events[0].Scope != testScopeA || events[0].IdempotencyKey == "" || events[0].ValueCurrency != "USD" {
 			t.Fatalf("unexpected alpha behavior events: %+v", events)
 		}
 		betaEvents, err := behStore.ListByUser(context.Background(), testScopeB, testUserAlice, behavior.ListOptions{Limit: 10})
@@ -228,14 +228,14 @@ func TestAuthKitWebhookEndToEnd(t *testing.T) {
 	// Seed behavior and profile in BOTH alpha and beta so we can verify cross-scope erasure isolation.
 	if _, err := behStore.Record(context.Background(), behavior.EventInput{
 		Scope:  testScopeA,
-		Kind:   behavior.KindContentViewed,
+		Event:  behavior.KindContentViewed,
 		UserID: testUserAlice,
 	}); err != nil {
 		t.Fatalf("seed alpha behavior: %v", err)
 	}
 	if _, err := behStore.Record(context.Background(), behavior.EventInput{
 		Scope:  testScopeB,
-		Kind:   behavior.KindContentViewed,
+		Event:  behavior.KindContentViewed,
 		UserID: testUserAlice,
 	}); err != nil {
 		t.Fatalf("seed beta behavior: %v", err)

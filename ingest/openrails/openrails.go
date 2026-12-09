@@ -231,18 +231,29 @@ func MapEvent(evt Event, userID string) (MappedEvent, bool, error) {
 
 	props := buildProperties(normalized, eventType)
 	var val *float64
+	var valCurrency string
 	if f, hasVal := normalized.Amount.Float64(); hasVal {
 		val = behavior.Float64(f)
+		if curr, cerr := behavior.NormalizeCurrency(normalized.Currency); cerr == nil {
+			valCurrency = curr
+		}
+	}
+	idemKey := strings.TrimSpace(normalized.ID)
+	if len(idemKey) > behavior.MaxIdempotencyKeyBytes {
+		idemKey = idemKey[:behavior.MaxIdempotencyKeyBytes]
 	}
 
 	beh := behavior.EventInput{
-		Kind:       kind,
-		UserID:     canonicalUserID,
-		Subject:    buildSubject(normalized, kind),
-		Surface:    SystemName,
-		Value:      val,
-		Properties: props,
-		OccurredAt: occurredAt,
+		Event:          kind,
+		UserID:         canonicalUserID,
+		Subject:        buildSubject(normalized, kind),
+		Surface:        SystemName,
+		Value:          val,
+		ValueCurrency:  valCurrency,
+		IdempotencyKey: idemKey,
+		SignedIn:       true,
+		Properties:     props,
+		OccurredAt:     occurredAt,
 	}
 
 	profilePatch := buildProfilePatch(normalized, eventType, kind, canonicalUserID, occurredAt)
@@ -299,7 +310,7 @@ func IngestEvent(ctx context.Context, sink Sink, evt Event, opts ...IngestOption
 	}
 
 	res := Result{
-		EventKind:        mapped.Behavior.Kind,
+		EventKind:        mapped.Behavior.Event,
 		UserID:           mapped.Behavior.UserID,
 		BehaviorRecorded: true,
 	}

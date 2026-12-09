@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -183,7 +184,7 @@ func (m *memBehaviorStore) Record(_ context.Context, in behavior.EventInput) (be
 	if ev.OccurredAt.IsZero() {
 		ev.OccurredAt = time.Now().UTC()
 	}
-	if ev.UserID == "" && len(ev.VisitorHash) > 0 {
+	if !in.SkipVisitorLinkResolve && ev.UserID == "" && len(ev.VisitorHash) > 0 {
 		if uid, ok := m.links[ev.Scope+":"+hex.EncodeToString(ev.VisitorHash)]; ok {
 			ev.UserID = uid
 		}
@@ -241,7 +242,7 @@ func (m *memBehaviorStore) ListByUser(_ context.Context, scope, userID string, o
 		if ev.Scope != scope || ev.UserID != userID {
 			continue
 		}
-		if len(opts.Kinds) > 0 && !slices.Contains(opts.Kinds, ev.Kind) {
+		if len(opts.Kinds) > 0 && !slices.Contains(opts.Kinds, ev.Event) {
 			continue
 		}
 		if opts.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != opts.SubjectSystem) {
@@ -269,7 +270,7 @@ func (m *memBehaviorStore) RecentSubjects(_ context.Context, scope, userID, syst
 		if system != "" && ev.Subject.System != system {
 			continue
 		}
-		if len(kinds) > 0 && !slices.Contains(kinds, ev.Kind) {
+		if len(kinds) > 0 && !slices.Contains(kinds, ev.Event) {
 			continue
 		}
 		rs, ok := bySubj[*ev.Subject]
@@ -280,7 +281,7 @@ func (m *memBehaviorStore) RecentSubjects(_ context.Context, scope, userID, syst
 		rs.EventCount++
 		if ev.OccurredAt.After(rs.LastOccurredAt) {
 			rs.LastOccurredAt = ev.OccurredAt
-			rs.LastKind = ev.Kind
+			rs.LastEvent = ev.Event
 			rs.LastValue = ev.Value
 		}
 	}
@@ -292,6 +293,75 @@ func (m *memBehaviorStore) RecentSubjects(_ context.Context, scope, userID, syst
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (m *memBehaviorStore) SearchNoResults(_ context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byQuery := map[string]*behavior.NoResultQuery{}
+	for _, ev := range m.events {
+		if ev.Scope != scope || ev.Event != behavior.KindSearchPerformed || ev.ResultCount == nil || *ev.ResultCount != 0 {
+			continue
+		}
+		q, _ := ev.Properties["query"].(string)
+		q = strings.ToLower(strings.TrimSpace(q))
+		if q == "" {
+			continue
+		}
+		e, ok := byQuery[q]
+		if !ok {
+			e = &behavior.NoResultQuery{Query: q}
+			byQuery[q] = e
+		}
+		e.Count++
+		if ev.OccurredAt.After(e.LastSeenAt) {
+			e.LastSeenAt = ev.OccurredAt.UTC()
+		}
+	}
+	out := make([]behavior.NoResultQuery, 0, len(byQuery))
+	for _, e := range byQuery {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Query < out[j].Query
+	})
+	if opts.Limit > 0 && len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	return out, nil
+}
+
+func (m *memBehaviorStore) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	top, err := m.SearchNoResults(ctx, scope, opts)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total, zero int64
+	for _, ev := range m.events {
+		if ev.Scope != scope || ev.Event != behavior.KindSearchPerformed {
+			continue
+		}
+		total++
+		if ev.ResultCount != nil && *ev.ResultCount == 0 {
+			zero++
+		}
+	}
+	var zeroRate float64
+	if total > 0 {
+		zeroRate = float64(zero) / float64(total)
+	}
+	return behavior.SearchAnalyticsSummary{
+		Scope:              scope,
+		TotalSearches:      total,
+		ZeroResultSearches: zero,
+		ZeroResultRate:     zeroRate,
+		TopNoResultQueries: top,
+	}, nil
 }
 
 func (m *memBehaviorStore) EraseUser(_ context.Context, scope, userID string) error {
@@ -388,29 +458,7 @@ func (m *memFeedbackStore) EraseUser(_ context.Context, scope, userID string) er
 
 type memJourneyStore struct {
 	mu     sync.Mutex
-	events []journey.Event
-	links  int
 	erased []string
-}
-
-func (m *memJourneyStore) Record(_ context.Context, in journey.EventInput) (journey.Event, error) {
-	ev, err := journey.Validate(in)
-	if err != nil {
-		return journey.Event{}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	ev.ID = uuid.NewString()
-	ev.OccurredAt = time.Now().UTC()
-	m.events = append(m.events, ev)
-	return ev, nil
-}
-
-func (m *memJourneyStore) Identify(_ context.Context, _, _, _ string) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.links++
-	return 1, nil
 }
 
 func (m *memJourneyStore) EvaluateFunnel(_ context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
@@ -623,7 +671,6 @@ func newTestEnv(t *testing.T) *testEnv {
 		Behavior:      beh,
 		Catalog:       cat,
 		Feedback:      fb,
-		Journey:       jrn,
 		JourneyFunnel: jrn,
 		Polls:         pl,
 		PollsAdmin:    pl,
@@ -789,20 +836,31 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 	// 2. Behavior single (ingest key anonymous) + identify + batch + list + summary.
 	visitorTok := "visitor_token_high_entropy_012345"
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
-		"kind":       "content_viewed",
-		"visitor_id": visitorTok,
-		"subject":    map[string]any{"system": "contentkit", "type": "post", "id": "post_1"},
-		"surface":    "web",
+		"event":        "content_viewed",
+		"anonymous_id": visitorTok,
+		"subject":      map[string]any{"system": "contentkit", "type": "post", "id": "post_1"},
+		"surface":      "web",
 	})
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST behavior single = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
+	// Ingest key must reject server-only checkout_session_id.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+		"event":               "checkout_started",
+		"anonymous_id":        visitorTok,
+		"checkout_session_id": "cs_spoofed_123",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST behavior checkout_session_id with ingest key = %d, want 400", resp.StatusCode)
+	}
+
 	// Identify stitches anonymous event to Alice.
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
-		"user_id":       testUserAlice,
-		"visitor_token": visitorTok,
+		"user_id":      testUserAlice,
+		"anonymous_id": visitorTok,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST behavior identify = %d, want 200", resp.StatusCode)
@@ -819,14 +877,43 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 	// Batch record with service key.
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
 		"events": []map[string]any{
-			{"kind": "content_completed", "user_id": testUserAlice, "subject": map[string]any{"system": "contentkit", "type": "post", "id": "post_1"}},
-			{"kind": "search_performed", "user_id": testUserAlice, "properties": map[string]any{"query": "go"}},
+			{"event": "content_completed", "user_id": testUserAlice, "subject": map[string]any{"system": "contentkit", "type": "post", "id": "post_1"}},
+			{"event": "search_performed", "user_id": testUserAlice, "result_count": 0, "properties": map[string]any{"query": "go"}},
 		},
 	})
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST behavior batch = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	// Search analytics routes: ingest key forbidden, service/admin allowed.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/analytics/search/no-results", testIngestKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest GET /v1/analytics/search/no-results = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/analytics/search/no-results", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("service GET /v1/analytics/search/no-results = %d, want 200", resp.StatusCode)
+	}
+	var noResBody struct {
+		Items []behavior.NoResultQuery `json:"items"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&noResBody)
+	resp.Body.Close()
+	if len(noResBody.Items) != 1 || noResBody.Items[0].Query != "go" {
+		t.Fatalf("unexpected search no-results: %+v", noResBody)
+	}
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/analytics/search/summary", testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin GET /v1/analytics/search/summary = %d, want 200", resp.StatusCode)
+	}
+	var searchSum behavior.SearchAnalyticsSummary
+	_ = json.NewDecoder(resp.Body).Decode(&searchSum)
+	resp.Body.Close()
+	if searchSum.TotalSearches != 1 || searchSum.ZeroResultSearches != 1 {
+		t.Fatalf("unexpected search summary: %+v", searchSum)
+	}
 
 	// List user behavior.
 	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/behavior/users/"+testUserAlice+"/events?limit=2", testSvcKey, nil, nil)
@@ -878,29 +965,21 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 		t.Fatalf("unexpected feedback page: %+v", fbPage)
 	}
 
-	// 4. Journey events + identify + funnels.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/events", testIngestKey, nil, map[string]any{
-		"kind":       "page_viewed",
-		"visitor_id": visitorTok,
-		"path":       "/pricing",
+	// 4. Unified funnel event via /v1/behavior/events + funnel evaluation.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+		"event":        "page_viewed",
+		"anonymous_id": visitorTok,
+		"path":         "/pricing",
 	})
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST journey event = %d, want 202", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/identify", testSvcKey, map[string]string{
-		HeaderUserID: testUserAlice,
-	}, map[string]any{"visitor_id": visitorTok})
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("POST journey identify = %d, want 204", resp.StatusCode)
+		t.Fatalf("POST funnel behavior event = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
 		"steps": []map[string]any{
-			{"name": "Landing", "kind": "page_viewed", "path": "/pricing"},
-			{"name": "CTA", "kind": "cta_clicked"},
+			{"name": "Landing", "event": "page_viewed", "path": "/pricing"},
+			{"name": "CTA", "event": "cta_clicked"},
 		},
 	})
 	if resp.StatusCode != http.StatusOK {
@@ -1180,7 +1259,7 @@ func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 
 	// Record behavior event for Alice on g1.
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
-		"kind":    "content_favorited",
+		"event":   "content_favorited",
 		"user_id": testUserAlice,
 		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": "g1"},
 	})
