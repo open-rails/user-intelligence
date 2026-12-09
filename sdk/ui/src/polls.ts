@@ -43,13 +43,13 @@ export interface PollQuestion {
 export interface PollListOptions {
   language?: string
   subject?: PollSubject
-  /** Overrides getVisitorId() for this request. */
-  visitorId?: string
+  /** Overrides getAnonymousId() for this request. */
+  anonymousId?: string
 }
 
 export interface PollsClientOptions extends BaseClientOptions {
-  /** Returns an opaque first-party visitor_id for anonymous voting and viewer_choices. */
-  getVisitorId?: () => string | null | undefined | Promise<string | null | undefined>
+  /** Returns an opaque first-party anonymous_id for anonymous voting and viewer_choices. */
+  getAnonymousId?: () => string | null | undefined | Promise<string | null | undefined>
 }
 
 export interface PollsClient {
@@ -74,9 +74,9 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
   const base = options.baseUrl.replace(/\/+$/, "")
   const send = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
 
-  const resolveVisitorId = async (override?: string, signal?: AbortSignal): Promise<string | undefined> => {
+  const resolveAnonymousId = async (override?: string, signal?: AbortSignal): Promise<string | undefined> => {
     try {
-      const raw = override ?? (options.getVisitorId ? await options.getVisitorId() : undefined)
+      const raw = override ?? (options.getAnonymousId ? await options.getAnonymousId() : undefined)
       const trimmed = raw?.trim()
       return trimmed ? trimmed : undefined
     } catch (error) {
@@ -105,25 +105,25 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
       signal,
       query,
       body,
-      visitorIdOverride,
-      sendVisitorHeader = false,
-      attachVisitorToBody = false,
+      anonymousIdOverride,
+      sendAnonymousHeader = false,
+      attachAnonymousToBody = false,
     }: {
       signal?: AbortSignal
       query?: URLSearchParams
       body?: Record<string, unknown>
-      visitorIdOverride?: string
-      sendVisitorHeader?: boolean
-      attachVisitorToBody?: boolean
+      anonymousIdOverride?: string
+      sendAnonymousHeader?: boolean
+      attachAnonymousToBody?: boolean
     } = {}
   ): Promise<T> => {
     const { headers, authenticated } = await buildHeaders(body !== undefined, signal)
     let payload = body
-    if (!authenticated && (sendVisitorHeader || attachVisitorToBody)) {
-      const visitorId = await resolveVisitorId(visitorIdOverride, signal)
-      if (visitorId) {
-        if (sendVisitorHeader) headers.set("X-Anonymous-Id", visitorId)
-        if (attachVisitorToBody && payload) payload = { ...payload, anonymous_id: visitorId }
+    if (!authenticated && (sendAnonymousHeader || attachAnonymousToBody)) {
+      const anonymousId = await resolveAnonymousId(anonymousIdOverride, signal)
+      if (anonymousId) {
+        if (sendAnonymousHeader) headers.set("X-Anonymous-Id", anonymousId)
+        if (attachAnonymousToBody && payload) payload = { ...payload, anonymous_id: anonymousId }
       }
     }
     const search = query?.toString()
@@ -156,8 +156,8 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
       const data = await request<ListQuestionsResponse>("GET", "/questions", {
         signal,
         query,
-        visitorIdOverride: listOpts.visitorId,
-        sendVisitorHeader: true,
+        anonymousIdOverride: listOpts.anonymousId,
+        sendAnonymousHeader: true,
       })
       return data.items ?? []
     },
@@ -165,7 +165,7 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
     async getQuestion(questionId, signal) {
       return request<PollQuestion>("GET", `/questions/${encodeURIComponent(questionId)}`, {
         signal,
-        sendVisitorHeader: true,
+        sendAnonymousHeader: true,
       })
     },
 
@@ -174,7 +174,7 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
       return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/vote`, {
         signal,
         body: { option_ids: ids },
-        attachVisitorToBody: true,
+        attachAnonymousToBody: true,
       })
     },
   }

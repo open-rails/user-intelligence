@@ -1,7 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { InboxError } from "@openrails/user-intelligence-ui/client"
-import { createEmailAnalyticsClient, type EmailAnalyticsSummary } from "@openrails/user-intelligence-ui/analytics"
+import {
+  createEmailAnalyticsClient,
+  type DeliveryPage,
+  type EmailAnalyticsSummary,
+} from "@openrails/user-intelligence-ui/analytics"
 
 interface RecordedCall {
   url: string
@@ -30,6 +34,13 @@ const sampleSummary: EmailAnalyticsSummary = {
     converted: 3,
     converted_after_click: 2,
     conversion_rate: 0.375,
+    attributed_revenue: { USD: 59.97 },
+    holdout_users: 2,
+    holdout_converted: 0,
+    holdout_conversion_rate: 0,
+    holdout_revenue: { USD: 0 },
+    incremental_conversion_lift: 0.375,
+    incremental_revenue_per_user: { USD: 7.49625 },
   },
   categories: [
     {
@@ -110,6 +121,10 @@ test("createEmailAnalyticsClient queries summary with filters, headers, and refr
 
   assert.equal(summary.scope, "site-main")
   assert.equal(summary.totals.converted, 3)
+  assert.equal(summary.totals.attributed_revenue?.USD, 59.97)
+  assert.equal(summary.totals.holdout_users, 2)
+  assert.equal(summary.totals.incremental_conversion_lift, 0.375)
+  assert.equal(summary.totals.incremental_revenue_per_user?.USD, 7.49625)
   assert.equal(summary.categories.length, 1)
   assert.equal(calls.length, 1)
   assert.equal(calls[0]?.method, "GET")
@@ -192,4 +207,51 @@ test("createEmailAnalyticsClient maps HTTP errors and network failures to InboxE
       return true
     }
   )
+})
+
+test("createEmailAnalyticsClient lists cursor-paginated outreach deliveries", async () => {
+  const samplePage: DeliveryPage = {
+    items: [
+      {
+        id: "0193a6f2-0000-7000-8000-000000000101",
+        user_id: "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f",
+        channel: "discord_dm",
+        category: "reengagement.weekly",
+        classification: "outreach",
+        sensitive: false,
+        status: "sent",
+        attempts: 1,
+        open_count: 0,
+        click_count: 0,
+        created_at: "2026-12-08T10:00:00Z",
+      },
+    ],
+    next_cursor: "cur_page_2",
+    has_more: true,
+  }
+  const { calls, fetch: mockFetch } = makeMockFetch(() => Response.json(samplePage, { status: 200 }))
+  const client = createEmailAnalyticsClient({
+    baseUrl: "https://ui.example.com/v1/outreach/",
+    apiKey: "ui_adm_1",
+    fetch: mockFetch,
+  })
+
+  const page = await client.listDeliveries({
+    userId: "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f",
+    channel: "discord_dm",
+    category: "reengagement.weekly",
+    status: "sent",
+    limit: 25,
+    cursor: "cur_page_1",
+  })
+
+  assert.equal(page.items.length, 1)
+  assert.equal(page.items[0]?.channel, "discord_dm")
+  assert.equal(page.next_cursor, "cur_page_2")
+  assert.equal(page.has_more, true)
+  assert.equal(
+    calls[0]?.url,
+    "https://ui.example.com/v1/outreach/deliveries?user_id=4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f&channel=discord_dm&category=reengagement.weekly&status=sent&limit=25&cursor=cur_page_1"
+  )
+  assert.equal(calls[0]?.headers.get("Authorization"), "Bearer ui_adm_1")
 })
