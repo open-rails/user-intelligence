@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image/gif"
 	"math"
 	"net/http"
@@ -18,10 +20,10 @@ import (
 	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/helpers/smtp"
 	"github.com/open-rails/helpers/smtp/smtptest"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
-	"github.com/open-rails/user-intelligence/journey"
-	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
 )
@@ -443,10 +445,10 @@ func TestTrackingCleanupOnEraseUser(t *testing.T) {
 func TestSummaryAnalyticsAndJourneyConversionAttribution(t *testing.T) {
 	ctx := t.Context()
 	pool, schema := database(t)
-	must(t, journeypg.Migrate(ctx, pool, schema))
-	must(t, journeypg.Validate(ctx, pool, schema))
+	must(t, behaviorpg.Migrate(ctx, pool, schema))
+	must(t, behaviorpg.Validate(ctx, pool, schema))
 
-	jstore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
+	bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
 	must(t, err)
 
 	rejectEve := smtptest.Options{
@@ -588,45 +590,45 @@ func TestSummaryAnalyticsAndJourneyConversionAttribution(t *testing.T) {
 	_, err = o.RecordClick(ctx, tokensByAddr["carol@example.com"].click)
 	must(t, err)
 
-	// Record journey conversion events:
+	// Record unified behavior conversion events:
 	// - ana converts 2 days after send (after click), tagged subscription_renewed -> attributed (sent + click)!
-	_, err = jstore.IngestBillingEvent(ctx, journey.EventInput{
-		Scope:      "site",
-		OccurredAt: t0.Add(48 * time.Hour),
-		Kind:       journey.KindCheckoutPaid,
-		UserID:     ana,
-		ExternalID: "evt_ana_renew",
-		Properties: map[string]any{"event_type": "subscription_renewed"},
+	_, err = bstore.Record(ctx, behavior.EventInput{
+		Scope:          "site",
+		OccurredAt:     t0.Add(48 * time.Hour),
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         ana,
+		IdempotencyKey: "evt_ana_renew",
+		Properties:     map[string]any{"event_type": "subscription_renewed"},
 	})
 	must(t, err)
 
 	// - bob converts 3 days after send (without clicking) -> attributed to sent, NOT after click!
-	_, err = jstore.IngestBillingEvent(ctx, journey.EventInput{
-		Scope:      "site",
-		OccurredAt: t0.Add(72 * time.Hour),
-		Kind:       journey.KindCheckoutPaid,
-		UserID:     bob,
-		ExternalID: "evt_bob_paid",
+	_, err = bstore.Record(ctx, behavior.EventInput{
+		Scope:          "site",
+		OccurredAt:     t0.Add(72 * time.Hour),
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         bob,
+		IdempotencyKey: "evt_bob_paid",
 	})
 	must(t, err)
 
 	// - carol converts 20 days after send -> OUTSIDE default 14d attribution window!
-	_, err = jstore.IngestBillingEvent(ctx, journey.EventInput{
-		Scope:      "site",
-		OccurredAt: t0.Add(20 * 24 * time.Hour),
-		Kind:       journey.KindCheckoutPaid,
-		UserID:     carol,
-		ExternalID: "evt_carol_late",
+	_, err = bstore.Record(ctx, behavior.EventInput{
+		Scope:          "site",
+		OccurredAt:     t0.Add(20 * 24 * time.Hour),
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         carol,
+		IdempotencyKey: "evt_carol_late",
 	})
 	must(t, err)
 
 	// - dave converted 1 day BEFORE send -> must NOT be attributed!
-	_, err = jstore.IngestBillingEvent(ctx, journey.EventInput{
-		Scope:      "site",
-		OccurredAt: t0.Add(-24 * time.Hour),
-		Kind:       journey.KindCheckoutPaid,
-		UserID:     dave,
-		ExternalID: "evt_dave_before",
+	_, err = bstore.Record(ctx, behavior.EventInput{
+		Scope:          "site",
+		OccurredAt:     t0.Add(-24 * time.Hour),
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         dave,
+		IdempotencyKey: "evt_dave_before",
 	})
 	must(t, err)
 
@@ -742,7 +744,7 @@ func TestAnalyticsHTTPHandlerAndInboxTrackingMount(t *testing.T) {
 	pool, schema := database(t)
 	must(t, notifypg.Migrate(ctx, pool, schema))
 	must(t, feedbackpg.Migrate(ctx, pool, schema))
-	must(t, journeypg.Migrate(ctx, pool, schema))
+	must(t, behaviorpg.Migrate(ctx, pool, schema))
 
 	srv, sender := trackedMail(t, smtptest.Options{})
 	secret := webhook.NewSecret()
@@ -844,5 +846,221 @@ func TestAnalyticsHTTPHandlerAndInboxTrackingMount(t *testing.T) {
 	must(t, json.Unmarshal(rr.Body.Bytes(), &got))
 	if got.Scope != "site" || got.Totals.Sent != 1 || got.Totals.Opened != 1 || got.Totals.Clicked != 1 {
 		t.Fatalf("unexpected HTTP summary payload: %+v", got)
+	}
+}
+
+func TestSummaryLastTouchAttributionAndMultiCurrencyRevenue(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	must(t, behaviorpg.Migrate(ctx, pool, schema))
+
+	bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
+	must(t, err)
+
+	_, sender := trackedMail(t, smtptest.Options{})
+	o, clk := newOutbox(t, outbox.Config{
+		Pool:            pool,
+		Schema:          schema,
+		Scope:           "site",
+		Email:           sender,
+		TrackingBaseURL: "https://shop.example/api/inbox",
+		TrackingSecret:  webhook.NewSecret(),
+		JourneySchema:   schema,
+	})
+	t0 := clk.Now()
+
+	// Day 0: send dunning email to ana and bob.
+	must(t, o.Email().Send(ctx, message.Message{
+		ID:       "lt_dun_ana",
+		To:       message.Recipient{UserID: ana, Email: "ana@example.com"},
+		Category: "openrails.payment_method_failed",
+		Title:    "Payment failed",
+		Body:     "Update card",
+	}))
+	must(t, o.Email().Send(ctx, message.Message{
+		ID:       "lt_dun_bob",
+		To:       message.Recipient{UserID: bob, Email: "bob@example.com"},
+		Category: "openrails.payment_method_failed",
+		Title:    "Payment failed",
+		Body:     "Update card",
+	}))
+	_, err = o.Process(ctx)
+	must(t, err)
+
+	// Day 1: send winback email to ana (more recent touch than dunning!).
+	clk.Add(24 * time.Hour)
+	must(t, o.Email().Send(ctx, message.Message{
+		ID:       "lt_wb_ana",
+		To:       message.Recipient{UserID: ana, Email: "ana@example.com"},
+		Category: "openrails.winback_offer",
+		Title:    "Come back",
+		Body:     "Special offer",
+	}))
+	_, err = o.Process(ctx)
+	must(t, err)
+
+	// Day 2: ana makes two purchases ($19.99 USD + €15.00 EUR) via commerce.* events.
+	// Under last-touch attribution, BOTH must attribute ONLY to winback (zero double-counting on dunning!).
+	_, err = bstore.RecordBatch(ctx, []behavior.EventInput{
+		{
+			Scope:          "site",
+			OccurredAt:     t0.Add(48 * time.Hour),
+			Event:          behavior.Kind("commerce.purchase"),
+			UserID:         ana,
+			Value:          behavior.Float64(19.99),
+			ValueCurrency:  "USD",
+			IdempotencyKey: "or_ana_1",
+		},
+		{
+			Scope:          "site",
+			OccurredAt:     t0.Add(50 * time.Hour),
+			Event:          behavior.Kind("commerce.subscription_renewed"),
+			UserID:         ana,
+			Value:          behavior.Float64(15.00),
+			ValueCurrency:  "EUR",
+			IdempotencyKey: "or_ana_2",
+		},
+		// bob converts after dunning with $10.00 USD and a $5.00 event with no currency (-> UNKNOWN).
+		{
+			Scope:          "site",
+			OccurredAt:     t0.Add(30 * time.Hour),
+			Event:          behavior.Kind("commerce.subscription_started"),
+			UserID:         bob,
+			Value:          behavior.Float64(10.00),
+			ValueCurrency:  "USD",
+			IdempotencyKey: "or_bob_1",
+		},
+		{
+			Scope:          "site",
+			OccurredAt:     t0.Add(31 * time.Hour),
+			Event:          behavior.KindCheckoutPaid,
+			UserID:         bob,
+			Value:          behavior.Float64(5.00),
+			IdempotencyKey: "or_bob_2",
+		},
+	})
+	must(t, err)
+
+	summary, err := o.Summary(ctx, outbox.SummaryOptions{EventsSchema: schema})
+	must(t, err)
+
+	// Totals: 2 converted users (ana + bob), USD = 29.99, EUR = 15.00, UNKNOWN = 5.00.
+	if summary.Totals.Converted != 2 {
+		t.Fatalf("Totals.Converted = %d, want 2", summary.Totals.Converted)
+	}
+	if math.Abs(summary.Totals.AttributedRevenue["USD"]-29.99) > 1e-9 ||
+		math.Abs(summary.Totals.AttributedRevenue["EUR"]-15.00) > 1e-9 ||
+		math.Abs(summary.Totals.AttributedRevenue["UNKNOWN"]-5.00) > 1e-9 {
+		t.Fatalf("Totals.AttributedRevenue = %+v, want {USD:29.99 EUR:15 UNKNOWN:5}", summary.Totals.AttributedRevenue)
+	}
+
+	byCat := map[string]outbox.CategoryAnalytics{}
+	for _, c := range summary.Categories {
+		byCat[c.Category] = c
+	}
+	// winback gets ana ($19.99 USD + €15.00 EUR); dunning gets ONLY bob ($10.00 USD + $5.00 UNKNOWN)!
+	wb := byCat["openrails.winback_offer"]
+	if wb.Converted != 1 || math.Abs(wb.AttributedRevenue["USD"]-19.99) > 1e-9 || math.Abs(wb.AttributedRevenue["EUR"]-15.00) > 1e-9 || len(wb.AttributedRevenue) != 2 {
+		t.Fatalf("winback attribution = %+v, want converted=1 USD=19.99 EUR=15", wb)
+	}
+	dun := byCat["openrails.payment_method_failed"]
+	if dun.Converted != 1 || math.Abs(dun.AttributedRevenue["USD"]-10.00) > 1e-9 || math.Abs(dun.AttributedRevenue["UNKNOWN"]-5.00) > 1e-9 || len(dun.AttributedRevenue) != 2 {
+		t.Fatalf("dunning attribution = %+v, want converted=1 USD=10 UNKNOWN=5 (no ana double-count)", dun)
+	}
+
+	// Filtering strictly to Category="openrails.payment_method_failed" must STILL NOT steal ana from winback!
+	dunFiltered, err := o.Summary(ctx, outbox.SummaryOptions{
+		EventsSchema: schema,
+		Category:     "openrails.payment_method_failed",
+	})
+	must(t, err)
+	if dunFiltered.Totals.Converted != 1 || math.Abs(dunFiltered.Totals.AttributedRevenue["USD"]-10.00) > 1e-9 {
+		t.Fatalf("filtered dunning stole last-touch credit: %+v", dunFiltered.Totals)
+	}
+
+	// Custom AttributionQuery also respects last-touch & multi-currency Value/ValueCurrency.
+	custom, err := o.Summary(ctx, outbox.SummaryOptions{
+		Attribution: outbox.AttributionQueryFunc(func(_ context.Context, _ outbox.AttributionRequest) ([]outbox.ConversionEvent, error) {
+			return []outbox.ConversionEvent{
+				{UserID: ana, OccurredAt: t0.Add(48 * time.Hour), Value: behavior.Float64(42.50), ValueCurrency: "gbp"},
+			}, nil
+		}),
+	})
+	must(t, err)
+	if custom.Totals.Converted != 1 || math.Abs(custom.Totals.AttributedRevenue["GBP"]-42.50) > 1e-9 {
+		t.Fatalf("custom revenue attribution = %+v, want converted=1 GBP=42.5", custom.Totals)
+	}
+}
+
+func TestListDeliveriesAndHTTPPagination(t *testing.T) {
+	pool, schema := database(t)
+	_, sender := trackedMail(t, smtptest.Options{})
+	o, clk := newOutbox(t, outbox.Config{
+		Pool:   pool,
+		Schema: schema,
+		Scope:  "site",
+		Email:  sender,
+	})
+
+	ctx := t.Context()
+	for i := 0; i < 3; i++ {
+		clk.Add(time.Minute)
+		must(t, o.Email().Send(ctx, message.Message{
+			ID:       fmt.Sprintf("deliv-%d", i),
+			To:       message.Recipient{UserID: ana, Email: "ana@example.com"},
+			Category: "billing",
+			Title:    "Notice",
+			Body:     "Body",
+		}))
+	}
+	_, err := o.Process(ctx)
+	must(t, err)
+
+	// Walk via Go API with Limit=2.
+	p1, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:  ana,
+		Channel: outbox.ChannelEmail,
+		Status:  "sent",
+		Limit:   2,
+	})
+	must(t, err)
+	if len(p1.Items) != 2 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("ListDeliveries page 1 = %+v", p1)
+	}
+	p2, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:  ana,
+		Channel: outbox.ChannelEmail,
+		Status:  "sent",
+		Limit:   2,
+		Cursor:  p1.NextCursor,
+	})
+	must(t, err)
+	if len(p2.Items) != 1 || p2.HasMore || p2.NextCursor != "" {
+		t.Fatalf("ListDeliveries page 2 = %+v", p2)
+	}
+	// Cross-filter cursor fails with ErrInvalid.
+	if _, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID: bob,
+		Limit:  2,
+		Cursor: p1.NextCursor,
+	}); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("cross-filter cursor: got %v, want ErrInvalid", err)
+	}
+
+	// Verify GET /deliveries on AnalyticsHandler.
+	h := o.AnalyticsHandler(func(_ *http.Request) (outbox.Operator, error) {
+		return outbox.Operator{Scope: "site"}, nil
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/deliveries?user_id="+ana+"&limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /deliveries status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var hp outbox.DeliveryPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &hp); err != nil {
+		t.Fatalf("decode delivery page: %v", err)
+	}
+	if len(hp.Items) != 2 || !hp.HasMore || hp.NextCursor == "" {
+		t.Fatalf("GET /deliveries page = %+v", hp)
 	}
 }

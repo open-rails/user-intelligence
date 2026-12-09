@@ -19,17 +19,24 @@ export type {
   NotificationStatus,
 } from "./types.js"
 export {
-  createJourneyTracker,
-  type JourneyAttribution,
-  type JourneyEventKind,
-  type JourneyStorage,
-  type JourneyTracker,
-  type JourneyTrackerOptions,
+  DEFAULT_ANONYMOUS_ID_STORAGE_KEY,
+  createEventTracker,
+  type BatchRejection,
+  type EventAttribution,
+  type EventBatchResult,
+  type EventInput,
+  type EventStorage,
+  type EventSubject,
+  type EventTracker,
+  type EventTrackerOptions,
+  type IdentifyResult,
+  type RecordedEvent,
   type TrackAuthCompletedInput,
   type TrackAuthStartedInput,
   type TrackCTAInput,
+  type TrackCheckoutStartedInput,
   type TrackPageViewInput,
-} from "../journey.js"
+} from "../events.js"
 export {
   createPollsClient,
   type PollListOptions,
@@ -41,6 +48,14 @@ export {
 } from "../polls.js"
 export {
   createEmailAnalyticsClient,
+  type AnalyticsTotals,
+  type CategoryAnalytics,
+  type DeliveryField,
+  type DeliveryLink,
+  type DeliveryListOptions,
+  type DeliveryPage,
+  type DeliveryRecord,
+  type DeliveryStatus,
   type EmailAnalyticsChannel,
   type EmailAnalyticsClient,
   type EmailAnalyticsClientOptions,
@@ -51,11 +66,3 @@ export {
   type EmailCategoryAnalytics,
   type EmailFailureSummary,
 } from "../analytics.js"
-export {
-  createBehaviorClient,
-  type BehaviorClient,
-  type BehaviorClientOptions,
-  type BehaviorEventInput,
-  type BehaviorRecordResult,
-  type BehaviorSubject,
-} from "../behavior.js"

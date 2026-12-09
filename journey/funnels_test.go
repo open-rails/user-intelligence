@@ -60,9 +60,9 @@ func TestValidateFunnelDefinition(t *testing.T) {
 			Description:   " Tracks landing to paid checkout ",
 			WindowSeconds: 86400,
 			Steps: []FunnelStepDef{
-				{Name: " Visited /subscribe ", Kind: KindPageViewed, Path: " /subscribe* "},
-				{Name: "Clicked Annual Buy", Kind: KindCTAClicked, CTA: " buy_clicked ", ProductKey: " pro-annual ", SignedIn: boolPtr(false)},
-				{Name: "Completed Checkout", Kind: KindCheckoutPaid},
+				{Name: " Visited /subscribe ", Event: KindPageViewed, Path: " /subscribe* "},
+				{Name: "Clicked Annual Buy", Event: KindCTAClicked, CTA: " buy_clicked ", ProductKey: " pro-annual ", SignedIn: boolPtr(false)},
+				{Name: "Completed Checkout", Event: KindCheckoutPaid},
 			},
 		}
 	}
@@ -96,10 +96,19 @@ func TestValidateFunnelDefinition(t *testing.T) {
 	tenSteps := baseDef()
 	tenSteps.Steps = make([]FunnelStepDef, MaxFunnelSteps)
 	for i := range tenSteps.Steps {
-		tenSteps.Steps[i] = FunnelStepDef{Name: "Step", Kind: KindPageViewed}
+		tenSteps.Steps[i] = FunnelStepDef{Name: "Step", Event: KindPageViewed}
 	}
 	if _, err := ValidateFunnelDefinition(tenSteps); err != nil {
 		t.Fatalf("10-step funnel should be valid: %v", err)
+	}
+	// Unified behavioral event names (snake_case and dotted) are accepted on steps.
+	unifiedDef := baseDef()
+	unifiedDef.Steps = []FunnelStepDef{
+		{Name: "Searched", Event: EventKind("search_performed")},
+		{Name: "Purchased", Event: EventKind("commerce.purchase")},
+	}
+	if _, err := ValidateFunnelDefinition(unifiedDef); err != nil {
+		t.Fatalf("unified event funnel should be valid: %v", err)
 	}
 
 	cases := map[string]func(*FunnelDefinition){
@@ -114,7 +123,8 @@ func TestValidateFunnelDefinition(t *testing.T) {
 		"1 step":                func(d *FunnelDefinition) { d.Steps = d.Steps[:1] },
 		"11 steps":              func(d *FunnelDefinition) { d.Steps = make([]FunnelStepDef, MaxFunnelSteps+1) },
 		"empty step name":       func(d *FunnelDefinition) { d.Steps[0].Name = "" },
-		"invalid step kind":     func(d *FunnelDefinition) { d.Steps[0].Kind = EventKind("custom_event") },
+		"invalid step event":    func(d *FunnelDefinition) { d.Steps[0].Event = EventKind("Bad Event!") },
+		"short step event":      func(d *FunnelDefinition) { d.Steps[0].Event = EventKind("a") },
 		"bare wildcard path":    func(d *FunnelDefinition) { d.Steps[0].Path = "*" },
 		"mid wildcard path":     func(d *FunnelDefinition) { d.Steps[0].Path = "/a/*/b" },
 		"double wildcard path":  func(d *FunnelDefinition) { d.Steps[0].Path = "/pricing**" },
@@ -135,8 +145,8 @@ func TestValidateFunnelDefinition(t *testing.T) {
 func TestValidateEvaluateFunnelParams(t *testing.T) {
 	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	validSteps := []FunnelStepDef{
-		{Name: "Landing", Kind: KindPageViewed, Path: "/subscribe"},
-		{Name: "Paid", Kind: KindCheckoutPaid},
+		{Name: "Landing", Event: KindPageViewed, Path: "/subscribe"},
+		{Name: "Paid", Event: KindCheckoutPaid},
 	}
 
 	// Saved slug mode.
@@ -192,9 +202,9 @@ func TestValidateEvaluateFunnelParams(t *testing.T) {
 
 func TestComputeEvaluatedSteps(t *testing.T) {
 	defs := []FunnelStepDef{
-		{Name: "Visit", Kind: KindPageViewed},
-		{Name: "Click", Kind: KindCTAClicked},
-		{Name: "Pay", Kind: KindCheckoutPaid},
+		{Name: "Visit", Event: KindPageViewed},
+		{Name: "Click", Event: KindCTAClicked},
+		{Name: "Pay", Event: KindCheckoutPaid},
 	}
 
 	got := ComputeEvaluatedSteps(defs, []int64{100, 40, 10})
@@ -204,7 +214,7 @@ func TestComputeEvaluatedSteps(t *testing.T) {
 	checkStep := func(idx int, actors, dropCount int64, fromPrev, overall, dropRate float64) {
 		t.Helper()
 		s := got[idx]
-		if s.Index != idx || s.Name != defs[idx].Name || s.Kind != defs[idx].Kind {
+		if s.Index != idx || s.Name != defs[idx].Name || s.Event != defs[idx].Event {
 			t.Errorf("step %d metadata mismatch: %+v", idx, s)
 		}
 		if s.Actors != actors || s.DropoffCount != dropCount {

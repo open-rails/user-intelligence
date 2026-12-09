@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
@@ -20,7 +20,9 @@ import (
 	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
 	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
+	"github.com/open-rails/user-intelligence/profiles"
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 // PostgresConfig configures a standalone Server backed automatically by all
@@ -30,9 +32,13 @@ type PostgresConfig struct {
 	Schema       string // default "crm"
 	Keys         []APIKey
 	AppID        string
-	Outbox       *outbox.Outbox
-	Inbox        *inbox.Inbox
-	Logger       *slog.Logger
+	Intelligence recommend.Engine
+	Outbox            *outbox.Outbox
+	Inbox             *inbox.Inbox
+	OpenRailsWebhooks []OpenRailsWebhookConfig
+	AuthKitWebhooks   []AuthKitWebhookConfig
+	WebhookMaxSkew    time.Duration
+	Logger            *slog.Logger
 	MaxBodyBytes int64
 	Now          func() time.Time
 }
@@ -47,9 +53,13 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		Pool:         cfg.Pool,
 		Schema:       cfg.Schema,
 		Keys:         cfg.Keys,
-		Outbox:       cfg.Outbox,
-		Inbox:        cfg.Inbox,
-		Logger:       cfg.Logger,
+		Intelligence: cfg.Intelligence,
+		Outbox:            cfg.Outbox,
+		Inbox:             cfg.Inbox,
+		OpenRailsWebhooks: cfg.OpenRailsWebhooks,
+		AuthKitWebhooks:   cfg.AuthKitWebhooks,
+		WebhookMaxSkew:    cfg.WebhookMaxSkew,
+		Logger:            cfg.Logger,
 		MaxBodyBytes: cfg.MaxBodyBytes,
 		Now:          cfg.Now,
 	})
@@ -61,11 +71,35 @@ func (s *Server) initPostgresStores() error {
 		behPG   *behaviorpg.Store
 		jrnPG   *journeypg.Store
 		pollsPG *pollspg.Store
+		outRef  *outbox.Outbox
 		err     error
 	)
 
+	onConsentTx := func(ctx context.Context, tx pgx.Tx, scope, userID string, c profiles.Consent) error {
+		notifyStore, nerr := notifypg.New(s.pool, notifypg.Config{Schema: s.schema, Scope: scope})
+		if nerr != nil {
+			return fmt.Errorf("server: init notify store for consent sync: %w", nerr)
+		}
+		if merr := notifyStore.SetMarketingTx(ctx, tx, userID, c.EmailMarketing); merr != nil {
+			return merr
+		}
+		if outRef != nil {
+			if c.EmailMarketing {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelEmail, userID, "", outbox.ReasonUnsubscribe); lerr != nil {
+					return lerr
+				}
+			}
+			if c.DiscordDM {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelDiscordDM, userID, "", outbox.ReasonDiscordDMClosed); lerr != nil {
+					return lerr
+				}
+			}
+		}
+		return nil
+	}
+
 	if s.profiles == nil {
-		profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now})
+		profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now, OnConsentTx: onConsentTx})
 		if err != nil {
 			return fmt.Errorf("server: init profiles store: %w", err)
 		}
@@ -84,20 +118,35 @@ func (s *Server) initPostgresStores() error {
 		behPG = st
 	}
 
+	if s.catalog == nil {
+		catPG, err := catalogpg.New(s.pool, catalogpg.Config{Schema: s.schema, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init catalog store: %w", err)
+		}
+		s.catalog = catPG
+	}
+
+	if s.intelligence == nil {
+		var br recommend.BehaviorReader
+		if r, ok := s.behavior.(recommend.BehaviorReader); ok {
+			br = r
+		} else {
+			br = behPG
+		}
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
+	}
+
 	if s.feedback == nil {
 		s.feedback = &pgFeedbackStore{pool: s.pool, schema: s.schema}
 	}
 
-	if s.journey == nil {
+	if s.journeyFun == nil {
 		jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init journey store: %w", err)
 		}
-		s.journey = jrnPG
-		if s.journeyFun == nil {
-			s.journeyFun = jrnPG
-		}
-	} else if st, ok := s.journey.(*journeypg.Store); ok {
+		s.journeyFun = jrnPG
+	} else if st, ok := s.journeyFun.(*journeypg.Store); ok {
 		jrnPG = st
 	}
 
@@ -114,11 +163,18 @@ func (s *Server) initPostgresStores() error {
 		pollsPG = st
 	}
 
+	if profPG == nil {
+		if profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now, OnConsentTx: onConsentTx}); err != nil {
+			return err
+		}
+	}
+
 	if s.outbox == nil {
 		s.outbox, err = outbox.New(outbox.Config{
 			Pool:          s.pool,
 			Schema:        s.schema,
 			JourneySchema: s.schema,
+			Profiles:      profPG,
 			Logger:        s.log,
 			Now:           s.now,
 		})
@@ -126,26 +182,32 @@ func (s *Server) initPostgresStores() error {
 			return fmt.Errorf("server: init outbox: %w", err)
 		}
 	}
+	outRef = s.outbox
 
 	if s.inbox == nil {
 		s.inbox, err = inbox.New(inbox.Config{
-			Pool:   s.pool,
-			Schema: s.schema,
-			Outbox: s.outbox,
-			Logger: s.log,
+			Pool:     s.pool,
+			Schema:   s.schema,
+			Outbox:   s.outbox,
+			Profiles: profPG,
+			Logger:   s.log,
 		})
 		if err != nil {
 			return fmt.Errorf("server: init inbox: %w", err)
 		}
 	}
 
-	// Ensure atomic cross-subsystem GDPR erasure always has Postgres stores for
-	// every migrated User Intelligence table even if a caller overrode one handler.
-	if profPG == nil {
-		if profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now}); err != nil {
-			return err
+	if s.deliverability == nil {
+		s.deliverability = &pgDeliverabilityStore{
+			pool:     s.pool,
+			schema:   s.schema,
+			profiles: profPG,
+			outbox:   s.outbox,
 		}
 	}
+
+	// Ensure atomic cross-subsystem GDPR erasure always has Postgres stores for
+	// every migrated User Intelligence table even if a caller overrode one handler.
 	if behPG == nil {
 		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
 			return err
@@ -168,6 +230,14 @@ func (s *Server) initPostgresStores() error {
 		profiles: profPG,
 		behavior: behPG,
 		journey:  jrnPG,
+		polls:    pollsPG,
+		outbox:   s.outbox,
+	}
+	s.pgMerger = &pgAtomicMerger{
+		pool:     s.pool,
+		schema:   s.schema,
+		profiles: profPG,
+		behavior: behPG,
 		polls:    pollsPG,
 		outbox:   s.outbox,
 	}
@@ -222,7 +292,7 @@ type pgAtomicEraser struct {
 	outbox   *outbox.Outbox
 }
 
-func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, phone string) error {
+func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
 	notifyStore, err := notifypg.New(e.pool, notifypg.Config{Schema: e.schema, Scope: scope})
 	if err != nil {
 		return fmt.Errorf("server: init notify store for erasure: %w", err)
@@ -242,7 +312,13 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 			return err
 		}
 
-		jrnHexHashes, err := e.journey.EraseUserReturningHashesTx(ctx, tx, scope, userID)
+		if e.journey != nil {
+			if err := e.journey.EraseUserTx(ctx, tx, scope, userID); err != nil {
+				return err
+			}
+		}
+
+		storedDiscordID, err := notifyStore.DiscordUserIDTx(ctx, tx, userID)
 		if err != nil {
 			return err
 		}
@@ -259,15 +335,8 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 			return err
 		}
 
-		visitorHashes := make([][]byte, 0, len(behHashes)+len(jrnHexHashes))
-		visitorHashes = append(visitorHashes, behHashes...)
-		for _, hexHash := range jrnHexHashes {
-			if decoded, derr := hex.DecodeString(hexHash); derr == nil && len(decoded) == 32 {
-				visitorHashes = append(visitorHashes, decoded)
-			}
-		}
-		if len(visitorHashes) > 0 {
-			if err := e.polls.EraseVisitorHashesTx(ctx, tx, scope, visitorHashes); err != nil {
+		if len(behHashes) > 0 {
+			if err := e.polls.EraseVisitorHashesTx(ctx, tx, scope, behHashes); err != nil {
 				return err
 			}
 		}
@@ -283,6 +352,16 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 			}
 			if phone = strings.TrimSpace(phone); phone != "" {
 				if err := e.outbox.EraseAddressTx(ctx, tx, scope, phone); err != nil {
+					return err
+				}
+			}
+			if storedDiscordID != "" {
+				if err := e.outbox.EraseAddressTx(ctx, tx, scope, storedDiscordID); err != nil {
+					return err
+				}
+			}
+			if discordUserID = strings.TrimSpace(discordUserID); discordUserID != "" && discordUserID != storedDiscordID {
+				if err := e.outbox.EraseAddressTx(ctx, tx, scope, discordUserID); err != nil {
 					return err
 				}
 			}

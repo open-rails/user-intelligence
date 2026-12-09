@@ -14,16 +14,20 @@ import (
 )
 
 // Viewer is who a behavior HTTP request belongs to, as determined by the host.
-// UserID is optional on POST /events (for anonymous visitors with visitor_id)
-// and required on POST /identify.
+// UserID is optional on POST /events (for anonymous visitors with anonymous_id)
+// and required on POST /identify. Country and DeviceClass may be populated
+// server-side from trusted edge proxies and coarse UA classification.
 type Viewer struct {
-	Scope  string
-	UserID string
+	Scope       string
+	UserID      string
+	Country     string
+	DeviceClass string
 }
 
-// Identify resolves the tenant scope and optional signed-in user ID for a
-// request. Return an error wrapping ErrUnauthenticated to reject the request
-// with 401; any other non-nil error answers 500.
+// Identify resolves the tenant scope, optional signed-in user ID, and optional
+// edge-derived Country / DeviceClass for a request. Return an error wrapping
+// ErrUnauthenticated to reject the request with 401; any other non-nil error
+// answers 500.
 type Identify func(r *http.Request) (Viewer, error)
 
 // Recorder is the persistence subset used by the behavior HTTP handler.
@@ -65,7 +69,7 @@ func WithLogger(log *slog.Logger) HandlerOption {
 // host mounts it (http.StripPrefix):
 //
 //	POST /events    records one behavioral event with server-derived auth identity (202 Accepted)
-//	POST /identify  stitches a high-entropy visitor_id to the signed-in user (204 No Content)
+//	POST /identify  stitches a high-entropy anonymous_id to the signed-in user (204 No Content)
 func Handler(store Recorder, identify Identify, opts ...HandlerOption) http.Handler {
 	if store == nil {
 		panic("behavior: Handler needs a Recorder store")
@@ -95,16 +99,32 @@ type httpHandler struct {
 }
 
 type eventRequest struct {
-	Kind       Kind           `json:"kind"`
-	VisitorID  string         `json:"visitor_id"`
-	Subject    *Subject       `json:"subject"`
-	Surface    string         `json:"surface"`
-	Value      *float64       `json:"value"`
-	Properties map[string]any `json:"properties"`
+	Event             Kind           `json:"event"`
+	AnonymousID       string         `json:"anonymous_id"`
+	ItemID            string         `json:"item_id"`
+	Subject           *Subject       `json:"subject"`
+	Surface           string         `json:"surface"`
+	Value             *float64       `json:"value"`
+	ValueCurrency     string         `json:"value_currency"`
+	IdempotencyKey    string         `json:"idempotency_key"`
+	RequestID         string         `json:"request_id"`
+	Position          *int           `json:"position"`
+	ResultCount       *int           `json:"result_count"`
+	Path              string         `json:"path"`
+	ProductKey        string         `json:"product_key"`
+	CheckoutSessionID string         `json:"checkout_session_id"`
+	UTMSource         string         `json:"utm_source"`
+	UTMMedium         string         `json:"utm_medium"`
+	UTMCampaign       string         `json:"utm_campaign"`
+	Referrer          string         `json:"referrer"`
+	Affiliate         string         `json:"affiliate"`
+	DeviceClass       string         `json:"device_class"`
+	Country           string         `json:"country"`
+	Properties        map[string]any `json:"properties"`
 }
 
 type identifyRequest struct {
-	VisitorID string `json:"visitor_id"`
+	AnonymousID string `json:"anonymous_id"`
 }
 
 type acceptedResponse struct {
@@ -152,25 +172,55 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, raw, &req) {
 		return
 	}
-	if req.VisitorID != "" {
-		if _, err := ValidateVisitorToken(req.VisitorID); err != nil {
+	if strings.TrimSpace(req.CheckoutSessionID) != "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "checkout_session_id is server-only")
+		return
+	}
+	if req.AnonymousID != "" {
+		if _, err := ValidateVisitorToken(req.AnonymousID); err != nil {
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 			return
 		}
 	}
-	if v.UserID == "" && req.VisitorID == "" {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "event requires authenticated user or visitor_id")
+	if v.UserID == "" && req.AnonymousID == "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "event requires authenticated user or anonymous_id")
 		return
 	}
+	country := strings.TrimSpace(v.Country)
+	if country == "" {
+		country = req.Country
+	}
+	deviceClass := strings.TrimSpace(v.DeviceClass)
+	if deviceClass == "" {
+		deviceClass = req.DeviceClass
+	}
+	signedIn := v.UserID != ""
 	ev, err := h.store.Record(r.Context(), EventInput{
-		Scope:        v.Scope,
-		Kind:         req.Kind,
-		UserID:       v.UserID,
-		VisitorToken: req.VisitorID,
-		Subject:      req.Subject,
-		Surface:      req.Surface,
-		Value:        req.Value,
-		Properties:   req.Properties,
+		Scope:                  v.Scope,
+		Event:                  req.Event,
+		UserID:                 v.UserID,
+		AnonymousID:            req.AnonymousID,
+		ItemID:                 req.ItemID,
+		Subject:                req.Subject,
+		Surface:                req.Surface,
+		Value:                  req.Value,
+		ValueCurrency:          req.ValueCurrency,
+		IdempotencyKey:         req.IdempotencyKey,
+		RequestID:              req.RequestID,
+		Position:               req.Position,
+		ResultCount:            req.ResultCount,
+		SignedIn:               signedIn,
+		Country:                country,
+		DeviceClass:            deviceClass,
+		Path:                   req.Path,
+		ProductKey:             req.ProductKey,
+		UTMSource:              req.UTMSource,
+		UTMMedium:              req.UTMMedium,
+		UTMCampaign:            req.UTMCampaign,
+		Referrer:               req.Referrer,
+		Affiliate:              req.Affiliate,
+		Properties:             req.Properties,
+		SkipVisitorLinkResolve: !signedIn,
 	})
 	if err != nil {
 		h.fail(w, r, err)
@@ -199,11 +249,11 @@ func (h *httpHandler) identifyVisitor(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, raw, &req) {
 		return
 	}
-	if _, err := ValidateVisitorToken(req.VisitorID); err != nil {
+	if _, err := ValidateVisitorToken(req.AnonymousID); err != nil {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 		return
 	}
-	if _, err := h.store.Identify(r.Context(), v.Scope, v.UserID, req.VisitorID); err != nil {
+	if _, err := h.store.Identify(r.Context(), v.Scope, v.UserID, req.AnonymousID); err != nil {
 		h.fail(w, r, err)
 		return
 	}

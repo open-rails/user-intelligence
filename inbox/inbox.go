@@ -23,6 +23,7 @@ import (
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
+	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
 )
 
 // Viewer is who a request is, as the host's authentication proved it.
@@ -82,13 +83,13 @@ type Producer struct {
 }
 
 // Rule is how a kind of notice is sent besides the inbox.
-// Both Email and SMS are false (off) by default.
+// Email, SMS, and DiscordDM are all false (off) by default.
 type Rule struct {
-	Email, SMS bool
-	// Marketing sends it only to people who opted in
-	// (postgres.Store.SetMarketing), each email with a one-click unsubscribe
-	// (Config.Unsubscribe). Otherwise the kind is transactional, such as a
-	// receipt or a failed payment, and always sent.
+	Email, SMS, DiscordDM bool
+	// Marketing sends it only to people who opted in for that channel, each
+	// email with a one-click unsubscribe (Config.Unsubscribe). Otherwise the
+	// kind is transactional, such as a receipt or a failed payment, and always
+	// sent (unless suppressed by a hard bounce, spam complaint, or closed DM).
 	Marketing bool
 }
 
@@ -103,6 +104,10 @@ type Recipient struct {
 	// PhoneVerified reports whether Phone has been verified for SMS delivery.
 	// SMS delivery skips recipients whose phone is empty or unverified.
 	PhoneVerified bool
+	// DiscordUserID is an optional 17-22 digit Discord user snowflake for
+	// opt-in DM delivery. When empty, inbox falls back to any snowflake stored
+	// on notification_recipients.
+	DiscordUserID string
 	// Language is the recipient's preferred BCP-47 language tag (for example,
 	// "en", "ja", "es", or "pt-BR"). Empty falls back to notice locale,
 	// brand/producer/host defaults, and finally "en".
@@ -127,7 +132,7 @@ func (f RecipientContactsFunc) RecipientProfiles(ctx context.Context, scope mess
 // RenderRequest describes one notice being prepared for a delivery channel in
 // a resolved BCP-47 locale.
 type RenderRequest struct {
-	// Channel is outbox.ChannelEmail or outbox.ChannelSMS.
+	// Channel is outbox.ChannelEmail, outbox.ChannelSMS, or outbox.ChannelDiscordDM.
 	Channel string
 	// Locale is the BCP-47 language tag currently being attempted.
 	Locale string
@@ -206,6 +211,10 @@ type Config struct {
 	// the inbox's database. When set, EraseUserTx also deletes the user's
 	// outbox records in the same transaction.
 	Outbox *outbox.Outbox
+	// Profiles optionally connects unified customer profile consent so
+	// per-channel marketing rules and one-click unsubscribes stay atomic with
+	// profiles and suppressions in a single transaction.
+	Profiles *profilespg.Store
 	// Erasers are optional additional User Intelligence stores (such as
 	// journey/postgres.Store and recovery/postgres.Store) invoked atomically
 	// inside EraseUserTx in the same transaction.
@@ -412,6 +421,13 @@ func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 			cfg.Prepare = in.prepare()
 		}
 		cfg.Changed = in.send(scope)
+		cfg.OnMarketingTx = func(ctx context.Context, tx pgx.Tx, userID string, optedIn bool) error {
+			if !optedIn {
+				return nil
+			}
+			_, err := in.cfg.Outbox.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelEmail, userID, "", outbox.ReasonUnsubscribe)
+			return err
+		}
 	}
 	return postgres.New(in.cfg.Pool, cfg)
 }
@@ -448,10 +464,15 @@ func (in *Inbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err := answers.EraseCustomerTx(ctx, tx, userID); err != nil {
 		return err
 	}
-	if in.cfg.Outbox != nil || len(in.erasers) > 0 {
+	if in.cfg.Outbox != nil || in.cfg.Profiles != nil || len(in.erasers) > 0 {
 		canonicalID, err := hnotify.CanonicalID(userID)
 		if err != nil {
 			return err
+		}
+		if in.cfg.Profiles != nil {
+			if err := in.cfg.Profiles.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {
+				return err
+			}
 		}
 		if in.cfg.Outbox != nil {
 			if err := in.cfg.Outbox.EraseUserTx(ctx, tx, scope, canonicalID); err != nil {

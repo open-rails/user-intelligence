@@ -48,16 +48,27 @@ type Config struct {
 	// default) whenever multiple sites share one outbox table with different
 	// mailers, brands, or tracking secrets.
 	ProcessAllScopes bool
-	// Email and SMS are the direct senders (helpers' message/email and
-	// message/twilio); nil turns the channel off. With neither (and no
-	// SMSSender), the outbox sends nothing but still lists, erases and expires
+	// Email, SMS, and DiscordDM are the direct senders (helpers' message/email,
+	// message/twilio, or NewDiscordDMSender); nil turns a channel off. Without
+	// senders, the outbox sends nothing but still lists, erases and expires
 	// records.
-	Email message.Sender
-	SMS   message.Sender
+	Email     message.Sender
+	SMS       message.Sender
+	DiscordDM message.Sender
 	// SMSSender is an optional vendor-neutral SMS transport (alternative to
 	// SMS) adapted via NewSMSSender using SMSMaxLength and SMSDomain. Set at
 	// most one of SMS or SMSSender.
 	SMSSender SMSSender
+	// DiscordDMSender is an optional vendor-neutral Discord DM transport
+	// (alternative to DiscordDM) adapted via NewDiscordDMSender. Set at most
+	// one of DiscordDM or DiscordDMSender.
+	DiscordDMSender DiscordDMSender
+	// Profiles optionally supplies customer profiles for per-channel consent
+	// enforcement on marketing and outreach sends.
+	Profiles ProfileReader
+	// Contacts optionally resolves recipient addresses on demand for Dispatch
+	// when DispatchRequest.Destination is empty.
+	Contacts ContactResolver
 	// SMSMaxLength bounds the rendered SMS body length (in GSM-7 septets or
 	// UTF-16 code units); 0 defaults to DefaultSMSMaxLength (160).
 	SMSMaxLength int
@@ -107,8 +118,11 @@ type Config struct {
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
 	cfg           Config
+	rawSchema     string
 	table         string
+	suppressions  string
 	journeyTable  string
+	eventsTable   string
 	tracker       *tracker
 	log           *slog.Logger
 	wake          chan struct{}
@@ -148,6 +162,9 @@ func New(cfg Config) (*Outbox, error) {
 	if cfg.SMS != nil && cfg.SMSSender != nil {
 		return nil, errors.New("outbox: set SMS or SMSSender, not both")
 	}
+	if cfg.DiscordDM != nil && cfg.DiscordDMSender != nil {
+		return nil, errors.New("outbox: set DiscordDM or DiscordDMSender, not both")
+	}
 	smsMaxLength := cfg.SMSMaxLength
 	if smsMaxLength == 0 {
 		smsMaxLength = DefaultSMSMaxLength
@@ -165,6 +182,13 @@ func New(cfg Config) (*Outbox, error) {
 			return nil, err
 		}
 		cfg.SMS = adapted
+	}
+	if cfg.DiscordDMSender != nil {
+		adapted, err := NewDiscordDMSender(cfg.DiscordDMSender)
+		if err != nil {
+			return nil, err
+		}
+		cfg.DiscordDM = adapted
 	}
 	defaultLocale, err := locale.Parse(cfg.DefaultLocale)
 	if err != nil {
@@ -189,17 +213,22 @@ func New(cfg Config) (*Outbox, error) {
 		return nil, err
 	}
 	var journeyTable string
+	eventsTable := name + ".behavior_events"
 	if cfg.JourneySchema != "" {
 		jname, err := pgmigrate.Identifier(cfg.JourneySchema)
 		if err != nil {
 			return nil, fmt.Errorf("outbox: journey schema: %w", err)
 		}
 		journeyTable = jname + ".journey_events"
+		eventsTable = jname + ".behavior_events"
 	}
 	o := &Outbox{
 		cfg:           cfg,
+		rawSchema:     cfg.Schema,
 		table:         name + ".outbox",
+		suppressions:  name + ".suppressions",
 		journeyTable:  journeyTable,
+		eventsTable:   eventsTable,
 		tracker:       tr,
 		log:           cfg.Logger,
 		wake:          make(chan struct{}, 1),
@@ -216,6 +245,9 @@ func New(cfg Config) (*Outbox, error) {
 	}
 	if cfg.SMS != nil {
 		o.channels = append(o.channels, ChannelSMS)
+	}
+	if cfg.DiscordDM != nil {
+		o.channels = append(o.channels, ChannelDiscordDM)
 	}
 	return o, nil
 }
@@ -272,6 +304,11 @@ func (o *Outbox) Email() message.Sender { return o.channel(ChannelEmail, o.cfg.E
 // SMS is Email for text messages to To.Phone, through the SMS sender.
 func (o *Outbox) SMS() message.Sender { return o.channel(ChannelSMS, o.cfg.SMS) }
 
+// DiscordDM is the outbox's opt-in Discord DM channel, a message.Sender: it
+// queues each message to the recipient's Discord user snowflake (set via
+// WithDiscordUserID) through the Discord DM sender. Nil without a Discord DM sender.
+func (o *Outbox) DiscordDM() message.Sender { return o.channel(ChannelDiscordDM, o.cfg.DiscordDM) }
+
 func (o *Outbox) channel(name string, sender message.Sender) message.Sender {
 	if sender == nil {
 		return nil
@@ -287,14 +324,14 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 	if c.o.cfg.Scope == "" {
 		return errors.New("outbox: a scope is required")
 	}
-	m, err := c.o.addressed(c.name, m)
+	m, addr, cls, err := c.o.addressedMeta(c.name, m)
 	if err != nil {
 		return err
 	}
 	if m.Sensitive {
-		return c.sendNow(ctx, m)
+		return c.sendNow(ctx, m, addr, cls)
 	}
-	return c.queue(ctx, m)
+	return c.queue(ctx, m, addr, cls)
 }
 
 func (o *Outbox) resolveLocale(msgLocale, brand string) string {
@@ -302,41 +339,100 @@ func (o *Outbox) resolveLocale(msgLocale, brand string) string {
 }
 
 // addressed validates m, resolves its locale, enforces channel-specific safety
-// bounds (E.164 phone and SMS length), and keeps only channel's address in To.
+// bounds, and keeps only channel's address in To.
 func (o *Outbox) addressed(channel string, m message.Message) (message.Message, error) {
-	if err := m.Validate(); err != nil {
-		return m, err
+	out, _, _, err := o.addressedMeta(channel, m)
+	return out, err
+}
+
+// addressedMeta validates m, resolves its locale and classification, enforces
+// channel-specific safety bounds (E.164 phone, SMS length, Discord snowflake
+// and DM length), and returns the canonical destination address and classification.
+func (o *Outbox) addressedMeta(channel string, m message.Message) (message.Message, string, string, error) {
+	cls := strings.ToLower(strings.TrimSpace(m.Value(FieldClassification)))
+	if cls == "" {
+		if strings.TrimSpace(m.Unsubscribe) != "" {
+			cls = ClassificationMarketing
+		} else {
+			cls = ClassificationTransactional
+		}
 	}
+	if !ValidClassification(cls) {
+		return m, "", "", fmt.Errorf("%w: invalid classification %q", ErrInvalid, cls)
+	}
+
 	to := message.Recipient{UserID: canonicalUserID(m.To.UserID), Name: m.To.Name}
-	if channel == ChannelEmail {
+	var addr string
+	switch channel {
+	case ChannelEmail:
+		if err := m.Validate(); err != nil {
+			return m, "", "", err
+		}
 		to.Email = strings.TrimSpace(m.To.Email)
 		if to.Email == "" {
-			return m, message.ErrNoAddress
+			return m, "", "", message.ErrNoAddress
 		}
-	} else {
+		addr = to.Email
+	case ChannelSMS:
+		if err := m.Validate(); err != nil {
+			return m, "", "", err
+		}
 		to.Phone = strings.TrimSpace(m.To.Phone)
 		if to.Phone == "" {
-			return m, message.ErrNoAddress
+			return m, "", "", message.ErrNoAddress
 		}
 		if !ValidE164(to.Phone) {
-			return m, ErrInvalidPhone
+			return m, "", "", ErrInvalidPhone
 		}
 		if err := checkSMSBody(FormatSMS(m, o.smsDomain), o.smsMaxLength); err != nil {
-			return m, err
+			return m, "", "", err
 		}
+		addr = to.Phone
+	case ChannelDiscordDM:
+		discordID := strings.TrimSpace(m.Value(FieldDiscordUserID))
+		if discordID == "" {
+			return m, "", "", message.ErrNoAddress
+		}
+		if !ValidDiscordUserID(discordID) {
+			return m, "", "", ErrInvalidDiscordUserID
+		}
+		if err := validateDiscordMessage(m); err != nil {
+			return m, "", "", err
+		}
+		if err := checkDiscordDMContent(FormatDiscordDM(m), DefaultDiscordDMMaxLength); err != nil {
+			return m, "", "", err
+		}
+		addr = discordID
+		m = WithDiscordUserID(m, discordID)
+	default:
+		return m, "", "", fmt.Errorf("outbox: channel %q", channel)
 	}
 	m.To = to
 	m.Locale = o.resolveLocale(m.Locale, m.Brand)
-	return m, nil
+	return m, addr, cls, nil
+}
+
+func stripInternalFields(fields []message.Field) []message.Field {
+	if len(fields) == 0 {
+		return nil
+	}
+	var out []message.Field
+	for _, f := range fields {
+		if f.Type == message.FieldData && (f.Key == FieldDiscordUserID || f.Key == FieldClassification) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // CheckHealth is this channel's sender's.
 func (c *channel) CheckHealth(ctx context.Context) error { return c.sender.CheckHealth(ctx) }
 
-func (c *channel) queue(ctx context.Context, m message.Message) error {
+func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string) error {
 	o := c.o
 	err := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		id, data, err := o.insert(ctx, tx, c.name, m)
+		id, data, err := o.insert(ctx, tx, c.name, m, addr, cls)
 		if id == "" || err != nil || o.cfg.Notices == nil {
 			return err
 		}
@@ -359,27 +455,29 @@ func (c *channel) queue(ctx context.Context, m message.Message) error {
 	return nil
 }
 
-// QueueTx queues m on channel (ChannelEmail or ChannelSMS) in the caller's
-// transaction, on the outbox's database; Run sends it once that commits. A
-// message with an ID is queued once per ID and channel. It never publishes
-// m as a notice. A message without the channel's address is
+// QueueTx queues m on channel (ChannelEmail, ChannelSMS, or ChannelDiscordDM)
+// in the caller's transaction, on the outbox's database; Run sends it once that
+// commits. A message with an ID is queued once per ID and channel. It never
+// publishes m as a notice. A message without the channel's address is
 // message.ErrNoAddress; a sensitive one, which is never queued, is refused.
 func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message) error {
 	switch {
 	case o.cfg.Scope == "":
 		return errors.New("outbox: a scope is required")
-	case channel == ChannelEmail && o.cfg.Email == nil, channel == ChannelSMS && o.cfg.SMS == nil:
+	case channel == ChannelEmail && o.cfg.Email == nil,
+		channel == ChannelSMS && o.cfg.SMS == nil,
+		channel == ChannelDiscordDM && o.cfg.DiscordDM == nil:
 		return fmt.Errorf("outbox: no %s sender", channel)
-	case channel != ChannelEmail && channel != ChannelSMS:
+	case !ValidChannel(channel):
 		return fmt.Errorf("outbox: channel %q", channel)
 	case m.Sensitive:
 		return errors.New("outbox: a sensitive message is sent at once, never queued")
 	}
-	m, err := o.addressed(channel, m)
+	m, addr, cls, err := o.addressedMeta(channel, m)
 	if err != nil {
 		return err
 	}
-	if _, _, err = o.insert(ctx, tx, channel, m); err != nil {
+	if _, _, err = o.insert(ctx, tx, channel, m, addr, cls); err != nil {
 		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
 	}
 	o.poke()
@@ -388,8 +486,8 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 
 // insert queues an addressed message on channel and returns its row's ID and
 // content; an empty ID means it was queued before under its message ID.
-func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message) (string, []byte, error) {
-	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: m.Fields, Link: m.Link, Locale: m.Locale, From: m.From,
+func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message, addr, cls string) (string, []byte, error) {
+	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: stripInternalFields(m.Fields), Link: m.Link, Locale: m.Locale, From: m.From,
 		ReplyTo: m.ReplyTo, Brand: m.Brand, ToName: m.To.Name, Unsubscribe: m.Unsubscribe})
 	if err != nil {
 		return "", nil, err
@@ -408,9 +506,9 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 	}
 	now := o.cfg.Now().UTC()
 	var id string
-	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
-VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8,$9,$10) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
+VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,'queued',0,$9,$9,$9,$10,$11) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, cls, addr, data, now, trackingToken, trackedURL).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", data, nil
 	}
@@ -446,36 +544,62 @@ const recordTimeout = 2 * time.Second
 
 // sendNow sends a sensitive message and records the outcome without
 // address or content.
-func (c *channel) sendNow(ctx context.Context, m message.Message) error {
+func (c *channel) sendNow(ctx context.Context, m message.Message, addr, cls string) error {
+	uid := canonicalUserID(m.To.UserID)
+	if c.name == ChannelDiscordDM {
+		if suppressed, reason, serr := c.o.IsSuppressed(ctx, c.o.cfg.Scope, c.name, cls, true, uid, addr); serr == nil && suppressed {
+			now := c.o.cfg.Now().UTC()
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			_, _ = c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,status,attempts,error,sent_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,true,'suppressed',0,$7,NULL,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
+				c.o.cfg.Scope, text(m.ID), text(uid), c.name, m.Category, cls, text(boundedText(reason)), now)
+			if reason == ReasonDiscordDMClosed {
+				return ErrDiscordDMClosed
+			}
+			return message.Refuse(reason)
+		}
+	}
 	err := c.sender.Send(ctx, m)
 	now := c.o.cfg.Now().UTC()
-	status, sentAt, reason := "sent", &now, ""
+	status, sentAt, reason := StatusSent, &now, ""
 	if err != nil {
-		status, sentAt, reason = "failed", nil, outcome(err)
+		if errors.Is(err, ErrDiscordDMClosed) {
+			status, sentAt, reason = StatusSuppressed, nil, ReasonDiscordDMClosed
+		} else {
+			status, sentAt, reason = StatusFailed, nil, outcome(err)
+		}
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
-	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
-VALUES ($1,$2,$3,$4,$5,true,$6,1,$7,$8,$9,$9) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
-		c.o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), c.name, m.Category, status, text(reason), sentAt, now)
+	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,status,attempts,error,sent_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,true,$7,1,$8,$9,$10,$10) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
+		c.o.cfg.Scope, text(m.ID), text(uid), c.name, m.Category, cls, status, text(reason), sentAt, now)
 	if rerr != nil {
 		c.o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", c.name, "status", status, "error", rerr)
+	}
+	if errors.Is(err, ErrDiscordDMClosed) {
+		if serr := c.o.Suppress(rctx, c.o.cfg.Scope, ChannelDiscordDM, uid, addr, ReasonDiscordDMClosed, "discord_api_50007"); serr != nil {
+			c.o.log.WarnContext(ctx, "outbox: failed to record discord_dm_closed suppression", "category", m.Category, "error", serr)
+		}
 	}
 	return err
 }
 
 var (
-	emailRedactRE = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-	phoneRedactRE = regexp.MustCompile(`(^|[\s<(\["':=])(\+[1-9](?:[\s.\-]?\d){6,14})\b`)
+	emailRedactRE     = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	phoneRedactRE     = regexp.MustCompile(`(^|[\s<(\["':=])(\+[1-9](?:[\s.\-]?\d){6,14})\b`)
+	snowflakeRedactRE = regexp.MustCompile(`\b[0-9]{17,22}\b`)
 )
 
-// sanitizeErrorText strips invalid UTF-8/NUL bytes and redacts email addresses
-// and international phone numbers so recipient PII never reaches logs,
-// outbox.error, or FailureSummary.
+// sanitizeErrorText strips invalid UTF-8/NUL bytes and redacts email addresses,
+// international phone numbers, and Discord snowflakes so recipient PII never
+// reaches logs, outbox.error, or FailureSummary.
 func sanitizeErrorText(s string) string {
 	s = strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
 	s = emailRedactRE.ReplaceAllString(s, "[redacted-email]")
 	s = phoneRedactRE.ReplaceAllString(s, "${1}[redacted-phone]")
+	s = snowflakeRedactRE.ReplaceAllString(s, "[redacted-id]")
 	return strings.TrimSpace(s)
 }
 
@@ -485,13 +609,15 @@ func isPermanentError(err error) bool {
 	return message.IsRefused(err) ||
 		errors.Is(err, message.ErrNoAddress) ||
 		errors.Is(err, ErrInvalidPhone) ||
-		errors.Is(err, ErrSMSTooLong)
+		errors.Is(err, ErrSMSTooLong) ||
+		errors.Is(err, ErrInvalidDiscordUserID) ||
+		errors.Is(err, ErrDiscordDMTooLong)
 }
 
 // outcome classifies a delivery error into a short, PII-free reason safe for
 // persistence in outbox.error, structured logs, and FailureSummary aggregation.
-// Raw provider text (which often quotes recipient emails or phone numbers) is
-// never stored.
+// Raw provider text (which often quotes recipient emails, phone numbers, or
+// Discord snowflakes) is never stored.
 func outcome(err error) string {
 	var r *message.Refused
 	if errors.As(err, &r) {
@@ -502,12 +628,18 @@ func outcome(err error) string {
 		return "refused: " + reason
 	}
 	switch {
+	case errors.Is(err, ErrDiscordDMClosed):
+		return ReasonDiscordDMClosed
 	case errors.Is(err, message.ErrNoAddress):
 		return "no address"
 	case errors.Is(err, ErrInvalidPhone):
 		return "invalid phone"
 	case errors.Is(err, ErrSMSTooLong):
 		return "sms too long"
+	case errors.Is(err, ErrInvalidDiscordUserID):
+		return "invalid discord user id"
+	case errors.Is(err, ErrDiscordDMTooLong):
+		return "discord dm too long"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

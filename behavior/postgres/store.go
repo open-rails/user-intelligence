@@ -47,8 +47,11 @@ type Store struct {
 	now            func() time.Time
 }
 
-// Compile-time check that *Store satisfies behavior.Recorder.
-var _ behavior.Recorder = (*Store)(nil)
+// Compile-time checks that *Store satisfies behavior.Recorder and behavior.Store.
+var (
+	_ behavior.Recorder = (*Store)(nil)
+	_ behavior.Store    = (*Store)(nil)
+)
 
 // New binds an existing pool; it neither migrates nor opens connections.
 func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
@@ -86,7 +89,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	}, nil
 }
 
-const eventColumns = `id::text,scope,occurred_at,kind,coalesce(user_id::text,''),visitor_hash,subject_system,subject_type,subject_id,surface,value,properties`
+const eventColumns = `id::text,scope,occurred_at,kind,coalesce(user_id::text,''),visitor_hash,subject_system,subject_type,subject_id,surface,value,coalesce(value_currency,''),coalesce(idempotency_key,''),coalesce(request_id,''),position,result_count,signed_in,country,device_class,path,product_key,checkout_session_id,utm_source,utm_medium,utm_campaign,referrer,affiliate,properties`
 
 func scanEvent(row pgx.Row) (behavior.Event, error) {
 	var ev behavior.Event
@@ -96,7 +99,7 @@ func scanEvent(row pgx.Row) (behavior.Event, error) {
 		&ev.ID,
 		&ev.Scope,
 		&ev.OccurredAt,
-		&ev.Kind,
+		&ev.Event,
 		&ev.UserID,
 		&ev.VisitorHash,
 		&subSys,
@@ -104,6 +107,22 @@ func scanEvent(row pgx.Row) (behavior.Event, error) {
 		&subID,
 		&ev.Surface,
 		&ev.Value,
+		&ev.ValueCurrency,
+		&ev.IdempotencyKey,
+		&ev.RequestID,
+		&ev.Position,
+		&ev.ResultCount,
+		&ev.SignedIn,
+		&ev.Country,
+		&ev.DeviceClass,
+		&ev.Path,
+		&ev.ProductKey,
+		&ev.CheckoutSessionID,
+		&ev.UTMSource,
+		&ev.UTMMedium,
+		&ev.UTMCampaign,
+		&ev.Referrer,
+		&ev.Affiliate,
 		&propsRaw,
 	)
 	if err != nil {
@@ -112,6 +131,9 @@ func scanEvent(row pgx.Row) (behavior.Event, error) {
 	ev.OccurredAt = ev.OccurredAt.UTC()
 	if subSys != nil && subType != nil && subID != nil {
 		ev.Subject = &behavior.Subject{System: *subSys, Type: *subType, ID: *subID}
+		if *subSys == behavior.DefaultSubjectSystem && *subType == behavior.DefaultSubjectType {
+			ev.ItemID = *subID
+		}
 	}
 	if len(propsRaw) > 0 {
 		var m map[string]any
@@ -125,14 +147,26 @@ func scanEvent(row pgx.Row) (behavior.Event, error) {
 	return ev, nil
 }
 
-func (s *Store) insertSQL() string {
-	return `INSERT INTO ` + s.events + ` (
-	scope,occurred_at,kind,user_id,visitor_hash,subject_system,subject_type,subject_id,surface,value,properties
+func (s *Store) insertSQL(skipLinkResolve, hasIdempotencyKey bool) string {
+	userExpr := `coalesce($4::uuid, (SELECT user_id FROM ` + s.links + ` WHERE scope=$1 AND visitor_hash=$5::bytea))`
+	if skipLinkResolve {
+		userExpr = `$4::uuid`
+	}
+	q := `INSERT INTO ` + s.events + ` (
+	scope,occurred_at,kind,user_id,visitor_hash,subject_system,subject_type,subject_id,surface,value,
+	value_currency,idempotency_key,request_id,position,result_count,
+	signed_in,country,device_class,path,product_key,checkout_session_id,
+	utm_source,utm_medium,utm_campaign,referrer,affiliate,properties
 ) VALUES (
-	$1,$2,$3,
-	coalesce($4::uuid, (SELECT user_id FROM ` + s.links + ` WHERE scope=$1 AND visitor_hash=$5::bytea)),
-	$5::bytea,$6,$7,$8,$9,$10,$11::jsonb
-) RETURNING ` + eventColumns
+	$1,$2,$3,` + userExpr + `,$5::bytea,$6,$7,$8,$9,$10,
+	$11,$12,$13,$14,$15,
+	$16,$17,$18,$19,$20,$21,
+	$22,$23,$24,$25,$26,$27::jsonb
+)`
+	if hasIdempotencyKey {
+		q += ` ON CONFLICT (scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`
+	}
+	return q + ` RETURNING ` + eventColumns
 }
 
 func prepareEventArgs(ev behavior.Event, defaultNow time.Time) ([]any, error) {
@@ -140,7 +174,7 @@ func prepareEventArgs(ev behavior.Event, defaultNow time.Time) ([]any, error) {
 	if occurredAt.IsZero() {
 		occurredAt = defaultNow
 	}
-	var userID, visitorHash, subSys, subType, subID, val any
+	var userID, visitorHash, subSys, subType, subID, val, valCurrency, idemKey, reqID, pos, resCount any
 	if ev.UserID != "" {
 		userID = ev.UserID
 	}
@@ -153,6 +187,21 @@ func prepareEventArgs(ev behavior.Event, defaultNow time.Time) ([]any, error) {
 	if ev.Value != nil {
 		val = *ev.Value
 	}
+	if ev.ValueCurrency != "" {
+		valCurrency = ev.ValueCurrency
+	}
+	if ev.IdempotencyKey != "" {
+		idemKey = ev.IdempotencyKey
+	}
+	if ev.RequestID != "" {
+		reqID = ev.RequestID
+	}
+	if ev.Position != nil {
+		pos = *ev.Position
+	}
+	if ev.ResultCount != nil {
+		resCount = *ev.ResultCount
+	}
 	propsJSON := []byte("{}")
 	if len(ev.Properties) > 0 {
 		var err error
@@ -162,13 +211,18 @@ func prepareEventArgs(ev behavior.Event, defaultNow time.Time) ([]any, error) {
 		}
 	}
 	return []any{
-		ev.Scope, occurredAt, string(ev.Kind), userID, visitorHash,
-		subSys, subType, subID, ev.Surface, val, propsJSON,
+		ev.Scope, occurredAt, string(ev.Event), userID, visitorHash,
+		subSys, subType, subID, ev.Surface, val,
+		valCurrency, idemKey, reqID, pos, resCount,
+		ev.SignedIn, ev.Country, ev.DeviceClass, ev.Path, ev.ProductKey, ev.CheckoutSessionID,
+		ev.UTMSource, ev.UTMMedium, ev.UTMCampaign, ev.Referrer, ev.Affiliate, propsJSON,
 	}, nil
 }
 
-// Record validates and persists one behavioral event. If UserID is empty and
-// VisitorHash was previously linked via Identify, user_id is populated automatically.
+// Record validates and persists one behavioral event. When UserID is empty,
+// VisitorHash was previously linked via Identify, and SkipVisitorLinkResolve is
+// false, user_id is populated automatically. When IdempotencyKey already exists
+// in the same scope, Record is an idempotent no-op and returns the existing event.
 func (s *Store) Record(ctx context.Context, in behavior.EventInput) (behavior.Event, error) {
 	ev, err := behavior.Validate(in)
 	if err != nil {
@@ -179,7 +233,18 @@ func (s *Store) Record(ctx context.Context, in behavior.EventInput) (behavior.Ev
 	if err != nil {
 		return behavior.Event{}, err
 	}
-	stored, err := scanEvent(s.pool.QueryRow(ctx, s.insertSQL(), args...))
+	query := s.insertSQL(in.SkipVisitorLinkResolve, ev.IdempotencyKey != "")
+	stored, err := scanEvent(s.pool.QueryRow(ctx, query, args...))
+	if ev.IdempotencyKey != "" && errors.Is(err, pgx.ErrNoRows) {
+		existing, selErr := scanEvent(s.pool.QueryRow(ctx,
+			`SELECT `+eventColumns+` FROM `+s.events+` WHERE scope=$1 AND idempotency_key=$2`,
+			ev.Scope, ev.IdempotencyKey,
+		))
+		if selErr != nil {
+			return behavior.Event{}, fmt.Errorf("behavior: load existing idempotency_key: %w", selErr)
+		}
+		return existing, nil
+	}
 	if err != nil {
 		return behavior.Event{}, fmt.Errorf("behavior: record event: %w", err)
 	}
@@ -188,7 +253,8 @@ func (s *Store) Record(ctx context.Context, in behavior.EventInput) (behavior.Ev
 
 // RecordBatch validates every event upfront and persists up to
 // behavior.MaxBatchSize events atomically in a single transaction, preserving
-// input order.
+// input order. Events whose IdempotencyKey already exists in scope (either
+// previously or earlier in the same batch) resolve cleanly to the existing row.
 func (s *Store) RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error) {
 	if len(inputs) == 0 {
 		return []behavior.Event{}, nil
@@ -197,6 +263,7 @@ func (s *Store) RecordBatch(ctx context.Context, inputs []behavior.EventInput) (
 		return nil, fmt.Errorf("%w: batch exceeds %d events", behavior.ErrInvalid, behavior.MaxBatchSize)
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
+	validated := make([]behavior.Event, len(inputs))
 	argSets := make([][]any, len(inputs))
 	for i, in := range inputs {
 		ev, err := behavior.Validate(in)
@@ -207,26 +274,55 @@ func (s *Store) RecordBatch(ctx context.Context, inputs []behavior.EventInput) (
 		if err != nil {
 			return nil, fmt.Errorf("event %d: %w", i, err)
 		}
+		validated[i] = ev
 		argSets[i] = args
 	}
 
-	query := s.insertSQL()
 	out := make([]behavior.Event, len(inputs))
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		batch := &pgx.Batch{}
-		for _, args := range argSets {
+		for i, args := range argSets {
+			query := s.insertSQL(inputs[i].SkipVisitorLinkResolve, validated[i].IdempotencyKey != "")
 			batch.Queue(query, args...)
 		}
 		br := tx.SendBatch(ctx, batch)
-		defer br.Close()
+		var conflicts []int
 		for i := range argSets {
 			stored, err := scanEvent(br.QueryRow())
+			if validated[i].IdempotencyKey != "" && errors.Is(err, pgx.ErrNoRows) {
+				conflicts = append(conflicts, i)
+				continue
+			}
 			if err != nil {
+				_ = br.Close()
 				return fmt.Errorf("behavior: record batch event %d: %w", i, err)
 			}
 			out[i] = stored
 		}
-		return br.Close()
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("behavior: close batch: %w", err)
+		}
+
+		if len(conflicts) > 0 {
+			selBatch := &pgx.Batch{}
+			selQuery := `SELECT ` + eventColumns + ` FROM ` + s.events + ` WHERE scope=$1 AND idempotency_key=$2`
+			for _, idx := range conflicts {
+				selBatch.Queue(selQuery, validated[idx].Scope, validated[idx].IdempotencyKey)
+			}
+			sbr := tx.SendBatch(ctx, selBatch)
+			for _, idx := range conflicts {
+				existing, err := scanEvent(sbr.QueryRow())
+				if err != nil {
+					_ = sbr.Close()
+					return fmt.Errorf("behavior: load existing batch event %d: %w", idx, err)
+				}
+				out[idx] = existing
+			}
+			if err := sbr.Close(); err != nil {
+				return fmt.Errorf("behavior: close batch select: %w", err)
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -236,8 +332,9 @@ func (s *Store) RecordBatch(ctx context.Context, inputs []behavior.EventInput) (
 
 // Identify atomically links an anonymous high-entropy visitorToken to userID in
 // scope (first-link-wins via ON CONFLICT DO NOTHING so shared devices never
-// steal an existing link) and backfills user_id on unlinked events within the
-// trailing 30 days. It returns the number of backfilled events.
+// steal an existing link, capped at behavior.MaxVisitorLinksPerUser per user)
+// and backfills user_id on unlinked events within the trailing 30 days. It
+// returns the number of backfilled events.
 func (s *Store) Identify(ctx context.Context, scope, userID, visitorToken string) (int64, error) {
 	scope, err := behavior.ValidateScope(scope)
 	if err != nil {
@@ -259,23 +356,41 @@ func (s *Store) Identify(ctx context.Context, scope, userID, visitorToken string
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var linkedUserID string
 		err := tx.QueryRow(ctx,
-			`INSERT INTO `+s.links+` (scope,visitor_hash,user_id,linked_at) VALUES ($1,$2,$3,$4)
-ON CONFLICT (scope, visitor_hash) DO NOTHING RETURNING user_id::text`,
-			scope, visitorHash, uid, now,
+			`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
+			scope, visitorHash,
 		).Scan(&linkedUserID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			if selErr := tx.QueryRow(ctx,
-				`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
-				scope, visitorHash,
-			).Scan(&linkedUserID); selErr != nil {
-				return selErr
+			var linkCount int
+			if err := tx.QueryRow(ctx,
+				`SELECT count(*) FROM `+s.links+` WHERE scope=$1 AND user_id=$2`,
+				scope, uid,
+			).Scan(&linkCount); err != nil {
+				return err
 			}
-			// Already linked to another user: never overwrite or backfill across users.
-			if linkedUserID != uid {
-				return nil
+			if linkCount >= behavior.MaxVisitorLinksPerUser {
+				return fmt.Errorf("%w: visitor link limit reached", behavior.ErrInvalid)
+			}
+			err = tx.QueryRow(ctx,
+				`INSERT INTO `+s.links+` (scope,visitor_hash,user_id,linked_at) VALUES ($1,$2,$3,$4)
+ON CONFLICT (scope, visitor_hash) DO NOTHING RETURNING user_id::text`,
+				scope, visitorHash, uid, now,
+			).Scan(&linkedUserID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if selErr := tx.QueryRow(ctx,
+					`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
+					scope, visitorHash,
+				).Scan(&linkedUserID); selErr != nil {
+					return selErr
+				}
+			} else if err != nil {
+				return err
 			}
 		} else if err != nil {
 			return err
+		}
+		// Already linked to another user: never overwrite or backfill across users.
+		if linkedUserID != uid {
+			return nil
 		}
 
 		tag, err := tx.Exec(ctx,
@@ -299,6 +414,52 @@ WHERE scope = $1
 	return backfilled, nil
 }
 
+func buildListFilters(opts behavior.ListOptions, arg func(any) string) (string, error) {
+	if !opts.Since.IsZero() && !opts.Before.IsZero() && !opts.Since.Before(opts.Before) {
+		return "", fmt.Errorf("%w: since must precede before", behavior.ErrInvalid)
+	}
+	var where string
+	if len(opts.Kinds) > 0 {
+		kinds := make([]string, len(opts.Kinds))
+		for i, k := range opts.Kinds {
+			vk, err := behavior.ValidateKind(k)
+			if err != nil {
+				return "", err
+			}
+			kinds[i] = string(vk)
+		}
+		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if sys := strings.TrimSpace(opts.SubjectSystem); sys != "" {
+		if !behavior.ValidKey(sys) {
+			return "", fmt.Errorf("%w: invalid subject_system %q", behavior.ErrInvalid, sys)
+		}
+		where += ` AND subject_system=` + arg(sys)
+	}
+	if typ := strings.TrimSpace(opts.SubjectType); typ != "" {
+		if !behavior.ValidKey(typ) {
+			return "", fmt.Errorf("%w: invalid subject_type %q", behavior.ErrInvalid, typ)
+		}
+		where += ` AND subject_type=` + arg(typ)
+	}
+	if opts.Surface != "" {
+		surf, err := behavior.ValidateSurface(opts.Surface)
+		if err != nil {
+			return "", err
+		}
+		if surf != "" {
+			where += ` AND surface=` + arg(surf)
+		}
+	}
+	if !opts.Since.IsZero() {
+		where += ` AND occurred_at>=` + arg(opts.Since.UTC())
+	}
+	if !opts.Before.IsZero() {
+		where += ` AND occurred_at<` + arg(opts.Before.UTC())
+	}
+	return where, nil
+}
+
 // ListByUser returns a user's behavioral events in scope ordered newest first
 // (occurred_at DESC, id DESC) for Site-LLM user memory and recommender input.
 func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error) {
@@ -309,9 +470,6 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 	uid, err := behavior.ValidateUserID(userID)
 	if err != nil {
 		return nil, err
-	}
-	if !opts.Since.IsZero() && !opts.Before.IsZero() && !opts.Since.Before(opts.Before) {
-		return nil, fmt.Errorf("%w: since must precede before", behavior.ErrInvalid)
 	}
 	if opts.Limit < 0 || opts.Limit > behavior.MaxListLimit {
 		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxListLimit)
@@ -326,46 +484,11 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	where := `scope=$1 AND user_id=$2`
-
-	if len(opts.Kinds) > 0 {
-		kinds := make([]string, len(opts.Kinds))
-		for i, k := range opts.Kinds {
-			vk, err := behavior.ValidateKind(k)
-			if err != nil {
-				return nil, err
-			}
-			kinds[i] = string(vk)
-		}
-		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
 	}
-	if sys := strings.TrimSpace(opts.SubjectSystem); sys != "" {
-		if !behavior.ValidKey(sys) {
-			return nil, fmt.Errorf("%w: invalid subject_system %q", behavior.ErrInvalid, sys)
-		}
-		where += ` AND subject_system=` + arg(sys)
-	}
-	if typ := strings.TrimSpace(opts.SubjectType); typ != "" {
-		if !behavior.ValidKey(typ) {
-			return nil, fmt.Errorf("%w: invalid subject_type %q", behavior.ErrInvalid, typ)
-		}
-		where += ` AND subject_type=` + arg(typ)
-	}
-	if opts.Surface != "" {
-		surf, err := behavior.ValidateSurface(opts.Surface)
-		if err != nil {
-			return nil, err
-		}
-		if surf != "" {
-			where += ` AND surface=` + arg(surf)
-		}
-	}
-	if !opts.Since.IsZero() {
-		where += ` AND occurred_at>=` + arg(opts.Since.UTC())
-	}
-	if !opts.Before.IsZero() {
-		where += ` AND occurred_at<` + arg(opts.Before.UTC())
-	}
+	where := `scope=$1 AND user_id=$2` + extra
 
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
@@ -384,6 +507,175 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 		out = []behavior.Event{}
 	}
 	return out, nil
+}
+
+// ListByVisitor returns a visitor's behavioral events in scope (matched by
+// scope-salted SHA-256 of visitorToken) ordered newest first.
+func (s *Store) ListByVisitor(ctx context.Context, scope, visitorToken string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := behavior.ValidateVisitorToken(visitorToken)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxListLimit {
+		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxListLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultListLimit
+	}
+	visitorHash := behavior.HashVisitor(scope, tok)
+
+	args := []any{scope, visitorHash}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
+	}
+	where := `scope=$1 AND visitor_hash=$2` + extra
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list by visitor: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list by visitor scan: %w", err)
+	}
+	if out == nil {
+		out = []behavior.Event{}
+	}
+	return out, nil
+}
+
+// ListSubjectEvents returns recent scope-wide behavioral events referencing a
+// non-null subject, ordered newest first, for popularity rankings and priors.
+func (s *Store) ListSubjectEvents(ctx context.Context, scope string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxSubjectEventListLimit {
+		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxSubjectEventListLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultSubjectEventListLimit
+	}
+
+	args := []any{scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
+	}
+	where := `scope=$1 AND subject_id IS NOT NULL` + extra
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list subject events: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list subject events scan: %w", err)
+	}
+	if out == nil {
+		out = []behavior.Event{}
+	}
+	return out, nil
+}
+
+// ListEventsPage returns a newest-first cursor-paginated page of behavioral
+// events in scope (ordered by occurred_at DESC, id DESC) using a composite
+// (occurred_at, id) keyset cursor bound to scope and active filters.
+func (s *Store) ListEventsPage(ctx context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	page := behavior.EventPage{Items: []behavior.Event{}}
+	norm, err := behavior.ValidateListEventsOptions(scope, opts)
+	if err != nil {
+		return page, err
+	}
+
+	args := []any{norm.Scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1`
+	if norm.UserID != "" {
+		where += ` AND user_id=` + arg(norm.UserID) + `::uuid`
+	}
+	if len(norm.Events) > 0 {
+		kinds := make([]string, len(norm.Events))
+		for i, k := range norm.Events {
+			kinds[i] = string(k)
+		}
+		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if norm.SubjectSystem != "" {
+		where += ` AND subject_system=` + arg(norm.SubjectSystem)
+	}
+	if norm.SubjectType != "" {
+		where += ` AND subject_type=` + arg(norm.SubjectType)
+	}
+	if norm.SubjectID != "" {
+		where += ` AND subject_id=` + arg(norm.SubjectID)
+	}
+	if norm.Surface != "" {
+		where += ` AND surface=` + arg(norm.Surface)
+	}
+	if !norm.Since.IsZero() {
+		where += ` AND occurred_at>=` + arg(norm.Since)
+	}
+	if !norm.Before.IsZero() {
+		where += ` AND occurred_at<` + arg(norm.Before)
+	}
+	if norm.Cursor != nil {
+		where += ` AND (occurred_at, id) < (` + arg(norm.Cursor.At) + `::timestamptz, ` + arg(norm.Cursor.ID) + `::uuid)`
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(norm.Limit+1),
+		args...,
+	)
+	if err != nil {
+		return page, fmt.Errorf("behavior: list events page: %w", err)
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return page, fmt.Errorf("behavior: list events page scan: %w", err)
+	}
+	if len(items) > norm.Limit {
+		items = items[:norm.Limit]
+		last := items[norm.Limit-1]
+		page.NextCursor = behavior.EncodeEventCursor(norm.Scope, norm.Filter, last.OccurredAt, last.ID)
+		page.HasMore = true
+	}
+	if items == nil {
+		items = []behavior.Event{}
+	}
+	page.Items = items
+	return page, nil
 }
 
 // RecentSubjects returns the distinct subjects a user recently interacted with
@@ -450,11 +742,11 @@ agg AS (
 ),
 latest AS (
 	SELECT DISTINCT ON (subject_system, subject_type, subject_id)
-		subject_system, subject_type, subject_id, kind AS last_kind, value AS last_value
+		subject_system, subject_type, subject_id, kind AS last_event, value AS last_value
 	FROM matched
 	ORDER BY subject_system, subject_type, subject_id, occurred_at DESC, id DESC
 )
-SELECT a.subject_system, a.subject_type, a.subject_id, l.last_kind, l.last_value, a.event_count, a.last_occurred_at
+SELECT a.subject_system, a.subject_type, a.subject_id, l.last_event, l.last_value, a.event_count, a.last_occurred_at
 FROM agg a
 JOIN latest l
   ON l.subject_system = a.subject_system
@@ -472,7 +764,7 @@ ORDER BY a.last_occurred_at DESC, a.subject_system ASC, a.subject_type ASC, a.su
 			&rs.Subject.System,
 			&rs.Subject.Type,
 			&rs.Subject.ID,
-			&rs.LastKind,
+			&rs.LastEvent,
 			&rs.LastValue,
 			&rs.EventCount,
 			&rs.LastOccurredAt,
@@ -489,6 +781,187 @@ ORDER BY a.last_occurred_at DESC, a.subject_system ASC, a.subject_type ASC, a.su
 		out = []behavior.RecentSubject{}
 	}
 	return out, nil
+}
+
+// SearchNoResults returns the most frequent normalized search queries that
+// returned zero results (result_count = 0) in scope over opts.Since..opts.Until.
+func (s *Store) SearchNoResults(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.Since.IsZero() && !opts.Until.IsZero() && !opts.Since.Before(opts.Until) {
+		return nil, fmt.Errorf("%w: since must precede until", behavior.ErrInvalid)
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxSearchAnalyticsLimit {
+		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxSearchAnalyticsLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultSearchAnalyticsLimit
+	}
+
+	args := []any{scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1 AND kind='search_performed' AND result_count=0 AND nullif(trim(coalesce(properties->>'query', '')), '') IS NOT NULL`
+	if !opts.Since.IsZero() {
+		where += ` AND occurred_at>=` + arg(opts.Since.UTC())
+	}
+	if !opts.Until.IsZero() {
+		where += ` AND occurred_at<` + arg(opts.Until.UTC())
+	}
+	limitArg := arg(limit)
+
+	query := `SELECT
+	lower(trim(properties->>'query')) AS query,
+	count(*)::bigint AS cnt,
+	max(occurred_at) AS last_seen_at
+FROM ` + s.events + `
+WHERE ` + where + `
+GROUP BY lower(trim(properties->>'query'))
+ORDER BY cnt DESC, last_seen_at DESC, query ASC
+LIMIT ` + limitArg
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: search no-results: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.NoResultQuery, error) {
+		var q behavior.NoResultQuery
+		err := row.Scan(&q.Query, &q.Count, &q.LastSeenAt)
+		if err == nil {
+			q.LastSeenAt = q.LastSeenAt.UTC()
+		}
+		return q, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: search no-results scan: %w", err)
+	}
+	if out == nil {
+		out = []behavior.NoResultQuery{}
+	}
+	return out, nil
+}
+
+// SearchAnalytics aggregates search volume, zero-result rate, click-through
+// rate, average click position, MRR, and top zero-result queries for scope.
+func (s *Store) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+	if !opts.Since.IsZero() && !opts.Until.IsZero() && !opts.Since.Before(opts.Until) {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: since must precede until", behavior.ErrInvalid)
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxSearchAnalyticsLimit {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxSearchAnalyticsLimit)
+	}
+
+	args := []any{scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1 AND kind='search_performed'`
+	var sincePtr, untilPtr *time.Time
+	if !opts.Since.IsZero() {
+		t := opts.Since.UTC()
+		sincePtr = &t
+		where += ` AND occurred_at>=` + arg(t)
+	}
+	if !opts.Until.IsZero() {
+		t := opts.Until.UTC()
+		untilPtr = &t
+		where += ` AND occurred_at<` + arg(t)
+	}
+
+	query := `WITH searches AS (
+	SELECT id, request_id, result_count, occurred_at
+	FROM ` + s.events + `
+	WHERE ` + where + `
+),
+clicks AS (
+	SELECT
+		s.id AS search_id,
+		c.id AS click_id,
+		c.position
+	FROM searches s
+	JOIN ` + s.events + ` c
+	  ON c.scope = $1
+	 AND s.request_id IS NOT NULL
+	 AND c.request_id = s.request_id
+	 AND c.kind <> 'search_performed'
+	 AND c.occurred_at >= s.occurred_at
+),
+per_search_clicks AS (
+	SELECT
+		search_id,
+		count(*)::bigint AS click_count,
+		min(position) FILTER (WHERE position IS NOT NULL) AS best_pos
+	FROM clicks
+	GROUP BY search_id
+),
+click_stats AS (
+	SELECT
+		count(*)::bigint AS attributed_clicks,
+		coalesce(avg(position::double precision) FILTER (WHERE position IS NOT NULL), 0)::double precision AS avg_pos
+	FROM clicks
+)
+SELECT
+	(SELECT count(*)::bigint FROM searches) AS total_searches,
+	(SELECT count(*) FILTER (WHERE result_count = 0)::bigint FROM searches) AS zero_result_searches,
+	(SELECT count(*)::bigint FROM per_search_clicks) AS clicked_searches,
+	(SELECT attributed_clicks FROM click_stats) AS attributed_clicks,
+	(SELECT avg_pos FROM click_stats) AS avg_click_pos,
+	coalesce((SELECT sum(1.0 / best_pos::double precision) FROM per_search_clicks WHERE best_pos IS NOT NULL), 0)::double precision AS sum_rr`
+
+	var (
+		totalSearches      int64
+		zeroResultSearches int64
+		clickedSearches    int64
+		attributedClicks   int64
+		avgClickPos        float64
+		sumRR              float64
+	)
+	if err := s.pool.QueryRow(ctx, query, args...).Scan(
+		&totalSearches,
+		&zeroResultSearches,
+		&clickedSearches,
+		&attributedClicks,
+		&avgClickPos,
+		&sumRR,
+	); err != nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("behavior: search analytics: %w", err)
+	}
+
+	topNoResults, err := s.SearchNoResults(ctx, scope, opts)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+
+	var zeroRate, ctr, mrr float64
+	if totalSearches > 0 {
+		zeroRate = float64(zeroResultSearches) / float64(totalSearches)
+		ctr = float64(clickedSearches) / float64(totalSearches)
+		mrr = sumRR / float64(totalSearches)
+	}
+
+	return behavior.SearchAnalyticsSummary{
+		Scope:                scope,
+		Since:                sincePtr,
+		Until:                untilPtr,
+		TotalSearches:        totalSearches,
+		ZeroResultSearches:   zeroResultSearches,
+		ZeroResultRate:       zeroRate,
+		AttributedClicks:     attributedClicks,
+		ClickThroughRate:     ctr,
+		AverageClickPosition: avgClickPos,
+		MRR:                  mrr,
+		TopNoResultQueries:   topNoResults,
+	}, nil
 }
 
 // EraseUserTx atomically deletes all visitor links for userID in scope
@@ -546,6 +1019,46 @@ func (s *Store) EraseUserReturningHashesTx(ctx context.Context, tx pgx.Tx, scope
 	return hashes, nil
 }
 
+// PruneVisitorLinks deletes stale orphaned visitor links older than cutoff
+// across all scopes in bounded batches (default/max 1000) using
+// FOR UPDATE SKIP LOCKED and returns the total number of deleted links.
+func (s *Store) PruneVisitorLinks(ctx context.Context, cutoff time.Time, batchSize int) (int64, error) {
+	if batchSize < 0 || batchSize > behavior.MaxPruneBatch {
+		return 0, fmt.Errorf("%w: batch_size must be 0-%d", behavior.ErrInvalid, behavior.MaxPruneBatch)
+	}
+	if batchSize == 0 {
+		batchSize = behavior.DefaultPruneBatch
+	}
+	cutoff = cutoff.UTC()
+	var total int64
+	for {
+		tag, err := s.pool.Exec(ctx,
+			`DELETE FROM `+s.links+`
+WHERE (scope, visitor_hash) IN (
+	SELECT l.scope, l.visitor_hash
+	FROM `+s.links+` l
+	WHERE l.linked_at < $1
+	  AND NOT EXISTS (
+		SELECT 1 FROM `+s.events+` e
+		WHERE e.scope = l.scope AND e.visitor_hash = l.visitor_hash
+	  )
+	ORDER BY l.linked_at
+	LIMIT $2
+	FOR UPDATE OF l SKIP LOCKED
+)`,
+			cutoff, batchSize,
+		)
+		if err != nil {
+			return total, fmt.Errorf("behavior: prune visitor links: %w", err)
+		}
+		total += tag.RowsAffected()
+		if tag.RowsAffected() < int64(batchSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
 // Prune deletes expired unlinked events (default 30d), expired user-linked
 // events (default 180d), and stale orphaned visitor links across all scopes in
 // bounded batches (default/max 1000) using FOR UPDATE SKIP LOCKED. It returns
@@ -589,29 +1102,8 @@ func (s *Store) Prune(ctx context.Context, opts behavior.PruneOptions) (int64, e
 	}
 	deleted += n
 
-	for {
-		tag, err := s.pool.Exec(ctx,
-			`DELETE FROM `+s.links+`
-WHERE (scope, visitor_hash) IN (
-	SELECT l.scope, l.visitor_hash
-	FROM `+s.links+` l
-	WHERE l.linked_at < $1
-	  AND NOT EXISTS (
-		SELECT 1 FROM `+s.events+` e
-		WHERE e.scope = l.scope AND e.visitor_hash = l.visitor_hash
-	  )
-	ORDER BY l.linked_at
-	LIMIT $2
-	FOR UPDATE OF l SKIP LOCKED
-)`,
-			linkedCutoff, batchSize,
-		)
-		if err != nil {
-			return deleted, fmt.Errorf("behavior: prune visitor links: %w", err)
-		}
-		if tag.RowsAffected() < int64(batchSize) {
-			break
-		}
+	if _, err := s.PruneVisitorLinks(ctx, linkedCutoff, batchSize); err != nil {
+		return deleted, err
 	}
 
 	return deleted, nil

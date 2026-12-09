@@ -7,7 +7,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +19,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
+	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
@@ -27,6 +28,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 // DefaultMaxBodyBytes is the default HTTP request body bound (1 MiB).
@@ -41,14 +43,29 @@ type ProfileStore interface {
 	SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error)
 }
 
-// BehaviorStore is the persistence interface for /v1/behavior routes.
+// ProfileTimezoneStore is an optional interface implemented by ProfileStore
+// backends (including *profiles/postgres.Store) that support setting IANA timezones.
+type ProfileTimezoneStore interface {
+	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
+}
+
+// BehaviorStore is the persistence interface for /v1/events, /v1/identify,
+// and /v1/profiles/{user_id}/summary routes.
 // *behavior/postgres.Store implements BehaviorStore directly.
 type BehaviorStore interface {
 	Record(ctx context.Context, in behavior.EventInput) (behavior.Event, error)
 	RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error)
 	Identify(ctx context.Context, scope, userID, visitorToken string) (int64, error)
 	ListByUser(ctx context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error)
+	ListEventsPage(ctx context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error)
 	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error)
+}
+
+// SearchAnalyticsStore is the optional search analytics interface satisfied by
+// *behavior/postgres.Store.
+type SearchAnalyticsStore interface {
+	SearchNoResults(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
+	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
 }
 
 // FeedbackStore is the multi-scope persistence interface for /v1/feedback routes.
@@ -57,7 +74,7 @@ type FeedbackStore interface {
 	List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error)
 }
 
-// JourneyFunnelStore is the optional persistence interface for POST /v1/journey/funnels.
+// JourneyFunnelStore is the optional persistence interface for POST /v1/funnels/evaluate.
 // *journey/postgres.Store implements JourneyFunnelStore directly.
 type JourneyFunnelStore interface {
 	EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
@@ -84,13 +101,26 @@ type Config struct {
 	// Optional explicit store wiring (for custom implementations or unit tests).
 	Profiles      ProfileStore
 	Behavior      BehaviorStore
+	Catalog       catalog.Store
+	Intelligence  recommend.Engine
 	Feedback      FeedbackStore
-	Journey       journey.Recorder
 	JourneyFunnel JourneyFunnelStore
 	Polls         polls.Store
 	PollsAdmin    polls.AdminStore
-	Inbox         *inbox.Inbox
-	Outbox        *outbox.Outbox
+	Inbox          *inbox.Inbox
+	Outbox         *outbox.Outbox
+	Deliverability DeliverabilityStore
+	Outreach       OutreachDispatcher
+	ProfileMerger  ProfileMerger
+
+	// Optional Standard Webhooks receivers. Each signing secret binds
+	// cryptographically to a fixed tenant scope; payload scope fields are
+	// never trusted.
+	OpenRailsWebhooks []OpenRailsWebhookConfig
+	AuthKitWebhooks   []AuthKitWebhookConfig
+	// WebhookMaxSkew bounds Standard Webhooks timestamp replay tolerance;
+	// <= 0 defaults to 5m.
+	WebhookMaxSkew time.Duration
 
 	// Logger records internal handler errors; nil uses slog.Default().
 	Logger *slog.Logger
@@ -107,15 +137,23 @@ type Server struct {
 	keys         []compiledKey
 	profiles     ProfileStore
 	behavior     BehaviorStore
+	catalog      catalog.Store
+	intelligence recommend.Engine
 	feedback     FeedbackStore
-	journey      journey.Recorder
 	journeyFun   JourneyFunnelStore
 	polls        polls.Store
 	pollsAdmin   polls.AdminStore
-	inbox        *inbox.Inbox
-	outbox       *outbox.Outbox
-	pgEraser     *pgAtomicEraser
-	log          *slog.Logger
+	inbox             *inbox.Inbox
+	outbox            *outbox.Outbox
+	deliverability    DeliverabilityStore
+	outreach          OutreachDispatcher
+	merger            ProfileMerger
+	pgEraser          *pgAtomicEraser
+	pgMerger          *pgAtomicMerger
+	openrailsWebhooks []compiledWebhookScope
+	authkitWebhooks   []compiledWebhookScope
+	webhookMaxSkew    time.Duration
+	log               *slog.Logger
 	maxBodyBytes int64
 	now          func() time.Time
 	mux          *http.ServeMux
@@ -126,6 +164,14 @@ type Server struct {
 // cfg.Pool and cfg.Schema (default "crm").
 func New(cfg Config) (*Server, error) {
 	compiled, err := compileAPIKeys(cfg.Keys)
+	if err != nil {
+		return nil, err
+	}
+	orWebhooks, err := compileOpenRailsWebhooks(cfg.OpenRailsWebhooks)
+	if err != nil {
+		return nil, err
+	}
+	akWebhooks, err := compileAuthKitWebhooks(cfg.AuthKitWebhooks)
 	if err != nil {
 		return nil, err
 	}
@@ -150,18 +196,25 @@ func New(cfg Config) (*Server, error) {
 		pool:         cfg.Pool,
 		schema:       schema,
 		keys:         compiled,
-		profiles:     cfg.Profiles,
-		behavior:     cfg.Behavior,
-		feedback:     cfg.Feedback,
-		journey:      cfg.Journey,
-		journeyFun:   cfg.JourneyFunnel,
-		polls:        cfg.Polls,
-		pollsAdmin:   cfg.PollsAdmin,
-		inbox:        cfg.Inbox,
-		outbox:       cfg.Outbox,
-		log:          log,
-		maxBodyBytes: maxBody,
-		now:          now,
+		profiles:          cfg.Profiles,
+		behavior:          cfg.Behavior,
+		catalog:           cfg.Catalog,
+		intelligence:      cfg.Intelligence,
+		feedback:          cfg.Feedback,
+		journeyFun:        cfg.JourneyFunnel,
+		polls:             cfg.Polls,
+		pollsAdmin:        cfg.PollsAdmin,
+		inbox:             cfg.Inbox,
+		outbox:            cfg.Outbox,
+		deliverability:    cfg.Deliverability,
+		outreach:          cfg.Outreach,
+		merger:            cfg.ProfileMerger,
+		openrailsWebhooks: orWebhooks,
+		authkitWebhooks:   akWebhooks,
+		webhookMaxSkew:    cfg.WebhookMaxSkew,
+		log:               log,
+		maxBodyBytes:      maxBody,
+		now:               now,
 	}
 
 	if s.pool != nil {
@@ -174,10 +227,12 @@ func New(cfg Config) (*Server, error) {
 			s.pollsAdmin = admin
 		}
 	}
-	if s.journeyFun == nil {
-		if jf, ok := s.journey.(JourneyFunnelStore); ok {
-			s.journeyFun = jf
+	if s.intelligence == nil && s.catalog != nil {
+		var br recommend.BehaviorReader
+		if r, ok := s.behavior.(recommend.BehaviorReader); ok {
+			br = r
 		}
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
 	}
 
 	s.buildMux()
@@ -196,64 +251,46 @@ func (s *Server) buildMux() {
 	mux.HandleFunc("GET /livez", s.handleLivez)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 
-	// Profiles + atomic cross-subsystem GDPR erasure.
+	// Signed Standard Webhooks receivers (authenticated via per-scope HMAC-SHA256 secrets).
+	mux.HandleFunc("POST /v1/webhooks/openrails", s.handleOpenRailsWebhook)
+	mux.HandleFunc("POST /v1/webhooks/authkit", s.handleAuthKitWebhook)
+
+	// Profiles + atomic cross-subsystem GDPR erasure + behavioral summary.
 	mux.Handle("PUT /v1/profiles/{user_id}", s.guard(s.handleUpsertProfile, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/profiles/{user_id}", s.guard(s.handleGetProfile, RoleService, RoleAdmin))
 	mux.Handle("DELETE /v1/profiles/{user_id}", s.guard(s.handleDeleteProfile, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/profiles/{user_id}/summary", s.guard(s.handleProfileSummary, RoleService, RoleAdmin))
 
-	// Behavior event plane.
-	mux.Handle("POST /v1/behavior/events", s.guard(s.handleRecordBehavior, RoleService, RoleIngest))
-	mux.Handle("POST /v1/behavior/identify", s.guard(s.handleIdentifyBehavior, RoleService, RoleIngest))
-	mux.Handle("GET /v1/behavior/users/{user_id}/events", s.guard(s.handleListUserBehavior, RoleService, RoleAdmin))
-	mux.Handle("GET /v1/behavior/users/{user_id}/summary", s.guard(s.handleUserBehaviorSummary, RoleService, RoleAdmin))
+	// Unified event stream, anonymous identity stitching, and search analytics.
+	mux.Handle("POST /v1/events", s.guard(s.handleRecordEvents, RoleService, RoleIngest))
+	mux.Handle("GET /v1/events", s.guard(s.handleListEvents, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/identify", s.guard(s.handleIdentify, RoleService, RoleIngest))
+	mux.Handle("GET /v1/analytics/search/no-results", s.guard(s.handleSearchNoResults, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/analytics/search/summary", s.guard(s.handleSearchAnalytics, RoleService, RoleAdmin))
+
+	// Catalog metadata sync and server-to-server intelligence reads (rankings,
+	// recommend, search). Restricted to RoleService and RoleAdmin so host app
+	// servers cache ranked IDs, enforce paywalls/geo/NSFW filters, and hydrate
+	// media URLs in a single browser round-trip.
+	mux.Handle("POST /v1/catalog/items", s.guard(s.handleUpsertCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("DELETE /v1/catalog/items", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/rankings", s.guard(s.handleRankings, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/recommend", s.guard(s.handleRecommend, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/search", s.guard(s.handleSearch, RoleService, RoleAdmin))
 
 	// Feedback.
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
 	mux.Handle("GET /v1/feedback", s.guard(s.handleListFeedback, RoleService, RoleAdmin))
 
-	// Journey operator funnel evaluation + browser/edge event ingest.
-	mux.Handle("POST /v1/journey/funnels", s.guard(s.handleEvaluateJourneyFunnel, RoleService, RoleAdmin))
-	if s.journey != nil {
-		jh := http.StripPrefix("/v1/journey", journey.Handler(s.journey, journeyIdentify, journey.WithLogger(s.log)))
-		mux.Handle("/v1/journey/", s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
-			uid, ok := s.parseOptionalHeaderUserID(w, r)
-			if !ok {
-				return
-			}
-			jh.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), authContext{scope: key.scope, userID: uid})))
-		}, RoleService, RoleIngest))
-	} else {
-		mux.Handle("/v1/journey/", s.guard(s.handleNotConfigured("journey"), RoleService, RoleIngest))
-	}
+	// Operator funnel evaluation (over unified behavior_events).
+	mux.Handle("POST /v1/funnels/evaluate", s.guard(s.handleEvaluateFunnel, RoleService, RoleAdmin))
 
-	// Polls (customer + admin).
-	if s.polls != nil {
-		ph := http.StripPrefix("/v1/polls", polls.Handler(s.polls, pollsIdentify, polls.WithLogger(s.log), polls.WithNow(s.now)))
-		mux.Handle("/v1/polls/", s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
-			uid, ok := s.parseOptionalHeaderUserID(w, r)
-			if !ok {
-				return
-			}
-			req := r.Clone(withAuthContext(r.Context(), authContext{scope: key.scope, userID: uid}))
-			if strings.TrimSpace(req.Header.Get(polls.HeaderVisitorID)) == "" {
-				if v := strings.TrimSpace(req.Header.Get(HeaderVisitorID)); v != "" {
-					req.Header.Set(polls.HeaderVisitorID, v)
-				}
-			}
-			ph.ServeHTTP(w, req)
-		}, RoleService, RoleIngest))
-	} else {
-		mux.Handle("/v1/polls/", s.guard(s.handleNotConfigured("polls"), RoleService, RoleIngest))
-	}
-
-	if s.pollsAdmin != nil {
-		pah := http.StripPrefix("/v1/admin/polls", polls.AdminHandler(s.pollsAdmin, pollsIdentify, polls.WithLogger(s.log), polls.WithNow(s.now)))
-		mux.Handle("/v1/admin/polls/", s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
-			pah.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), authContext{scope: key.scope})))
-		}, RoleAdmin, RoleService))
-	} else {
-		mux.Handle("/v1/admin/polls/", s.guard(s.handleNotConfigured("polls_admin"), RoleAdmin, RoleService))
-	}
+	// Flattened polls routes (customer + operator management).
+	mux.Handle("GET /v1/polls", s.guard(s.handleListPolls, RoleService, RoleIngest, RoleAdmin))
+	mux.Handle("POST /v1/polls", s.guard(s.handleCreatePoll, RoleAdmin, RoleService))
+	mux.Handle("GET /v1/polls/{id}", s.guard(s.handleGetPoll, RoleService, RoleIngest, RoleAdmin))
+	mux.Handle("POST /v1/polls/{id}/vote", s.guard(s.handleVotePoll, RoleService, RoleIngest))
+	mux.Handle("POST /v1/polls/{id}/close", s.guard(s.handleClosePoll, RoleAdmin, RoleService))
 
 	// Inbox (customer routes, RoleService with required X-UI-User-Id).
 	if s.inbox != nil {
@@ -275,15 +312,26 @@ func (s *Server) buildMux() {
 		mux.Handle("/v1/inbox/", s.guard(s.handleNotConfigured("inbox"), RoleService))
 	}
 
-	// Outbox operator analytics.
+	// Outreach operator analytics & delivery history (/v1/outreach/summary, /v1/outreach/deliveries).
 	if s.outbox != nil {
-		oh := http.StripPrefix("/v1/outbox", s.outbox.AnalyticsHandler(outboxIdentify, outbox.WithAnalyticsLogger(s.log)))
-		mux.Handle("/v1/outbox/", s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
+		oh := http.StripPrefix("/v1/outreach", s.outbox.AnalyticsHandler(outboxIdentify, outbox.WithAnalyticsLogger(s.log)))
+		outreachAnalytics := s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
 			oh.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), authContext{scope: key.scope})))
-		}, RoleAdmin, RoleService))
+		}, RoleAdmin, RoleService)
+		mux.Handle("GET /v1/outreach/summary", outreachAnalytics)
+		mux.Handle("GET /v1/outreach/deliveries", outreachAnalytics)
 	} else {
-		mux.Handle("/v1/outbox/", s.guard(s.handleNotConfigured("outbox"), RoleAdmin, RoleService))
+		notConf := s.guard(s.handleNotConfigured("outreach"), RoleAdmin, RoleService)
+		mux.Handle("GET /v1/outreach/summary", notConf)
+		mux.Handle("GET /v1/outreach/deliveries", notConf)
 	}
+
+	// Deliverability events and suppression ledger.
+	s.registerDeliverabilityRoutes(mux)
+
+	// Outreach dispatch, zero-PII AI outreach context, profile merge & segments.
+	s.registerOutreachRoutes(mux)
+	s.registerSegmentRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyError(w, http.StatusNotFound, CodeNotFound, "no such route")
@@ -306,22 +354,6 @@ func withAuthContext(ctx context.Context, ac authContext) context.Context {
 func authFromContext(ctx context.Context) (authContext, bool) {
 	ac, ok := ctx.Value(authCtxKey{}).(authContext)
 	return ac, ok
-}
-
-func journeyIdentify(r *http.Request) (journey.Viewer, error) {
-	ac, ok := authFromContext(r.Context())
-	if !ok || ac.scope == "" {
-		return journey.Viewer{}, journey.ErrUnauthenticated
-	}
-	return journey.Viewer{Scope: ac.scope, UserID: ac.userID}, nil
-}
-
-func pollsIdentify(r *http.Request) (polls.Viewer, error) {
-	ac, ok := authFromContext(r.Context())
-	if !ok || ac.scope == "" {
-		return polls.Viewer{}, polls.ErrUnauthenticated
-	}
-	return polls.Viewer{Scope: ac.scope, UserID: ac.userID}, nil
 }
 
 func inboxIdentify(r *http.Request) (inbox.Viewer, error) {
@@ -400,9 +432,10 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 // --- Profiles ---
 
 type upsertProfileRequest struct {
-	Traits  map[string]any    `json:"traits,omitempty"`
-	Billing *profiles.Billing `json:"billing,omitempty"`
-	Consent *profiles.Consent `json:"consent,omitempty"`
+	Traits   map[string]any    `json:"traits,omitempty"`
+	Billing  *profiles.Billing `json:"billing,omitempty"`
+	Consent  *profiles.Consent `json:"consent,omitempty"`
+	Timezone *string           `json:"timezone,omitempty"`
 }
 
 func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -428,7 +461,7 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key
 	}
 
 	var p profiles.Profile
-	if req.Traits != nil || (req.Billing == nil && req.Consent == nil) {
+	if req.Traits != nil || (req.Billing == nil && req.Consent == nil && req.Timezone == nil) {
 		p, err = s.profiles.UpsertTraits(r.Context(), key.scope, userID, req.Traits)
 		if err != nil {
 			s.failProfiles(w, r, err)
@@ -444,6 +477,18 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key
 	}
 	if req.Consent != nil {
 		p, err = s.profiles.SetConsent(r.Context(), key.scope, userID, *req.Consent)
+		if err != nil {
+			s.failProfiles(w, r, err)
+			return
+		}
+	}
+	if req.Timezone != nil {
+		tzStore, ok := s.profiles.(ProfileTimezoneStore)
+		if !ok {
+			s.handleNotConfigured("profiles_timezone")(w, r, key)
+			return
+		}
+		p, err = tzStore.SetTimezone(r.Context(), key.scope, userID, *req.Timezone)
 		if err != nil {
 			s.failProfiles(w, r, err)
 			return
@@ -471,8 +516,9 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request, key co
 }
 
 type eraseProfileRequest struct {
-	Email string `json:"email,omitempty"`
-	Phone string `json:"phone,omitempty"`
+	Email         string `json:"email,omitempty"`
+	Phone         string `json:"phone,omitempty"`
+	DiscordUserID string `json:"discord_user_id,omitempty"`
 }
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -484,6 +530,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 
 	email := strings.TrimSpace(r.URL.Query().Get("email"))
 	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+	discordUserID := strings.TrimSpace(r.URL.Query().Get("discord_user_id"))
 
 	if r.Body != nil && r.ContentLength != 0 {
 		raw, ok := s.readBody(w, r)
@@ -504,18 +551,25 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 			if phone == "" {
 				phone = strings.TrimSpace(req.Phone)
 			}
+			if discordUserID == "" {
+				discordUserID = strings.TrimSpace(req.DiscordUserID)
+			}
 		}
 	}
 
-	if s.pgEraser != nil {
-		if err := s.pgEraser.eraseUser(r.Context(), key.scope, userID, email, phone); err != nil {
-			s.internal(w, r, "erase_user", err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusNoContent)
+	if err := s.eraseUser(r.Context(), key.scope, userID, email, phone, discordUserID); err != nil {
+		s.internal(w, r, "erase_user", err)
 		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
+	if s.pgEraser != nil {
+		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone, discordUserID)
 	}
 
 	// Non-pool mode (e.g., unit tests with injected in-memory stores):
@@ -530,20 +584,16 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 		}
 		seen[candidate] = struct{}{}
 		if eraser, ok := candidate.(UserEraser); ok {
-			return eraser.EraseUser(r.Context(), key.scope, userID)
+			return eraser.EraseUser(ctx, scope, userID)
 		}
 		return nil
 	}
-	for _, st := range []any{s.profiles, s.behavior, s.journey, s.feedback, s.polls, s.pollsAdmin} {
+	for _, st := range []any{s.profiles, s.behavior, s.feedback, s.journeyFun, s.polls, s.pollsAdmin} {
 		if err := eraseStore(st); err != nil {
-			s.internal(w, r, "erase_user", err)
-			return
+			return err
 		}
 	}
-
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) failProfiles(w http.ResponseWriter, r *http.Request, err error) {
@@ -562,22 +612,38 @@ func (s *Server) failProfiles(w http.ResponseWriter, r *http.Request, err error)
 // --- Behavior ---
 
 type behaviorEventPayload struct {
-	Kind         behavior.Kind     `json:"kind"`
-	UserID       string            `json:"user_id,omitempty"`
-	VisitorID    string            `json:"visitor_id,omitempty"`
-	VisitorToken string            `json:"visitor_token,omitempty"`
-	Subject      *behavior.Subject `json:"subject,omitempty"`
-	Surface      string            `json:"surface,omitempty"`
-	Value        *float64          `json:"value,omitempty"`
-	Properties   map[string]any    `json:"properties,omitempty"`
-	OccurredAt   time.Time         `json:"occurred_at,omitempty"`
+	Event             behavior.Kind     `json:"event"`
+	UserID            string            `json:"user_id,omitempty"`
+	AnonymousID       string            `json:"anonymous_id,omitempty"`
+	ItemID            string            `json:"item_id,omitempty"`
+	Subject           *behavior.Subject `json:"subject,omitempty"`
+	Surface           string            `json:"surface,omitempty"`
+	Value             *float64          `json:"value,omitempty"`
+	ValueCurrency     string            `json:"value_currency,omitempty"`
+	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	Position          *int              `json:"position,omitempty"`
+	ResultCount       *int              `json:"result_count,omitempty"`
+	SignedIn          bool              `json:"signed_in,omitempty"`
+	Country           string            `json:"country,omitempty"`
+	DeviceClass       string            `json:"device_class,omitempty"`
+	Path              string            `json:"path,omitempty"`
+	ProductKey        string            `json:"product_key,omitempty"`
+	CheckoutSessionID string            `json:"checkout_session_id,omitempty"`
+	UTMSource         string            `json:"utm_source,omitempty"`
+	UTMMedium         string            `json:"utm_medium,omitempty"`
+	UTMCampaign       string            `json:"utm_campaign,omitempty"`
+	Referrer          string            `json:"referrer,omitempty"`
+	Affiliate         string            `json:"affiliate,omitempty"`
+	Properties        map[string]any    `json:"properties,omitempty"`
+	OccurredAt        time.Time         `json:"occurred_at,omitempty"`
 }
 
 type behaviorBatchPayload struct {
 	Events []behaviorEventPayload `json:"events"`
 }
 
-func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.behavior == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
@@ -594,7 +660,7 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 	if !ok {
 		return
 	}
-	headerVisitorID := strings.TrimSpace(r.Header.Get(HeaderVisitorID))
+	headerAnonymousID := strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
 
 	// Distinguish batch {"events": [...]} from single event object.
 	var probe map[string]json.RawMessage
@@ -603,34 +669,60 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 
-	toInput := func(p behaviorEventPayload) (behavior.EventInput, error) {
+	toInput := func(p behaviorEventPayload) (behavior.EventInput, string, error) {
 		userID := strings.TrimSpace(p.UserID)
+		signedIn := p.SignedIn
+		skipLinkResolve := false
 		if key.role == RoleIngest {
 			if userID != "" && userID != headerUserID {
-				return behavior.EventInput{}, errors.New("ingest key may not specify arbitrary user_id in body")
+				return behavior.EventInput{}, CodeForbidden, errors.New("ingest key may not specify arbitrary user_id in body")
+			}
+			if strings.TrimSpace(p.CheckoutSessionID) != "" {
+				return behavior.EventInput{}, CodeInvalidRequest, errors.New("checkout_session_id is server-only")
 			}
 			userID = headerUserID
+			signedIn = userID != ""
+			skipLinkResolve = !signedIn
 		} else if userID == "" {
 			userID = headerUserID
 		}
-		visitorTok := strings.TrimSpace(p.VisitorToken)
-		if visitorTok == "" {
-			visitorTok = strings.TrimSpace(p.VisitorID)
+		anonID := strings.TrimSpace(p.AnonymousID)
+		if anonID == "" && userID == "" {
+			anonID = headerAnonymousID
 		}
-		if visitorTok == "" && userID == "" {
-			visitorTok = headerVisitorID
+		in := behavior.EventInput{
+			Scope:                  key.scope,
+			Event:                  p.Event,
+			UserID:                 userID,
+			AnonymousID:            anonID,
+			ItemID:                 p.ItemID,
+			Subject:                p.Subject,
+			Surface:                p.Surface,
+			Value:                  p.Value,
+			ValueCurrency:          p.ValueCurrency,
+			IdempotencyKey:         p.IdempotencyKey,
+			RequestID:              p.RequestID,
+			Position:               p.Position,
+			ResultCount:            p.ResultCount,
+			SignedIn:               signedIn,
+			Country:                p.Country,
+			DeviceClass:            p.DeviceClass,
+			Path:                   p.Path,
+			ProductKey:             p.ProductKey,
+			CheckoutSessionID:      p.CheckoutSessionID,
+			UTMSource:              p.UTMSource,
+			UTMMedium:              p.UTMMedium,
+			UTMCampaign:            p.UTMCampaign,
+			Referrer:               p.Referrer,
+			Affiliate:              p.Affiliate,
+			Properties:             p.Properties,
+			OccurredAt:             p.OccurredAt,
+			SkipVisitorLinkResolve: skipLinkResolve,
 		}
-		return behavior.EventInput{
-			Scope:        key.scope,
-			Kind:         p.Kind,
-			UserID:       userID,
-			VisitorToken: visitorTok,
-			Subject:      p.Subject,
-			Surface:      p.Surface,
-			Value:        p.Value,
-			Properties:   p.Properties,
-			OccurredAt:   p.OccurredAt,
-		}, nil
+		if _, err := behavior.Validate(in); err != nil {
+			return behavior.EventInput{}, CodeInvalidRequest, err
+		}
+		return in, "", nil
 	}
 
 	if _, isBatch := probe["events"]; isBatch {
@@ -646,21 +738,37 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "events exceeds maximum batch size")
 			return
 		}
-		inputs := make([]behavior.EventInput, len(batchReq.Events))
+		validInputs := make([]behavior.EventInput, 0, len(batchReq.Events))
+		rejected := []client.BatchRejection{}
 		for i, item := range batchReq.Events {
-			in, err := toInput(item)
+			in, code, err := toInput(item)
 			if err != nil {
-				replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
-				return
+				rejected = append(rejected, client.BatchRejection{
+					Index:   i,
+					Code:    code,
+					Message: err.Error(),
+				})
+				continue
 			}
-			inputs[i] = in
+			validInputs = append(validInputs, in)
 		}
-		stored, err := s.behavior.RecordBatch(r.Context(), inputs)
+		if len(validInputs) == 0 {
+			replyBatchAllRejected(w, CodeInvalidRequest, "all events in batch were rejected", rejected)
+			return
+		}
+		stored, err := s.behavior.RecordBatch(r.Context(), validInputs)
 		if err != nil {
 			s.failBehavior(w, r, err)
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"events": stored})
+		if stored == nil {
+			stored = []behavior.Event{}
+		}
+		writeJSON(w, http.StatusAccepted, client.EventBatchResult{
+			Accepted: len(stored),
+			Rejected: rejected,
+			Events:   stored,
+		})
 		return
 	}
 
@@ -668,9 +776,13 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 	if !decodeStrictJSON(w, raw, &singleReq) {
 		return
 	}
-	in, err := toInput(singleReq)
+	in, code, err := toInput(singleReq)
 	if err != nil {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		replyBatchAllRejected(w, code, err.Error(), []client.BatchRejection{{
+			Index:   0,
+			Code:    code,
+			Message: err.Error(),
+		}})
 		return
 	}
 	stored, err := s.behavior.Record(r.Context(), in)
@@ -679,6 +791,8 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted":    1,
+		"rejected":    []client.BatchRejection{},
 		"id":          stored.ID,
 		"occurred_at": stored.OccurredAt,
 		"events":      []behavior.Event{stored},
@@ -686,12 +800,11 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 }
 
 type behaviorIdentifyPayload struct {
-	UserID       string `json:"user_id,omitempty"`
-	VisitorToken string `json:"visitor_token,omitempty"`
-	VisitorID    string `json:"visitor_id,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	AnonymousID string `json:"anonymous_id,omitempty"`
 }
 
-func (s *Server) handleIdentifyBehavior(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleIdentify(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.behavior == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
@@ -727,19 +840,16 @@ func (s *Server) handleIdentifyBehavior(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	visitorToken := strings.TrimSpace(req.VisitorToken)
-	if visitorToken == "" {
-		visitorToken = strings.TrimSpace(req.VisitorID)
+	anonID := strings.TrimSpace(req.AnonymousID)
+	if anonID == "" {
+		anonID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
 	}
-	if visitorToken == "" {
-		visitorToken = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
-	}
-	if visitorToken == "" {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "visitor_token or visitor_id is required")
+	if anonID == "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "anonymous_id is required")
 		return
 	}
 
-	backfilled, err := s.behavior.Identify(r.Context(), key.scope, userID, visitorToken)
+	backfilled, err := s.behavior.Identify(r.Context(), key.scope, userID, anonID)
 	if err != nil {
 		s.failBehavior(w, r, err)
 		return
@@ -747,30 +857,25 @@ func (s *Server) handleIdentifyBehavior(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]int64{"backfilled": backfilled})
 }
 
-type behaviorCursor struct {
-	Before time.Time `json:"before"`
-}
-
-func (s *Server) handleListUserBehavior(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.behavior == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
 	}
-	userID, err := behavior.ValidateUserID(r.PathValue("user_id"))
-	if err != nil {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
-		return
-	}
 	q := r.URL.Query()
-	opts := behavior.ListOptions{
+	opts := behavior.ListEventsOptions{
+		UserID:        strings.TrimSpace(q.Get("user_id")),
+		ItemID:        strings.TrimSpace(q.Get("item_id")),
 		SubjectSystem: strings.TrimSpace(q.Get("subject_system")),
 		SubjectType:   strings.TrimSpace(q.Get("subject_type")),
+		SubjectID:     strings.TrimSpace(q.Get("subject_id")),
 		Surface:       strings.TrimSpace(q.Get("surface")),
+		Cursor:        strings.TrimSpace(q.Get("cursor")),
 	}
-	for _, rawKind := range q["kind"] {
-		for _, part := range strings.Split(rawKind, ",") {
+	for _, rawEvent := range q["event"] {
+		for _, part := range strings.Split(rawEvent, ",") {
 			if p := strings.TrimSpace(part); p != "" {
-				opts.Kinds = append(opts.Kinds, behavior.Kind(p))
+				opts.Events = append(opts.Events, behavior.Kind(p))
 			}
 		}
 	}
@@ -790,58 +895,27 @@ func (s *Server) handleListUserBehavior(w http.ResponseWriter, r *http.Request, 
 		}
 		opts.Before = t.UTC()
 	}
-	if cur := strings.TrimSpace(q.Get("cursor")); cur != "" {
-		if t, err := time.Parse(time.RFC3339Nano, cur); err == nil {
-			opts.Before = t.UTC()
-		} else {
-			rawCur, berr := base64.RawURLEncoding.DecodeString(cur)
-			var bc behaviorCursor
-			if berr != nil || json.Unmarshal(rawCur, &bc) != nil || bc.Before.IsZero() {
-				replyError(w, http.StatusBadRequest, CodeInvalidRequest, "invalid cursor")
-				return
-			}
-			opts.Before = bc.Before.UTC()
-		}
-	}
-	limit := behavior.DefaultListLimit
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 || n > behavior.MaxListLimit {
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-500")
 			return
 		}
-		limit = n
+		opts.Limit = n
 	}
 
-	fetchLimit := limit
-	hasProbe := limit < behavior.MaxListLimit
-	if hasProbe {
-		fetchLimit = limit + 1
-	}
-	opts.Limit = fetchLimit
-
-	events, err := s.behavior.ListByUser(r.Context(), key.scope, userID, opts)
+	page, err := s.behavior.ListEventsPage(r.Context(), key.scope, opts)
 	if err != nil {
 		s.failBehavior(w, r, err)
 		return
 	}
-	if events == nil {
-		events = []behavior.Event{}
+	if page.Items == nil {
+		page.Items = []behavior.Event{}
 	}
-	var nextCursor string
-	if hasProbe && len(events) > limit {
-		events = events[:limit]
-		last := events[limit-1]
-		b, _ := json.Marshal(behaviorCursor{Before: last.OccurredAt.UTC()})
-		nextCursor = base64.RawURLEncoding.EncodeToString(b)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"events":      events,
-		"next_cursor": nextCursor,
-	})
+	writeJSON(w, http.StatusOK, page)
 }
 
-func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleProfileSummary(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.behavior == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
@@ -857,8 +931,8 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		system = strings.TrimSpace(q.Get("system"))
 	}
 	var kinds []behavior.Kind
-	for _, rawKind := range q["kind"] {
-		for _, part := range strings.Split(rawKind, ",") {
+	for _, rawEvent := range q["event"] {
+		for _, part := range strings.Split(rawEvent, ",") {
 			if p := strings.TrimSpace(part); p != "" {
 				kinds = append(kinds, behavior.Kind(p))
 			}
@@ -893,10 +967,10 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	kindCounts := make(map[behavior.Kind]int64)
+	eventCounts := make(map[behavior.Kind]int64)
 	var lastAt *time.Time
 	for _, ev := range events {
-		kindCounts[ev.Kind]++
+		eventCounts[ev.Event]++
 		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
 			t := ev.OccurredAt.UTC()
 			lastAt = &t
@@ -906,10 +980,82 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		Scope:          key.scope,
 		UserID:         userID,
 		TotalEvents:    int64(len(events)),
-		KindCounts:     kindCounts,
+		EventCounts:    eventCounts,
 		RecentSubjects: recent,
 		LastOccurredAt: lastAt,
 	})
+}
+
+func parseSearchAnalyticsOptions(w http.ResponseWriter, r *http.Request) (behavior.SearchAnalyticsOptions, bool) {
+	q := r.URL.Query()
+	var opts behavior.SearchAnalyticsOptions
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be RFC3339")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("until")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "until must be RFC3339")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Until = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > behavior.MaxSearchAnalyticsLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-200")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Limit = n
+	}
+	return opts, true
+}
+
+func (s *Server) handleSearchNoResults(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	sa, ok := s.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		s.handleNotConfigured("search_analytics")(w, r, key)
+		return
+	}
+	opts, ok := parseSearchAnalyticsOptions(w, r)
+	if !ok {
+		return
+	}
+	items, err := sa.SearchNoResults(r.Context(), key.scope, opts)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []behavior.NoResultQuery{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	sa, ok := s.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		s.handleNotConfigured("search_analytics")(w, r, key)
+		return
+	}
+	opts, ok := parseSearchAnalyticsOptions(w, r)
+	if !ok {
+		return
+	}
+	summary, err := sa.SearchAnalytics(r.Context(), key.scope, opts)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if summary.TopNoResultQueries == nil {
+		summary.TopNoResultQueries = []behavior.NoResultQuery{}
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) failBehavior(w http.ResponseWriter, r *http.Request, err error) {
@@ -923,13 +1069,13 @@ func (s *Server) failBehavior(w http.ResponseWriter, r *http.Request, err error)
 // --- Feedback ---
 
 type recordFeedbackPayload struct {
-	ID         string            `json:"id,omitempty"`
-	CustomerID string            `json:"customer_id,omitempty"`
-	Prompt     string            `json:"prompt"`
-	Subject    *feedback.Subject `json:"subject,omitempty"`
-	Text       string            `json:"text"`
-	Producer   string            `json:"producer,omitempty"`
-	CreatedAt  time.Time         `json:"created_at,omitempty"`
+	ID        string            `json:"id,omitempty"`
+	UserID    string            `json:"user_id,omitempty"`
+	Prompt    string            `json:"prompt"`
+	Subject   *feedback.Subject `json:"subject,omitempty"`
+	Text      string            `json:"text"`
+	Producer  string            `json:"producer,omitempty"`
+	CreatedAt time.Time         `json:"created_at,omitempty"`
 }
 
 func (s *Server) handleRecordFeedback(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -948,9 +1094,9 @@ func (s *Server) handleRecordFeedback(w http.ResponseWriter, r *http.Request, ke
 	if !decodeStrictJSON(w, raw, &req) {
 		return
 	}
-	customerID := strings.TrimSpace(req.CustomerID)
-	if customerID == "" {
-		customerID = strings.TrimSpace(r.Header.Get(HeaderUserID))
+	userID := strings.TrimSpace(req.UserID)
+	if userID == "" {
+		userID = strings.TrimSpace(r.Header.Get(HeaderUserID))
 	}
 	producer := strings.TrimSpace(req.Producer)
 	if producer == "" {
@@ -958,7 +1104,7 @@ func (s *Server) handleRecordFeedback(w http.ResponseWriter, r *http.Request, ke
 	}
 	ans, err := s.feedback.Record(r.Context(), key.scope, feedback.Input{
 		ID:         req.ID,
-		CustomerID: customerID,
+		CustomerID: userID,
 		Prompt:     req.Prompt,
 		Subject:    req.Subject,
 		Text:       req.Text,
@@ -979,7 +1125,7 @@ func (s *Server) handleListFeedback(w http.ResponseWriter, r *http.Request, key 
 	}
 	q := r.URL.Query()
 	opts := feedback.ListOptions{
-		CustomerID: strings.TrimSpace(q.Get("customer_id")),
+		CustomerID: strings.TrimSpace(q.Get("user_id")),
 		Prompt:     strings.TrimSpace(q.Get("prompt")),
 		Cursor:     strings.TrimSpace(q.Get("cursor")),
 	}
@@ -1042,9 +1188,9 @@ func (s *Server) failFeedback(w http.ResponseWriter, r *http.Request, err error)
 	}
 }
 
-// --- Journey operator funnels ---
+// --- Funnels ---
 
-func (s *Server) handleEvaluateJourneyFunnel(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleEvaluateFunnel(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.journeyFun == nil {
 		s.handleNotConfigured("journey_funnels")(w, r, key)
 		return
@@ -1076,6 +1222,506 @@ func (s *Server) handleEvaluateJourneyFunnel(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// --- Polls ---
+
+func (s *Server) pollAnonymousID(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get(HeaderAnonymousID)); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(r.Header.Get(polls.HeaderAnonymousID)); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(r.URL.Query().Get("anonymous_id"))
+}
+
+func (s *Server) pollViewerRef(w http.ResponseWriter, r *http.Request) (polls.ViewerRef, bool) {
+	uid, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return polls.ViewerRef{}, false
+	}
+	if uid != "" {
+		return polls.ViewerRef{UserID: uid}, true
+	}
+	if anon := s.pollAnonymousID(r); anon != "" {
+		return polls.ViewerRef{AnonymousID: anon}, true
+	}
+	return polls.ViewerRef{}, true
+}
+
+func (s *Server) handleListPolls(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.polls == nil {
+		s.handleNotConfigured("polls")(w, r, key)
+		return
+	}
+	viewer, ok := s.pollViewerRef(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	var subj *polls.Subject
+	subSys := strings.TrimSpace(q.Get("subject_system"))
+	subType := strings.TrimSpace(q.Get("subject_type"))
+	subID := strings.TrimSpace(q.Get("subject_id"))
+	if subSys != "" || subType != "" || subID != "" {
+		if subSys == "" || subType == "" || subID == "" {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "subject_system, subject_type, and subject_id must be provided together")
+			return
+		}
+		subj = &polls.Subject{System: subSys, Type: subType, ID: subID}
+	}
+
+	var includeClosed, includeInactive bool
+	if raw := strings.TrimSpace(q.Get("include_closed")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_closed must be true or false")
+			return
+		}
+		if b && key.role == RoleIngest {
+			replyError(w, http.StatusForbidden, CodeForbidden, "ingest key may not include closed polls")
+			return
+		}
+		includeClosed = b
+	}
+	if raw := strings.TrimSpace(q.Get("include_inactive")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_inactive must be true or false")
+			return
+		}
+		if b && key.role == RoleIngest {
+			replyError(w, http.StatusForbidden, CodeForbidden, "ingest key may not include inactive polls")
+			return
+		}
+		includeInactive = b
+	}
+
+	var limit int
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > polls.MaxListLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
+			return
+		}
+		limit = n
+	}
+
+	page, err := s.polls.ListQuestions(r.Context(), polls.ListQuestionsOptions{
+		Scope:           key.scope,
+		Language:        q.Get("language"),
+		Subject:         subj,
+		Viewer:          viewer,
+		IncludeClosed:   includeClosed,
+		IncludeInactive: includeInactive,
+		Limit:           limit,
+		Cursor:          strings.TrimSpace(q.Get("cursor")),
+	})
+	if err != nil {
+		s.failPolls(w, r, err)
+		return
+	}
+	if page.Items == nil {
+		page.Items = []polls.Question{}
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleGetPoll(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.polls == nil {
+		s.handleNotConfigured("polls")(w, r, key)
+		return
+	}
+	viewer, ok := s.pollViewerRef(w, r)
+	if !ok {
+		return
+	}
+	q, err := s.polls.GetQuestion(r.Context(), key.scope, r.PathValue("id"), viewer)
+	if err != nil {
+		s.failPolls(w, r, err)
+		return
+	}
+	if key.role != RoleAdmin {
+		now := s.now().UTC()
+		if (!q.IsActive && q.ClosesAt == nil) || q.LiveAt.After(now) {
+			replyError(w, http.StatusNotFound, CodeNotFound, polls.ErrNotFound.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+type votePollPayload struct {
+	OptionIDs   []string `json:"option_ids"`
+	OptionID    string   `json:"option_id"`
+	AnonymousID string   `json:"anonymous_id"`
+}
+
+func (s *Server) handleVotePoll(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.polls == nil {
+		s.handleNotConfigured("polls")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, polls.MaxVoteBodyBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+		replyError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "vote body exceeds its bound")
+		return
+	} else if err != nil {
+		s.internal(w, r, "read_body", err)
+		return
+	}
+	var req votePollPayload
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+
+	singleID := strings.TrimSpace(req.OptionID)
+	if singleID != "" && len(req.OptionIDs) > 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "specify option_ids or option_id, not both")
+		return
+	}
+	optionIDs := req.OptionIDs
+	if len(optionIDs) == 0 && singleID != "" {
+		optionIDs = []string{singleID}
+	}
+	if len(optionIDs) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "option_ids must be non-empty")
+		return
+	}
+
+	uid, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return
+	}
+	in := polls.VoteInput{
+		Scope:      key.scope,
+		QuestionID: r.PathValue("id"),
+		OptionIDs:  optionIDs,
+	}
+	if uid != "" {
+		in.UserID = uid
+	} else {
+		anonID := strings.TrimSpace(req.AnonymousID)
+		if anonID == "" {
+			anonID = s.pollAnonymousID(r)
+		}
+		if anonID == "" {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or anonymous_id")
+			return
+		}
+		in.AnonymousID = anonID
+	}
+
+	q, err := s.polls.Vote(r.Context(), in)
+	if err != nil {
+		s.failPolls(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleCreatePoll(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.pollsAdmin == nil {
+		s.handleNotConfigured("polls_admin")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, polls.MaxCreateQuestionBodyBytes))
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+		replyError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "question body exceeds its bound")
+		return
+	} else if err != nil {
+		s.internal(w, r, "read_body", err)
+		return
+	}
+	var in polls.CreateQuestionInput
+	if !decodeStrictJSON(w, raw, &in) {
+		return
+	}
+	in.Scope = key.scope
+	q, err := s.pollsAdmin.CreateQuestion(r.Context(), in)
+	if err != nil {
+		s.failPolls(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, q)
+}
+
+func (s *Server) handleClosePoll(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.pollsAdmin == nil {
+		s.handleNotConfigured("polls_admin")(w, r, key)
+		return
+	}
+	q, err := s.pollsAdmin.CloseQuestion(r.Context(), key.scope, r.PathValue("id"))
+	if err != nil {
+		s.failPolls(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) failPolls(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, polls.ErrNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
+	case errors.Is(err, polls.ErrPollClosed):
+		replyError(w, http.StatusConflict, polls.CodePollClosed, err.Error())
+	case errors.Is(err, polls.ErrAlreadyVoted):
+		replyError(w, http.StatusConflict, polls.CodeAlreadyVoted, err.Error())
+	case errors.Is(err, polls.ErrTooManyChoices):
+		replyError(w, http.StatusBadRequest, polls.CodeTooManyChoices, err.Error())
+	case errors.Is(err, polls.ErrInvalidOption):
+		replyError(w, http.StatusBadRequest, polls.CodeInvalidOption, err.Error())
+	case errors.Is(err, polls.ErrInvalid):
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	default:
+		s.internal(w, r, "polls", err)
+	}
+}
+
+// --- Catalog & Intelligence ---
+
+type upsertCatalogRequest struct {
+	Items []catalog.Item `json:"items"`
+}
+
+type deleteCatalogRequest struct {
+	Refs []catalog.DeleteRef `json:"refs"`
+}
+
+func (s *Server) handleUpsertCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req upsertCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Items) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "items must be non-empty")
+		return
+	}
+	if len(req.Items) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "items exceeds maximum batch size")
+		return
+	}
+	validItems := make([]catalog.Item, 0, len(req.Items))
+	rejected := []client.BatchRejection{}
+	for i, item := range req.Items {
+		v, err := catalog.ValidateItem(item)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    CodeInvalidRequest,
+				Message: err.Error(),
+			})
+			continue
+		}
+		validItems = append(validItems, v)
+	}
+	if len(validItems) == 0 {
+		replyBatchAllRejected(w, CodeInvalidRequest, "all items in batch were rejected", rejected)
+		return
+	}
+	if err := s.catalog.Upsert(r.Context(), key.scope, validItems...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.BatchResult{
+		Accepted: len(validItems),
+		Rejected: rejected,
+	})
+}
+
+func (s *Server) handleDeleteCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req deleteCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Refs) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs must be non-empty")
+		return
+	}
+	if len(req.Refs) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs exceeds maximum batch size")
+		return
+	}
+	validRefs := make([]catalog.DeleteRef, 0, len(req.Refs))
+	rejected := []client.BatchRejection{}
+	for i, ref := range req.Refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    CodeInvalidRequest,
+				Message: err.Error(),
+			})
+			continue
+		}
+		validRefs = append(validRefs, v)
+	}
+	if len(validRefs) == 0 {
+		replyBatchAllRejected(w, CodeInvalidRequest, "all refs in batch were rejected", rejected)
+		return
+	}
+	if err := s.catalog.Delete(r.Context(), key.scope, validRefs...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.BatchResult{
+		Accepted: len(validRefs),
+		Rejected: rejected,
+	})
+}
+
+func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	var req recommend.RankingsQuery
+	if r.Body != nil && r.ContentLength != 0 {
+		if !requireJSON(w, r) {
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if !decodeStrictJSON(w, raw, &req) {
+				return
+			}
+		}
+	}
+	res, err := s.intelligence.Rankings(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.RecommendQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
+		req.UserID = headerUserID
+	}
+	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.AnonymousID) == "" {
+		req.AnonymousID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
+	}
+	res, err := s.intelligence.Recommend(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.SearchQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
+		req.UserID = headerUserID
+	}
+	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.AnonymousID) == "" {
+		req.AnonymousID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
+	}
+	res, err := s.intelligence.Search(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) failCatalog(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
+	case errors.Is(err, catalog.ErrInvalid):
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	default:
+		s.internal(w, r, "catalog", err)
+	}
+}
+
+func (s *Server) failRecommend(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, recommend.ErrInvalid), errors.Is(err, catalog.ErrInvalid), errors.Is(err, behavior.ErrInvalid):
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	default:
+		s.internal(w, r, "intelligence", err)
+	}
 }
 
 // --- Helpers ---
@@ -1136,6 +1782,25 @@ func replyError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, struct {
 		Error errBody `json:"error"`
 	}{Error: errBody{Code: code, Message: message}})
+}
+
+func replyBatchAllRejected(w http.ResponseWriter, code, message string, rejected []client.BatchRejection) {
+	if rejected == nil {
+		rejected = []client.BatchRejection{}
+	}
+	type errBody struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	writeJSON(w, http.StatusBadRequest, struct {
+		Error    errBody                 `json:"error"`
+		Accepted int                     `json:"accepted"`
+		Rejected []client.BatchRejection `json:"rejected"`
+	}{
+		Error:    errBody{Code: code, Message: message},
+		Accepted: 0,
+		Rejected: rejected,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -16,6 +16,8 @@ import (
 	userintelligence "github.com/open-rails/user-intelligence"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/feedback"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
 )
@@ -84,56 +86,77 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("PUT profile = %d", resp.StatusCode)
 	}
 
-	// 2. Seed anonymous behavior event + identify -> links visitor_hash to Alice.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
-		"kind":       "content_viewed",
-		"visitor_id": visitorTok,
-		"subject":    map[string]any{"system": "contentkit", "type": "post", "id": "post_99"},
+	// 2. Seed anonymous event + identify -> links visitor_hash to Alice.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"event":        "content_viewed",
+		"anonymous_id": visitorTok,
+		"subject":      map[string]any{"system": "contentkit", "type": "post", "id": "post_99"},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST behavior event = %d", resp.StatusCode)
+		t.Fatalf("POST event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
-		"user_id":       testUserAlice,
-		"visitor_token": visitorTok,
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/identify", testSvcKey, nil, map[string]any{
+		"user_id":      testUserAlice,
+		"anonymous_id": visitorTok,
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST behavior identify = %d", resp.StatusCode)
+		t.Fatalf("POST identify = %d", resp.StatusCode)
 	}
 
-	// 3. Seed journey event + identify.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/events", testIngestKey, nil, map[string]any{
-		"kind":       "page_viewed",
-		"visitor_id": visitorTok,
-		"path":       "/pricing",
+	// 3. Seed funnel events into unified stream and evaluate a 2-step funnel.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"event":        "page_viewed",
+		"anonymous_id": visitorTok,
+		"path":         "/pricing",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST journey event = %d", resp.StatusCode)
+		t.Fatalf("POST funnel page_viewed event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/identify", testSvcKey, map[string]string{
-		HeaderUserID: testUserAlice,
-	}, map[string]any{"visitor_id": visitorTok})
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"event":        "cta_clicked",
+		"anonymous_id": visitorTok,
+		"path":         "/pricing",
+	})
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("POST journey identify = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST funnel cta_clicked event = %d", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/funnels/evaluate", testAdminKey, nil, map[string]any{
+		"steps": []map[string]any{
+			{"name": "Pricing", "event": "page_viewed", "path": "/pricing"},
+			{"name": "CTA", "event": "cta_clicked"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST funnels/evaluate = %d", resp.StatusCode)
+	}
+	var funnelOut struct {
+		Steps []struct {
+			Actors int64 `json:"actors"`
+		} `json:"steps"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&funnelOut)
+	resp.Body.Close()
+	if len(funnelOut.Steps) != 2 || funnelOut.Steps[0].Actors != 1 || funnelOut.Steps[1].Actors != 1 {
+		t.Fatalf("expected 1 funnel actor across both steps before erasure, got %+v", funnelOut)
 	}
 
 	// 4. Seed feedback.
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
-		"customer_id": testUserAlice,
-		"prompt":      "cancellation",
-		"text":        "Leaving for now",
+		"user_id": testUserAlice,
+		"prompt":  "cancellation",
+		"text":    "Leaving for now",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST feedback = %d", resp.StatusCode)
 	}
 
-	// 5. Seed poll + anonymous pre-login vote using the same visitor token + authenticated vote on another poll.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/admin/polls/questions", testAdminKey, nil, map[string]any{
+	// 5. Seed poll + anonymous pre-login vote using the same anonymous ID.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls", testAdminKey, nil, map[string]any{
 		"question": "Pick one",
 		"options":  []map[string]any{{"label": "A"}, {"label": "B"}},
 	})
@@ -141,15 +164,29 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&poll)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST admin poll = %d", resp.StatusCode)
+		t.Fatalf("POST poll = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls/questions/"+poll.ID+"/vote", testIngestKey, nil, map[string]any{
-		"option_ids": []string{poll.Options[0].ID},
-		"visitor_id": visitorTok,
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls/"+poll.ID+"/vote", testIngestKey, nil, map[string]any{
+		"option_ids":   []string{poll.Options[0].ID},
+		"anonymous_id": visitorTok,
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST anon poll vote = %d", resp.StatusCode)
+	}
+
+	// Verify /v1/outreach/summary and /v1/outreach/deliveries routes work on Postgres.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/outreach/summary", testAdminKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/outreach/summary = %d, want 200", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/outreach/deliveries", testAdminKey, nil, nil)
+	var delivPage outbox.DeliveryPage
+	_ = json.NewDecoder(resp.Body).Decode(&delivPage)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || delivPage.Items == nil || delivPage.HasMore {
+		t.Fatalf("GET /v1/outreach/deliveries = %d, page=%+v", resp.StatusCode, delivPage)
 	}
 
 	// 6. Execute atomic cross-subsystem GDPR erasure.
@@ -170,19 +207,17 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("profile not properly erased: %+v", erasedProfile)
 	}
 
-	// Verify behavior events erased.
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/behavior/users/"+testUserAlice+"/events", testSvcKey, nil, nil)
-	var behList struct {
-		Events []behavior.Event `json:"events"`
-	}
+	// Verify events erased.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/events?user_id="+testUserAlice, testSvcKey, nil, nil)
+	var behList behavior.EventPage
 	_ = json.NewDecoder(resp.Body).Decode(&behList)
 	resp.Body.Close()
-	if len(behList.Events) != 0 {
-		t.Fatalf("expected 0 behavior events after erasure, got %d", len(behList.Events))
+	if len(behList.Items) != 0 || behList.HasMore {
+		t.Fatalf("expected 0 events after erasure, got %+v", behList)
 	}
 
 	// Verify feedback text blanked and new feedback fenced (403).
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/feedback?customer_id="+testUserAlice, testAdminKey, nil, nil)
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/feedback?user_id="+testUserAlice, testAdminKey, nil, nil)
 	var fbPage feedback.Page
 	_ = json.NewDecoder(resp.Body).Decode(&fbPage)
 	resp.Body.Close()
@@ -190,9 +225,9 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("feedback not blanked after erasure: %+v", fbPage)
 	}
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
-		"customer_id": testUserAlice,
-		"prompt":      "cancellation",
-		"text":        "Should be fenced",
+		"user_id": testUserAlice,
+		"prompt":  "cancellation",
+		"text":    "Should be fenced",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
@@ -200,7 +235,7 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	}
 
 	// Verify anonymous pre-login poll vote was also erased via visitor_hash stitching!
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/admin/polls/questions/"+poll.ID, testAdminKey, nil, nil)
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/polls/"+poll.ID, testAdminKey, nil, nil)
 	var pollAfter polls.Question
 	_ = json.NewDecoder(resp.Body).Decode(&pollAfter)
 	resp.Body.Close()
@@ -208,12 +243,166 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("expected poll anonymous visitor vote erased, got voters=%d votes=%d", pollAfter.TotalVoters, pollAfter.TotalVotes)
 	}
 
-	// Verify journey_events row count is 0 in schema.
+	// Verify behavior_events and legacy journey_events row counts are both 0 in schema.
+	var behCount int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM `+pgx.Identifier{schema, "behavior_events"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&behCount); err != nil {
+		t.Fatal(err)
+	}
+	if behCount != 0 {
+		t.Fatalf("expected 0 behavior_events after erasure, got %d", behCount)
+	}
 	var jrnCount int
 	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM `+pgx.Identifier{schema, "journey_events"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&jrnCount); err != nil {
 		t.Fatal(err)
 	}
 	if jrnCount != 0 {
 		t.Fatalf("expected 0 journey_events after erasure, got %d", jrnCount)
+	}
+}
+
+func TestPostgresDeliverabilityConsentSyncAndAtomicSuppressionErasure(t *testing.T) {
+	pool, schema, ts := postgresTestServer(t)
+	ctx := t.Context()
+
+	const (
+		aliceEmail     = "alice@example.com"
+		alicePhone     = "+14155550100"
+		aliceSnowflake = "123456789012345678"
+	)
+
+	// 1. Set profile with timezone & consent -> OnConsentTx syncs notification_recipients.marketing.
+	resp := doReq(t, http.MethodPut, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"timezone": "Asia/Tokyo",
+		"consent": map[string]any{
+			"email_marketing": true,
+			"sms_marketing":   true,
+			"discord_dm":      true,
+			"consent_source":  "onboarding",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile = %d", resp.StatusCode)
+	}
+
+	notifyStore, err := notifypg.New(pool, notifypg.Config{Schema: schema, Scope: testScopeA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := notifyStore.Marketing(ctx, testUserAlice)
+	if err != nil || !mc.OptedIn {
+		t.Fatalf("OnConsentTx did not sync notification_recipients.marketing: %+v, err=%v", mc, err)
+	}
+	if err := notifyStore.SetDiscordUserID(ctx, testUserAlice, aliceSnowflake); err != nil {
+		t.Fatalf("SetDiscordUserID: %v", err)
+	}
+
+	// 2. Ingest deliverability events (unsubscribe, hard_bounce, sms_stop, discord_dm_closed, soft_bounce).
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/deliverability/events", testIngestKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"kind": "unsubscribe", "user_id": testUserAlice, "email": aliceEmail},
+			{"kind": "hard_bounce", "email": aliceEmail}, // address-only suppression (no user_id)
+			{"kind": "sms_stop", "user_id": testUserAlice, "phone": alicePhone},
+			{"kind": "discord_dm_closed", "user_id": testUserAlice, "discord_user_id": aliceSnowflake},
+			{"kind": "soft_bounce", "email": aliceEmail},
+		},
+	})
+	var delivRes DeliverabilityIngestResult
+	_ = json.NewDecoder(resp.Body).Decode(&delivRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || delivRes.Suppressed != 4 || delivRes.Ignored != 1 {
+		t.Fatalf("POST deliverability = %d, res=%+v", resp.StatusCode, delivRes)
+	}
+
+	// Verify consent revoked across profiles AND notification_recipients.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	var revokedProf profiles.Profile
+	_ = json.NewDecoder(resp.Body).Decode(&revokedProf)
+	resp.Body.Close()
+	if revokedProf.Consent.EmailMarketing || revokedProf.Consent.SMSMarketing || revokedProf.Consent.DiscordDM {
+		t.Fatalf("expected all channel consents revoked, got %+v", revokedProf.Consent)
+	}
+	mc, err = notifyStore.Marketing(ctx, testUserAlice)
+	if err != nil || mc.OptedIn {
+		t.Fatalf("expected notification_recipients.marketing=false after unsubscribe event, got %+v", mc)
+	}
+
+	// 3. Explicit re-opt-in via PUT /v1/profiles lifts unsubscribe & discord_dm_closed,
+	// while NEVER auto-lifting hard_bounce or sms_stop!
+	resp = doReq(t, http.MethodPut, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"consent": map[string]any{
+			"email_marketing": true,
+			"sms_marketing":   true,
+			"discord_dm":      true,
+			"consent_source":  "reoptin",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile re-opt-in = %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/suppressions", testAdminKey, nil, nil)
+	var listResp struct {
+		Suppressions []outbox.Suppression `json:"suppressions"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET suppressions = %d", resp.StatusCode)
+	}
+	activeReasons := map[string]bool{}
+	for _, s := range listResp.Suppressions {
+		activeReasons[s.Reason] = true
+	}
+	if activeReasons[outbox.ReasonUnsubscribe] || activeReasons[outbox.ReasonDiscordDMClosed] {
+		t.Fatalf("explicit re-opt-in failed to lift unsubscribe/discord_dm_closed: %+v", listResp.Suppressions)
+	}
+	if !activeReasons[outbox.ReasonHardBounce] || !activeReasons[outbox.ReasonSMSStop] {
+		t.Fatalf("re-opt-in improperly auto-lifted hard_bounce or sms_stop: %+v", listResp.Suppressions)
+	}
+
+	// 4. sms_start lifts sms_stop.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/deliverability/events", testSvcKey, nil, map[string]any{
+		"kind":    "sms_start",
+		"user_id": testUserAlice,
+		"phone":   alicePhone,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST sms_start = %d", resp.StatusCode)
+	}
+
+	// 5. Atomic GDPR erasure wipes ALL suppressions (user-keyed AND address-only),
+	// clears notification_recipients.discord_user_id, and wipes profiles timezone/consent!
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"email":           aliceEmail,
+		"phone":           alicePhone,
+		"discord_user_id": aliceSnowflake,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE profile = %d, want 204", resp.StatusCode)
+	}
+
+	var supCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "suppressions"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&supCount); err != nil {
+		t.Fatal(err)
+	}
+	if supCount != 0 {
+		t.Fatalf("expected 0 rows in suppressions after atomic GDPR erasure, got %d", supCount)
+	}
+
+	discordAfter, err := notifyStore.DiscordUserID(ctx, testUserAlice)
+	if err != nil || discordAfter != "" {
+		t.Fatalf("expected discord_user_id cleared after erasure, got %q (err=%v)", discordAfter, err)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	var erasedProf profiles.Profile
+	_ = json.NewDecoder(resp.Body).Decode(&erasedProf)
+	resp.Body.Close()
+	if erasedProf.ErasedAt == nil || erasedProf.Timezone != "" || erasedProf.Consent.DiscordDM || erasedProf.Consent.ConsentedAt != nil || erasedProf.Consent.ConsentSource != "" {
+		t.Fatalf("profile new columns not wiped on erasure: %+v", erasedProf)
 	}
 }

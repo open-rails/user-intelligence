@@ -30,7 +30,7 @@ function inboxResource(client: InboxClient, options: NotificationInboxOptions) {
       cursor = page.next_cursor || undefined
       if (!cursor) break
     }
-    return { items: [...items.values()], next_cursor: cursor ?? "" }
+    return { items: [...items.values()], next_cursor: cursor ?? "", has_more: Boolean(cursor) }
   })
   return {
     ...resource,
@@ -43,7 +43,7 @@ function inboxResource(client: InboxClient, options: NotificationInboxOptions) {
         shown += pageSize
         const items = new Map(current.items.map((item) => [item.id, item]))
         for (const item of page.items) items.set(item.id, item)
-        return { items: [...items.values()], next_cursor: page.next_cursor }
+        return { items: [...items.values()], next_cursor: page.next_cursor, has_more: page.has_more ?? Boolean(page.next_cursor) }
       })
     },
   }

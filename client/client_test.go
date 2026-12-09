@@ -8,17 +8,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 	"github.com/open-rails/user-intelligence/server"
 )
 
@@ -35,8 +39,8 @@ type wireStore struct {
 	erased    map[string]bool
 	behavior  []behavior.Event
 	behLinks  map[string]string
+	catalog   map[string]catalog.Item
 	feedback  []feedback.Answer
-	journey   []journey.Event
 	questions map[string]polls.Question
 	votes     map[string]map[string][]string
 }
@@ -46,6 +50,7 @@ func newWireStore() *wireStore {
 		profiles:  map[string]profiles.Profile{},
 		erased:    map[string]bool{},
 		behLinks:  map[string]string{},
+		catalog:   map[string]catalog.Item{},
 		questions: map[string]polls.Question{},
 		votes:     map[string]map[string][]string{},
 	}
@@ -204,13 +209,272 @@ func (w *wireStore) RecentSubjects(_ context.Context, scope, userID, _ string, _
 		if ev.Scope == scope && ev.UserID == userID && ev.Subject != nil {
 			out = append(out, behavior.RecentSubject{
 				Subject:        *ev.Subject,
-				LastKind:       ev.Kind,
+				LastEvent:      ev.Event,
 				EventCount:     1,
 				LastOccurredAt: ev.OccurredAt,
 			})
 		}
 	}
 	return out, nil
+}
+
+func (w *wireStore) ListByVisitor(_ context.Context, scope, visitorToken string, _ behavior.ListOptions) ([]behavior.Event, error) {
+	h := behavior.HashVisitor(scope, visitorToken)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(w.behavior) - 1; i >= 0; i-- {
+		ev := w.behavior[i]
+		if ev.Scope == scope && bytes.Equal(ev.VisitorHash, h) {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+func (w *wireStore) ListSubjectEvents(_ context.Context, scope string, _ behavior.ListOptions) ([]behavior.Event, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(w.behavior) - 1; i >= 0; i-- {
+		ev := w.behavior[i]
+		if ev.Scope == scope && ev.Subject != nil {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+func (w *wireStore) SearchNoResults(_ context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	byQuery := map[string]*behavior.NoResultQuery{}
+	for _, ev := range w.behavior {
+		if ev.Scope != scope || ev.Event != behavior.KindSearchPerformed || ev.ResultCount == nil || *ev.ResultCount != 0 {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !ev.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		q, _ := ev.Properties["query"].(string)
+		q = strings.ToLower(strings.TrimSpace(q))
+		if q == "" {
+			continue
+		}
+		entry, ok := byQuery[q]
+		if !ok {
+			entry = &behavior.NoResultQuery{Query: q}
+			byQuery[q] = entry
+		}
+		entry.Count++
+		if ev.OccurredAt.After(entry.LastSeenAt) {
+			entry.LastSeenAt = ev.OccurredAt.UTC()
+		}
+	}
+	out := make([]behavior.NoResultQuery, 0, len(byQuery))
+	for _, e := range byQuery {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Query < out[j].Query
+	})
+	if opts.Limit > 0 && len(out) > opts.Limit {
+		out = out[:opts.Limit]
+	}
+	return out, nil
+}
+
+func (w *wireStore) ListEventsPage(_ context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	norm, err := behavior.ValidateListEventsOptions(scope, opts)
+	if err != nil {
+		return behavior.EventPage{Items: []behavior.Event{}}, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	matched := []behavior.Event{}
+	for _, ev := range w.behavior {
+		if ev.Scope != norm.Scope {
+			continue
+		}
+		if norm.UserID != "" && ev.UserID != norm.UserID {
+			continue
+		}
+		if len(norm.Events) > 0 && !slices.Contains(norm.Events, ev.Event) {
+			continue
+		}
+		if norm.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != norm.SubjectSystem) {
+			continue
+		}
+		if norm.SubjectType != "" && (ev.Subject == nil || ev.Subject.Type != norm.SubjectType) {
+			continue
+		}
+		if norm.SubjectID != "" && (ev.Subject == nil || ev.Subject.ID != norm.SubjectID) {
+			continue
+		}
+		if norm.Surface != "" && ev.Surface != norm.Surface {
+			continue
+		}
+		if !norm.Since.IsZero() && ev.OccurredAt.Before(norm.Since) {
+			continue
+		}
+		if !norm.Before.IsZero() && !ev.OccurredAt.Before(norm.Before) {
+			continue
+		}
+		matched = append(matched, ev)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	if norm.Cursor != nil {
+		filtered := matched[:0]
+		for _, ev := range matched {
+			if ev.OccurredAt.Before(norm.Cursor.At) || (ev.OccurredAt.Equal(norm.Cursor.At) && ev.ID < norm.Cursor.ID) {
+				filtered = append(filtered, ev)
+			}
+		}
+		matched = filtered
+	}
+	page := behavior.EventPage{Items: matched}
+	if len(page.Items) > norm.Limit {
+		page.Items = page.Items[:norm.Limit]
+		last := page.Items[norm.Limit-1]
+		page.NextCursor = behavior.EncodeEventCursor(norm.Scope, norm.Filter, last.OccurredAt, last.ID)
+		page.HasMore = true
+	}
+	return page, nil
+}
+
+func (w *wireStore) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	top, err := w.SearchNoResults(ctx, scope, opts)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var total, zero, clicks, clickedSearches, posCount int64
+	var posSum, rrSum float64
+	for _, s := range w.behavior {
+		if s.Scope != scope || s.Event != behavior.KindSearchPerformed {
+			continue
+		}
+		if !opts.Since.IsZero() && s.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !s.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		total++
+		if s.ResultCount != nil && *s.ResultCount == 0 {
+			zero++
+		}
+		if s.RequestID == "" {
+			continue
+		}
+		hadClick := false
+		bestPos := 0
+		for _, c := range w.behavior {
+			if c.Scope != scope || c.Event == behavior.KindSearchPerformed || c.RequestID != s.RequestID || c.OccurredAt.Before(s.OccurredAt) {
+				continue
+			}
+			hadClick = true
+			clicks++
+			if c.Position != nil {
+				posSum += float64(*c.Position)
+				posCount++
+				if bestPos == 0 || *c.Position < bestPos {
+					bestPos = *c.Position
+				}
+			}
+		}
+		if hadClick {
+			clickedSearches++
+		}
+		if bestPos > 0 {
+			rrSum += 1.0 / float64(bestPos)
+		}
+	}
+	sum := behavior.SearchAnalyticsSummary{
+		Scope:              scope,
+		TotalSearches:      total,
+		ZeroResultSearches: zero,
+		AttributedClicks:   clicks,
+		TopNoResultQueries: top,
+	}
+	if total > 0 {
+		sum.ZeroResultRate = float64(zero) / float64(total)
+		sum.ClickThroughRate = float64(clickedSearches) / float64(total)
+		sum.MRR = rrSum / float64(total)
+	}
+	if posCount > 0 {
+		sum.AverageClickPosition = posSum / float64(posCount)
+	}
+	return sum, nil
+}
+
+type wireCatalog struct{ w *wireStore }
+
+func (c wireCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	for _, it := range items {
+		v, err := catalog.ValidateItem(it)
+		if err != nil {
+			return err
+		}
+		v.Scope = scope
+		c.w.catalog[scope+"|"+v.System+"|"+v.Type+"|"+v.ID] = v
+	}
+	return nil
+}
+
+func (c wireCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	for _, r := range refs {
+		delete(c.w.catalog, scope+"|"+r.System+"|"+r.Type+"|"+r.ID)
+	}
+	return nil
+}
+
+func (c wireCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	it, ok := c.w.catalog[scope+"|"+system+"|"+itemType+"|"+id]
+	if !ok {
+		return catalog.Item{}, catalog.ErrNotFound
+	}
+	return it, nil
+}
+
+func (c wireCatalog) List(_ context.Context, scope string, f catalog.ListFilter) (catalog.ItemPage, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	out := []catalog.Item{}
+	for _, it := range c.w.catalog {
+		if it.Scope != scope {
+			continue
+		}
+		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if f.System != "" && it.System != f.System {
+			continue
+		}
+		if f.Type != "" && it.Type != f.Type {
+			continue
+		}
+		out = append(out, it)
+	}
+	return catalog.ItemPage{Items: out}, nil
 }
 
 type wireFeedback struct{ w *wireStore }
@@ -249,21 +513,6 @@ func (f wireFeedback) List(_ context.Context, _ string, opts feedback.ListOption
 }
 
 type wireJourney struct{ w *wireStore }
-
-func (j wireJourney) Record(_ context.Context, in journey.EventInput) (journey.Event, error) {
-	ev, err := journey.Validate(in)
-	if err != nil {
-		return journey.Event{}, err
-	}
-	j.w.mu.Lock()
-	defer j.w.mu.Unlock()
-	ev.ID = uuid.NewString()
-	ev.OccurredAt = time.Now().UTC()
-	j.w.journey = append(j.w.journey, ev)
-	return ev, nil
-}
-
-func (j wireJourney) Identify(_ context.Context, _, _, _ string) (int64, error) { return 1, nil }
 
 func (j wireJourney) EvaluateFunnel(_ context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
 	norm, err := journey.ValidateEvaluateFunnelParams(p)
@@ -313,7 +562,7 @@ func (p wirePolls) CloseQuestion(_ context.Context, scope, qid string) (polls.Qu
 	return q, nil
 }
 
-func (p wirePolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+func (p wirePolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
 	p.w.mu.Lock()
 	defer p.w.mu.Unlock()
 	out := []polls.Question{}
@@ -322,7 +571,7 @@ func (p wirePolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOpti
 			out = append(out, q)
 		}
 	}
-	return out, nil
+	return polls.QuestionPage{Items: out}, nil
 }
 
 func (p wirePolls) GetQuestion(_ context.Context, scope, qid string, _ polls.ViewerRef) (polls.Question, error) {
@@ -365,8 +614,8 @@ func TestClientEndToEndWithServer(t *testing.T) {
 		},
 		Profiles:      store,
 		Behavior:      store,
+		Catalog:       wireCatalog{w: store},
 		Feedback:      wireFeedback{w: store},
-		Journey:       wireJourney{w: store},
 		JourneyFunnel: wireJourney{w: store},
 		Polls:         pl,
 		PollsAdmin:    pl,
@@ -411,34 +660,66 @@ func TestClientEndToEndWithServer(t *testing.T) {
 		t.Fatalf("GetProfile: %+v, err=%v", gotProf, err)
 	}
 
-	// Behavior single + identify + batch + list + summary.
+	// Events single + identify + batch + list + summary.
 	visTok := "wire_visitor_token_1234567890"
-	recorded, err := c.RecordBehavior(ctx, behavior.EventInput{
-		Kind:         behavior.KindContentViewed,
-		VisitorToken: visTok,
-		Subject:      &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"},
+	recorded, err := c.RecordEvent(ctx, behavior.EventInput{
+		Event:       behavior.KindContentViewed,
+		AnonymousID: visTok,
+		Subject:     &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"},
 	})
-	if err != nil || len(recorded) != 1 {
-		t.Fatalf("RecordBehavior single: %+v, err=%v", recorded, err)
+	if err != nil || recorded.ID == "" {
+		t.Fatalf("RecordEvent single: %+v, err=%v", recorded, err)
 	}
-	backfilled, err := c.IdentifyBehavior(ctx, visTok, aliceID)
+	backfilled, err := c.Identify(ctx, visTok, aliceID)
 	if err != nil || backfilled != 1 {
-		t.Fatalf("IdentifyBehavior: backfilled=%d err=%v", backfilled, err)
+		t.Fatalf("Identify: backfilled=%d err=%v", backfilled, err)
 	}
-	batch, err := c.RecordBehavior(ctx,
-		behavior.EventInput{Kind: behavior.KindContentCompleted, UserID: aliceID, Subject: &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"}},
-		behavior.EventInput{Kind: behavior.KindSearchPerformed, UserID: aliceID},
+	batch, err := c.RecordEvents(ctx,
+		behavior.EventInput{Event: behavior.KindContentCompleted, UserID: aliceID, Subject: &behavior.Subject{System: "contentkit", Type: "post", ID: "post_1"}},
+		behavior.EventInput{Event: behavior.KindSearchPerformed, UserID: aliceID, RequestID: "req_wire_1", ResultCount: behavior.Int(0), Properties: map[string]any{"query": "missing term"}},
 	)
-	if err != nil || len(batch) != 2 {
-		t.Fatalf("RecordBehavior batch: %+v, err=%v", batch, err)
+	if err != nil || batch.Accepted != 2 || len(batch.Rejected) != 0 || len(batch.Events) != 2 {
+		t.Fatalf("RecordEvents batch: %+v, err=%v", batch, err)
 	}
-	page, err := c.ListUserBehavior(ctx, aliceID, client.BehaviorListOptions{Limit: 10})
-	if err != nil || len(page.Events) != 3 {
-		t.Fatalf("ListUserBehavior: %+v, err=%v", page, err)
+	page, err := c.ListEvents(ctx, behavior.ListEventsOptions{UserID: aliceID, Limit: 10})
+	if err != nil || len(page.Items) != 3 || page.HasMore {
+		t.Fatalf("ListEvents: %+v, err=%v", page, err)
 	}
-	summary, err := c.UserBehaviorSummary(ctx, aliceID, client.BehaviorSummaryOptions{SubjectSystem: "contentkit"})
+	summary, err := c.ProfileSummary(ctx, aliceID, client.ProfileSummaryOptions{SubjectSystem: "contentkit"})
 	if err != nil || summary.TotalEvents != 3 {
-		t.Fatalf("UserBehaviorSummary: %+v, err=%v", summary, err)
+		t.Fatalf("ProfileSummary: %+v, err=%v", summary, err)
+	}
+	noRes, err := c.SearchNoResults(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
+	if err != nil || len(noRes) != 1 || noRes[0].Query != "missing term" || noRes[0].Count != 1 {
+		t.Fatalf("SearchNoResults: %+v, err=%v", noRes, err)
+	}
+	searchStats, err := c.SearchAnalytics(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
+	if err != nil || searchStats.TotalSearches != 1 || searchStats.ZeroResultSearches != 1 || len(searchStats.TopNoResultQueries) != 1 {
+		t.Fatalf("SearchAnalytics: %+v, err=%v", searchStats, err)
+	}
+
+	// Catalog upsert / delete + Rankings / Recommend / Search.
+	if upRes, err := c.UpsertCatalogItems(ctx,
+		catalog.Item{System: "contentkit", Type: "post", ID: "post_1", Title: "Go Patterns", Tags: []string{"golang"}, Creators: []string{"alice-author"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "post", ID: "post_2", Title: "Go Concurrency", Tags: []string{"golang"}, Creators: []string{"alice-author"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "post", ID: "post_3", Title: "Temporary Post", Tags: []string{"temp"}, Active: true},
+	); err != nil || upRes.Accepted != 3 || len(upRes.Rejected) != 0 {
+		t.Fatalf("UpsertCatalogItems: %+v, err=%v", upRes, err)
+	}
+	if delRes, err := c.DeleteCatalogItems(ctx, catalog.DeleteRef{System: "contentkit", Type: "post", ID: "post_3"}); err != nil || delRes.Accepted != 1 || len(delRes.Rejected) != 0 {
+		t.Fatalf("DeleteCatalogItems: %+v, err=%v", delRes, err)
+	}
+	rankings, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "post", Limit: 10})
+	if err != nil || len(rankings.Items) != 2 || rankings.Items[0].ID != "post_1" {
+		t.Fatalf("Rankings: %+v, err=%v", rankings, err)
+	}
+	recs, err := c.Recommend(ctx, recommend.RecommendQuery{UserID: aliceID, System: "contentkit", Type: "post", ExcludeSeen: true, Limit: 10})
+	if err != nil || len(recs.Items) != 1 || recs.Items[0].ID != "post_2" {
+		t.Fatalf("Recommend: %+v, err=%v", recs, err)
+	}
+	srch, err := c.Search(ctx, recommend.SearchQuery{Query: "concurrency", UserID: aliceID, Limit: 10})
+	if err != nil || len(srch.Items) != 1 || srch.Items[0].ID != "post_2" {
+		t.Fatalf("Search: %+v, err=%v", srch, err)
 	}
 
 	// Feedback record + list.
@@ -455,26 +736,22 @@ func TestClientEndToEndWithServer(t *testing.T) {
 		t.Fatalf("ListFeedback: %+v, err=%v", fbPage, err)
 	}
 
-	// Journey record + identify + evaluate funnel.
-	jAcc, err := c.RecordJourney(ctx, client.JourneyEventRequest{
-		Kind:      journey.KindPageViewed,
-		VisitorID: visTok,
-		Path:      "/pricing",
-	}, "")
-	if err != nil || jAcc.ID == "" {
-		t.Fatalf("RecordJourney: %+v, err=%v", jAcc, err)
+	// Unified funnel event + evaluate funnel.
+	if _, err := c.RecordEvent(ctx, behavior.EventInput{
+		Event:       behavior.KindPageViewed,
+		AnonymousID: visTok,
+		Path:        "/pricing",
+	}); err != nil {
+		t.Fatalf("RecordEvent funnel event: %v", err)
 	}
-	if err := c.IdentifyJourney(ctx, visTok, aliceID); err != nil {
-		t.Fatalf("IdentifyJourney: %v", err)
-	}
-	funnel, err := c.EvaluateJourneyFunnel(ctx, journey.EvaluateFunnelParams{
+	funnel, err := c.EvaluateFunnel(ctx, journey.EvaluateFunnelParams{
 		Steps: []journey.FunnelStepDef{
-			{Name: "Pricing", Kind: journey.KindPageViewed},
-			{Name: "CTA", Kind: journey.KindCTAClicked},
+			{Name: "Pricing", Event: journey.KindPageViewed},
+			{Name: "CTA", Event: journey.KindCTAClicked},
 		},
 	})
 	if err != nil || len(funnel.Steps) != 2 {
-		t.Fatalf("EvaluateJourneyFunnel: %+v, err=%v", funnel, err)
+		t.Fatalf("EvaluateFunnel: %+v, err=%v", funnel, err)
 	}
 
 	// Polls create + list + get + vote + close.
@@ -486,7 +763,7 @@ func TestClientEndToEndWithServer(t *testing.T) {
 		t.Fatalf("CreatePoll: %+v, err=%v", q, err)
 	}
 	listed, err := c.ListPolls(ctx, polls.ViewerRef{UserID: aliceID})
-	if err != nil || len(listed) != 1 {
+	if err != nil || len(listed.Items) != 1 || listed.HasMore {
 		t.Fatalf("ListPolls: %+v, err=%v", listed, err)
 	}
 	loaded, err := c.GetPoll(ctx, q.ID, polls.ViewerRef{UserID: aliceID})

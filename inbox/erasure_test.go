@@ -10,6 +10,8 @@ import (
 	"github.com/open-rails/helpers/message/email"
 	"github.com/open-rails/helpers/smtp"
 	"github.com/open-rails/helpers/smtp/smtptest"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
@@ -25,6 +27,7 @@ func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 	ctx := t.Context()
 	pool, schema := database(t)
 	must(t, outbox.Migrate(ctx, pool, schema))
+	must(t, behaviorpg.Migrate(ctx, pool, schema))
 	must(t, journeypg.Migrate(ctx, pool, schema))
 
 	srv := smtptest.Start(t, smtptest.Options{})
@@ -35,6 +38,8 @@ func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Email: mail})
 	must(t, err)
 
+	behaviorStore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
+	must(t, err)
 	journeyStore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
 	must(t, err)
 
@@ -62,7 +67,7 @@ func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 		Producers: []inbox.Producer{prod},
 		Outbox:    out,
 		Contacts:  contacts,
-		Erasers:   []inbox.UserEraser{journeyStore},
+		Erasers:   []inbox.UserEraser{behaviorStore, journeyStore},
 	}, map[string]inbox.Viewer{
 		"alice-a": {Scope: "tenant-a", UserID: alice},
 		"bob-a":   {Scope: "tenant-a", UserID: bob},
@@ -81,14 +86,14 @@ func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 	_, err = fbA.Record(ctx, feedback.Input{CustomerID: alice, Prompt: "cancel", Text: "Too expensive", Producer: feedback.ProducerCustomer})
 	must(t, err)
 
-	// Seed journey events + visitor links in tenant-a (alice & bob) and tenant-b (alice).
-	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-a", Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-a-0001"})
+	// Seed unified behavior events + visitor links in tenant-a (alice & bob) and tenant-b (alice).
+	_, err = behaviorStore.Record(ctx, behavior.EventInput{Scope: "tenant-a", Event: behavior.KindPageViewed, AnonymousID: "visitor-alice-a-0001"})
 	must(t, err)
-	_, err = journeyStore.Identify(ctx, "tenant-a", "visitor-alice-a-0001", alice)
+	_, err = behaviorStore.Identify(ctx, "tenant-a", alice, "visitor-alice-a-0001")
 	must(t, err)
-	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-a", Kind: journey.KindPageViewed, UserID: bob})
+	_, err = behaviorStore.Record(ctx, behavior.EventInput{Scope: "tenant-a", Event: behavior.KindPageViewed, UserID: bob})
 	must(t, err)
-	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-b", Kind: journey.KindPageViewed, UserID: alice})
+	_, err = behaviorStore.Record(ctx, behavior.EventInput{Scope: "tenant-b", Event: behavior.KindPageViewed, UserID: alice})
 	must(t, err)
 
 	// 1. Rolled-back Inbox.EraseUserTx leaves all stores untouched.

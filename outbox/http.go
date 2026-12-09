@@ -173,10 +173,11 @@ func setTrackingHeaders(w http.ResponseWriter) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 }
 
-// AnalyticsHandler serves the operator-facing email delivery and recovery
-// funnel routes relative to where the host mounts it (http.StripPrefix):
+// AnalyticsHandler serves the operator-facing outreach delivery analytics and
+// history routes relative to where the host mounts it (http.StripPrefix):
 //
-//	GET /summary  ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
+//	GET /summary     ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
+//	GET /deliveries  ?user_id=&channel=&category=&status=&since=&before=&limit=&cursor=
 //
 // Mount this handler behind the host's staff/operator authentication via
 // identify; never expose it to regular end users.
@@ -196,6 +197,7 @@ func (o *Outbox) AnalyticsHandler(identify IdentifyOperator, opts ...AnalyticsHa
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /summary", h.summary)
+	mux.HandleFunc("GET /deliveries", h.deliveries)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyJSONError(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
@@ -212,20 +214,28 @@ type analyticsHandler struct {
 	log               *slog.Logger
 }
 
-func (h *analyticsHandler) summary(w http.ResponseWriter, r *http.Request) {
+func (h *analyticsHandler) resolveOperator(w http.ResponseWriter, r *http.Request) (Operator, bool) {
 	op, err := h.identify(r)
 	switch {
 	case errors.Is(err, ErrUnauthenticated):
 		replyJSONError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
-		return
+		return Operator{}, false
 	case errors.Is(err, ErrForbidden):
 		replyJSONError(w, http.StatusForbidden, CodeForbidden, "operator access required")
-		return
+		return Operator{}, false
 	case err != nil:
 		h.internal(w, r, "identify", err)
-		return
+		return Operator{}, false
 	case !validScope(op.Scope):
 		h.internal(w, r, "identify", errors.New("operator has invalid scope"))
+		return Operator{}, false
+	}
+	return op, true
+}
+
+func (h *analyticsHandler) summary(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
 		return
 	}
 
@@ -249,6 +259,64 @@ func (h *analyticsHandler) summary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *analyticsHandler) deliveries(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	opts := ListDeliveriesOptions{
+		UserID:   strings.TrimSpace(q.Get("user_id")),
+		Channel:  strings.TrimSpace(q.Get("channel")),
+		Category: strings.TrimSpace(q.Get("category")),
+		Status:   strings.TrimSpace(q.Get("status")),
+		Cursor:   strings.TrimSpace(q.Get("cursor")),
+	}
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be an RFC3339 timestamp")
+			return
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "before must be an RFC3339 timestamp")
+			return
+		}
+		opts.Before = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
+			return
+		}
+		opts.Limit = n
+	}
+
+	scoped, err := h.outbox.ForScope(op.Scope)
+	if err != nil {
+		h.internal(w, r, "scope", err)
+		return
+	}
+	page, err := scoped.ListDeliveries(r.Context(), opts)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "deliveries", err)
+		return
+	}
+	if page.Items == nil {
+		page.Items = []Record{}
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions, error) {

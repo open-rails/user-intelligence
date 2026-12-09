@@ -1,0 +1,607 @@
+// Package embedded provides an in-process User Intelligence engine mirroring
+// OpenRails' embedded architecture. Callers construct one *Engine against a
+// host-owned PostgreSQL pool (New) or custom/in-memory stores (NewWithStores),
+// then obtain cheap, concurrency-safe *client.Client handles via Engine.Scope.
+//
+// Operations on Engine.Scope(scope) execute directly in-process with zero HTTP,
+// zero JSON, and zero network hops, exposing the exact same *client.Client API
+// as a remote standalone/SaaS User Intelligence server.
+package embedded
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	userintelligence "github.com/open-rails/user-intelligence"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	"github.com/open-rails/user-intelligence/catalog"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
+	"github.com/open-rails/user-intelligence/client"
+	"github.com/open-rails/user-intelligence/feedback"
+	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
+	"github.com/open-rails/user-intelligence/inbox"
+	"github.com/open-rails/user-intelligence/journey"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
+	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/polls"
+	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
+	"github.com/open-rails/user-intelligence/profiles"
+	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
+	"github.com/open-rails/user-intelligence/recommend"
+)
+
+// ErrNotConfigured indicates a subsystem store was not configured on this Engine.
+var ErrNotConfigured = errors.New("embedded: subsystem not configured")
+
+// ProfileStore is the persistence interface for customer profiles.
+// *profiles/postgres.Store implements ProfileStore directly.
+type ProfileStore interface {
+	Get(ctx context.Context, scope, userID string) (profiles.Profile, error)
+	UpsertTraits(ctx context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error)
+	UpdateBilling(ctx context.Context, scope, userID string, b profiles.Billing) (profiles.Profile, error)
+	SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error)
+}
+
+// ProfileTimezoneStore is an optional interface implemented by ProfileStore
+// backends (including *profiles/postgres.Store) that support setting IANA timezones.
+type ProfileTimezoneStore interface {
+	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
+}
+
+// BehaviorStore is the persistence interface for behavioral events.
+// *behavior/postgres.Store implements BehaviorStore directly.
+type BehaviorStore interface {
+	Record(ctx context.Context, in behavior.EventInput) (behavior.Event, error)
+	RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error)
+	Identify(ctx context.Context, scope, userID, visitorToken string) (int64, error)
+	ListByUser(ctx context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error)
+	ListEventsPage(ctx context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error)
+	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error)
+}
+
+// FeedbackStore is the multi-scope persistence interface for customer feedback.
+type FeedbackStore interface {
+	Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error)
+	List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error)
+}
+
+// SearchAnalyticsStore is the optional search analytics interface satisfied by
+// *behavior/postgres.Store.
+type SearchAnalyticsStore interface {
+	SearchNoResults(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
+	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
+}
+
+// JourneyFunnelStore is the optional funnel evaluation interface.
+// *journey/postgres.Store implements JourneyFunnelStore directly.
+type JourneyFunnelStore interface {
+	EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
+}
+
+// UserEraser is an optional non-transactional erasure hook invoked by
+// Scope(scope).EraseUser when the Engine was constructed via NewWithStores
+// without a PostgreSQL pool.
+type UserEraser interface {
+	EraseUser(ctx context.Context, scope, userID string) error
+}
+
+// Config configures an embedded User Intelligence Engine backed by PostgreSQL.
+type Config struct {
+	// Schema is the PostgreSQL schema containing User Intelligence tables;
+	// defaults to userintelligence.DefaultSchema ("crm").
+	Schema string
+	// SkipMigrations skips running DDL migrations at startup and instead
+	// performs a read-only schema validation via userintelligence.Validate.
+	SkipMigrations bool
+	// Logger records background pruner errors; nil uses slog.Default().
+	Logger *slog.Logger
+	// Now overrides the clock for tests; nil uses time.Now.
+	Now func() time.Time
+	// Recommender overrides the default recommend.NewBaseline intelligence engine.
+	Recommender recommend.Engine
+	// PruneInterval overrides the background pruner interval started by Start.
+	PruneInterval time.Duration
+}
+
+// Deps supplies host-owned runtime dependencies to New.
+type Deps struct {
+	// Postgres is the host-owned PostgreSQL pool (required). The Engine never closes it.
+	Postgres *pgxpool.Pool
+	// Inbox optionally supplies a pre-configured Inbox instance.
+	Inbox *inbox.Inbox
+	// Outbox optionally supplies a pre-configured Outbox instance.
+	Outbox *outbox.Outbox
+}
+
+// Stores configures NewWithStores for in-memory tests or custom persistence.
+type Stores struct {
+	Profiles      ProfileStore
+	Behavior      BehaviorStore
+	Catalog       catalog.Store
+	Feedback      FeedbackStore
+	JourneyFunnel JourneyFunnelStore
+	Polls         polls.Store
+	PollsAdmin    polls.AdminStore
+	Recommend     recommend.Engine
+	Inbox          *inbox.Inbox
+	Outbox         *outbox.Outbox
+	Deliverability DeliverabilityStore
+	Outreach       OutreachDispatcher
+	ProfileMerger  ProfileMerger
+	Eraser         UserEraser
+}
+
+// Option configures NewWithStores.
+type Option func(*Engine)
+
+// WithLogger sets the Engine's structured logger.
+func WithLogger(log *slog.Logger) Option {
+	return func(e *Engine) {
+		if log != nil {
+			e.log = log
+		}
+	}
+}
+
+// WithNow overrides the Engine's clock (primarily for deterministic tests).
+func WithNow(now func() time.Time) Option {
+	return func(e *Engine) {
+		if now != nil {
+			e.now = now
+		}
+	}
+}
+
+// WithPruneInterval configures the background retention pruner interval.
+func WithPruneInterval(d time.Duration) Option {
+	return func(e *Engine) {
+		if d > 0 {
+			e.pruneEvery = d
+		}
+	}
+}
+
+type pruner interface {
+	RunPruner(ctx context.Context, interval time.Duration) error
+}
+
+// Engine hosts User Intelligence in-process against PostgreSQL or custom stores.
+type Engine struct {
+	pool   *pgxpool.Pool
+	schema string
+	log    *slog.Logger
+	now    func() time.Time
+
+	profiles   ProfileStore
+	behavior   BehaviorStore
+	catalog    catalog.Store
+	feedback   FeedbackStore
+	journeyFun JourneyFunnelStore
+	polls      polls.Store
+	pollsAdmin polls.AdminStore
+	recommend  recommend.Engine
+	inbox          *inbox.Inbox
+	outbox         *outbox.Outbox
+	deliverability DeliverabilityStore
+	outreach       OutreachDispatcher
+	merger         ProfileMerger
+	eraser         UserEraser
+
+	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
+	pgProfiles *profilespg.Store
+	pgBehavior *behaviorpg.Store
+	pgJourney  *journeypg.Store
+	pgPolls    *pollspg.Store
+
+	pruneEvery time.Duration
+	pruners    []pruner
+
+	mu      sync.Mutex
+	started bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// New constructs a PostgreSQL-backed embedded Engine. Unless cfg.SkipMigrations
+// is true, it applies all User Intelligence schema chains via
+// userintelligence.Migrate; when SkipMigrations is true it verifies them
+// read-only via userintelligence.Validate.
+func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
+	if deps.Postgres == nil {
+		return nil, errors.New("embedded: Deps.Postgres pool is required")
+	}
+	schema := strings.TrimSpace(cfg.Schema)
+	if schema == "" {
+		schema = userintelligence.DefaultSchema
+	}
+	if cfg.SkipMigrations {
+		if err := userintelligence.Validate(ctx, deps.Postgres, schema); err != nil {
+			return nil, fmt.Errorf("embedded: validate schema: %w", err)
+		}
+	} else {
+		if err := userintelligence.Migrate(ctx, deps.Postgres, schema); err != nil {
+			return nil, fmt.Errorf("embedded: migrate schema: %w", err)
+		}
+	}
+
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+
+	var outRef *outbox.Outbox
+	onConsentTx := func(ctx context.Context, tx pgx.Tx, scope, userID string, c profiles.Consent) error {
+		notifyStore, nerr := notifypg.New(deps.Postgres, notifypg.Config{Schema: schema, Scope: scope})
+		if nerr != nil {
+			return fmt.Errorf("embedded: init notify store for consent sync: %w", nerr)
+		}
+		if merr := notifyStore.SetMarketingTx(ctx, tx, userID, c.EmailMarketing); merr != nil {
+			return merr
+		}
+		if outRef != nil {
+			if c.EmailMarketing {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelEmail, userID, "", outbox.ReasonUnsubscribe); lerr != nil {
+					return lerr
+				}
+			}
+			if c.DiscordDM {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelDiscordDM, userID, "", outbox.ReasonDiscordDMClosed); lerr != nil {
+					return lerr
+				}
+			}
+		}
+		return nil
+	}
+
+	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{Schema: schema, Now: now, OnConsentTx: onConsentTx})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
+	}
+	behPG, err := behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, Logger: log, Now: now})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init behavior store: %w", err)
+	}
+	catPG, err := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, Now: now})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init catalog store: %w", err)
+	}
+	jrnPG, err := journeypg.New(deps.Postgres, journeypg.Config{Schema: schema, Logger: log, Now: now})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init journey store: %w", err)
+	}
+	pollsPG, err := pollspg.New(deps.Postgres, pollspg.Config{Schema: schema, Now: now})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init polls store: %w", err)
+	}
+
+	out := deps.Outbox
+	if out == nil {
+		out, err = outbox.New(outbox.Config{
+			Pool:          deps.Postgres,
+			Schema:        schema,
+			JourneySchema: schema,
+			Profiles:      profPG,
+			Logger:        log,
+			Now:           now,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init outbox: %w", err)
+		}
+	}
+	outRef = out
+
+	inb := deps.Inbox
+	if inb == nil {
+		inb, err = inbox.New(inbox.Config{
+			Pool:     deps.Postgres,
+			Schema:   schema,
+			Outbox:   out,
+			Profiles: profPG,
+			Logger:   log,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init inbox: %w", err)
+		}
+	}
+
+	rec := cfg.Recommender
+	if rec == nil {
+		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now))
+	}
+
+	return &Engine{
+		pool:           deps.Postgres,
+		schema:         schema,
+		log:            log,
+		now:            now,
+		profiles:       profPG,
+		behavior:       behPG,
+		catalog:        catPG,
+		feedback:       &pgFeedbackStore{pool: deps.Postgres, schema: schema},
+		journeyFun:     jrnPG,
+		polls:          pollsPG,
+		pollsAdmin:     pollsPG,
+		recommend:      rec,
+		inbox:          inb,
+		outbox:         out,
+		deliverability: &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		pgProfiles:     profPG,
+		pgBehavior:     behPG,
+		pgJourney:      jrnPG,
+		pgPolls:        pollsPG,
+		pruneEvery:     cfg.PruneInterval,
+		pruners:        []pruner{behPG},
+	}, nil
+}
+
+// NewWithStores builds an embedded Engine backed by caller-supplied stores
+// (for zero-Postgres unit tests or custom persistence). When stores.Recommend
+// is nil and stores.Catalog is provided, a recommend.Baseline engine is wired
+// automatically.
+func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
+	e := &Engine{
+		log:        slog.Default(),
+		now:        time.Now,
+		profiles:   stores.Profiles,
+		behavior:   stores.Behavior,
+		catalog:    stores.Catalog,
+		feedback:   stores.Feedback,
+		journeyFun: stores.JourneyFunnel,
+		polls:      stores.Polls,
+		pollsAdmin: stores.PollsAdmin,
+		recommend:  stores.Recommend,
+		inbox:          stores.Inbox,
+		outbox:         stores.Outbox,
+		deliverability: stores.Deliverability,
+		outreach:       stores.Outreach,
+		merger:         stores.ProfileMerger,
+		eraser:         stores.Eraser,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	if e.pollsAdmin == nil {
+		if admin, ok := e.polls.(polls.AdminStore); ok {
+			e.pollsAdmin = admin
+		}
+	}
+	if e.recommend == nil && e.catalog != nil {
+		var br recommend.BehaviorReader
+		if r, ok := e.behavior.(recommend.BehaviorReader); ok {
+			br = r
+		}
+		e.recommend = recommend.NewBaseline(e.catalog, br, recommend.WithNow(e.now))
+	}
+	if p, ok := e.behavior.(pruner); ok {
+		e.pruners = append(e.pruners, p)
+	}
+	return e, nil
+}
+
+// Scope returns a cheap, concurrency-safe *client.Client bound to scope that
+// executes every operation directly in-process (zero HTTP, zero JSON, zero
+// network hops).
+func (e *Engine) Scope(scope string) *client.Client {
+	return client.NewWithBackend(&scopedBackend{
+		engine: e,
+		scope:  strings.TrimSpace(scope),
+	})
+}
+
+// Typed subsystem accessors.
+func (e *Engine) Profiles() ProfileStore           { return e.profiles }
+func (e *Engine) Behavior() BehaviorStore          { return e.behavior }
+func (e *Engine) Catalog() catalog.Store           { return e.catalog }
+func (e *Engine) Feedback() FeedbackStore          { return e.feedback }
+func (e *Engine) JourneyFunnel() JourneyFunnelStore { return e.journeyFun }
+func (e *Engine) Polls() polls.Store               { return e.polls }
+func (e *Engine) PollsAdmin() polls.AdminStore     { return e.pollsAdmin }
+func (e *Engine) Recommend() recommend.Engine      { return e.recommend }
+func (e *Engine) Inbox() *inbox.Inbox              { return e.inbox }
+func (e *Engine) Outbox() *outbox.Outbox           { return e.outbox }
+func (e *Engine) Deliverability() DeliverabilityStore { return e.deliverability }
+
+// Start launches the background retention pruner (behavior) in a goroutine
+// until Close is called or ctx is cancelled. Start is idempotent.
+func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.started {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	e.cancel = cancel
+	e.started = true
+	for _, p := range e.pruners {
+		pr := p
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			_ = pr.RunPruner(runCtx, e.pruneEvery)
+		}()
+	}
+	return nil
+}
+
+// Close stops background pruners started by Start and waits for them to exit
+// (bounded by ctx if non-nil). It never closes the host-owned PostgreSQL pool.
+func (e *Engine) Close(ctx context.Context) error {
+	e.mu.Lock()
+	cancel := e.cancel
+	e.cancel = nil
+	e.started = false
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// EraseUserTx executes atomic cross-subsystem GDPR erasure inside a host-owned
+// PostgreSQL transaction across profiles, behavior, journey, notifications,
+// feedback, polls (including stitched anonymous visitor hashes), and outbox.
+func (e *Engine) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string, opts ...client.EraseOption) error {
+	var params client.EraseParams
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&params)
+		}
+	}
+	return e.eraseUserTx(ctx, tx, scope, userID, params)
+}
+
+func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string, params client.EraseParams) error {
+	if e.pool == nil {
+		return fmt.Errorf("%w: EraseUserTx requires a PostgreSQL-backed Engine", ErrNotConfigured)
+	}
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", profiles.ErrInvalid)
+	}
+	scope, err := profiles.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	uid, err := profiles.ValidateUserID(userID)
+	if err != nil {
+		return err
+	}
+
+	notifyStore, err := notifypg.New(e.pool, notifypg.Config{Schema: e.schema, Scope: scope})
+	if err != nil {
+		return fmt.Errorf("embedded: init notify store for erasure: %w", err)
+	}
+	fbStore, err := feedbackpg.New(e.pool, feedbackpg.Config{Schema: e.schema, Scope: scope})
+	if err != nil {
+		return fmt.Errorf("embedded: init feedback store for erasure: %w", err)
+	}
+
+	if err := e.pgProfiles.EraseUserTx(ctx, tx, scope, uid); err != nil {
+		return err
+	}
+	behHashes, err := e.pgBehavior.EraseUserReturningHashesTx(ctx, tx, scope, uid)
+	if err != nil {
+		return err
+	}
+	if e.pgJourney != nil {
+		if err := e.pgJourney.EraseUserTx(ctx, tx, scope, uid); err != nil {
+			return err
+		}
+	}
+	storedDiscordID, err := notifyStore.DiscordUserIDTx(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	if err := notifyStore.EraseRecipientTx(ctx, tx, notify.User(uid)); err != nil {
+		return err
+	}
+	if err := fbStore.EraseCustomerTx(ctx, tx, uid); err != nil {
+		return err
+	}
+	if err := e.pgPolls.EraseUserTx(ctx, tx, scope, uid); err != nil {
+		return err
+	}
+	if len(behHashes) > 0 {
+		if err := e.pgPolls.EraseVisitorHashesTx(ctx, tx, scope, behHashes); err != nil {
+			return err
+		}
+	}
+
+	if e.outbox != nil {
+		if err := e.outbox.EraseUserTx(ctx, tx, scope, uid); err != nil {
+			return err
+		}
+		if email := strings.TrimSpace(params.Email); email != "" {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, email); err != nil {
+				return err
+			}
+		}
+		if phone := strings.TrimSpace(params.Phone); phone != "" {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, phone); err != nil {
+				return err
+			}
+		}
+		if storedDiscordID != "" {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, storedDiscordID); err != nil {
+				return err
+			}
+		}
+		if discordID := strings.TrimSpace(params.DiscordUserID); discordID != "" && discordID != storedDiscordID {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, discordID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+type pgFeedbackStore struct {
+	pool   *pgxpool.Pool
+	schema string
+}
+
+func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error) {
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	notifyStore, err := notifypg.New(s.pool, notifypg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	valid, err := feedback.Validate(in)
+	if err != nil {
+		return feedback.Answer{}, err
+	}
+	var ans feedback.Answer
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := notifyStore.CheckNotErasedTx(ctx, tx, notify.User(valid.CustomerID)); err != nil {
+			return err
+		}
+		var rerr error
+		ans, rerr = fbStore.RecordTx(ctx, tx, valid)
+		return rerr
+	})
+	return ans, err
+}
+
+func (s *pgFeedbackStore) List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error) {
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	if err != nil {
+		return feedback.Page{}, err
+	}
+	return fbStore.List(ctx, opts)
+}

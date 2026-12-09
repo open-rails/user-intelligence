@@ -82,7 +82,7 @@ test("EmailAnalyticsDashboard renders KPIs, category funnel, failures, range swi
   const bobOpenRes = await request.get(bobTrack.open_url)
   expect(bobOpenRes.status()).toBe(200)
 
-  // Record alice's recovery conversion in journey_events.
+  // Record alice's recovery conversion in behavior_events.
   const convRes = await request.post("/__fixture/conversion", {
     data: { UserID: alice, ExternalID: `evt_${alice}`, EventType: "subscription_renewed" },
   })

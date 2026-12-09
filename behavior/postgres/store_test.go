@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -14,7 +17,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/open-rails/migratekit"
 	"github.com/open-rails/user-intelligence/behavior"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 )
 
 const (
@@ -58,6 +63,31 @@ func database(t *testing.T) (*pgxpool.Pool, string) {
 	return pool, schema
 }
 
+func explainPlan(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {
+	t.Helper()
+	var plan strings.Builder
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+			return err
+		}
+		rows, err := tx.Query(t.Context(), `EXPLAIN `+query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			plan.WriteString(line)
+			plan.WriteByte('\n')
+		}
+		return rows.Err()
+	}))
+	return plan.String()
+}
+
 func TestNewValidation(t *testing.T) {
 	if _, err := New(nil, Config{Schema: "crm"}); !errors.Is(err, behavior.ErrInvalid) {
 		t.Fatalf("nil pool: got %v, want ErrInvalid", err)
@@ -81,12 +111,12 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 
 	// 1. Anonymous events: one 40 days old (outside 30d backfill), two recent.
 	oldEv, err := s.Record(t.Context(), behavior.EventInput{
-		Scope:        "site",
-		Kind:         behavior.KindPageViewed,
-		VisitorToken: vtokA,
-		Surface:      "web",
-		Properties:   map[string]any{"path": "/home", "ip": "1.2.3.4", "email": "drop@example.com"},
-		OccurredAt:   now.Add(-40 * 24 * time.Hour),
+		Scope:       "site",
+		Event:       behavior.KindPageViewed,
+		AnonymousID: vtokA,
+		Surface:     "web",
+		Properties:  map[string]any{"path": "/home", "ip": "1.2.3.4", "email": "drop@example.com"},
+		OccurredAt:  now.Add(-40 * 24 * time.Hour),
 	})
 	check(t, err)
 	if oldEv.UserID != "" || len(oldEv.VisitorHash) != 32 || !bytes.Equal(oldEv.VisitorHash, behavior.HashVisitor("site", vtokA)) {
@@ -98,21 +128,21 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 
 	batch, err := s.RecordBatch(t.Context(), []behavior.EventInput{
 		{
-			Scope:        "site",
-			Kind:         behavior.KindContentViewed,
-			VisitorToken: vtokA,
-			Subject:      &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_1"},
-			Surface:      "reader",
-			OccurredAt:   now.Add(-2 * time.Hour),
+			Scope:       "site",
+			Event:       behavior.KindContentViewed,
+			AnonymousID: vtokA,
+			Subject:     &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_1"},
+			Surface:     "reader",
+			OccurredAt:  now.Add(-2 * time.Hour),
 		},
 		{
-			Scope:        "site",
-			Kind:         behavior.KindContentProgress,
-			VisitorToken: vtokA,
-			Subject:      &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_1"},
-			Surface:      "reader",
-			Value:        behavior.Float64(0.85),
-			OccurredAt:   now.Add(-time.Hour),
+			Scope:       "site",
+			Event:       behavior.KindContentProgress,
+			AnonymousID: vtokA,
+			Subject:     &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_1"},
+			Surface:     "reader",
+			Value:       behavior.Float64(0.85),
+			OccurredAt:  now.Add(-time.Hour),
 		},
 	})
 	check(t, err)
@@ -134,15 +164,15 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 		t.Fatalf("bob steal backfilled = %d, want 0", bobBackfilled)
 	}
 
-	// Subsequent anonymous event with vtokA automatically resolves alice's user_id!
+	// Subsequent trusted server event with vtokA automatically resolves alice's user_id!
 	autoLinked, err := s.Record(t.Context(), behavior.EventInput{
-		Scope:        "site",
-		Kind:         behavior.KindContentCompleted,
-		VisitorToken: vtokA,
-		Subject:      &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_2"},
-		Surface:      "reader",
-		Value:        behavior.Float64(1.0),
-		OccurredAt:   now.Add(-10 * time.Minute),
+		Scope:       "site",
+		Event:       behavior.KindContentCompleted,
+		AnonymousID: vtokA,
+		Subject:     &behavior.Subject{System: "contentkit", Type: "content", ID: "cnt_2"},
+		Surface:     "reader",
+		Value:       behavior.Float64(1.0),
+		OccurredAt:  now.Add(-10 * time.Minute),
 	})
 	check(t, err)
 	if autoLinked.UserID != alice {
@@ -152,7 +182,7 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 	// Non-subject buying funnel event for alice.
 	_, err = s.Record(t.Context(), behavior.EventInput{
 		Scope:      "site",
-		Kind:       behavior.KindCheckoutStarted,
+		Event:      behavior.KindCheckoutStarted,
 		UserID:     alice,
 		Surface:    "checkout",
 		OccurredAt: now.Add(-5 * time.Minute),
@@ -162,7 +192,7 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 	// 3. ListByUser returns newest first and supports filters.
 	allAlice, err := s.ListByUser(t.Context(), "site", alice, behavior.ListOptions{})
 	check(t, err)
-	if len(allAlice) != 4 || allAlice[0].Kind != behavior.KindCheckoutStarted || allAlice[1].Kind != behavior.KindContentCompleted {
+	if len(allAlice) != 4 || allAlice[0].Event != behavior.KindCheckoutStarted || allAlice[1].Event != behavior.KindContentCompleted {
 		t.Fatalf("ListByUser all = %+v", allAlice)
 	}
 	readerOnly, err := s.ListByUser(t.Context(), "site", alice, behavior.ListOptions{
@@ -181,11 +211,163 @@ func TestRecordBatchIdentifyListAndRecentSubjects(t *testing.T) {
 	if len(recent) != 2 {
 		t.Fatalf("RecentSubjects len = %d, want 2: %+v", len(recent), recent)
 	}
-	if recent[0].Subject.ID != "cnt_2" || recent[0].EventCount != 1 || recent[0].LastKind != behavior.KindContentCompleted {
+	if recent[0].Subject.ID != "cnt_2" || recent[0].EventCount != 1 || recent[0].LastEvent != behavior.KindContentCompleted {
 		t.Fatalf("RecentSubjects[0] = %+v", recent[0])
 	}
-	if recent[1].Subject.ID != "cnt_1" || recent[1].EventCount != 2 || recent[1].LastKind != behavior.KindContentProgress || recent[1].LastValue == nil || *recent[1].LastValue != 0.85 {
+	if recent[1].Subject.ID != "cnt_1" || recent[1].EventCount != 2 || recent[1].LastEvent != behavior.KindContentProgress || recent[1].LastValue == nil || *recent[1].LastValue != 0.85 {
 		t.Fatalf("RecentSubjects[1] = %+v", recent[1])
+	}
+}
+
+func TestIdempotencyItemIDAndAntiPoisoningCap(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	// 1. Idempotent Record + ItemID round-trip + ValueCurrency.
+	first, err := s.Record(t.Context(), behavior.EventInput{
+		Scope:          "site-a",
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         alice,
+		ItemID:         "plan_pro",
+		Value:          behavior.Float64(19.99),
+		ValueCurrency:  "usd",
+		IdempotencyKey: "evt_idem_1",
+		SignedIn:       true,
+	})
+	check(t, err)
+	if first.ItemID != "plan_pro" || first.ValueCurrency != "USD" || first.IdempotencyKey != "evt_idem_1" {
+		t.Fatalf("unexpected first event: %+v", first)
+	}
+	replay, err := s.Record(t.Context(), behavior.EventInput{
+		Scope:          "site-a",
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         alice,
+		ItemID:         "plan_pro",
+		Value:          behavior.Float64(19.99),
+		ValueCurrency:  "USD",
+		IdempotencyKey: "evt_idem_1",
+		SignedIn:       true,
+	})
+	check(t, err)
+	if replay.ID != first.ID {
+		t.Fatalf("idempotent replay created duplicate row: %q vs %q", replay.ID, first.ID)
+	}
+	// Same idempotency key in another scope is independent.
+	otherScope, err := s.Record(t.Context(), behavior.EventInput{
+		Scope:          "site-b",
+		Event:          behavior.KindCheckoutPaid,
+		UserID:         alice,
+		IdempotencyKey: "evt_idem_1",
+	})
+	check(t, err)
+	if otherScope.ID == first.ID {
+		t.Fatalf("cross-scope idempotency key collided")
+	}
+
+	// 2. RecordBatch idempotency (pre-existing + intra-batch duplicate).
+	batchRes, err := s.RecordBatch(t.Context(), []behavior.EventInput{
+		{Scope: "site-a", Event: behavior.KindCheckoutPaid, UserID: alice, IdempotencyKey: "evt_idem_1"},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_2", IdempotencyKey: "evt_batch_dup"},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_2", IdempotencyKey: "evt_batch_dup"},
+	})
+	check(t, err)
+	if len(batchRes) != 3 {
+		t.Fatalf("batch len = %d, want 3", len(batchRes))
+	}
+	if batchRes[0].ID != first.ID {
+		t.Fatalf("batch[0] did not resolve pre-existing idempotent row: %q vs %q", batchRes[0].ID, first.ID)
+	}
+	if batchRes[1].ID != batchRes[2].ID {
+		t.Fatalf("intra-batch duplicate created two rows: %q vs %q", batchRes[1].ID, batchRes[2].ID)
+	}
+
+	// 3. Anti-poisoning: unauthenticated browser call (SkipVisitorLinkResolve: true)
+	//    sharing a linked anonymous_id must NOT attach to alice's timeline.
+	const tok = "visitor-linked-cap-001"
+	_, err = s.Identify(t.Context(), "site-a", alice, tok)
+	check(t, err)
+
+	spoofed, err := s.Record(t.Context(), behavior.EventInput{
+		Scope:                  "site-a",
+		Event:                  behavior.KindPageViewed,
+		AnonymousID:            tok,
+		SignedIn:               false,
+		Path:                   "/spoofed",
+		SkipVisitorLinkResolve: true,
+	})
+	check(t, err)
+	if spoofed.UserID != "" {
+		t.Fatalf("unauthenticated browser event attached to user_id %q, want empty", spoofed.UserID)
+	}
+
+	// 4. Identify caps new visitor links per (scope, user_id) at MaxVisitorLinksPerUser (64).
+	for i := 1; i < behavior.MaxVisitorLinksPerUser; i++ {
+		_, err := s.Identify(t.Context(), "site-a", alice, fmt.Sprintf("visitor-link-slot-%04d", i))
+		check(t, err)
+	}
+	// Re-identifying an already-linked token remains idempotent even at the cap.
+	if _, err := s.Identify(t.Context(), "site-a", alice, tok); err != nil {
+		t.Fatalf("re-identifying existing token failed at cap: %v", err)
+	}
+	// A brand-new token past the cap is refused with ErrInvalid.
+	if _, err := s.Identify(t.Context(), "site-a", alice, "visitor-link-overflow-99"); !errors.Is(err, behavior.ErrInvalid) {
+		t.Fatalf("overflow Identify error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestSearchNoResultsAndSearchAnalytics(t *testing.T) {
+	pool, schema := database(t)
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return t0.Add(time.Hour) }})
+	check(t, err)
+
+	// 4 searches in site-a:
+	// S1 (req_1, results=10): clicked at position 1 and position 3 -> best pos 1 (RR = 1.0)
+	// S2 (req_2, results=5): clicked at position 2 -> best pos 2 (RR = 0.5)
+	// S3 (req_3, results=0, query="  Rare Manga "): zero results, no clicks
+	// S4 (req_4, results=0, query="rare manga"): zero results, no clicks
+	_, err = s.RecordBatch(t.Context(), []behavior.EventInput{
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, UserID: alice, RequestID: "req_1", ResultCount: behavior.Int(10), Properties: map[string]any{"query": "mecha"}, OccurredAt: t0},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_a", RequestID: "req_1", Position: behavior.Int(1), OccurredAt: t0.Add(5 * time.Second)},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_b", RequestID: "req_1", Position: behavior.Int(3), OccurredAt: t0.Add(10 * time.Second)},
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, UserID: bob, RequestID: "req_2", ResultCount: behavior.Int(5), Properties: map[string]any{"query": "fantasy"}, OccurredAt: t0.Add(time.Minute)},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: bob, ItemID: "item_c", RequestID: "req_2", Position: behavior.Int(2), OccurredAt: t0.Add(time.Minute + 4*time.Second)},
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, AnonymousID: vtokA, RequestID: "req_3", ResultCount: behavior.Int(0), Properties: map[string]any{"query": "  Rare Manga "}, OccurredAt: t0.Add(2 * time.Minute)},
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, AnonymousID: vtokB, RequestID: "req_4", ResultCount: behavior.Int(0), Properties: map[string]any{"query": "rare manga"}, OccurredAt: t0.Add(3 * time.Minute)},
+		// Noise in site-b must never leak into site-a.
+		{Scope: "site-b", Event: behavior.KindSearchPerformed, UserID: alice, RequestID: "req_b", ResultCount: behavior.Int(0), Properties: map[string]any{"query": "other"}, OccurredAt: t0.Add(time.Minute)},
+	})
+	check(t, err)
+
+	noRes, err := s.SearchNoResults(t.Context(), "site-a", behavior.SearchAnalyticsOptions{
+		Since: t0,
+		Until: t0.Add(time.Hour),
+		Limit: 10,
+	})
+	check(t, err)
+	if len(noRes) != 1 || noRes[0].Query != "rare manga" || noRes[0].Count != 2 {
+		t.Fatalf("SearchNoResults = %+v, want [{Query:rare manga Count:2}]", noRes)
+	}
+
+	summary, err := s.SearchAnalytics(t.Context(), "site-a", behavior.SearchAnalyticsOptions{
+		Since: t0,
+		Until: t0.Add(time.Hour),
+		Limit: 10,
+	})
+	check(t, err)
+	if summary.TotalSearches != 4 || summary.ZeroResultSearches != 2 || summary.AttributedClicks != 3 {
+		t.Fatalf("unexpected search counts: %+v", summary)
+	}
+	if math.Abs(summary.ZeroResultRate-0.5) > 1e-9 ||
+		math.Abs(summary.ClickThroughRate-0.5) > 1e-9 ||
+		math.Abs(summary.AverageClickPosition-2.0) > 1e-9 ||
+		math.Abs(summary.MRR-0.375) > 1e-9 {
+		t.Fatalf("unexpected search metrics: %+v", summary)
+	}
+	if len(summary.TopNoResultQueries) != 1 || summary.TopNoResultQueries[0].Query != "rare manga" {
+		t.Fatalf("unexpected TopNoResultQueries: %+v", summary.TopNoResultQueries)
 	}
 }
 
@@ -203,18 +385,18 @@ func TestEraseUserTxDeletesLinkedAndUnlinkedVisitorEvents(t *testing.T) {
 
 	// Older than 30d anonymous event for vtokA (will remain user_id IS NULL after Identify).
 	_, err = s.Record(t.Context(), behavior.EventInput{
-		Scope:        "tenant-a",
-		Kind:         behavior.KindPageViewed,
-		VisitorToken: vtokA,
-		OccurredAt:   now.Add(-45 * 24 * time.Hour),
+		Scope:       "tenant-a",
+		Event:       behavior.KindPageViewed,
+		AnonymousID: vtokA,
+		OccurredAt:  now.Add(-45 * 24 * time.Hour),
 	})
 	check(t, err)
 	// Recent event for vtokA (backfilled to alice).
 	_, err = s.Record(t.Context(), behavior.EventInput{
-		Scope:        "tenant-a",
-		Kind:         behavior.KindContentViewed,
-		VisitorToken: vtokA,
-		OccurredAt:   now.Add(-time.Hour),
+		Scope:       "tenant-a",
+		Event:       behavior.KindContentViewed,
+		AnonymousID: vtokA,
+		OccurredAt:  now.Add(-time.Hour),
 	})
 	check(t, err)
 	_, err = s.Identify(t.Context(), "tenant-a", alice, vtokA)
@@ -222,23 +404,23 @@ func TestEraseUserTxDeletesLinkedAndUnlinkedVisitorEvents(t *testing.T) {
 	// Direct authenticated event for alice (no visitor_hash).
 	_, err = s.Record(t.Context(), behavior.EventInput{
 		Scope:      "tenant-a",
-		Kind:       behavior.KindCheckoutCompleted,
+		Event:      behavior.KindCheckoutCompleted,
 		UserID:     alice,
 		OccurredAt: now,
 	})
 	check(t, err)
 	// Bob's event in tenant-a and Alice's event in tenant-b must stay untouched.
 	_, err = s.Record(t.Context(), behavior.EventInput{
-		Scope:        "tenant-a",
-		Kind:         behavior.KindPageViewed,
-		UserID:       bob,
-		VisitorToken: vtokB,
-		OccurredAt:   now,
+		Scope:       "tenant-a",
+		Event:       behavior.KindPageViewed,
+		UserID:      bob,
+		AnonymousID: vtokB,
+		OccurredAt:  now,
 	})
 	check(t, err)
 	_, err = s.Record(t.Context(), behavior.EventInput{
 		Scope:      "tenant-b",
-		Kind:       behavior.KindPageViewed,
+		Event:      behavior.KindPageViewed,
 		UserID:     alice,
 		OccurredAt: now,
 	})
@@ -297,11 +479,23 @@ func TestPruneRetentionAndTableChecks(t *testing.T) {
 
 	// Expired unlinked (31d), fresh unlinked (10d), expired linked (200d), fresh linked (60d).
 	_, err = s.RecordBatch(t.Context(), []behavior.EventInput{
-		{Scope: "site", Kind: behavior.KindPageViewed, VisitorToken: vtokA, OccurredAt: now.Add(-31 * 24 * time.Hour)},
-		{Scope: "site", Kind: behavior.KindPageViewed, VisitorToken: vtokA, OccurredAt: now.Add(-10 * 24 * time.Hour)},
-		{Scope: "site", Kind: behavior.KindContentViewed, UserID: alice, OccurredAt: now.Add(-200 * 24 * time.Hour)},
-		{Scope: "site", Kind: behavior.KindContentViewed, UserID: alice, OccurredAt: now.Add(-60 * 24 * time.Hour)},
+		{Scope: "site", Event: behavior.KindPageViewed, AnonymousID: vtokA, OccurredAt: now.Add(-31 * 24 * time.Hour)},
+		{Scope: "site", Event: behavior.KindPageViewed, AnonymousID: vtokA, OccurredAt: now.Add(-10 * 24 * time.Hour)},
+		{Scope: "site", Event: behavior.KindContentViewed, UserID: alice, OccurredAt: now.Add(-200 * 24 * time.Hour)},
+		{Scope: "site", Event: behavior.KindContentViewed, UserID: alice, OccurredAt: now.Add(-60 * 24 * time.Hour)},
 	})
+	check(t, err)
+
+	// Seed stale orphaned link (>180d) and recent orphaned link to test PruneVisitorLinks.
+	staleOrphan := behavior.HashVisitor("site", "visitor-stale-orphan-001")
+	recentOrphan := behavior.HashVisitor("site", "visitor-recent-orphan-01")
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+s.links+` (scope, visitor_hash, user_id, linked_at) VALUES
+		('site', $1, $3, $4),
+		('site', $2, $3, $5)`,
+		staleOrphan, recentOrphan, alice,
+		now.Add(-200*24*time.Hour), now.Add(-10*24*time.Hour),
+	)
 	check(t, err)
 
 	deleted, err := s.Prune(t.Context(), behavior.PruneOptions{Now: now, BatchSize: 10})
@@ -315,8 +509,34 @@ func TestPruneRetentionAndTableChecks(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("remaining events = %d, want 2", count)
 	}
+	var linksRemaining int
+	check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+s.links).Scan(&linksRemaining))
+	if linksRemaining != 1 {
+		t.Fatalf("remaining visitor links = %d, want 1", linksRemaining)
+	}
 
-	// SQL CHECK constraints reject short visitor_hash and missing actor.
+	// Verify EXPLAIN plan uses both behavior_visitor_links_linked_at_idx and behavior_events_visitor_idx.
+	plan := explainPlan(t, pool,
+		`SELECT l.scope, l.visitor_hash
+FROM `+s.links+` l
+WHERE l.linked_at < $1
+  AND NOT EXISTS (
+    SELECT 1 FROM `+s.events+` e
+    WHERE e.scope = l.scope AND e.visitor_hash = l.visitor_hash
+  )
+ORDER BY l.linked_at
+LIMIT $2
+FOR UPDATE OF l SKIP LOCKED`,
+		now.Add(-180*24*time.Hour), behavior.DefaultPruneBatch,
+	)
+	if !strings.Contains(plan, "behavior_visitor_links_linked_at_idx") {
+		t.Errorf("Prune plan missing behavior_visitor_links_linked_at_idx:\n%s", plan)
+	}
+	if !strings.Contains(plan, "behavior_events_visitor_idx") {
+		t.Errorf("Prune plan missing behavior_events_visitor_idx:\n%s", plan)
+	}
+
+	// SQL CHECK constraints reject short visitor_hash, missing actor, and currency without value.
 	if _, err := pool.Exec(t.Context(),
 		`INSERT INTO `+s.events+` (scope,kind,visitor_hash) VALUES ('site','page_viewed',$1)`,
 		[]byte("short"),
@@ -327,5 +547,132 @@ func TestPruneRetentionAndTableChecks(t *testing.T) {
 		`INSERT INTO `+s.events+` (scope,kind) VALUES ('site','page_viewed')`,
 	); err == nil {
 		t.Error("expected missing actor to fail CHECK")
+	}
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO `+s.events+` (scope,kind,user_id,value_currency) VALUES ('site','checkout_paid',$1,'USD')`,
+		alice,
+	); err == nil {
+		t.Error("expected value_currency without value to fail CHECK")
+	}
+}
+
+func TestMigration0002BackfillsLegacyJourneyTables(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL behavior migration tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	check(t, err)
+	schema := "crm_beh_mig_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
+			t.Error(err)
+		}
+	})
+
+	// 1. Apply legacy journey migrations and behavior 0001 only.
+	check(t, journeypg.Migrate(t.Context(), pool, schema))
+	allMigs, err := chain.Load(schema)
+	check(t, err)
+	if len(allMigs) < 2 {
+		t.Fatalf("expected at least 2 behavior migrations, got %d", len(allMigs))
+	}
+	m, err := migratekit.NewPostgresFromPGXPool(pool, App)
+	check(t, err)
+	defer m.Close()
+	check(t, m.WithSchema(schema).WithImmutableMigrations().ApplyMigrations(t.Context(), allMigs[:1]))
+
+	// 2. Seed legacy rows into journey_visitor_links and journey_events.
+	hexHash := hex.EncodeToString(behavior.HashVisitor("site-a", vtokA))
+	qSchema := pgx.Identifier{schema}.Sanitize()
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+qSchema+`.journey_visitor_links (scope, visitor_hash, user_id) VALUES ('site-a', $1, $2)`,
+		hexHash, alice,
+	)
+	check(t, err)
+	_, err = pool.Exec(t.Context(),
+		`INSERT INTO `+qSchema+`.journey_events (scope, kind, user_id, visitor_hash, external_id, signed_in, country, device_class, path, product_key, utm_source)
+		 VALUES ('site-a', 'checkout_paid', $1, $2, 'legacy_evt_1', true, 'US', 'mobile', '/checkout', 'pro', 'google')`,
+		alice, hexHash,
+	)
+	check(t, err)
+
+	// 3. Upgrade behavior chain (applies 0002) and validate.
+	check(t, Migrate(t.Context(), pool, schema))
+	check(t, Validate(t.Context(), pool, schema))
+
+	// 4. Verify rows were backfilled into behavior_visitor_links and behavior_events.
+	s, err := New(pool, Config{Schema: schema})
+	check(t, err)
+	evs, err := s.ListByUser(t.Context(), "site-a", alice, behavior.ListOptions{})
+	check(t, err)
+	if len(evs) != 1 || evs[0].IdempotencyKey != "legacy_evt_1" || evs[0].Country != "US" || evs[0].DeviceClass != behavior.DeviceMobile || evs[0].ProductKey != "pro" || evs[0].UTMSource != "google" {
+		t.Fatalf("backfilled events unexpected: %+v", evs)
+	}
+	var linkCount int
+	check(t, pool.QueryRow(t.Context(),
+		`SELECT count(*) FROM `+s.links+` WHERE scope='site-a' AND user_id=$1 AND visitor_hash=$2`,
+		alice, behavior.HashVisitor("site-a", vtokA),
+	).Scan(&linkCount))
+	if linkCount != 1 {
+		t.Fatalf("backfilled visitor links = %d, want 1", linkCount)
+	}
+}
+
+func TestListEventsPageCompositeCursor(t *testing.T) {
+	pool, schema := database(t)
+	ts := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return ts }})
+	check(t, err)
+
+	// Record 3 events for alice at the exact same timestamp to exercise composite (occurred_at, id) keyset pagination.
+	_, err = s.RecordBatch(t.Context(), []behavior.EventInput{
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindPageViewed, UserID: bob, OccurredAt: ts},
+	})
+	check(t, err)
+
+	var seen []string
+	var cur string
+	for {
+		page, perr := s.ListEventsPage(t.Context(), "site-a", behavior.ListEventsOptions{
+			UserID: alice,
+			Event:  behavior.KindContentViewed,
+			ItemID: "item_1",
+			Limit:  2,
+			Cursor: cur,
+		})
+		check(t, perr)
+		for _, ev := range page.Items {
+			seen = append(seen, ev.ID)
+		}
+		if cur == "" && page.HasMore {
+			if _, ferr := s.ListEventsPage(t.Context(), "site-a", behavior.ListEventsOptions{
+				UserID: bob,
+				Limit:  2,
+				Cursor: page.NextCursor,
+			}); !errors.Is(ferr, behavior.ErrInvalid) {
+				t.Fatalf("cross-filter cursor: got %v, want ErrInvalid", ferr)
+			}
+		}
+		if !page.HasMore {
+			if page.NextCursor != "" {
+				t.Fatalf("expected empty next_cursor when has_more=false, got %q", page.NextCursor)
+			}
+			break
+		}
+		cur = page.NextCursor
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 unique events across composite cursor pages, got %d (%v)", len(seen), seen)
+	}
+	if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
+		t.Fatalf("duplicate event IDs returned across pages: %v", seen)
 	}
 }

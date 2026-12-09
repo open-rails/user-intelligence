@@ -1,12 +1,12 @@
-// Package postgres stores high-intent buying funnel events and anonymous
-// visitor-to-user links on a host-owned PostgreSQL pool. Hosts migrate
+// Package postgres evaluates buying-funnel analytics, drop-off classifications,
+// high-intent non-buyer cohorts, and named click-funnels over User Intelligence's
+// unified behavior_events stream on a host-owned PostgreSQL pool. Hosts migrate
 // explicitly before use; this package never owns the host's pool.
 package postgres
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -22,43 +22,30 @@ import (
 const (
 	defaultQueryLimit = 50
 	maxQueryLimit     = 500
-	pruneBatch        = 1000
-	defaultPruneEvery = time.Hour
+
+	canonicalFunnelKindsSQL = `'page_viewed','cta_clicked','auth_started','auth_completed','checkout_created','checkout_abandoned','checkout_paid','payment_failed'`
 )
 
-// Config binds a journey store to a migrated PostgreSQL schema.
+// Config binds a journey analytics store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
-	// Sink is an optional downstream mirror (e.g. ClickHouse). Postgres remains
-	// primary; sink failures are logged and do not fail primary writes.
-	Sink journey.Sink
-	// UnlinkedRetain overrides the default 30-day retention for anonymous
-	// unlinked events when RunPruner runs or Prune receives <= 0.
-	UnlinkedRetain time.Duration
-	// LinkedRetain overrides the default 180-day retention for user-linked
-	// events when RunPruner runs or Prune receives <= 0.
-	LinkedRetain time.Duration
-	// Logger records background pruner and sink errors; nil uses slog.Default().
+	// Logger records store errors; nil uses slog.Default().
 	Logger *slog.Logger
 	// Now overrides the clock for tests; nil uses time.Now.
 	Now func() time.Time
 }
 
-// Store persists and queries journey funnel events across scopes in one schema.
+// Store queries buying-funnel analytics over behavior_events and persists
+// operator-defined named click-funnels in journey_funnels.
 type Store struct {
-	pool           *pgxpool.Pool
-	events         string
-	links          string
-	funnels        string
-	sink           journey.Sink
-	unlinkedRetain time.Duration
-	linkedRetain   time.Duration
-	log            *slog.Logger
-	now            func() time.Time
+	pool         *pgxpool.Pool
+	events       string
+	funnels      string
+	legacyEvents string
+	legacyLinks  string
+	log          *slog.Logger
+	now          func() time.Time
 }
-
-// Compile-time check that *Store satisfies journey.Recorder.
-var _ journey.Recorder = (*Store)(nil)
 
 // New binds an existing pool; it neither migrates nor opens connections.
 func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
@@ -69,14 +56,6 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	unlinked := cfg.UnlinkedRetain
-	if unlinked <= 0 {
-		unlinked = journey.DefaultUnlinkedRetain
-	}
-	linked := cfg.LinkedRetain
-	if linked <= 0 {
-		linked = journey.DefaultLinkedRetain
-	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -86,19 +65,17 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:           pool,
-		events:         schema + `.journey_events`,
-		links:          schema + `.journey_visitor_links`,
-		funnels:        schema + `.journey_funnels`,
-		sink:           cfg.Sink,
-		unlinkedRetain: unlinked,
-		linkedRetain:   linked,
-		log:            log,
-		now:            now,
+		pool:         pool,
+		events:       schema + `.behavior_events`,
+		funnels:      schema + `.journey_funnels`,
+		legacyEvents: schema + `.journey_events`,
+		legacyLinks:  schema + `.journey_visitor_links`,
+		log:          log,
+		now:          now,
 	}, nil
 }
 
-const eventColumns = `id::text,scope,occurred_at,kind,coalesce(user_id::text,''),coalesce(visitor_hash,''),coalesce(external_id,''),signed_in,country,device_class,path,product_key,checkout_session_id,utm_source,utm_medium,utm_campaign,referrer,affiliate,properties`
+const eventColumns = `id::text,scope,occurred_at,kind,coalesce(user_id::text,''),coalesce(encode(visitor_hash,'hex'),''),coalesce(idempotency_key,''),signed_in,country,device_class,path,product_key,checkout_session_id,utm_source,utm_medium,utm_campaign,referrer,affiliate,properties`
 
 func scanEvent(row pgx.Row) (journey.Event, error) {
 	var ev journey.Event
@@ -138,177 +115,6 @@ func scanEvent(row pgx.Row) (journey.Event, error) {
 		}
 	}
 	return ev, nil
-}
-
-// Record validates and persists one journey event. If ExternalID is set and
-// already exists in the same scope, Record is a clean no-op and returns the
-// existing event without invoking the optional Sink.
-func (s *Store) Record(ctx context.Context, in journey.EventInput) (journey.Event, error) {
-	ev, err := journey.Validate(in)
-	if err != nil {
-		return journey.Event{}, err
-	}
-	occurredAt := ev.OccurredAt
-	if occurredAt.IsZero() {
-		occurredAt = s.now().UTC().Truncate(time.Microsecond)
-	}
-	var userID, visitorHash, externalID any
-	if ev.UserID != "" {
-		userID = ev.UserID
-	}
-	if ev.VisitorHash != "" {
-		visitorHash = ev.VisitorHash
-	}
-	if ev.ExternalID != "" {
-		externalID = ev.ExternalID
-	}
-	propsJSON := []byte("{}")
-	if len(ev.Properties) > 0 {
-		propsJSON, err = json.Marshal(ev.Properties)
-		if err != nil {
-			return journey.Event{}, fmt.Errorf("%w: marshal properties: %w", journey.ErrInvalid, err)
-		}
-	}
-
-	userExpr := `$4::uuid`
-	if ev.UserID == "" && ev.SignedIn && ev.VisitorHash != "" {
-		// Only resolve an existing visitor link when the caller asserted a
-		// signed-in session (browser POST /events always sends SignedIn=false
-		// when unauthenticated, preventing unauthenticated timeline poisoning).
-		userExpr = `coalesce($4::uuid, (SELECT user_id FROM ` + s.links + ` WHERE scope=$1 AND visitor_hash=$5))`
-	}
-	query := `INSERT INTO ` + s.events + ` (
-	scope,occurred_at,kind,user_id,visitor_hash,external_id,signed_in,country,device_class,
-	path,product_key,checkout_session_id,utm_source,utm_medium,utm_campaign,referrer,affiliate,properties
-) VALUES (
-	$1,$2,$3,
-	` + userExpr + `,
-	$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb
-)`
-	if ev.ExternalID != "" {
-		query += ` ON CONFLICT (scope, external_id) WHERE external_id IS NOT NULL DO NOTHING`
-	}
-	query += ` RETURNING ` + eventColumns
-
-	stored, err := scanEvent(s.pool.QueryRow(ctx, query,
-		ev.Scope, occurredAt, ev.Kind, userID, visitorHash, externalID,
-		ev.SignedIn, ev.Country, ev.DeviceClass,
-		ev.Path, ev.ProductKey, ev.CheckoutSessionID,
-		ev.Attribution.Source, ev.Attribution.Medium, ev.Attribution.Campaign, ev.Attribution.Referrer, ev.Attribution.Affiliate,
-		propsJSON,
-	))
-	if ev.ExternalID != "" && errors.Is(err, pgx.ErrNoRows) {
-		existing, selErr := scanEvent(s.pool.QueryRow(ctx,
-			`SELECT `+eventColumns+` FROM `+s.events+` WHERE scope=$1 AND external_id=$2`,
-			ev.Scope, ev.ExternalID,
-		))
-		if selErr != nil {
-			return journey.Event{}, fmt.Errorf("journey: load existing external_id: %w", selErr)
-		}
-		return existing, nil
-	}
-	if err != nil {
-		return journey.Event{}, fmt.Errorf("journey: record event: %w", err)
-	}
-	if s.sink != nil {
-		if sinkErr := s.sink.Write(ctx, []journey.Event{stored}); sinkErr != nil {
-			s.log.WarnContext(ctx, "journey: mirror sink write failed", "scope", stored.Scope, "event_id", stored.ID, "error", sinkErr)
-		}
-	}
-	return stored, nil
-}
-
-// IngestBillingEvent persists one server-side billing event (checkout_created,
-// checkout_abandoned, checkout_paid, or payment_failed). Duplicate ExternalID
-// values in the same scope are a clean idempotent no-op.
-func (s *Store) IngestBillingEvent(ctx context.Context, in journey.EventInput) (journey.Event, error) {
-	if !in.Kind.IsBilling() {
-		return journey.Event{}, fmt.Errorf("%w: billing event kind required, got %q", journey.ErrInvalid, in.Kind)
-	}
-	return s.Record(ctx, in)
-}
-
-// Identify atomically links an anonymous first-party visitorToken to userID in
-// scope (first-link-wins via ON CONFLICT DO NOTHING so shared devices never
-// overwrite an existing link) and backfills user_id on unlinked events from the
-// trailing 30 days. It returns the number of backfilled events.
-func (s *Store) Identify(ctx context.Context, scope, visitorToken, userID string) (int64, error) {
-	scope, err := journey.ValidateScope(scope)
-	if err != nil {
-		return 0, err
-	}
-	token, err := journey.ValidateVisitorToken(visitorToken)
-	if err != nil {
-		return 0, err
-	}
-	uid, err := journey.ValidateUserID(userID)
-	if err != nil {
-		return 0, err
-	}
-	visitorHash := journey.HashVisitor(scope, token)
-	now := s.now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-journey.IdentifyBackfillWindow)
-
-	var backfilled int64
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var linkedUserID string
-		err := tx.QueryRow(ctx,
-			`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
-			scope, visitorHash,
-		).Scan(&linkedUserID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			var linkCount int
-			if err := tx.QueryRow(ctx,
-				`SELECT count(*) FROM `+s.links+` WHERE scope=$1 AND user_id=$2`,
-				scope, uid,
-			).Scan(&linkCount); err != nil {
-				return err
-			}
-			if linkCount >= journey.MaxVisitorLinksPerUser {
-				return fmt.Errorf("%w: visitor link limit reached", journey.ErrInvalid)
-			}
-			err = tx.QueryRow(ctx,
-				`INSERT INTO `+s.links+` (scope,visitor_hash,user_id,linked_at) VALUES ($1,$2,$3,$4)
-ON CONFLICT (scope, visitor_hash) DO NOTHING RETURNING user_id::text`,
-				scope, visitorHash, uid, now,
-			).Scan(&linkedUserID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				if selErr := tx.QueryRow(ctx,
-					`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
-					scope, visitorHash,
-				).Scan(&linkedUserID); selErr != nil {
-					return selErr
-				}
-			} else if err != nil {
-				return err
-			}
-		} else if err != nil {
-			return err
-		}
-		// Already linked to another user: never steal the link or events.
-		if linkedUserID != uid {
-			return nil
-		}
-
-		tag, err := tx.Exec(ctx,
-			`UPDATE `+s.events+`
-SET user_id = $3
-WHERE scope = $1
-  AND visitor_hash = $2
-  AND user_id IS NULL
-  AND occurred_at >= $4`,
-			scope, visitorHash, uid, cutoff,
-		)
-		if err != nil {
-			return err
-		}
-		backfilled = tag.RowsAffected()
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("journey: identify: %w", err)
-	}
-	return backfilled, nil
 }
 
 // Funnel computes unique actor conversion counts and rates across the canonical
@@ -358,7 +164,7 @@ func (s *Store) Funnel(ctx context.Context, p journey.FunnelParams) (journey.Fun
 		where += ` AND signed_in=` + arg(*p.SignedIn)
 	}
 
-	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || visitor_hash END`
+	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || encode(visitor_hash, 'hex') END`
 	counts := make(map[journey.EventKind]int64, len(journey.FunnelSteps))
 	var res journey.FunnelResult
 
@@ -463,8 +269,8 @@ const dropoffReasonSQL = `CASE
 END`
 
 // HighIntentNonBuyers returns authenticated users in scope who recorded at
-// least MinIntentEvents without a checkout_paid event in the window, ordered
-// by intent_count DESC, last_seen_at DESC.
+// least MinIntentEvents buying-funnel events without a checkout_paid event in
+// the window, ordered by intent_count DESC, last_seen_at DESC.
 func (s *Store) HighIntentNonBuyers(ctx context.Context, p journey.NonBuyerParams) ([]journey.NonBuyer, error) {
 	scope, err := journey.ValidateScope(p.Scope)
 	if err != nil {
@@ -493,7 +299,7 @@ func (s *Store) HighIntentNonBuyers(ctx context.Context, p journey.NonBuyerParam
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	where := `scope=$1 AND user_id IS NOT NULL`
+	where := `scope=$1 AND user_id IS NOT NULL AND kind IN (` + canonicalFunnelKindsSQL + `)`
 	lateralTimeWhere := ``
 	if !p.Since.IsZero() {
 		a := arg(p.Since.UTC())
@@ -576,6 +382,7 @@ LEFT JOIN LATERAL (
 	SELECT product_key
 	FROM ` + s.events + ` e
 	WHERE e.scope = $1 AND e.user_id = u.user_id` + lateralTimeWhere + `
+	  AND e.kind IN (` + canonicalFunnelKindsSQL + `)
 	  AND e.product_key <> ''
 	ORDER BY e.occurred_at DESC, e.id DESC
 	LIMIT 1
@@ -584,6 +391,7 @@ LEFT JOIN LATERAL (
 	SELECT country
 	FROM ` + s.events + ` e
 	WHERE e.scope = $1 AND e.user_id = u.user_id` + lateralTimeWhere + `
+	  AND e.kind IN (` + canonicalFunnelKindsSQL + `)
 	  AND e.country <> ''
 	ORDER BY e.occurred_at DESC, e.id DESC
 	LIMIT 1
@@ -592,6 +400,7 @@ LEFT JOIN LATERAL (
 	SELECT utm_source
 	FROM ` + s.events + ` e
 	WHERE e.scope = $1 AND e.user_id = u.user_id` + lateralTimeWhere + `
+	  AND e.kind IN (` + canonicalFunnelKindsSQL + `)
 	  AND e.utm_source <> ''
 	ORDER BY e.occurred_at DESC, e.id DESC
 	LIMIT 1
@@ -649,7 +458,7 @@ func (s *Store) DropoffReasons(ctx context.Context, p journey.DropoffParams) ([]
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	where := `scope=$1`
+	where := `scope=$1 AND kind IN (` + canonicalFunnelKindsSQL + `)`
 	paidWhere := `scope=$1 AND kind='checkout_paid'`
 	if !p.From.IsZero() {
 		a := arg(p.From.UTC())
@@ -676,7 +485,7 @@ func (s *Store) DropoffReasons(ctx context.Context, p journey.DropoffParams) ([]
 		paidWhere += ` AND product_key=` + a
 	}
 
-	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || visitor_hash END`
+	const actorExpr = `CASE WHEN user_id IS NOT NULL THEN 'u:' || user_id::text ELSE 'v:' || encode(visitor_hash, 'hex') END`
 	// Extract only the small scalar classification fields during the scan and
 	// pick each actor's newest event per kind via DISTINCT ON so Postgres never
 	// buffers full properties JSONB blobs in array_agg.
@@ -789,8 +598,8 @@ ORDER BY actors DESC, reason ASC`
 	return out, nil
 }
 
-// Timeline returns a user's journey events in scope, ordered newest first
-// (occurred_at DESC, id DESC).
+// Timeline returns a user's buying-funnel events from behavior_events in scope,
+// ordered newest first (occurred_at DESC, id DESC).
 func (s *Store) Timeline(ctx context.Context, p journey.TimelineParams) ([]journey.Event, error) {
 	scope, err := journey.ValidateScope(p.Scope)
 	if err != nil {
@@ -809,7 +618,7 @@ func (s *Store) Timeline(ctx context.Context, p journey.TimelineParams) ([]journ
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT `+eventColumns+` FROM `+s.events+` WHERE scope=$1 AND user_id=$2 ORDER BY occurred_at DESC, id DESC LIMIT $3`,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE scope=$1 AND user_id=$2 AND kind IN (`+canonicalFunnelKindsSQL+`) ORDER BY occurred_at DESC, id DESC LIMIT $3`,
 		scope, uid, limit,
 	)
 	if err != nil {
@@ -827,121 +636,9 @@ func (s *Store) Timeline(ctx context.Context, p journey.TimelineParams) ([]journ
 	return out, nil
 }
 
-// Prune deletes expired unlinked events (older than unlinkedRetain, default 30d)
-// and expired linked events (older than linkedRetain, default 180d) across all
-// scopes in bounded batches, returning the total number of deleted event rows.
-// Stale orphaned visitor links older than linkedRetain are also cleaned up.
-func (s *Store) Prune(ctx context.Context, now time.Time, unlinkedRetain, linkedRetain time.Duration) (int64, error) {
-	if now.IsZero() {
-		now = s.now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	if unlinkedRetain <= 0 {
-		unlinkedRetain = s.unlinkedRetain
-	}
-	if linkedRetain <= 0 {
-		linkedRetain = s.linkedRetain
-	}
-
-	unlinkedCutoff := now.Add(-unlinkedRetain)
-	linkedCutoff := now.Add(-linkedRetain)
-
-	var deleted int64
-	n, err := s.pruneEvents(ctx, `user_id IS NULL AND occurred_at < $1`, unlinkedCutoff)
-	if err != nil {
-		return deleted, fmt.Errorf("journey: prune unlinked events: %w", err)
-	}
-	deleted += n
-
-	n, err = s.pruneEvents(ctx, `user_id IS NOT NULL AND occurred_at < $1`, linkedCutoff)
-	if err != nil {
-		return deleted, fmt.Errorf("journey: prune linked events: %w", err)
-	}
-	deleted += n
-
-	// Sweep stale visitor links that no longer have any events.
-	for {
-		tag, err := s.pool.Exec(ctx,
-			`DELETE FROM `+s.links+`
-WHERE (scope, visitor_hash) IN (
-	SELECT l.scope, l.visitor_hash
-	FROM `+s.links+` l
-	WHERE l.linked_at < $1
-	  AND NOT EXISTS (
-		SELECT 1 FROM `+s.events+` e
-		WHERE e.scope = l.scope AND e.visitor_hash = l.visitor_hash
-	  )
-	ORDER BY l.linked_at
-	LIMIT $2
-	FOR UPDATE OF l SKIP LOCKED
-)`,
-			linkedCutoff, pruneBatch,
-		)
-		if err != nil {
-			return deleted, fmt.Errorf("journey: prune visitor links: %w", err)
-		}
-		if tag.RowsAffected() < pruneBatch {
-			break
-		}
-	}
-
-	return deleted, nil
-}
-
-func (s *Store) pruneEvents(ctx context.Context, cond string, cutoff time.Time) (int64, error) {
-	var total int64
-	for {
-		tag, err := s.pool.Exec(ctx,
-			`DELETE FROM `+s.events+`
-WHERE (scope, id) IN (
-	SELECT scope, id FROM `+s.events+`
-	WHERE `+cond+`
-	ORDER BY occurred_at
-	LIMIT $2
-	FOR UPDATE SKIP LOCKED
-)`,
-			cutoff, pruneBatch,
-		)
-		if err != nil {
-			return total, err
-		}
-		total += tag.RowsAffected()
-		if tag.RowsAffected() < pruneBatch {
-			break
-		}
-	}
-	return total, nil
-}
-
-// RunPruner runs Prune immediately and then on every interval (default 1h)
-// until ctx is cancelled, returning ctx.Err().
-func (s *Store) RunPruner(ctx context.Context, interval time.Duration) error {
-	if interval <= 0 {
-		interval = defaultPruneEvery
-	}
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
-	for {
-		if n, err := s.Prune(ctx, s.now().UTC(), s.unlinkedRetain, s.linkedRetain); err != nil {
-			if ctx.Err() == nil {
-				s.log.ErrorContext(ctx, "journey: prune failed", "error", err)
-			}
-		} else if n > 0 {
-			s.log.InfoContext(ctx, "journey: pruned expired events", "count", n)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
-}
-
-// EraseUser atomically deletes all visitor links and journey events (including
-// older unlinked events matching any deleted visitor_hash) for userID in scope
-// in a new transaction, and erases downstream mirror data if Sink implements
-// journey.ErasableSink.
+// EraseUser defensively deletes any remaining legacy journey_visitor_links and
+// journey_events rows for userID in scope if those legacy tables exist.
+// Primary event and visitor-link erasure lives in behavior/postgres.Store.
 func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
 	scope, err := journey.ValidateScope(scope)
 	if err != nil {
@@ -951,84 +648,65 @@ func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
 	if err != nil {
 		return err
 	}
-	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		_, err := s.eraseUserTx(ctx, tx, scope, uid)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		_, err := s.eraseLegacyTx(ctx, tx, scope, uid)
 		return err
-	}); err != nil {
-		return err
-	}
-	return s.eraseSink(ctx, scope, uid)
+	})
 }
 
-// EraseUserTx atomically deletes all visitor links and journey events (both
-// linked events and any remaining unlinked events sharing the user's deleted
-// visitor hashes) for userID in scope inside the host's account-erasure
-// transaction. If the configured Sink implements journey.ErasableSink, it is
-// also invoked.
+// EraseUserTx defensively deletes any remaining legacy journey_visitor_links
+// and journey_events rows for userID in scope inside the host's account-erasure
+// transaction if those legacy tables exist. Satisfies inbox.UserEraser.
 func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
-	_, err := s.EraseUserReturningHashesTx(ctx, tx, scope, userID)
-	return err
-}
-
-// EraseUserReturningHashesTx performs EraseUserTx and returns the deleted
-// 64-char hex visitor hashes so cross-subsystem GDPR erasure can also purge
-// anonymous pre-login poll votes in the same transaction.
-func (s *Store) EraseUserReturningHashesTx(ctx context.Context, tx pgx.Tx, scope, userID string) ([]string, error) {
 	if tx == nil {
-		return nil, fmt.Errorf("%w: transaction required", journey.ErrInvalid)
+		return fmt.Errorf("%w: transaction required", journey.ErrInvalid)
 	}
 	scope, err := journey.ValidateScope(scope)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	uid, err := journey.ValidateUserID(userID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	hashes, err := s.eraseUserTx(ctx, tx, scope, uid)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.eraseSink(ctx, scope, uid); err != nil {
-		return nil, err
-	}
-	return hashes, nil
+	_, err = s.eraseLegacyTx(ctx, tx, scope, uid)
+	return err
 }
 
-func (s *Store) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, uid string) ([]string, error) {
-	linkRows, err := tx.Query(ctx,
-		`DELETE FROM `+s.links+` WHERE scope=$1 AND user_id=$2 RETURNING visitor_hash`,
-		scope, uid,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("journey: erase visitor links: %w", err)
+func (s *Store) eraseLegacyTx(ctx context.Context, tx pgx.Tx, scope, uid string) ([]string, error) {
+	var linksReg, eventsReg *string
+	if err := tx.QueryRow(ctx, `SELECT to_regclass($1)::text, to_regclass($2)::text`, s.legacyLinks, s.legacyEvents).Scan(&linksReg, &eventsReg); err != nil {
+		return nil, fmt.Errorf("journey: check legacy tables: %w", err)
 	}
-	hashes, err := pgx.CollectRows(linkRows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("journey: collect erased visitor hashes: %w", err)
+	var hashes []string
+	if linksReg != nil {
+		linkRows, err := tx.Query(ctx,
+			`DELETE FROM `+s.legacyLinks+` WHERE scope=$1 AND user_id=$2 RETURNING visitor_hash`,
+			scope, uid,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("journey: erase legacy visitor links: %w", err)
+		}
+		hashes, err = pgx.CollectRows(linkRows, pgx.RowTo[string])
+		if err != nil {
+			return nil, fmt.Errorf("journey: collect legacy erased visitor hashes: %w", err)
+		}
 	}
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM `+s.events+` WHERE scope=$1 AND user_id=$2`,
-		scope, uid,
-	); err != nil {
-		return nil, fmt.Errorf("journey: erase user data: %w", err)
-	}
-	if len(hashes) > 0 {
+	if eventsReg != nil {
 		if _, err := tx.Exec(ctx,
-			`DELETE FROM `+s.events+` WHERE scope=$1 AND visitor_hash = ANY($2::text[])`,
-			scope, hashes,
+			`DELETE FROM `+s.legacyEvents+` WHERE scope=$1 AND user_id=$2`,
+			scope, uid,
 		); err != nil {
-			return nil, fmt.Errorf("journey: erase visitor data: %w", err)
+			return nil, fmt.Errorf("journey: erase legacy user data: %w", err)
+		}
+		if len(hashes) > 0 {
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM `+s.legacyEvents+` WHERE scope=$1 AND visitor_hash = ANY($2::text[])`,
+				scope, hashes,
+			); err != nil {
+				return nil, fmt.Errorf("journey: erase legacy visitor data: %w", err)
+			}
 		}
 	}
 	return hashes, nil
-}
-
-func (s *Store) eraseSink(ctx context.Context, scope, uid string) error {
-	if es, ok := s.sink.(journey.ErasableSink); ok {
-		if err := es.EraseUser(ctx, scope, uid); err != nil {
-			return fmt.Errorf("journey: erase sink: %w", err)
-		}
-	}
-	return nil
 }

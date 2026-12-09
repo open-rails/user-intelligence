@@ -24,11 +24,11 @@ import (
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
-	"github.com/open-rails/user-intelligence/journey"
-	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
@@ -99,7 +99,7 @@ func main() {
 	if err := outbox.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
-	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
+	if err := behaviorpg.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
 
@@ -117,7 +117,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	jstore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
+	bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -155,6 +155,30 @@ func main() {
 		return outbox.Operator{Scope: scope}, nil
 	}
 	mux.Handle("/api/admin/email-analytics/", http.StripPrefix("/api/admin/email-analytics", in.EmailAnalyticsHandler(identifyOperator)))
+	identifyEvents := func(r *http.Request) (behavior.Viewer, error) {
+		if user, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && user != "" {
+			return behavior.Viewer{Scope: scope, UserID: user}, nil
+		}
+		return behavior.Viewer{Scope: scope}, nil
+	}
+	mux.Handle("/api/v1/", http.StripPrefix("/api/v1", behavior.Handler(bstore, identifyEvents)))
+	mux.HandleFunc("GET /__fixture/events", func(w http.ResponseWriter, r *http.Request) {
+		user := strings.TrimSpace(r.URL.Query().Get("user"))
+		if user == "" {
+			http.Error(w, "user query parameter is required", http.StatusBadRequest)
+			return
+		}
+		events, err := bstore.ListByUser(r.Context(), scope, user, behavior.ListOptions{Limit: 100})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if events == nil {
+			events = []behavior.Event{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(events)
+	})
 	mux.HandleFunc("POST /__fixture/email", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID        string
@@ -216,12 +240,12 @@ func main() {
 		if req.EventType != "" {
 			props["event_type"] = req.EventType
 		}
-		if _, err := jstore.IngestBillingEvent(r.Context(), journey.EventInput{
-			Scope:      scope,
-			Kind:       journey.KindCheckoutPaid,
-			UserID:     req.UserID,
-			ExternalID: req.ExternalID,
-			Properties: props,
+		if _, err := bstore.Record(r.Context(), behavior.EventInput{
+			Scope:          scope,
+			Event:          behavior.KindCheckoutPaid,
+			UserID:         req.UserID,
+			IdempotencyKey: req.ExternalID,
+			Properties:     props,
 		}); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

@@ -16,6 +16,7 @@ import (
 	ak "github.com/open-rails/authkit"
 	"github.com/open-rails/authkit/iam"
 	"github.com/open-rails/authkit/verify"
+	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/notify"
@@ -232,37 +233,37 @@ func TestDeviceClassFromUA(t *testing.T) {
 	}
 }
 
-type stubJourneyRecorder struct {
-	lastEvent   journey.EventInput
+type stubBehaviorRecorder struct {
+	lastEvent   behavior.EventInput
 	lastScope   string
 	lastVisitor string
 	lastUserID  string
 }
 
-func (s *stubJourneyRecorder) Record(_ context.Context, in journey.EventInput) (journey.Event, error) {
+func (s *stubBehaviorRecorder) Record(_ context.Context, in behavior.EventInput) (behavior.Event, error) {
 	s.lastEvent = in
-	return journey.Event{ID: "evt-1", OccurredAt: time.Unix(1700000000, 0).UTC()}, nil
+	return behavior.Event{ID: "evt-1", OccurredAt: time.Unix(1700000000, 0).UTC()}, nil
 }
 
-func (s *stubJourneyRecorder) Identify(_ context.Context, scope, visitorToken, userID string) (int64, error) {
+func (s *stubBehaviorRecorder) Identify(_ context.Context, scope, userID, visitorToken string) (int64, error) {
 	s.lastScope = scope
 	s.lastVisitor = visitorToken
 	s.lastUserID = userID
 	return 1, nil
 }
 
-func TestJourneyIdentifyWithHandler(t *testing.T) {
-	recStore := &stubJourneyRecorder{}
+func TestBehaviorIdentifyWithHandler(t *testing.T) {
+	recStore := &stubBehaviorRecorder{}
 	const scope = "tenant-scope"
 	const userID = "19b55f14-408f-4cc3-bc72-a4028825ff19"
 	trusted, err := ParseTrustedProxies([]string{"10.244.0.0/16"})
 	if err != nil {
 		t.Fatalf("ParseTrustedProxies error = %v", err)
 	}
-	h := journey.Handler(recStore, JourneyIdentify(scope, trusted))
+	h := behavior.Handler(recStore, BehaviorIdentify(scope, trusted))
 
-	// Anonymous event from trusted proxy records visitor_id, country, and mobile device class.
-	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
+	// Anonymous event from trusted proxy records anonymous_id, country, and mobile device class.
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"page_viewed","anonymous_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.RemoteAddr = "10.244.0.10:55555"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("CF-IPCountry", "jp")
@@ -272,12 +273,12 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("anonymous POST /events status = %d, want 202: %s", w.Code, w.Body.String())
 	}
-	if recStore.lastEvent.Scope != scope || recStore.lastEvent.UserID != "" || recStore.lastEvent.Country != "JP" || recStore.lastEvent.DeviceClass != journey.DeviceMobile {
+	if recStore.lastEvent.Scope != scope || recStore.lastEvent.UserID != "" || recStore.lastEvent.Country != "JP" || recStore.lastEvent.DeviceClass != behavior.DeviceMobile {
 		t.Fatalf("unexpected recorded event: %+v", recStore.lastEvent)
 	}
 
 	// Spoofed CF-IPCountry from untrusted peer is dropped.
-	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
+	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"page_viewed","anonymous_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.RemoteAddr = "198.51.100.7:55555"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("CF-IPCountry", "jp")
@@ -291,7 +292,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	}
 
 	// Non-user credential (API key) never attributes event to a user.
-	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
+	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"page_viewed","anonymous_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenAPIKey, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -304,7 +305,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	}
 
 	// Authenticated identify stitches visitor to user.
-	req = httptest.NewRequest(http.MethodPost, "/identify", strings.NewReader(`{"visitor_id":"visitor-token-0001"}`))
+	req = httptest.NewRequest(http.MethodPost, "/identify", strings.NewReader(`{"anonymous_id":"visitor-token-0001"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenUser, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -322,9 +323,9 @@ type stubPollsStore struct {
 	lastVote polls.VoteInput
 }
 
-func (s *stubPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+func (s *stubPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
 	s.lastList = opts
-	return []polls.Question{}, nil
+	return polls.QuestionPage{Items: []polls.Question{}}, nil
 }
 
 func (s *stubPollsStore) GetQuestion(_ context.Context, scope, questionID string, _ polls.ViewerRef) (polls.Question, error) {
@@ -342,19 +343,19 @@ func TestPollsIdentifyWithHandler(t *testing.T) {
 	const userID = "19b55f14-408f-4cc3-bc72-a4028825ff19"
 	h := polls.Handler(store, PollsIdentify(scope))
 
-	// Anonymous list passes visitor_id query param.
-	req := httptest.NewRequest(http.MethodGet, "/questions?visitor_id=vis-99&language=en", nil)
+	// Anonymous list passes anonymous_id query param.
+	req := httptest.NewRequest(http.MethodGet, "/questions?anonymous_id=vis-99&language=en", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /questions status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if store.lastList.Scope != scope || store.lastList.Viewer.VisitorToken != "vis-99" || store.lastList.Language != "en" {
+	if store.lastList.Scope != scope || store.lastList.Viewer.AnonymousID != "vis-99" || store.lastList.Language != "en" {
 		t.Fatalf("unexpected list opts: %+v", store.lastList)
 	}
 
 	// Non-user credential does not attribute vote to user ID.
-	req = httptest.NewRequest(http.MethodPost, "/questions/poll-1/vote", strings.NewReader(`{"option_ids":["opt-1"],"visitor_id":"vis-99"}`))
+	req = httptest.NewRequest(http.MethodPost, "/questions/poll-1/vote", strings.NewReader(`{"option_ids":["opt-1"],"anonymous_id":"vis-99"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenPersonalAccessToken, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -362,7 +363,7 @@ func TestPollsIdentifyWithHandler(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PAT POST /vote status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if store.lastVote.UserID != "" || store.lastVote.VisitorToken != "vis-99" {
+	if store.lastVote.UserID != "" || store.lastVote.AnonymousID != "vis-99" {
 		t.Fatalf("PAT vote = %+v, want anonymous visitor vote", store.lastVote)
 	}
 
@@ -432,7 +433,7 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := surface.Publisher("unknown"); err == nil {
 		t.Fatal("Publisher(unknown) succeeded, want error")
 	}
-	if surface.Handler() == nil || surface.JourneyHandler() == nil || surface.PollsHandler() == nil {
+	if surface.Handler() == nil || surface.BehaviorHandler() == nil || surface.PollsHandler() == nil {
 		t.Fatal("expected non-nil HTTP handlers")
 	}
 
@@ -517,8 +518,8 @@ func TestPostgresLifecycle(t *testing.T) {
 	if _, err := surface.Publisher("content"); err != nil {
 		t.Fatalf("Publisher(content): %v", err)
 	}
-	if surface.Journey() == nil || surface.Polls() == nil || surface.Inbox() == nil {
-		t.Fatal("expected non-nil Journey, Polls, and Inbox accessors")
+	if surface.Behavior() == nil || surface.Journey() == nil || surface.Polls() == nil || surface.Inbox() == nil {
+		t.Fatal("expected non-nil Behavior, Journey, Polls, and Inbox accessors")
 	}
 
 	// Verify OnPurge with TenantID fallback erases atomically and is idempotent.

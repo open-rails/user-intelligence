@@ -61,6 +61,7 @@ func TestValidateTraits(t *testing.T) {
 	for _, key := range []string{
 		"email", "Email-Address", "phone_number", "IP-Address", "User Agent",
 		"cf-connecting-ip", "password", "access_token", "credit_card", "ssn", "cvv",
+		"discord_id", "discord-user-id", "Discord Handle", "discord_username",
 	} {
 		if _, err := ValidateTraits(map[string]any{key: "val"}); !errors.Is(err, ErrInvalid) {
 			t.Errorf("ValidateTraits top-level %q: got %v, want ErrInvalid", key, err)
@@ -192,5 +193,110 @@ func TestCanSendProactive(t *testing.T) {
 	capped.ProactiveCount30d = 4
 	if ok, reason := CanSendProactive(capped, "recommendations", now, 24*time.Hour, 4); ok || reason != ReasonMonthlyCapReached {
 		t.Fatalf("monthly cap: got (%v, %q), want (false, %q)", ok, reason, ReasonMonthlyCapReached)
+	}
+}
+
+func TestValidateTimezone(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"UTC", "UTC"},
+		{"  America/New_York  ", "America/New_York"},
+		{"Asia/Tokyo", "Asia/Tokyo"},
+		{"Europe/London", "Europe/London"},
+	} {
+		got, err := ValidateTimezone(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ValidateTimezone(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"Local",
+		"local",
+		"LOCAL",
+		"Mars/Olympus_Mons",
+		"America/New_York\x00",
+		strings.Repeat("A", MaxTimezoneBytes+1),
+		string([]byte{0xff}),
+	} {
+		if _, err := ValidateTimezone(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateTimezone(%q): got %v, want ErrInvalid", bad, err)
+		}
+	}
+}
+
+func TestValidateConsentMetadata(t *testing.T) {
+	ts := time.Date(2026, 12, 9, 14, 0, 0, 999999999, time.FixedZone("EST", -5*3600))
+	c, err := ValidateConsent(Consent{
+		EmailMarketing: true,
+		DiscordDM:      true,
+		ConsentedAt:    &ts,
+		ConsentSource:  "  signup_form  ",
+	})
+	if err != nil {
+		t.Fatalf("ValidateConsent valid: %v", err)
+	}
+	if !c.DiscordDM || c.ConsentSource != "signup_form" || c.ConsentedAt == nil || c.ConsentedAt.Location() != time.UTC {
+		t.Fatalf("unexpected consent: %+v", c)
+	}
+
+	zero := time.Time{}
+	if _, err := ValidateConsent(Consent{ConsentedAt: &zero}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("zero ConsentedAt: got %v, want ErrInvalid", err)
+	}
+	if _, err := ValidateConsent(Consent{ConsentSource: strings.Repeat("x", MaxConsentSourceBytes+1)}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("oversize ConsentSource: got %v, want ErrInvalid", err)
+	}
+	if _, err := ValidateConsent(Consent{ConsentSource: "bad\x00source"}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("NUL ConsentSource: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestCanSendChannel(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	oldSend := now.Add(-48 * time.Hour)
+
+	base := Profile{
+		Scope:  "site",
+		UserID: "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f",
+		Consent: Consent{
+			EmailMarketing:    true,
+			SMSMarketing:      false,
+			DiscordDM:         true,
+			ProactiveOutreach: true,
+			Topics:            map[string]bool{"drops": true},
+		},
+		LastProactiveAt:   &oldSend,
+		ProactiveCount30d: 1,
+	}
+
+	if ok, reason := CanSendChannel(base, "email", "drops", now, 24*time.Hour, 4); !ok || reason != "" {
+		t.Fatalf("email opted-in: got (%v, %q), want (true, \"\")", ok, reason)
+	}
+	if ok, reason := CanSendChannel(base, "discord_dm", "drops", now, 24*time.Hour, 4); !ok || reason != "" {
+		t.Fatalf("discord_dm opted-in: got (%v, %q), want (true, \"\")", ok, reason)
+	}
+	if ok, reason := CanSendChannel(base, "sms", "drops", now, 24*time.Hour, 4); ok || reason != ReasonChannelNotOptedIn {
+		t.Fatalf("sms opted-out: got (%v, %q), want (false, %q)", ok, reason, ReasonChannelNotOptedIn)
+	}
+	if ok, reason := CanSendChannel(base, "web_push", "drops", now, 24*time.Hour, 4); ok || reason != ReasonUnsupportedChannel {
+		t.Fatalf("unsupported channel: got (%v, %q), want (false, %q)", ok, reason, ReasonUnsupportedChannel)
+	}
+
+	noDiscord := base
+	noDiscord.Consent.DiscordDM = false
+	if ok, reason := CanSendChannel(noDiscord, "discord_dm", "drops", now, 24*time.Hour, 4); ok || reason != ReasonChannelNotOptedIn {
+		t.Fatalf("discord_dm opted-out: got (%v, %q), want (false, %q)", ok, reason, ReasonChannelNotOptedIn)
+	}
+
+	// Base proactive guardrails still apply before channel opt-in.
+	noProactive := base
+	noProactive.Consent.ProactiveOutreach = false
+	if ok, reason := CanSendChannel(noProactive, "discord_dm", "drops", now, 24*time.Hour, 4); ok || reason != ReasonNotOptedIn {
+		t.Fatalf("proactive off: got (%v, %q), want (false, %q)", ok, reason, ReasonNotOptedIn)
 	}
 }
