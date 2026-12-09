@@ -294,3 +294,59 @@ func TestValidateEvent(t *testing.T) {
 		t.Errorf("mismatched visitor_hash: got %v, want ErrInvalid", err)
 	}
 }
+
+func TestValidateListEventsOptionsAndCursor(t *testing.T) {
+	const uid = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	const evID = "8ef39e53-19fe-4438-a152-31ef7471fa1d"
+	at := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+
+	norm, err := ValidateListEventsOptions("site-a", ListEventsOptions{
+		UserID: uid,
+		Event:  KindContentViewed,
+		ItemID: "item_1",
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("ValidateListEventsOptions valid: %v", err)
+	}
+	if norm.SubjectSystem != DefaultSubjectSystem || norm.SubjectType != DefaultSubjectType || norm.SubjectID != "item_1" {
+		t.Fatalf("ItemID did not normalize to default subject: %+v", norm)
+	}
+
+	cur := EncodeEventCursor(norm.Scope, norm.Filter, at, evID)
+	withCur, err := ValidateListEventsOptions("site-a", ListEventsOptions{
+		UserID: uid,
+		Event:  KindContentViewed,
+		ItemID: "item_1",
+		Limit:  10,
+		Cursor: cur,
+	})
+	if err != nil || withCur.Cursor == nil || withCur.Cursor.ID != evID || !withCur.Cursor.At.Equal(at) {
+		t.Fatalf("cursor round-trip failed: %+v, err=%v", withCur.Cursor, err)
+	}
+
+	// Cursor bound to different filter or scope must fail.
+	if _, err := ValidateListEventsOptions("site-a", ListEventsOptions{
+		UserID: uid,
+		Event:  KindPageViewed,
+		Cursor: cur,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("cross-filter cursor: got %v, want ErrInvalid", err)
+	}
+	if _, err := ValidateListEventsOptions("site-b", ListEventsOptions{
+		UserID: uid,
+		Event:  KindContentViewed,
+		ItemID: "item_1",
+		Cursor: cur,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("cross-scope cursor: got %v, want ErrInvalid", err)
+	}
+
+	// Mutual exclusion: item_id and subject_* cannot both be set.
+	if _, err := ValidateListEventsOptions("site-a", ListEventsOptions{
+		ItemID:        "item_1",
+		SubjectSystem: "contentkit",
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("item_id + subject_system: got %v, want ErrInvalid", err)
+	}
+}

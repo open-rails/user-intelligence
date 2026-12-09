@@ -39,7 +39,7 @@ var ErrInvalid = errors.New("recommend: invalid input")
 // server, which caches, applies paywall/geo/NSFW filters, and hydrates media URLs.
 type RankedItem struct {
 	System string  `json:"system"`
-	Kind   string  `json:"kind"`
+	Type   string  `json:"type"`
 	ID     string  `json:"id"`
 	Score  float64 `json:"score"`
 	Reason string  `json:"reason,omitempty"`
@@ -48,7 +48,7 @@ type RankedItem struct {
 // RankingsQuery requests popular/trending active catalog items within Window.
 type RankingsQuery struct {
 	System   string        `json:"system,omitempty"`
-	Kind     string        `json:"kind,omitempty"`
+	Type     string        `json:"type,omitempty"`
 	Window   time.Duration `json:"window,omitempty"`
 	Tags     []string      `json:"tags,omitempty"`
 	Language string        `json:"language,omitempty"`
@@ -56,30 +56,30 @@ type RankingsQuery struct {
 }
 
 // RecommendQuery requests personalized active catalog items for UserID or
-// VisitorToken, falling back cleanly to popularity on cold start.
+// AnonymousID, falling back cleanly to popularity on cold start.
 type RecommendQuery struct {
-	UserID       string   `json:"user_id,omitempty"`
-	VisitorToken string   `json:"visitor_token,omitempty"`
-	System       string   `json:"system,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	ExcludeIDs   []string `json:"exclude_ids,omitempty"`
-	ExcludeSeen  bool     `json:"exclude_seen,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	Language     string   `json:"language,omitempty"`
-	Limit        int      `json:"limit,omitempty"`
+	UserID      string   `json:"user_id,omitempty"`
+	AnonymousID string   `json:"anonymous_id,omitempty"`
+	System      string   `json:"system,omitempty"`
+	Type        string   `json:"type,omitempty"`
+	ExcludeIDs  []string `json:"exclude_ids,omitempty"`
+	ExcludeSeen bool     `json:"exclude_seen,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Limit       int      `json:"limit,omitempty"`
 }
 
 // SearchQuery requests keyword/semantic search over active catalog items,
-// optionally boosted by UserID or VisitorToken personal affinity.
+// optionally boosted by UserID or AnonymousID personal affinity.
 type SearchQuery struct {
-	Query        string   `json:"query"`
-	UserID       string   `json:"user_id,omitempty"`
-	VisitorToken string   `json:"visitor_token,omitempty"`
-	System       string   `json:"system,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	Language     string   `json:"language,omitempty"`
-	Limit        int      `json:"limit,omitempty"`
+	Query       string   `json:"query"`
+	UserID      string   `json:"user_id,omitempty"`
+	AnonymousID string   `json:"anonymous_id,omitempty"`
+	System      string   `json:"system,omitempty"`
+	Type        string   `json:"type,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Limit       int      `json:"limit,omitempty"`
 }
 
 // RankingsResult is the ranked response from Ranker.Rankings.
@@ -131,14 +131,14 @@ type Engine interface {
 	Searcher
 }
 
-func normalizeFilterCommon(system, kind, language string, tags []string) (string, string, string, []string, error) {
+func normalizeFilterCommon(system, itemType, language string, tags []string) (string, string, string, []string, error) {
 	system = strings.TrimSpace(system)
 	if system != "" && !catalog.ValidKey(system) {
 		return "", "", "", nil, fmt.Errorf("%w: invalid system %q", ErrInvalid, system)
 	}
-	kind = strings.TrimSpace(kind)
-	if kind != "" && !catalog.ValidKey(kind) {
-		return "", "", "", nil, fmt.Errorf("%w: invalid kind %q", ErrInvalid, kind)
+	itemType = strings.TrimSpace(itemType)
+	if itemType != "" && !catalog.ValidKey(itemType) {
+		return "", "", "", nil, fmt.Errorf("%w: invalid type %q", ErrInvalid, itemType)
 	}
 	language = strings.ToLower(strings.TrimSpace(language))
 	if len(language) > catalog.MaxLanguageBytes || !utf8.ValidString(language) || strings.ContainsRune(language, 0) {
@@ -165,10 +165,10 @@ func normalizeFilterCommon(system, kind, language string, tags []string) (string
 			cleanTags = append(cleanTags, t)
 		}
 	}
-	return system, kind, language, cleanTags, nil
+	return system, itemType, language, cleanTags, nil
 }
 
-func validateActor(userID, visitorToken string) (string, string, error) {
+func validateActor(userID, anonymousID string) (string, string, error) {
 	if u := strings.TrimSpace(userID); u != "" {
 		uid, err := behavior.ValidateUserID(u)
 		if err != nil {
@@ -178,22 +178,22 @@ func validateActor(userID, visitorToken string) (string, string, error) {
 	} else {
 		userID = ""
 	}
-	if tok := strings.TrimSpace(visitorToken); tok != "" {
+	if tok := strings.TrimSpace(anonymousID); tok != "" {
 		vt, err := behavior.ValidateVisitorToken(tok)
 		if err != nil {
 			return "", "", fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
-		visitorToken = vt
+		anonymousID = vt
 	} else {
-		visitorToken = ""
+		anonymousID = ""
 	}
-	return userID, visitorToken, nil
+	return userID, anonymousID, nil
 }
 
 // ValidateRankingsQuery validates and applies defaults/caps to a RankingsQuery.
 func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
 	var err error
-	q.System, q.Kind, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Kind, q.Language, q.Tags)
+	q.System, q.Type, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Type, q.Language, q.Tags)
 	if err != nil {
 		return RankingsQuery{}, err
 	}
@@ -217,11 +217,11 @@ func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
 // ValidateRecommendQuery validates and applies defaults to a RecommendQuery.
 func ValidateRecommendQuery(q RecommendQuery) (RecommendQuery, error) {
 	var err error
-	q.System, q.Kind, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Kind, q.Language, q.Tags)
+	q.System, q.Type, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Type, q.Language, q.Tags)
 	if err != nil {
 		return RecommendQuery{}, err
 	}
-	q.UserID, q.VisitorToken, err = validateActor(q.UserID, q.VisitorToken)
+	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
 	if err != nil {
 		return RecommendQuery{}, err
 	}
@@ -263,11 +263,11 @@ func ValidateSearchQuery(q SearchQuery) (SearchQuery, error) {
 		return SearchQuery{}, fmt.Errorf("%w: query must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, MaxSearchQueryBytes)
 	}
 	var err error
-	q.System, q.Kind, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Kind, q.Language, q.Tags)
+	q.System, q.Type, q.Language, q.Tags, err = normalizeFilterCommon(q.System, q.Type, q.Language, q.Tags)
 	if err != nil {
 		return SearchQuery{}, err
 	}
-	q.UserID, q.VisitorToken, err = validateActor(q.UserID, q.VisitorToken)
+	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
 	if err != nil {
 		return SearchQuery{}, err
 	}

@@ -2,8 +2,6 @@ package embedded
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -129,103 +127,86 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 	return nil
 }
 
-func (b *scopedBackend) RecordBehavior(ctx context.Context, events []behavior.EventInput) ([]behavior.Event, error) {
+func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (client.EventBatchResult, error) {
+	empty := client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}
 	if b.engine.behavior == nil {
-		return nil, fmt.Errorf("%w: behavior", ErrNotConfigured)
+		return empty, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
 	if len(events) == 0 {
-		return []behavior.Event{}, nil
+		return empty, nil
 	}
-	inputs := make([]behavior.EventInput, len(events))
+	if len(events) > behavior.MaxBatchSize {
+		return empty, fmt.Errorf("%w: events exceeds maximum batch size", behavior.ErrInvalid)
+	}
+	validInputs := make([]behavior.EventInput, 0, len(events))
+	rejected := []client.BatchRejection{}
 	for i, ev := range events {
 		ev.Scope = b.scope
-		inputs[i] = ev
-	}
-	if len(inputs) == 1 {
-		stored, err := b.engine.behavior.Record(ctx, inputs[0])
-		if err != nil {
-			return nil, err
+		if _, err := behavior.Validate(ev); err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    "invalid_request",
+				Message: err.Error(),
+			})
+			continue
 		}
-		return []behavior.Event{stored}, nil
+		validInputs = append(validInputs, ev)
 	}
-	return b.engine.behavior.RecordBatch(ctx, inputs)
-}
-
-func (b *scopedBackend) IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error) {
-	if b.engine.behavior == nil {
-		return 0, fmt.Errorf("%w: behavior", ErrNotConfigured)
+	if len(validInputs) == 0 {
+		return client.EventBatchResult{
+			Accepted: 0,
+			Rejected: rejected,
+			Events:   []behavior.Event{},
+		}, fmt.Errorf("%w: all events in batch were rejected", behavior.ErrInvalid)
 	}
-	return b.engine.behavior.Identify(ctx, b.scope, userID, visitorToken)
-}
-
-type behaviorCursor struct {
-	Before time.Time `json:"before"`
-}
-
-func (b *scopedBackend) ListUserBehavior(ctx context.Context, userID string, opts client.BehaviorListOptions) (client.BehaviorPage, error) {
-	if b.engine.behavior == nil {
-		return client.BehaviorPage{}, fmt.Errorf("%w: behavior", ErrNotConfigured)
-	}
-	uid, err := behavior.ValidateUserID(userID)
-	if err != nil {
-		return client.BehaviorPage{}, err
-	}
-	listOpts := behavior.ListOptions{
-		Kinds:         opts.Kinds,
-		SubjectSystem: strings.TrimSpace(opts.SubjectSystem),
-		SubjectType:   strings.TrimSpace(opts.SubjectType),
-		Surface:       strings.TrimSpace(opts.Surface),
-		Since:         opts.Since,
-		Before:        opts.Before,
-	}
-	if cur := strings.TrimSpace(opts.Cursor); cur != "" {
-		if t, perr := time.Parse(time.RFC3339Nano, cur); perr == nil {
-			listOpts.Before = t.UTC()
-		} else {
-			rawCur, berr := base64.RawURLEncoding.DecodeString(cur)
-			var bc behaviorCursor
-			if berr != nil || json.Unmarshal(rawCur, &bc) != nil || bc.Before.IsZero() {
-				return client.BehaviorPage{}, fmt.Errorf("%w: invalid cursor", behavior.ErrInvalid)
-			}
-			listOpts.Before = bc.Before.UTC()
+	var (
+		stored []behavior.Event
+		err    error
+	)
+	if len(validInputs) == 1 && len(events) == 1 {
+		var one behavior.Event
+		one, err = b.engine.behavior.Record(ctx, validInputs[0])
+		if err == nil {
+			stored = []behavior.Event{one}
 		}
+	} else {
+		stored, err = b.engine.behavior.RecordBatch(ctx, validInputs)
 	}
-	limit := opts.Limit
-	if limit < 0 || limit > behavior.MaxListLimit {
-		return client.BehaviorPage{}, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxListLimit)
-	}
-	if limit == 0 {
-		limit = behavior.DefaultListLimit
-	}
-
-	fetchLimit := limit
-	hasProbe := limit < behavior.MaxListLimit
-	if hasProbe {
-		fetchLimit = limit + 1
-	}
-	listOpts.Limit = fetchLimit
-
-	events, err := b.engine.behavior.ListByUser(ctx, b.scope, uid, listOpts)
 	if err != nil {
-		return client.BehaviorPage{}, err
+		return empty, err
 	}
-	if events == nil {
-		events = []behavior.Event{}
+	if stored == nil {
+		stored = []behavior.Event{}
 	}
-	var nextCursor string
-	if hasProbe && len(events) > limit {
-		events = events[:limit]
-		last := events[limit-1]
-		raw, _ := json.Marshal(behaviorCursor{Before: last.OccurredAt.UTC()})
-		nextCursor = base64.RawURLEncoding.EncodeToString(raw)
-	}
-	return client.BehaviorPage{
-		Events:     events,
-		NextCursor: nextCursor,
+	return client.EventBatchResult{
+		Accepted: len(stored),
+		Rejected: rejected,
+		Events:   stored,
 	}, nil
 }
 
-func (b *scopedBackend) UserBehaviorSummary(ctx context.Context, userID string, opts client.BehaviorSummaryOptions) (behavior.UserSummary, error) {
+func (b *scopedBackend) Identify(ctx context.Context, anonymousID, userID string) (int64, error) {
+	if b.engine.behavior == nil {
+		return 0, fmt.Errorf("%w: behavior", ErrNotConfigured)
+	}
+	return b.engine.behavior.Identify(ctx, b.scope, userID, anonymousID)
+}
+
+func (b *scopedBackend) ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	if b.engine.behavior == nil {
+		return behavior.EventPage{Items: []behavior.Event{}}, fmt.Errorf("%w: behavior", ErrNotConfigured)
+	}
+	page, err := b.engine.behavior.ListEventsPage(ctx, b.scope, opts)
+	if err != nil {
+		return behavior.EventPage{Items: []behavior.Event{}}, err
+	}
+	if page.Items == nil {
+		page.Items = []behavior.Event{}
+	}
+	return page, nil
+}
+
+func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts client.ProfileSummaryOptions) (behavior.UserSummary, error) {
 	if b.engine.behavior == nil {
 		return behavior.UserSummary{}, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
@@ -242,7 +223,7 @@ func (b *scopedBackend) UserBehaviorSummary(ctx context.Context, userID string, 
 	}
 	system := strings.TrimSpace(opts.SubjectSystem)
 
-	recent, err := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, system, opts.Kinds, limit)
+	recent, err := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, system, opts.Events, limit)
 	if err != nil {
 		return behavior.UserSummary{}, err
 	}
@@ -251,7 +232,7 @@ func (b *scopedBackend) UserBehaviorSummary(ctx context.Context, userID string, 
 	}
 
 	events, err := b.engine.behavior.ListByUser(ctx, b.scope, uid, behavior.ListOptions{
-		Kinds:         opts.Kinds,
+		Kinds:         opts.Events,
 		SubjectSystem: system,
 		Limit:         behavior.MaxListLimit,
 	})
@@ -318,7 +299,7 @@ func (b *scopedBackend) ListFeedback(ctx context.Context, opts feedback.ListOpti
 	return page, nil
 }
 
-func (b *scopedBackend) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+func (b *scopedBackend) EvaluateFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
 	if b.engine.journeyFun == nil {
 		return journey.EvaluatedFunnel{}, fmt.Errorf("%w: journey_funnels", ErrNotConfigured)
 	}
@@ -326,23 +307,27 @@ func (b *scopedBackend) EvaluateJourneyFunnel(ctx context.Context, params journe
 	return b.engine.journeyFun.EvaluateFunnel(ctx, params)
 }
 
-func (b *scopedBackend) ListPolls(ctx context.Context, viewer polls.ViewerRef, params client.PollListParams) ([]polls.Question, error) {
+func (b *scopedBackend) ListPolls(ctx context.Context, viewer polls.ViewerRef, params client.PollListParams) (polls.QuestionPage, error) {
 	if b.engine.polls == nil {
-		return nil, fmt.Errorf("%w: polls", ErrNotConfigured)
+		return polls.QuestionPage{Items: []polls.Question{}}, fmt.Errorf("%w: polls", ErrNotConfigured)
 	}
-	questions, err := b.engine.polls.ListQuestions(ctx, polls.ListQuestionsOptions{
-		Scope:    b.scope,
-		Language: params.Language,
-		Subject:  params.Subject,
-		Viewer:   viewer,
+	page, err := b.engine.polls.ListQuestions(ctx, polls.ListQuestionsOptions{
+		Scope:           b.scope,
+		Language:        params.Language,
+		Subject:         params.Subject,
+		Viewer:          viewer,
+		IncludeClosed:   params.IncludeClosed,
+		IncludeInactive: params.IncludeInactive,
+		Limit:           params.Limit,
+		Cursor:          params.Cursor,
 	})
 	if err != nil {
-		return nil, err
+		return polls.QuestionPage{Items: []polls.Question{}}, err
 	}
-	if questions == nil {
-		questions = []polls.Question{}
+	if page.Items == nil {
+		page.Items = []polls.Question{}
 	}
-	return questions, nil
+	return page, nil
 }
 
 func (b *scopedBackend) GetPoll(ctx context.Context, pollID string, viewer polls.ViewerRef) (polls.Question, error) {
@@ -372,7 +357,7 @@ func (b *scopedBackend) VotePoll(ctx context.Context, pollID string, optionIDs [
 	if uid := strings.TrimSpace(viewer.UserID); uid != "" {
 		in.UserID = uid
 	} else {
-		in.VisitorToken = strings.TrimSpace(viewer.VisitorToken)
+		in.AnonymousID = strings.TrimSpace(viewer.AnonymousID)
 	}
 	return b.engine.polls.Vote(ctx, in)
 }
@@ -392,18 +377,84 @@ func (b *scopedBackend) ClosePoll(ctx context.Context, pollID string) (polls.Que
 	return b.engine.pollsAdmin.CloseQuestion(ctx, b.scope, pollID)
 }
 
-func (b *scopedBackend) UpsertCatalogItems(ctx context.Context, items []catalog.Item) error {
+func (b *scopedBackend) UpsertCatalogItems(ctx context.Context, items []catalog.Item) (client.BatchResult, error) {
+	empty := client.BatchResult{Rejected: []client.BatchRejection{}}
 	if b.engine.catalog == nil {
-		return fmt.Errorf("%w: catalog", ErrNotConfigured)
+		return empty, fmt.Errorf("%w: catalog", ErrNotConfigured)
 	}
-	return b.engine.catalog.Upsert(ctx, b.scope, items...)
+	if len(items) == 0 {
+		return empty, nil
+	}
+	if len(items) > catalog.MaxBatchSize {
+		return empty, fmt.Errorf("%w: items exceeds maximum batch size", catalog.ErrInvalid)
+	}
+	validItems := make([]catalog.Item, 0, len(items))
+	rejected := []client.BatchRejection{}
+	for i, item := range items {
+		v, err := catalog.ValidateItem(item)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    "invalid_request",
+				Message: err.Error(),
+			})
+			continue
+		}
+		validItems = append(validItems, v)
+	}
+	if len(validItems) == 0 {
+		return client.BatchResult{
+			Accepted: 0,
+			Rejected: rejected,
+		}, fmt.Errorf("%w: all items in batch were rejected", catalog.ErrInvalid)
+	}
+	if err := b.engine.catalog.Upsert(ctx, b.scope, validItems...); err != nil {
+		return empty, err
+	}
+	return client.BatchResult{
+		Accepted: len(validItems),
+		Rejected: rejected,
+	}, nil
 }
 
-func (b *scopedBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) error {
+func (b *scopedBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (client.BatchResult, error) {
+	empty := client.BatchResult{Rejected: []client.BatchRejection{}}
 	if b.engine.catalog == nil {
-		return fmt.Errorf("%w: catalog", ErrNotConfigured)
+		return empty, fmt.Errorf("%w: catalog", ErrNotConfigured)
 	}
-	return b.engine.catalog.Delete(ctx, b.scope, refs...)
+	if len(refs) == 0 {
+		return empty, nil
+	}
+	if len(refs) > catalog.MaxBatchSize {
+		return empty, fmt.Errorf("%w: refs exceeds maximum batch size", catalog.ErrInvalid)
+	}
+	validRefs := make([]catalog.DeleteRef, 0, len(refs))
+	rejected := []client.BatchRejection{}
+	for i, ref := range refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    "invalid_request",
+				Message: err.Error(),
+			})
+			continue
+		}
+		validRefs = append(validRefs, v)
+	}
+	if len(validRefs) == 0 {
+		return client.BatchResult{
+			Accepted: 0,
+			Rejected: rejected,
+		}, fmt.Errorf("%w: all refs in batch were rejected", catalog.ErrInvalid)
+	}
+	if err := b.engine.catalog.Delete(ctx, b.scope, validRefs...); err != nil {
+		return empty, err
+	}
+	return client.BatchResult{
+		Accepted: len(validRefs),
+		Rejected: rejected,
+	}, nil
 }
 
 func (b *scopedBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {

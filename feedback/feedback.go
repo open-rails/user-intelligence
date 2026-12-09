@@ -59,7 +59,7 @@ type Input struct {
 // Answer is one recorded answer. Erasure blanks Text and sets ErasedAt.
 type Answer struct {
 	ID         string     `json:"id"`
-	CustomerID string     `json:"customer_id"`
+	CustomerID string     `json:"user_id"`
 	Prompt     string     `json:"prompt"`
 	Subject    *Subject   `json:"subject"`
 	Text       string     `json:"text"`
@@ -82,9 +82,11 @@ type ListOptions struct {
 }
 
 // Page is one newest-first page; NextCursor is "" at the end.
+// Answers marshals as "items" and HasMore is true iff NextCursor is non-empty.
 type Page struct {
-	Answers    []Answer `json:"answers"`
+	Answers    []Answer `json:"items"`
 	NextCursor string   `json:"next_cursor"`
+	HasMore    bool     `json:"has_more"`
 }
 
 var key = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)

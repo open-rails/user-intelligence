@@ -388,6 +388,7 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 		last := out.Items[len(out.Items)-1]
 		b, _ := json.Marshal(cursor{Scope: s.scope, Recipients: key, AppID: s.appID, Unread: o.UnreadOnly, Status: o.Status, Dismissed: o.Dismissed, At: last.CreatedAt, ID: last.ID})
 		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		out.HasMore = true
 	}
 	return out, nil
 }

@@ -27,10 +27,11 @@ export interface NotificationItem {
   revision: number
 }
 
-/** A newest-first page; next_cursor is "" at the end. */
+/** A newest-first page; next_cursor is "" and has_more is false at the end. */
 export interface NotificationPage {
   items: NotificationItem[]
   next_cursor: string
+  has_more: boolean
 }
 
 export interface NotificationListOptions {

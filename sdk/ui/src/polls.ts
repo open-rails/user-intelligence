@@ -62,7 +62,9 @@ export interface PollsClient {
 }
 
 interface ListQuestionsResponse {
-  questions?: PollQuestion[]
+  items?: PollQuestion[]
+  next_cursor?: string
+  has_more?: boolean
 }
 
 /**
@@ -120,8 +122,8 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
     if (!authenticated && (sendVisitorHeader || attachVisitorToBody)) {
       const visitorId = await resolveVisitorId(visitorIdOverride, signal)
       if (visitorId) {
-        if (sendVisitorHeader) headers.set("X-Visitor-Id", visitorId)
-        if (attachVisitorToBody && payload) payload = { ...payload, visitor_id: visitorId }
+        if (sendVisitorHeader) headers.set("X-Anonymous-Id", visitorId)
+        if (attachVisitorToBody && payload) payload = { ...payload, anonymous_id: visitorId }
       }
     }
     const search = query?.toString()
@@ -157,7 +159,7 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
         visitorIdOverride: listOpts.visitorId,
         sendVisitorHeader: true,
       })
-      return data.questions ?? []
+      return data.items ?? []
     },
 
     async getQuestion(questionId, signal) {

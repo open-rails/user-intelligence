@@ -3,7 +3,7 @@ import { expect, test, type APIRequestContext } from "@playwright/test"
 
 const subject = { system: "openrails", type: "subscription", id: "sub_browser" }
 
-type Stored = { id: string; customer_id: string; prompt: string; subject: typeof subject | null; text: string; producer: string; erased_at: string | null }
+type Stored = { id: string; user_id: string; prompt: string; subject: typeof subject | null; text: string; producer: string; erased_at: string | null }
 
 async function stored(request: APIRequestContext, user: string): Promise<Stored[]> {
   const response = await request.get(`/__fixture/feedback?user=${user}`)
@@ -48,7 +48,7 @@ test("the feedback box records each answer as the signed-in user's", async ({ pa
   expect(second).toMatchObject({ prompt: "cancellation", subject, text: "And the reader is slow." })
   const answers = await stored(request, alice)
   expect(answers.map((a) => a.text)).toEqual(["And the reader is slow.", "Too expensive for how often I read."])
-  expect(answers[1]).toMatchObject({ id, customer_id: alice, prompt: "cancellation", subject, producer: "customer", erased_at: null })
+  expect(answers[1]).toMatchObject({ id, user_id: alice, prompt: "cancellation", subject, producer: "customer", erased_at: null })
 
   const refused = await page.evaluate(() =>
     window.uii.client.submitFeedback({ prompt: "Cancel Reason", text: "x" }).then(

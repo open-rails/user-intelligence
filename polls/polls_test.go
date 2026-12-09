@@ -114,10 +114,10 @@ func TestValidateVoteDeduplicatesAndHashesVisitor(t *testing.T) {
 	}
 
 	anon, err := ValidateVote(VoteInput{
-		Scope:        "site-main",
-		QuestionID:   testQID,
-		OptionIDs:    []string{testOpt1},
-		VisitorToken: "vis-token-123",
+		Scope:       "site-main",
+		QuestionID:  testQID,
+		OptionIDs:   []string{testOpt1},
+		AnonymousID: "vis-token-123",
 	})
 	if err != nil {
 		t.Fatalf("ValidateVote visitor failed: %v", err)
@@ -136,7 +136,7 @@ func TestValidateVoteDeduplicatesAndHashesVisitor(t *testing.T) {
 		"empty options": {Scope: "s", QuestionID: testQID, UserID: testUserA},
 		"bad option":    {Scope: "s", QuestionID: testQID, OptionIDs: []string{"not-uuid"}, UserID: testUserA},
 		"no actor":      {Scope: "s", QuestionID: testQID, OptionIDs: []string{testOpt1}},
-		"both actors":   {Scope: "s", QuestionID: testQID, OptionIDs: []string{testOpt1}, UserID: testUserA, VisitorToken: "v1"},
+		"both actors":   {Scope: "s", QuestionID: testQID, OptionIDs: []string{testOpt1}, UserID: testUserA, AnonymousID: "v1"},
 	} {
 		if _, err := ValidateVote(in); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: got %v, want ErrInvalid", name, err)

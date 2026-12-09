@@ -259,6 +259,69 @@ func (m *memBehaviorStore) ListByUser(_ context.Context, scope, userID string, o
 	return out, nil
 }
 
+func (m *memBehaviorStore) ListEventsPage(_ context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	norm, err := behavior.ValidateListEventsOptions(scope, opts)
+	if err != nil {
+		return behavior.EventPage{Items: []behavior.Event{}}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matched := []behavior.Event{}
+	for _, ev := range m.events {
+		if ev.Scope != norm.Scope {
+			continue
+		}
+		if norm.UserID != "" && ev.UserID != norm.UserID {
+			continue
+		}
+		if len(norm.Events) > 0 && !slices.Contains(norm.Events, ev.Event) {
+			continue
+		}
+		if norm.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != norm.SubjectSystem) {
+			continue
+		}
+		if norm.SubjectType != "" && (ev.Subject == nil || ev.Subject.Type != norm.SubjectType) {
+			continue
+		}
+		if norm.SubjectID != "" && (ev.Subject == nil || ev.Subject.ID != norm.SubjectID) {
+			continue
+		}
+		if norm.Surface != "" && ev.Surface != norm.Surface {
+			continue
+		}
+		if !norm.Since.IsZero() && ev.OccurredAt.Before(norm.Since) {
+			continue
+		}
+		if !norm.Before.IsZero() && !ev.OccurredAt.Before(norm.Before) {
+			continue
+		}
+		matched = append(matched, ev)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	if norm.Cursor != nil {
+		filtered := matched[:0]
+		for _, ev := range matched {
+			if ev.OccurredAt.Before(norm.Cursor.At) || (ev.OccurredAt.Equal(norm.Cursor.At) && ev.ID < norm.Cursor.ID) {
+				filtered = append(filtered, ev)
+			}
+		}
+		matched = filtered
+	}
+	page := behavior.EventPage{Items: matched}
+	if len(page.Items) > norm.Limit {
+		page.Items = page.Items[:norm.Limit]
+		last := page.Items[norm.Limit-1]
+		page.NextCursor = behavior.EncodeEventCursor(norm.Scope, norm.Filter, last.OccurredAt, last.ID)
+		page.HasMore = true
+	}
+	return page, nil
+}
+
 func (m *memBehaviorStore) RecentSubjects(_ context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -556,20 +619,77 @@ func (m *memPollsStore) CloseQuestion(_ context.Context, scope, questionID strin
 	return q, nil
 }
 
-func (m *memPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+func (m *memPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
+	scope, err := polls.ValidateScope(opts.Scope)
+	if err != nil {
+		return polls.QuestionPage{Items: []polls.Question{}}, err
+	}
+	lang, err := polls.ValidateLanguage(opts.Language)
+	if err != nil {
+		return polls.QuestionPage{Items: []polls.Question{}}, err
+	}
+	subj, err := polls.ValidateSubject(opts.Subject)
+	if err != nil {
+		return polls.QuestionPage{Items: []polls.Question{}}, err
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = polls.DefaultListLimit
+	}
+	fp := polls.QuestionFilterFingerprint(lang, subj, opts.IncludeClosed, opts.IncludeInactive)
+	var cur *polls.QuestionCursor
+	if opts.Cursor != "" {
+		c, cerr := polls.DecodeQuestionCursor(opts.Cursor, scope, fp)
+		if cerr != nil {
+			return polls.QuestionPage{Items: []polls.Question{}}, cerr
+		}
+		cur = &c
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []polls.Question{}
 	for _, q := range m.questions {
-		if q.Scope != opts.Scope {
+		if q.Scope != scope {
 			continue
 		}
 		if !opts.IncludeInactive && !q.IsActive {
 			continue
 		}
+		if !opts.IncludeClosed && q.ClosesAt != nil {
+			continue
+		}
+		if lang != "" && q.Language != lang {
+			continue
+		}
+		if subj != nil && (q.Subject == nil || *q.Subject != *subj) {
+			continue
+		}
 		out = append(out, m.withViewerChoices(q, opts.Viewer))
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LiveAt.Equal(out[j].LiveAt) {
+			return out[i].LiveAt.After(out[j].LiveAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if cur != nil {
+		filtered := out[:0]
+		for _, q := range out {
+			if q.LiveAt.Before(cur.LiveAt) || (q.LiveAt.Equal(cur.LiveAt) && q.ID < cur.ID) {
+				filtered = append(filtered, q)
+			}
+		}
+		out = filtered
+	}
+	page := polls.QuestionPage{Items: out}
+	if len(page.Items) > limit {
+		page.Items = page.Items[:limit]
+		last := page.Items[limit-1]
+		page.NextCursor = polls.EncodeQuestionCursor(scope, fp, last.LiveAt, last.ID)
+		page.HasMore = true
+	}
+	return page, nil
 }
 
 func (m *memPollsStore) GetQuestion(_ context.Context, scope, questionID string, viewer polls.ViewerRef) (polls.Question, error) {
@@ -620,8 +740,8 @@ func (m *memPollsStore) withViewerChoices(q polls.Question, viewer polls.ViewerR
 	var actor string
 	if viewer.UserID != "" {
 		actor = "u:" + viewer.UserID
-	} else if viewer.VisitorToken != "" {
-		actor = "v:" + hex.EncodeToString(polls.HashVisitor(q.Scope, viewer.VisitorToken))
+	} else if viewer.AnonymousID != "" {
+		actor = "v:" + hex.EncodeToString(polls.HashVisitor(q.Scope, viewer.AnonymousID))
 	}
 	if actor != "" {
 		if ch, ok := m.votes[q.ID][actor]; ok {
@@ -833,37 +953,37 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 2. Behavior single (ingest key anonymous) + identify + batch + list + summary.
+	// 2. Events single (ingest key anonymous) + identify + batch + list + summary.
 	visitorTok := "visitor_token_high_entropy_012345"
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":        "content_viewed",
 		"anonymous_id": visitorTok,
 		"subject":      map[string]any{"system": "contentkit", "type": "post", "id": "post_1"},
 		"surface":      "web",
 	})
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST behavior single = %d, want 202", resp.StatusCode)
+		t.Fatalf("POST event single = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	// Ingest key must reject server-only checkout_session_id.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":               "checkout_started",
 		"anonymous_id":        visitorTok,
 		"checkout_session_id": "cs_spoofed_123",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("POST behavior checkout_session_id with ingest key = %d, want 400", resp.StatusCode)
+		t.Fatalf("POST event checkout_session_id with ingest key = %d, want 400", resp.StatusCode)
 	}
 
 	// Identify stitches anonymous event to Alice.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/identify", testSvcKey, nil, map[string]any{
 		"user_id":      testUserAlice,
 		"anonymous_id": visitorTok,
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST behavior identify = %d, want 200", resp.StatusCode)
+		t.Fatalf("POST identify = %d, want 200", resp.StatusCode)
 	}
 	var idResp struct {
 		Backfilled int64 `json:"backfilled"`
@@ -875,14 +995,14 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 	}
 
 	// Batch record with service key.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testSvcKey, nil, map[string]any{
 		"events": []map[string]any{
 			{"event": "content_completed", "user_id": testUserAlice, "subject": map[string]any{"system": "contentkit", "type": "post", "id": "post_1"}},
 			{"event": "search_performed", "user_id": testUserAlice, "result_count": 0, "properties": map[string]any{"query": "go"}},
 		},
 	})
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST behavior batch = %d, want 202", resp.StatusCode)
+		t.Fatalf("POST events batch = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
@@ -915,75 +1035,72 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 		t.Fatalf("unexpected search summary: %+v", searchSum)
 	}
 
-	// List user behavior.
-	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/behavior/users/"+testUserAlice+"/events?limit=2", testSvcKey, nil, nil)
+	// List user events via GET /v1/events?user_id=...
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/events?user_id="+testUserAlice+"&limit=2", testSvcKey, nil, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET behavior events = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET events = %d, want 200", resp.StatusCode)
 	}
-	var listResp struct {
-		Events     []behavior.Event `json:"events"`
-		NextCursor string           `json:"next_cursor"`
-	}
+	var listResp behavior.EventPage
 	_ = json.NewDecoder(resp.Body).Decode(&listResp)
 	resp.Body.Close()
-	if len(listResp.Events) != 2 || listResp.NextCursor == "" {
-		t.Fatalf("unexpected behavior list: len=%d next_cursor=%q", len(listResp.Events), listResp.NextCursor)
+	if len(listResp.Items) != 2 || listResp.NextCursor == "" || !listResp.HasMore {
+		t.Fatalf("unexpected events list: len=%d next_cursor=%q has_more=%v", len(listResp.Items), listResp.NextCursor, listResp.HasMore)
 	}
 
-	// Behavior summary.
-	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/behavior/users/"+testUserAlice+"/summary?subject_system=contentkit", testAdminKey, nil, nil)
+	// Profile behavioral summary via GET /v1/profiles/{user_id}/summary.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/profiles/"+testUserAlice+"/summary?subject_system=contentkit", testAdminKey, nil, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET behavior summary = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET profile summary = %d, want 200", resp.StatusCode)
 	}
 	var summary behavior.UserSummary
 	_ = json.NewDecoder(resp.Body).Decode(&summary)
 	resp.Body.Close()
 	if summary.TotalEvents != 2 || len(summary.RecentSubjects) != 1 || summary.RecentSubjects[0].EventCount != 2 {
-		t.Fatalf("unexpected behavior summary: %+v", summary)
+		t.Fatalf("unexpected profile summary: %+v", summary)
 	}
 
-	// 3. Feedback record + list.
+	// 3. Feedback record + list (aligned user_id + items/has_more).
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
-		"customer_id": testUserAlice,
-		"prompt":      "cancellation",
-		"subject":     map[string]any{"system": "openrails", "type": "subscription", "id": "sub_1"},
-		"text":        "Too expensive right now",
+		"user_id": testUserAlice,
+		"prompt":  "cancellation",
+		"subject": map[string]any{"system": "openrails", "type": "subscription", "id": "sub_1"},
+		"text":    "Too expensive right now",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST feedback = %d, want 201", resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/feedback?prompt=cancellation&subject_system=openrails&subject_type=subscription&subject_id=sub_1", testAdminKey, nil, nil)
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/feedback?user_id="+testUserAlice+"&prompt=cancellation&subject_system=openrails&subject_type=subscription&subject_id=sub_1", testAdminKey, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET feedback = %d, want 200", resp.StatusCode)
 	}
 	var fbPage feedback.Page
 	_ = json.NewDecoder(resp.Body).Decode(&fbPage)
 	resp.Body.Close()
-	if len(fbPage.Answers) != 1 || fbPage.Answers[0].Text != "Too expensive right now" {
+	if len(fbPage.Answers) != 1 || fbPage.Answers[0].Text != "Too expensive right now" || fbPage.Answers[0].CustomerID != testUserAlice {
 		t.Fatalf("unexpected feedback page: %+v", fbPage)
 	}
 
-	// 4. Unified funnel event via /v1/behavior/events + funnel evaluation.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	// 4. Unified funnel event via /v1/events + funnel evaluation via /v1/funnels/evaluate.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":        "page_viewed",
 		"anonymous_id": visitorTok,
 		"path":         "/pricing",
 	})
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST funnel behavior event = %d, want 202", resp.StatusCode)
+		t.Fatalf("POST funnel event = %d, want 202", resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/funnels/evaluate", testAdminKey, nil, map[string]any{
 		"steps": []map[string]any{
 			{"name": "Landing", "event": "page_viewed", "path": "/pricing"},
 			{"name": "CTA", "event": "cta_clicked"},
 		},
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST journey funnels = %d, want 200", resp.StatusCode)
+		t.Fatalf("POST funnels/evaluate = %d, want 200", resp.StatusCode)
 	}
 	var evalRes journey.EvaluatedFunnel
 	_ = json.NewDecoder(resp.Body).Decode(&evalRes)
@@ -992,14 +1109,14 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 		t.Fatalf("unexpected funnel evaluation: %+v", evalRes)
 	}
 
-	// 5. Polls admin create -> customer list/vote -> admin close.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/admin/polls/questions", testAdminKey, nil, map[string]any{
+	// 5. Flattened polls: admin create -> list -> vote -> close.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/polls", testAdminKey, nil, map[string]any{
 		"question":    "Favorite language?",
 		"max_choices": 1,
 		"options":     []map[string]any{{"label": "Go"}, {"label": "TypeScript"}},
 	})
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST admin polls = %d, want 201", resp.StatusCode)
+		t.Fatalf("POST /v1/polls = %d, want 201", resp.StatusCode)
 	}
 	var q polls.Question
 	_ = json.NewDecoder(resp.Body).Decode(&q)
@@ -1008,7 +1125,14 @@ func TestProfilesBehaviorFeedbackJourneyAndPolls(t *testing.T) {
 		t.Fatalf("expected 2 poll options, got %+v", q)
 	}
 
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/polls/questions/"+q.ID+"/vote", testSvcKey, map[string]string{
+	// Ingest key may not pass include_closed=true on GET /v1/polls.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/polls?include_closed=true", testIngestKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest GET /v1/polls?include_closed=true = %d, want 403", resp.StatusCode)
+	}
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/polls/"+q.ID+"/vote", testSvcKey, map[string]string{
 		HeaderUserID: testUserAlice,
 	}, map[string]any{"option_ids": []string{q.Options[0].ID}})
 	if resp.StatusCode != http.StatusOK {
@@ -1135,7 +1259,7 @@ func (m *memCatalogStore) Upsert(_ context.Context, scope string, items ...catal
 		}
 		v.Scope = scope
 		v.UpdatedAt = time.Now().UTC()
-		m.items[m.key(scope, v.System, v.Kind, v.ID)] = v
+		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
 	}
 	return nil
 }
@@ -1152,25 +1276,25 @@ func (m *memCatalogStore) Delete(_ context.Context, scope string, refs ...catalo
 		if err != nil {
 			return err
 		}
-		delete(m.items, m.key(scope, r.System, r.Kind, r.ID))
+		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
 	}
 	return nil
 }
 
-func (m *memCatalogStore) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
+func (m *memCatalogStore) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	it, ok := m.items[m.key(scope, system, kind, id)]
+	it, ok := m.items[m.key(scope, system, itemType, id)]
 	if !ok {
 		return catalog.Item{}, catalog.ErrNotFound
 	}
 	return it, nil
 }
 
-func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
 	f, err := catalog.ValidateListFilter(filter)
 	if err != nil {
-		return nil, err
+		return catalog.ItemPage{Items: []catalog.Item{}}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1182,7 +1306,7 @@ func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.L
 		if f.System != "" && it.System != f.System {
 			continue
 		}
-		if f.Kind != "" && it.Kind != f.Kind {
+		if f.Type != "" && it.Type != f.Type {
 			continue
 		}
 		if f.Language != "" && it.Language != f.Language {
@@ -1205,29 +1329,29 @@ func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.L
 		}
 		out = append(out, it)
 	}
-	return out, nil
+	return catalog.ItemPage{Items: out}, nil
 }
 
 func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 	env := newTestEnv(t)
 
 	// Ingest key cannot mutate catalog or call server-to-server intelligence reads.
-	resp := doReq(t, http.MethodPut, env.srv.URL+"/v1/catalog/items", testIngestKey, nil, map[string]any{
-		"items": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g1", "title": "Blocked", "active": true}},
+	resp := doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items", testIngestKey, nil, map[string]any{
+		"items": []map[string]any{{"system": "contentkit", "type": "gallery", "id": "g1", "title": "Blocked", "active": true}},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("ingest PUT /v1/catalog/items = %d, want 403", resp.StatusCode)
+		t.Fatalf("ingest POST /v1/catalog/items = %d, want 403", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testIngestKey, nil, map[string]any{
-		"refs": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g1"}},
+		"refs": []map[string]any{{"system": "contentkit", "type": "gallery", "id": "g1"}},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("ingest DELETE /v1/catalog/items = %d, want 403", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testIngestKey, nil, map[string]any{
-		"system": "contentkit", "kind": "gallery",
+		"system": "contentkit", "type": "gallery",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
@@ -1244,33 +1368,38 @@ func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 		t.Fatalf("ingest POST /v1/search = %d, want 403", resp.StatusCode)
 	}
 
-	// Service key upserts catalog items.
-	resp = doReq(t, http.MethodPut, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+	// Service key upserts catalog items via POST /v1/catalog/items.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
 		"items": []map[string]any{
-			{"system": "contentkit", "kind": "gallery", "id": "g1", "title": "Cyber Dawn", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
-			{"system": "contentkit", "kind": "gallery", "id": "g2", "title": "Cyber Dusk", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
-			{"system": "contentkit", "kind": "gallery", "id": "g3", "title": "To Delete", "tags": []string{"misc"}, "active": true},
+			{"system": "contentkit", "type": "gallery", "id": "g1", "title": "Cyber Dawn", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
+			{"system": "contentkit", "type": "gallery", "id": "g2", "title": "Cyber Dusk", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
+			{"system": "contentkit", "type": "gallery", "id": "g3", "title": "To Delete", "tags": []string{"misc"}, "active": true},
 		},
 	})
+	var upRes struct {
+		Accepted int `json:"accepted"`
+		Rejected []any `json:"rejected"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&upRes)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT /v1/catalog/items = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || upRes.Accepted != 3 || upRes.Rejected == nil || len(upRes.Rejected) != 0 {
+		t.Fatalf("POST /v1/catalog/items = %d, res=%+v", resp.StatusCode, upRes)
 	}
 
-	// Record behavior event for Alice on g1.
-	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
+	// Record event for Alice on g1.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testSvcKey, nil, map[string]any{
 		"event":   "content_favorited",
 		"user_id": testUserAlice,
 		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": "g1"},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST behavior event = %d, want 202", resp.StatusCode)
+		t.Fatalf("POST event = %d, want 202", resp.StatusCode)
 	}
 
 	// Admin and Service keys can call POST /v1/rankings, POST /v1/recommend, and POST /v1/search.
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testAdminKey, nil, map[string]any{
-		"system": "contentkit", "kind": "gallery", "limit": 5,
+		"system": "contentkit", "type": "gallery", "limit": 5,
 	})
 	var rankRes recommend.RankingsResult
 	_ = json.NewDecoder(resp.Body).Decode(&rankRes)
@@ -1281,7 +1410,7 @@ func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 
 	// Service key calls POST /v1/recommend and POST /v1/search.
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/recommend", testSvcKey, nil, map[string]any{
-		"user_id": testUserAlice, "system": "contentkit", "kind": "gallery", "exclude_seen": true,
+		"user_id": testUserAlice, "system": "contentkit", "type": "gallery", "exclude_seen": true,
 	})
 	var recRes recommend.RecommendResult
 	_ = json.NewDecoder(resp.Body).Decode(&recRes)
@@ -1302,19 +1431,137 @@ func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 
 	// Admin key deletes g3.
 	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testAdminKey, nil, map[string]any{
-		"refs": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g3"}},
+		"refs": []map[string]any{{"system": "contentkit", "type": "gallery", "id": "g3"}},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE /v1/catalog/items = %d, want 200", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testSvcKey, nil, map[string]any{
-		"system": "contentkit", "kind": "gallery",
+		"system": "contentkit", "type": "gallery",
 	})
 	rankRes = recommend.RankingsResult{}
 	_ = json.NewDecoder(resp.Body).Decode(&rankRes)
 	resp.Body.Close()
 	if len(rankRes.Items) != 2 {
 		t.Fatalf("expected 2 items after catalog delete, got %+v", rankRes.Items)
+	}
+}
+
+func TestBatchPartialFailureAndCompositeEventCursor(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. POST /v1/events partial failure: 2 valid + 1 invalid -> 202 with accepted=2, rejected=[index 1].
+	sameTS := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	resp := doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"event": "content_viewed", "user_id": testUserAlice, "item_id": "sku_1", "occurred_at": sameTS},
+			{"event": "BAD EVENT!", "user_id": testUserAlice, "occurred_at": sameTS},
+			{"event": "content_viewed", "user_id": testUserAlice, "item_id": "sku_2", "occurred_at": sameTS},
+		},
+	})
+	var evBatch struct {
+		Accepted int              `json:"accepted"`
+		Rejected []struct {
+			Index   int    `json:"index"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"rejected"`
+		Events []behavior.Event `json:"events"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&evBatch)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || evBatch.Accepted != 2 || len(evBatch.Rejected) != 1 || evBatch.Rejected[0].Index != 1 || len(evBatch.Events) != 2 {
+		t.Fatalf("partial events batch = %d, body=%+v", resp.StatusCode, evBatch)
+	}
+
+	// 2. POST /v1/events all-rejected -> 400 with error + accepted=0 + rejected=[0,1].
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"event": "BAD_1", "user_id": testUserAlice},
+			{"event": "content_viewed"}, // missing user_id & anonymous_id
+		},
+	})
+	var allRej struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		Accepted int `json:"accepted"`
+		Rejected []struct {
+			Index int    `json:"index"`
+			Code  string `json:"code"`
+		} `json:"rejected"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&allRej)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || allRej.Error.Code != CodeInvalidRequest || allRej.Accepted != 0 || len(allRej.Rejected) != 2 {
+		t.Fatalf("all-rejected events batch = %d, body=%+v", resp.StatusCode, allRej)
+	}
+
+	// 3. Composite (occurred_at, id) cursor pagination walks both identical-timestamp events without dropping any!
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/events?user_id="+testUserAlice+"&limit=1", testSvcKey, nil, nil)
+	var p1 behavior.EventPage
+	_ = json.NewDecoder(resp.Body).Decode(&p1)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(p1.Items) != 1 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("events page 1 = %d, %+v", resp.StatusCode, p1)
+	}
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/events?user_id="+testUserAlice+"&limit=1&cursor="+p1.NextCursor, testSvcKey, nil, nil)
+	var p2 behavior.EventPage
+	_ = json.NewDecoder(resp.Body).Decode(&p2)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(p2.Items) != 1 || p2.HasMore || p2.NextCursor != "" || p2.Items[0].ID == p1.Items[0].ID {
+		t.Fatalf("events page 2 = %d, %+v (page1 id=%s)", resp.StatusCode, p2, p1.Items[0].ID)
+	}
+	// Cursor cannot cross filters.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/events?event=content_viewed&limit=1&cursor="+p1.NextCursor, testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cursor across filters = %d, want 400", resp.StatusCode)
+	}
+
+	// 4. POST /v1/catalog/items partial failure + default system/type on simple {id, title, tags}.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"items": []map[string]any{
+			{"id": "sku_1", "title": "Simple Item", "tags": []string{"featured"}, "active": true},
+			{"id": "", "title": "Missing ID"},
+		},
+	})
+	var catBatch struct {
+		Accepted int `json:"accepted"`
+		Rejected []struct {
+			Index int    `json:"index"`
+			Code  string `json:"code"`
+		} `json:"rejected"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&catBatch)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || catBatch.Accepted != 1 || len(catBatch.Rejected) != 1 || catBatch.Rejected[0].Index != 1 {
+		t.Fatalf("partial catalog upsert = %d, body=%+v", resp.StatusCode, catBatch)
+	}
+	if _, err := env.catalog.Get(t.Context(), testScopeA, catalog.DefaultSystem, catalog.DefaultType, "sku_1"); err != nil {
+		t.Fatalf("simple catalog item not defaulted to (catalog, item): %v", err)
+	}
+
+	// 5. DELETE /v1/catalog/items partial failure + all-rejected 400.
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"refs": []map[string]any{
+			{"id": "sku_1"},
+			{"id": ""},
+		},
+	})
+	catBatch.Accepted = 0
+	catBatch.Rejected = nil
+	_ = json.NewDecoder(resp.Body).Decode(&catBatch)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || catBatch.Accepted != 1 || len(catBatch.Rejected) != 1 || catBatch.Rejected[0].Index != 1 {
+		t.Fatalf("partial catalog delete = %d, body=%+v", resp.StatusCode, catBatch)
+	}
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"refs": []map[string]any{{"id": ""}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("all-rejected catalog delete = %d, want 400", resp.StatusCode)
 	}
 }

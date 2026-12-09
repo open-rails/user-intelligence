@@ -47,7 +47,7 @@ var (
 // Sink receives mapped OpenRails behavioral events and profile/billing updates.
 // *client.Client satisfies Sink directly.
 type Sink interface {
-	RecordBehavior(ctx context.Context, events ...behavior.EventInput) ([]behavior.Event, error)
+	RecordEvents(ctx context.Context, events ...behavior.EventInput) (client.EventBatchResult, error)
 	UpsertProfile(ctx context.Context, profile client.ProfileUpsert) (profiles.Profile, error)
 }
 
@@ -305,8 +305,12 @@ func IngestEvent(ctx context.Context, sink Sink, evt Event, opts ...IngestOption
 		return Result{Ignored: true}, nil
 	}
 
-	if _, err := sink.RecordBehavior(ctx, mapped.Behavior); err != nil {
-		return Result{}, fmt.Errorf("openrails: record behavior: %w", err)
+	batchRes, err := sink.RecordEvents(ctx, mapped.Behavior)
+	if err != nil {
+		return Result{}, fmt.Errorf("openrails: record events: %w", err)
+	}
+	if len(batchRes.Rejected) > 0 {
+		return Result{}, fmt.Errorf("openrails: record events rejected (%s): %s", batchRes.Rejected[0].Code, batchRes.Rejected[0].Message)
 	}
 
 	res := Result{

@@ -63,7 +63,7 @@ func scanItem(row pgx.Row) (catalog.Item, error) {
 	err := row.Scan(
 		&it.Scope,
 		&it.System,
-		&it.Kind,
+		&it.Type,
 		&it.ID,
 		&it.Title,
 		&it.Description,
@@ -170,7 +170,7 @@ ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 		batch := &pgx.Batch{}
 		for _, p := range batchItems {
 			batch.Queue(query,
-				scope, p.item.System, p.item.Kind, p.item.ID,
+				scope, p.item.System, p.item.Type, p.item.ID,
 				p.item.Title, p.item.Description,
 				p.tags, p.creators, p.item.Language,
 				p.item.PublishedAt, p.item.Active, p.metaJSON, now,
@@ -213,7 +213,7 @@ func (s *Store) Delete(ctx context.Context, scope string, refs ...catalog.Delete
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		batch := &pgx.Batch{}
 		for _, ref := range validRefs {
-			batch.Queue(query, scope, ref.System, ref.Kind, ref.ID)
+			batch.Queue(query, scope, ref.System, ref.Type, ref.ID)
 		}
 		br := tx.SendBatch(ctx, batch)
 		defer br.Close()
@@ -226,20 +226,20 @@ func (s *Store) Delete(ctx context.Context, scope string, refs ...catalog.Delete
 	})
 }
 
-// Get loads one catalog item by (scope, system, kind, id).
+// Get loads one catalog item by (scope, system, type, id).
 // Returns catalog.ErrNotFound if no matching row exists.
-func (s *Store) Get(ctx context.Context, scope, system, kind, id string) (catalog.Item, error) {
+func (s *Store) Get(ctx context.Context, scope, system, itemType, id string) (catalog.Item, error) {
 	scope, err := catalog.ValidateScope(scope)
 	if err != nil {
 		return catalog.Item{}, err
 	}
-	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{System: system, Kind: kind, ID: id})
+	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{System: system, Type: itemType, ID: id})
 	if err != nil {
 		return catalog.Item{}, err
 	}
 	it, err := scanItem(s.pool.QueryRow(ctx,
 		`SELECT `+itemColumns+` FROM `+s.items+` WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`,
-		scope, ref.System, ref.Kind, ref.ID,
+		scope, ref.System, ref.Type, ref.ID,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Item{}, catalog.ErrNotFound
@@ -250,16 +250,28 @@ func (s *Store) Get(ctx context.Context, scope, system, kind, id string) (catalo
 	return it, nil
 }
 
-// List returns catalog items in scope matching filter, ordered newest
-// published_at first (NULLS LAST), updated_at DESC, system ASC, kind ASC, id ASC.
-func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+// List returns a cursor-paginated page of catalog items in scope matching
+// filter, ordered published_at DESC NULLS LAST, updated_at DESC, system ASC,
+// kind ASC, id ASC.
+func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
+	page := catalog.ItemPage{Items: []catalog.Item{}}
 	scope, err := catalog.ValidateScope(scope)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	f, err := catalog.ValidateListFilter(filter)
 	if err != nil {
-		return nil, err
+		return page, err
+	}
+
+	fp := catalog.ListFilterFingerprint(f)
+	var cur *catalog.ListCursor
+	if f.Cursor != "" {
+		c, cerr := catalog.DecodeListCursor(f.Cursor, scope, fp)
+		if cerr != nil {
+			return page, cerr
+		}
+		cur = &c
 	}
 
 	args := []any{scope}
@@ -271,8 +283,8 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	if f.System != "" {
 		where += ` AND system=` + arg(f.System)
 	}
-	if f.Kind != "" {
-		where += ` AND kind=` + arg(f.Kind)
+	if f.Type != "" {
+		where += ` AND kind=` + arg(f.Type)
 	}
 	if len(f.Tags) > 0 {
 		where += ` AND tags @> ` + arg(f.Tags) + `::text[]`
@@ -286,24 +298,46 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	if f.ActiveOnly {
 		where += ` AND active=true`
 	}
+	if cur != nil {
+		updArg := arg(cur.UpdatedAt)
+		sysArg := arg(cur.System)
+		typeArg := arg(cur.Type)
+		idArg := arg(cur.ID)
+		if cur.PublishedAt != nil {
+			pubArg := arg(*cur.PublishedAt)
+			where += ` AND (published_at IS NULL` +
+				` OR published_at < ` + pubArg + `::timestamptz` +
+				` OR (published_at = ` + pubArg + `::timestamptz AND updated_at < ` + updArg + `::timestamptz)` +
+				` OR (published_at = ` + pubArg + `::timestamptz AND updated_at = ` + updArg + `::timestamptz AND (system, kind, id) > (` + sysArg + `, ` + typeArg + `, ` + idArg + `)))`
+		} else {
+			where += ` AND published_at IS NULL` +
+				` AND (updated_at < ` + updArg + `::timestamptz` +
+				` OR (updated_at = ` + updArg + `::timestamptz AND (system, kind, id) > (` + sysArg + `, ` + typeArg + `, ` + idArg + `)))`
+		}
+	}
 
-	limitArg := arg(f.Limit)
-	offsetArg := arg(f.Offset)
+	limitArg := arg(f.Limit + 1)
 	rows, err := s.pool.Query(ctx,
-		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where+` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT `+limitArg+` OFFSET `+offsetArg,
+		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where+` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT `+limitArg,
 		args...,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: list: %w", err)
+		return page, fmt.Errorf("catalog: list: %w", err)
 	}
-	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
 		return scanItem(row)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("catalog: list scan: %w", err)
+		return page, fmt.Errorf("catalog: list scan: %w", err)
 	}
-	if out == nil {
-		out = []catalog.Item{}
+	if len(items) > f.Limit {
+		items = items[:f.Limit]
+		page.NextCursor = catalog.EncodeListCursor(scope, fp, items[f.Limit-1])
+		page.HasMore = true
 	}
-	return out, nil
+	if items == nil {
+		items = []catalog.Item{}
+	}
+	page.Items = items
+	return page, nil
 }

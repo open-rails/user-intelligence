@@ -40,30 +40,30 @@ func (m *memCatalog) Upsert(_ context.Context, scope string, items ...catalog.It
 			return err
 		}
 		v.Scope = scope
-		m.items[m.key(scope, v.System, v.Kind, v.ID)] = v
+		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
 	}
 	return nil
 }
 
 func (m *memCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
 	for _, r := range refs {
-		delete(m.items, m.key(scope, r.System, r.Kind, r.ID))
+		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
 	}
 	return nil
 }
 
-func (m *memCatalog) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
-	it, ok := m.items[m.key(scope, system, kind, id)]
+func (m *memCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
+	it, ok := m.items[m.key(scope, system, itemType, id)]
 	if !ok {
 		return catalog.Item{}, catalog.ErrNotFound
 	}
 	return it, nil
 }
 
-func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
 	f, err := catalog.ValidateListFilter(filter)
 	if err != nil {
-		return nil, err
+		return catalog.ItemPage{Items: []catalog.Item{}}, err
 	}
 	out := []catalog.Item{}
 	for _, it := range m.items {
@@ -73,7 +73,7 @@ func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFi
 		if f.System != "" && it.System != f.System {
 			continue
 		}
-		if f.Kind != "" && it.Kind != f.Kind {
+		if f.Type != "" && it.Type != f.Type {
 			continue
 		}
 		if f.Language != "" && it.Language != f.Language {
@@ -109,14 +109,12 @@ func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFi
 		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	if f.Offset >= len(out) {
-		return []catalog.Item{}, nil
-	}
-	out = out[f.Offset:]
+	hasMore := false
 	if len(out) > f.Limit {
 		out = out[:f.Limit]
+		hasMore = true
 	}
-	return out, nil
+	return catalog.ItemPage{Items: out, HasMore: hasMore}, nil
 }
 
 type memBehavior struct {
@@ -182,10 +180,10 @@ func TestBaselineRankingsPopularityAndFallback(t *testing.T) {
 	tNew := now.Add(-1 * 24 * time.Hour)
 
 	_ = cat.Upsert(t.Context(), testScope,
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_views", Title: "Views Only", Tags: []string{"art"}, PublishedAt: &tOld, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_fav", Title: "Favorited Hit", Tags: []string{"art"}, PublishedAt: &tMid, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_recent", Title: "Brand New", Tags: []string{"art"}, PublishedAt: &tNew, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_inactive", Title: "Hidden Draft", Tags: []string{"art"}, PublishedAt: &tNew, Active: false},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_views", Title: "Views Only", Tags: []string{"art"}, PublishedAt: &tOld, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_fav", Title: "Favorited Hit", Tags: []string{"art"}, PublishedAt: &tMid, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_recent", Title: "Brand New", Tags: []string{"art"}, PublishedAt: &tNew, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_inactive", Title: "Hidden Draft", Tags: []string{"art"}, PublishedAt: &tNew, Active: false},
 	)
 
 	// Record one favorite on g_fav (weight 3.0) and one view on g_views (weight 1.0),
@@ -211,7 +209,7 @@ func TestBaselineRankingsPopularityAndFallback(t *testing.T) {
 	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
 	res, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
 		System: "contentkit",
-		Kind:   "gallery",
+		Type:   "gallery",
 		Window: 7 * 24 * time.Hour,
 		Limit:  10,
 	})
@@ -241,10 +239,10 @@ func TestBaselineRecommendAffinityExcludeAndColdStart(t *testing.T) {
 	beh := &memBehavior{}
 
 	_ = cat.Upsert(t.Context(), testScope,
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_seen", Title: "Mecha One", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_creator_match", Title: "Mecha Sequel", Tags: []string{"mecha"}, Creators: []string{"studio-x"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_tag_match", Title: "Space Fleet", Tags: []string{"sci-fi"}, Creators: []string{"other"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_popular_romance", Title: "Popular Romance", Tags: []string{"romance"}, Creators: []string{"studio-r"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_seen", Title: "Mecha One", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_creator_match", Title: "Mecha Sequel", Tags: []string{"mecha"}, Creators: []string{"studio-x"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_tag_match", Title: "Space Fleet", Tags: []string{"sci-fi"}, Creators: []string{"other"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_popular_romance", Title: "Popular Romance", Tags: []string{"romance"}, Creators: []string{"studio-r"}, Active: true},
 	)
 
 	// Alice favorited g_seen (mecha + sci-fi + studio-x).
@@ -266,7 +264,7 @@ func TestBaselineRecommendAffinityExcludeAndColdStart(t *testing.T) {
 	res, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
 		UserID:      testAliceID,
 		System:      "contentkit",
-		Kind:        "gallery",
+		Type:        "gallery",
 		ExcludeSeen: true,
 		ExcludeIDs:  []string{"g_tag_match"},
 		Limit:       10,
@@ -286,10 +284,10 @@ func TestBaselineRecommendAffinityExcludeAndColdStart(t *testing.T) {
 
 	// Cold-start anonymous visitor falls back to popularity.
 	cold, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
-		VisitorToken: "cold_start_visitor_token_123456",
-		System:       "contentkit",
-		Kind:         "gallery",
-		Limit:        10,
+		AnonymousID: "cold_start_visitor_token_123456",
+		System:      "contentkit",
+		Type:        "gallery",
+		Limit:       10,
 	})
 	if err != nil {
 		t.Fatalf("Recommend cold-start: %v", err)
@@ -305,10 +303,10 @@ func TestBaselineSearchPersonalizedBoost(t *testing.T) {
 	beh := &memBehavior{}
 
 	_ = cat.Upsert(t.Context(), testScope,
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_dragon_fantasy", Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"akira"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_dragon_mecha", Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_seed", Title: "Mecha Zero", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
-		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_unrelated", Title: "Cooking Basics", Tags: []string{"food"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_dragon_fantasy", Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"akira"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_dragon_mecha", Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_seed", Title: "Mecha Zero", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unrelated", Title: "Cooking Basics", Tags: []string{"food"}, Active: true},
 	)
 
 	// Alice loves mecha/sora.

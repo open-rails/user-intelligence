@@ -13,7 +13,7 @@ func TestValidateItem(t *testing.T) {
 	in := Item{
 		Scope:       "  site-main ",
 		System:      "contentkit",
-		Kind:        "gallery",
+		Type:        "gallery",
 		ID:          "gal_001",
 		Title:       "  Starlight Anthology  ",
 		Description: "  Collection of sci-fi shorts  ",
@@ -50,6 +50,15 @@ func TestValidateItem(t *testing.T) {
 	if got.Metadata["pages"] != 42 {
 		t.Fatalf("metadata was not cloned: %+v", got.Metadata)
 	}
+
+	// Omitted System and Type default to "catalog" / "item" for simple SaaS callers.
+	simple, err := ValidateItem(Item{ID: "sku_1", Title: "Widget", Tags: []string{"featured"}})
+	if err != nil {
+		t.Fatalf("ValidateItem simple: %v", err)
+	}
+	if simple.System != DefaultSystem || simple.Type != DefaultType {
+		t.Fatalf("expected defaults (%q, %q), got (%q, %q)", DefaultSystem, DefaultType, simple.System, simple.Type)
+	}
 }
 
 func TestValidateItemErrors(t *testing.T) {
@@ -58,13 +67,13 @@ func TestValidateItemErrors(t *testing.T) {
 		name string
 		item Item
 	}{
-		{name: "bad system", item: Item{System: "BadSystem", Kind: "gallery", ID: "1", Title: "T"}},
-		{name: "bad kind", item: Item{System: "contentkit", Kind: "123", ID: "1", Title: "T"}},
-		{name: "empty id", item: Item{System: "contentkit", Kind: "gallery", ID: "  ", Title: "T"}},
-		{name: "empty title", item: Item{System: "contentkit", Kind: "gallery", ID: "1", Title: "  "}},
-		{name: "nul in title", item: Item{System: "contentkit", Kind: "gallery", ID: "1", Title: "bad\x00title"}},
-		{name: "zero published_at", item: Item{System: "contentkit", Kind: "gallery", ID: "1", Title: "T", PublishedAt: &zero}},
-		{name: "oversized metadata", item: Item{System: "contentkit", Kind: "gallery", ID: "1", Title: "T", Metadata: map[string]any{"blob": strings.Repeat("x", MaxMetadataBytes+10)}}},
+		{name: "bad system", item: Item{System: "BadSystem", Type: "gallery", ID: "1", Title: "T"}},
+		{name: "bad type", item: Item{System: "contentkit", Type: "123", ID: "1", Title: "T"}},
+		{name: "empty id", item: Item{System: "contentkit", Type: "gallery", ID: "  ", Title: "T"}},
+		{name: "empty title", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "  "}},
+		{name: "nul in title", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "bad\x00title"}},
+		{name: "zero published_at", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", PublishedAt: &zero}},
+		{name: "oversized metadata", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", Metadata: map[string]any{"blob": strings.Repeat("x", MaxMetadataBytes+10)}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,11 +86,15 @@ func TestValidateItemErrors(t *testing.T) {
 }
 
 func TestValidateDeleteRefAndListFilter(t *testing.T) {
-	ref, err := ValidateDeleteRef(DeleteRef{System: "contentkit", Kind: "gallery", ID: " gal_1 "})
+	ref, err := ValidateDeleteRef(DeleteRef{System: "contentkit", Type: "gallery", ID: " gal_1 "})
 	if err != nil || ref.ID != "gal_1" {
 		t.Fatalf("ValidateDeleteRef: %+v, err=%v", ref, err)
 	}
-	if _, err := ValidateDeleteRef(DeleteRef{System: "bad!", Kind: "gallery", ID: "1"}); !errors.Is(err, ErrInvalid) {
+	defRef, err := ValidateDeleteRef(DeleteRef{ID: "sku_1"})
+	if err != nil || defRef.System != DefaultSystem || defRef.Type != DefaultType || defRef.ID != "sku_1" {
+		t.Fatalf("ValidateDeleteRef defaults: %+v, err=%v", defRef, err)
+	}
+	if _, err := ValidateDeleteRef(DeleteRef{System: "bad!", Type: "gallery", ID: "1"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for bad system, got %v", err)
 	}
 
@@ -95,7 +108,7 @@ func TestValidateDeleteRefAndListFilter(t *testing.T) {
 	if _, err := ValidateListFilter(ListFilter{Limit: MaxListLimit + 1}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for excessive limit, got %v", err)
 	}
-	if _, err := ValidateListFilter(ListFilter{Offset: -1}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("expected ErrInvalid for negative offset, got %v", err)
+	if _, err := ValidateListFilter(ListFilter{Cursor: strings.Repeat("a", 1025)}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for oversized cursor, got %v", err)
 	}
 }

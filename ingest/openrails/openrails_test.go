@@ -22,11 +22,11 @@ import (
 type mockSink struct {
 	behaviors  []behavior.EventInput
 	profiles   []client.ProfileUpsert
-	behaviorFn func(context.Context, ...behavior.EventInput) ([]behavior.Event, error)
+	behaviorFn func(context.Context, ...behavior.EventInput) (client.EventBatchResult, error)
 	profileFn  func(context.Context, client.ProfileUpsert) (profiles.Profile, error)
 }
 
-func (m *mockSink) RecordBehavior(ctx context.Context, events ...behavior.EventInput) ([]behavior.Event, error) {
+func (m *mockSink) RecordEvents(ctx context.Context, events ...behavior.EventInput) (client.EventBatchResult, error) {
 	m.behaviors = append(m.behaviors, events...)
 	if m.behaviorFn != nil {
 		return m.behaviorFn(ctx, events...)
@@ -45,7 +45,11 @@ func (m *mockSink) RecordBehavior(ctx context.Context, events ...behavior.EventI
 			OccurredAt:     e.OccurredAt,
 		}
 	}
-	return out, nil
+	return client.EventBatchResult{
+		Accepted: len(out),
+		Rejected: []client.BatchRejection{},
+		Events:   out,
+	}, nil
 }
 
 func (m *mockSink) UpsertProfile(ctx context.Context, p client.ProfileUpsert) (profiles.Profile, error) {

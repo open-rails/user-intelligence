@@ -19,7 +19,7 @@ type stubStore struct {
 	}
 	voteCalls []VoteInput
 
-	listResult []Question
+	listResult QuestionPage
 	listErr    error
 	getResult  Question
 	getErr     error
@@ -27,7 +27,7 @@ type stubStore struct {
 	voteErr    error
 }
 
-func (s *stubStore) ListQuestions(_ context.Context, opts ListQuestionsOptions) ([]Question, error) {
+func (s *stubStore) ListQuestions(_ context.Context, opts ListQuestionsOptions) (QuestionPage, error) {
 	s.listOpts = append(s.listOpts, opts)
 	return s.listResult, s.listErr
 }
@@ -86,7 +86,7 @@ func decodeErrCode(t *testing.T, rr *httptest.ResponseRecorder) string {
 
 func TestHandlerListAndGetQuestions(t *testing.T) {
 	st := &stubStore{
-		listResult: []Question{{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, IsActive: true, Options: []Option{}, ViewerChoices: []string{}}},
+		listResult: QuestionPage{Items: []Question{{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, IsActive: true, Options: []Option{}, ViewerChoices: []string{}}}},
 		getResult:  Question{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
 	}
 	var currentUser string
@@ -94,10 +94,14 @@ func TestHandlerListAndGetQuestions(t *testing.T) {
 		return Viewer{Scope: "site-main", UserID: currentUser}, nil
 	})
 
-	// Anonymous list with language, subject, and visitor_id.
-	rr := getReq(h, "/questions?language=en&subject_system=contentkit&subject_type=post&subject_id=post_9&visitor_id=vis-1")
+	// Anonymous list with language, subject, and anonymous_id.
+	rr := getReq(h, "/questions?language=en&subject_system=contentkit&subject_type=post&subject_id=post_9&anonymous_id=vis-1")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /questions: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var listResp QuestionPage
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil || len(listResp.Items) != 1 || listResp.HasMore || listResp.NextCursor != "" {
+		t.Fatalf("GET /questions envelope: %+v err=%v body=%s", listResp, err, rr.Body.String())
 	}
 	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", cc)
@@ -109,7 +113,7 @@ func TestHandlerListAndGetQuestions(t *testing.T) {
 	if gotOpts.Language != "en" || gotOpts.Subject == nil || gotOpts.Subject.System != "contentkit" || gotOpts.Subject.Type != "post" || gotOpts.Subject.ID != "post_9" {
 		t.Fatalf("unexpected list opts: %+v", gotOpts)
 	}
-	if gotOpts.Viewer.UserID != "" || gotOpts.Viewer.VisitorToken != "vis-1" {
+	if gotOpts.Viewer.UserID != "" || gotOpts.Viewer.AnonymousID != "vis-1" {
 		t.Fatalf("unexpected anonymous viewer ref: %+v", gotOpts.Viewer)
 	}
 
@@ -119,14 +123,14 @@ func TestHandlerListAndGetQuestions(t *testing.T) {
 		t.Fatalf("partial subject: status=%d body=%s", rr.Code, rr.Body.String())
 	}
 
-	// Authenticated GET /questions/{id} prefers UserID over visitor_id query param.
+	// Authenticated GET /questions/{id} prefers UserID over anonymous_id query param.
 	currentUser = testUserA
-	rr = getReq(h, "/questions/"+testQID+"?visitor_id=ignored-vis")
+	rr = getReq(h, "/questions/"+testQID+"?anonymous_id=ignored-vis")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /questions/{id}: status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	if len(st.getCalls) != 1 || st.getCalls[0].viewer.UserID != testUserA || st.getCalls[0].viewer.VisitorToken != "" {
-		t.Fatalf("authenticated viewer ref leaked visitor_id: %+v", st.getCalls)
+	if len(st.getCalls) != 1 || st.getCalls[0].viewer.UserID != testUserA || st.getCalls[0].viewer.AnonymousID != "" {
+		t.Fatalf("authenticated viewer ref leaked anonymous_id: %+v", st.getCalls)
 	}
 }
 
@@ -141,8 +145,8 @@ func TestHandlerVoteOptionIDAndOptionIDsAndErrors(t *testing.T) {
 
 	// Multi-select option_ids[] as anonymous visitor.
 	rr := postJSON(h, "/questions/"+testQID+"/vote", map[string]any{
-		"option_ids": []string{testOpt1, testOpt2},
-		"visitor_id": "vis-42",
+		"option_ids":   []string{testOpt1, testOpt2},
+		"anonymous_id": "vis-42",
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST multi-select vote: status=%d body=%s", rr.Code, rr.Body.String())
@@ -150,21 +154,21 @@ func TestHandlerVoteOptionIDAndOptionIDsAndErrors(t *testing.T) {
 	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", cc)
 	}
-	if len(st.voteCalls) != 1 || !slices.Equal(st.voteCalls[0].OptionIDs, []string{testOpt1, testOpt2}) || st.voteCalls[0].VisitorToken != "vis-42" {
+	if len(st.voteCalls) != 1 || !slices.Equal(st.voteCalls[0].OptionIDs, []string{testOpt1, testOpt2}) || st.voteCalls[0].AnonymousID != "vis-42" {
 		t.Fatalf("unexpected multi-select vote call: %+v", st.voteCalls)
 	}
 
-	// Single-select backwards-compatible option_id as signed-in user (ignores visitor_id).
+	// Single-select backwards-compatible option_id as signed-in user (ignores anonymous_id).
 	currentUser = testUserA
 	rr = postJSON(h, "/questions/"+testQID+"/vote", map[string]any{
-		"option_id":  testOpt3,
-		"visitor_id": "vis-ignored",
+		"option_id":    testOpt3,
+		"anonymous_id": "vis-ignored",
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST single option_id vote: status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	last := st.voteCalls[len(st.voteCalls)-1]
-	if !slices.Equal(last.OptionIDs, []string{testOpt3}) || last.UserID != testUserA || last.VisitorToken != "" {
+	if !slices.Equal(last.OptionIDs, []string{testOpt3}) || last.UserID != testUserA || last.AnonymousID != "" {
 		t.Fatalf("unexpected single-select vote call: %+v", last)
 	}
 
@@ -293,9 +297,9 @@ func TestHandlerDraftFutureAndClosedVisibility(t *testing.T) {
 	}
 }
 
-func TestHandlerVisitorIDHeaderPrecedence(t *testing.T) {
+func TestHandlerAnonymousIDHeaderPrecedence(t *testing.T) {
 	st := &stubStore{
-		listResult: []Question{},
+		listResult: QuestionPage{Items: []Question{}},
 		getResult:  Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
 		voteResult: Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
 	}
@@ -304,44 +308,44 @@ func TestHandlerVisitorIDHeaderPrecedence(t *testing.T) {
 		return Viewer{Scope: "site-main", UserID: currentUser}, nil
 	})
 
-	// Header X-Visitor-Id takes precedence over ?visitor_id= query param.
-	req := httptest.NewRequest(http.MethodGet, "/questions?visitor_id=from-query", nil)
-	req.Header.Set(HeaderVisitorID, "from-header")
+	// Header X-Anonymous-Id takes precedence over ?anonymous_id= query param.
+	req := httptest.NewRequest(http.MethodGet, "/questions?anonymous_id=from-query", nil)
+	req.Header.Set(HeaderAnonymousID, "from-header")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /questions: status=%d", rr.Code)
 	}
-	if st.listOpts[0].Viewer.VisitorToken != "from-header" {
-		t.Fatalf("list ViewerToken = %q, want from-header", st.listOpts[0].Viewer.VisitorToken)
+	if st.listOpts[0].Viewer.AnonymousID != "from-header" {
+		t.Fatalf("list AnonymousID = %q, want from-header", st.listOpts[0].Viewer.AnonymousID)
 	}
 
-	// GET /questions/{id} reads X-Visitor-Id header cleanly without query param.
+	// GET /questions/{id} reads X-Anonymous-Id header cleanly without query param.
 	req = httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
-	req.Header.Set(HeaderVisitorID, "from-header-get")
+	req.Header.Set(HeaderAnonymousID, "from-header-get")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || st.getCalls[0].viewer.VisitorToken != "from-header-get" {
+	if rr.Code != http.StatusOK || st.getCalls[0].viewer.AnonymousID != "from-header-get" {
 		t.Fatalf("GET /questions/{id}: status=%d viewer=%+v", rr.Code, st.getCalls)
 	}
 
-	// POST /questions/{id}/vote falls back to X-Visitor-Id when body omits visitor_id.
+	// POST /questions/{id}/vote falls back to X-Anonymous-Id when body omits anonymous_id.
 	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/vote", bytes.NewBufferString(`{"option_ids":["`+testOpt1+`"]}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(HeaderVisitorID, "from-header-vote")
+	req.Header.Set(HeaderAnonymousID, "from-header-vote")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || st.voteCalls[0].VisitorToken != "from-header-vote" {
+	if rr.Code != http.StatusOK || st.voteCalls[0].AnonymousID != "from-header-vote" {
 		t.Fatalf("POST vote header fallback: status=%d calls=%+v body=%s", rr.Code, st.voteCalls, rr.Body.String())
 	}
 
-	// Signed-in user ignores X-Visitor-Id header.
+	// Signed-in user ignores X-Anonymous-Id header.
 	currentUser = testUserA
 	req = httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
-	req.Header.Set(HeaderVisitorID, "ignored-when-signed-in")
+	req.Header.Set(HeaderAnonymousID, "ignored-when-signed-in")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || st.getCalls[1].viewer.UserID != testUserA || st.getCalls[1].viewer.VisitorToken != "" {
-		t.Fatalf("signed-in GET leaked header visitor token: %+v", st.getCalls[1].viewer)
+	if rr.Code != http.StatusOK || st.getCalls[1].viewer.UserID != testUserA || st.getCalls[1].viewer.AnonymousID != "" {
+		t.Fatalf("signed-in GET leaked header anonymous_id: %+v", st.getCalls[1].viewer)
 	}
 }

@@ -17,13 +17,13 @@ type Role string
 
 const (
 	// RoleService grants host backend server-to-server access across customer
-	// endpoints and acting on behalf of a user via X-UI-User-Id / X-UI-Visitor-Id.
+	// endpoints and acting on behalf of a user via X-UI-User-Id / X-UI-Anonymous-Id.
 	RoleService Role = "service"
-	// RoleIngest grants browser/edge telemetry ingest access for behavior,
-	// journey, and public poll endpoints.
+	// RoleIngest grants browser/edge telemetry ingest access for events,
+	// identify, and public poll endpoints.
 	RoleIngest Role = "ingest"
-	// RoleAdmin grants operator/admin access (admin polls, feedback listing,
-	// outbox analytics, profile management/erasure, funnel evaluation).
+	// RoleAdmin grants operator/admin access (polls management, feedback listing,
+	// outreach analytics, profile management/erasure, funnel evaluation).
 	RoleAdmin Role = "admin"
 )
 
@@ -42,7 +42,7 @@ const (
 	HeaderExpectedScope = "X-UI-Expected-Scope"
 	HeaderBoundScope    = "X-UI-Bound-Scope"
 	HeaderUserID        = "X-UI-User-Id"
-	HeaderVisitorID     = "X-UI-Visitor-Id"
+	HeaderAnonymousID   = "X-UI-Anonymous-Id"
 )
 
 // Wire error codes returned in {"error":{"code":"...","message":"..."}}.

@@ -283,7 +283,8 @@ type ListOptions struct {
 // Page is a bounded page; NextCursor is empty at the end of a current scan.
 type Page struct {
 	Items      []Item `json:"items"`
-	NextCursor string `json:"next_cursor,omitempty"`
+	NextCursor string `json:"next_cursor"`
+	HasMore    bool   `json:"has_more"`
 }
 
 // Reader is a recipient-scoped inbox. Callers supply an authorized recipient.

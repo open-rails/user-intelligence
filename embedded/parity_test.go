@@ -369,6 +369,69 @@ func (m *parityMemoryStore) ListSubjectEvents(_ context.Context, scope string, o
 	return m.filterEventsLocked(scope, opts, func(ev behavior.Event) bool { return ev.Subject != nil }), nil
 }
 
+func (m *parityMemoryStore) ListEventsPage(_ context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	norm, err := behavior.ValidateListEventsOptions(scope, opts)
+	if err != nil {
+		return behavior.EventPage{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matched := make([]behavior.Event, 0, len(m.behavior))
+	for _, ev := range m.behavior {
+		if ev.Scope != norm.Scope {
+			continue
+		}
+		if norm.UserID != "" && ev.UserID != norm.UserID {
+			continue
+		}
+		if len(norm.Events) > 0 && !slices.Contains(norm.Events, ev.Event) {
+			continue
+		}
+		if norm.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != norm.SubjectSystem) {
+			continue
+		}
+		if norm.SubjectType != "" && (ev.Subject == nil || ev.Subject.Type != norm.SubjectType) {
+			continue
+		}
+		if norm.SubjectID != "" && (ev.Subject == nil || ev.Subject.ID != norm.SubjectID) {
+			continue
+		}
+		if norm.Surface != "" && ev.Surface != norm.Surface {
+			continue
+		}
+		if !norm.Since.IsZero() && ev.OccurredAt.Before(norm.Since) {
+			continue
+		}
+		if !norm.Before.IsZero() && !ev.OccurredAt.Before(norm.Before) {
+			continue
+		}
+		if norm.Cursor != nil {
+			if ev.OccurredAt.After(norm.Cursor.At) {
+				continue
+			}
+			if ev.OccurredAt.Equal(norm.Cursor.At) && ev.ID >= norm.Cursor.ID {
+				continue
+			}
+		}
+		matched = append(matched, ev)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	page := behavior.EventPage{Items: []behavior.Event{}}
+	if len(matched) > norm.Limit {
+		page.HasMore = true
+		matched = matched[:norm.Limit]
+		last := matched[len(matched)-1]
+		page.NextCursor = behavior.EncodeEventCursor(norm.Scope, norm.Filter, last.OccurredAt, last.ID)
+	}
+	page.Items = append(page.Items, matched...)
+	return page, nil
+}
+
 func (m *parityMemoryStore) RecentSubjects(_ context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -562,8 +625,8 @@ func (m *parityMemoryStore) RunPruner(ctx context.Context, _ time.Duration) erro
 
 type parityCatalog struct{ m *parityMemoryStore }
 
-func (c parityCatalog) key(scope, system, kind, id string) string {
-	return scope + "|" + system + "|" + kind + "|" + id
+func (c parityCatalog) key(scope, system, itemType, id string) string {
+	return scope + "|" + system + "|" + itemType + "|" + id
 }
 
 func (c parityCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
@@ -581,7 +644,7 @@ func (c parityCatalog) Upsert(_ context.Context, scope string, items ...catalog.
 		}
 		v.Scope = scope
 		v.UpdatedAt = now
-		c.m.catalog[c.key(scope, v.System, v.Kind, v.ID)] = v
+		c.m.catalog[c.key(scope, v.System, v.Type, v.ID)] = v
 	}
 	return nil
 }
@@ -598,25 +661,86 @@ func (c parityCatalog) Delete(_ context.Context, scope string, refs ...catalog.D
 		if err != nil {
 			return err
 		}
-		delete(c.m.catalog, c.key(scope, r.System, r.Kind, r.ID))
+		delete(c.m.catalog, c.key(scope, r.System, r.Type, r.ID))
 	}
 	return nil
 }
 
-func (c parityCatalog) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
+func (c parityCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
-	it, ok := c.m.catalog[c.key(scope, system, kind, id)]
+	it, ok := c.m.catalog[c.key(scope, system, itemType, id)]
 	if !ok {
 		return catalog.Item{}, catalog.ErrNotFound
 	}
 	return it, nil
 }
 
-func (c parityCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+func compareCatalogOrder(a, b catalog.Item) int {
+	// published_at DESC NULLS LAST, updated_at DESC, system ASC, type ASC, id ASC
+	switch {
+	case a.PublishedAt != nil && b.PublishedAt == nil:
+		return -1
+	case a.PublishedAt == nil && b.PublishedAt != nil:
+		return 1
+	case a.PublishedAt != nil && b.PublishedAt != nil:
+		if !a.PublishedAt.Equal(*b.PublishedAt) {
+			if a.PublishedAt.After(*b.PublishedAt) {
+				return -1
+			}
+			return 1
+		}
+	}
+	if !a.UpdatedAt.Equal(b.UpdatedAt) {
+		if a.UpdatedAt.After(b.UpdatedAt) {
+			return -1
+		}
+		return 1
+	}
+	if a.System != b.System {
+		if a.System < b.System {
+			return -1
+		}
+		return 1
+	}
+	if a.Type != b.Type {
+		if a.Type < b.Type {
+			return -1
+		}
+		return 1
+	}
+	if a.ID != b.ID {
+		if a.ID < b.ID {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func (c parityCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return catalog.ItemPage{}, err
+	}
 	f, err := catalog.ValidateListFilter(filter)
 	if err != nil {
-		return nil, err
+		return catalog.ItemPage{}, err
+	}
+	fp := catalog.ListFilterFingerprint(f)
+	var curItem *catalog.Item
+	if f.Cursor != "" {
+		dec, derr := catalog.DecodeListCursor(f.Cursor, scope, fp)
+		if derr != nil {
+			return catalog.ItemPage{}, derr
+		}
+		curItem = &catalog.Item{
+			PublishedAt: dec.PublishedAt,
+			UpdatedAt:   dec.UpdatedAt,
+			System:      dec.System,
+			Type:        dec.Type,
+			ID:          dec.ID,
+		}
 	}
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
@@ -628,7 +752,7 @@ func (c parityCatalog) List(_ context.Context, scope string, filter catalog.List
 		if f.System != "" && it.System != f.System {
 			continue
 		}
-		if f.Kind != "" && it.Kind != f.Kind {
+		if f.Type != "" && it.Type != f.Type {
 			continue
 		}
 		if f.Language != "" && it.Language != f.Language {
@@ -661,17 +785,20 @@ func (c parityCatalog) List(_ context.Context, scope string, filter catalog.List
 				continue
 			}
 		}
+		if curItem != nil && compareCatalogOrder(it, *curItem) <= 0 {
+			continue
+		}
 		out = append(out, it)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	if f.Offset >= len(out) {
-		return []catalog.Item{}, nil
-	}
-	out = out[f.Offset:]
+	sort.Slice(out, func(i, j int) bool { return compareCatalogOrder(out[i], out[j]) < 0 })
+	page := catalog.ItemPage{Items: []catalog.Item{}}
 	if len(out) > f.Limit {
+		page.HasMore = true
 		out = out[:f.Limit]
+		page.NextCursor = catalog.EncodeListCursor(scope, fp, out[len(out)-1])
 	}
-	return out, nil
+	page.Items = append(page.Items, out...)
+	return page, nil
 }
 
 // --- Feedback ---
@@ -731,9 +858,13 @@ func (p parityPolls) CreateQuestion(_ context.Context, in polls.CreateQuestionIn
 		opts[i] = polls.Option{ID: uuid.NewString(), QuestionID: qid, Label: o.Label, Position: i}
 	}
 	now := p.m.now().UTC()
+	liveAt := in.LiveAt
+	if liveAt.IsZero() {
+		liveAt = now
+	}
 	q := polls.Question{
 		ID: qid, Scope: in.Scope, Question: in.Question, Language: in.Language,
-		MaxChoices: in.MaxChoices, IsActive: *in.IsActive, LiveAt: now,
+		MaxChoices: in.MaxChoices, IsActive: *in.IsActive, LiveAt: liveAt, ClosesAt: in.ClosesAt,
 		Options: opts, ViewerChoices: []string{}, CreatedAt: now, UpdatedAt: now,
 	}
 	p.m.questions[qid] = q
@@ -754,16 +885,70 @@ func (p parityPolls) CloseQuestion(_ context.Context, scope, qid string) (polls.
 	return q, nil
 }
 
-func (p parityPolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+func (p parityPolls) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
+	scope, err := polls.ValidateScope(opts.Scope)
+	if err != nil {
+		return polls.QuestionPage{}, err
+	}
+	opts.Scope = scope
+	if opts.Limit < 0 || opts.Limit > polls.MaxListLimit {
+		return polls.QuestionPage{}, polls.ErrInvalid
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = polls.DefaultListLimit
+	}
+	fp := polls.QuestionFilterFingerprint(opts.Language, opts.Subject, opts.IncludeClosed, opts.IncludeInactive)
+	var cur *polls.QuestionCursor
+	if rawCur := strings.TrimSpace(opts.Cursor); rawCur != "" {
+		dec, derr := polls.DecodeQuestionCursor(rawCur, scope, fp)
+		if derr != nil {
+			return polls.QuestionPage{}, derr
+		}
+		cur = &dec
+	}
 	p.m.mu.Lock()
 	defer p.m.mu.Unlock()
+	now := p.m.now().UTC()
 	out := []polls.Question{}
 	for _, q := range p.m.questions {
-		if q.Scope == opts.Scope {
-			out = append(out, q)
+		if q.Scope != scope {
+			continue
 		}
+		if opts.Language != "" && q.Language != opts.Language {
+			continue
+		}
+		if !opts.IncludeInactive && (!q.IsActive || q.LiveAt.After(now)) {
+			continue
+		}
+		if !opts.IncludeClosed && q.ClosesAt != nil && !q.ClosesAt.After(now) {
+			continue
+		}
+		if cur != nil {
+			if q.LiveAt.After(cur.LiveAt) {
+				continue
+			}
+			if q.LiveAt.Equal(cur.LiveAt) && q.ID >= cur.ID {
+				continue
+			}
+		}
+		out = append(out, q)
 	}
-	return out, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LiveAt.Equal(out[j].LiveAt) {
+			return out[i].LiveAt.After(out[j].LiveAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	page := polls.QuestionPage{Items: []polls.Question{}}
+	if len(out) > limit {
+		page.HasMore = true
+		out = out[:limit]
+		last := out[len(out)-1]
+		page.NextCursor = polls.EncodeQuestionCursor(scope, fp, last.LiveAt, last.ID)
+	}
+	page.Items = append(page.Items, out...)
+	return page, nil
 }
 
 func (p parityPolls) GetQuestion(_ context.Context, scope, qid string, _ polls.ViewerRef) (polls.Question, error) {
@@ -1176,38 +1361,50 @@ func (m *parityMemoryStore) IsSuppressedLedger(_ context.Context, scope, channel
 // paritySnapshot captures deterministic contract outputs from running
 // runClientParitySuite so embedded and remote runs can be compared directly.
 type paritySnapshot struct {
-	ProfilePlan      string
-	ProfileTimezone  string
-	Backfilled       int64
-	BehaviorCount    int
-	SummaryTotal     int64
-	Rankings         []recommend.RankedItem
-	RankingsAfterDel []recommend.RankedItem
-	Recommendations  []recommend.RankedItem
-	SearchAnon       []recommend.RankedItem
-	SearchAlice      []recommend.RankedItem
-	SearchNoResults  []behavior.NoResultQuery
-	SearchSummary    behavior.SearchAnalyticsSummary
-	FeedbackText     string
-	PollTotalVoters  int64
-	PollClosed       bool
-	Deliverability   client.DeliverabilityIngestResult
-	ActiveSups       int
-	LiftedCount      int64
-	ErasedSups       int
-	ErasedBehavior   int
-	ErasedFeedback   string
-	SegmentUserIDs   []string
-	DispSupDecision  string
-	DispSupReason    string
-	DispQDecision    string
-	CtxEmailSup      bool
-	CtxDiscordElig   bool
-	CtxDeliveryCount int
-	CtxRecCount      int
-	MergedTimezone   string
-	MergedSMSConsent bool
-	MergedLegacy     any
+	ProfilePlan            string
+	ProfileTimezone        string
+	Backfilled             int64
+	BehaviorCount          int
+	EventPagedTotal        int
+	EventPartialAccepted   int
+	EventPartialRejIdx     []int
+	EventAllRejErrored     bool
+	EventAllRejCount       int
+	CatalogPartialAccepted int
+	CatalogPartialRejIdx   []int
+	CatalogAllRejErrored   bool
+	DeletePartialAccepted  int
+	DeletePartialRejIdx    []int
+	SummaryTotal           int64
+	Rankings               []recommend.RankedItem
+	RankingsAfterDel       []recommend.RankedItem
+	Recommendations        []recommend.RankedItem
+	SearchAnon             []recommend.RankedItem
+	SearchAlice            []recommend.RankedItem
+	SearchNoResults        []behavior.NoResultQuery
+	SearchSummary          behavior.SearchAnalyticsSummary
+	FeedbackText           string
+	FeedbackHasMore        bool
+	PollPagedTotal         int
+	PollTotalVoters        int64
+	PollClosed             bool
+	Deliverability         client.DeliverabilityIngestResult
+	ActiveSups             int
+	LiftedCount            int64
+	ErasedSups             int
+	ErasedBehavior         int
+	ErasedFeedback         string
+	SegmentUserIDs         []string
+	DispSupDecision        string
+	DispSupReason          string
+	DispQDecision          string
+	CtxEmailSup            bool
+	CtxDiscordElig         bool
+	CtxDeliveryCount       int
+	CtxRecCount            int
+	MergedTimezone         string
+	MergedSMSConsent       bool
+	MergedLegacy           any
 }
 
 func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) paritySnapshot {
@@ -1240,49 +1437,58 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("GetProfile: %+v, err=%v", gotProf, err)
 	}
 
-	// 2. UpsertCatalogItems.
+	// 2. UpsertCatalogItems (including partial-failure and all-rejected parity).
 	tOld := fixedNow.Add(-5 * 24 * time.Hour)
 	tNew := fixedNow.Add(-1 * 24 * time.Hour)
-	if err := c.UpsertCatalogItems(ctx,
+	upRes, err := c.UpsertCatalogItems(ctx,
 		catalog.Item{
-			System: "contentkit", Kind: "gallery", ID: "g_mecha_1",
+			System: "contentkit", Type: "gallery", ID: "g_mecha_1",
 			Title: "Mecha Dawn", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"},
 			Language: "en", PublishedAt: &tOld, Active: true,
 		},
 		catalog.Item{
-			System: "contentkit", Kind: "gallery", ID: "g_mecha_2",
+			System: "contentkit", Type: "gallery", ID: "g_mecha_2",
 			Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"studio-x"},
 			Language: "en", PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
-			System: "contentkit", Kind: "gallery", ID: "g_fantasy_1",
+			System: "contentkit", Type: "gallery", ID: "g_fantasy_1",
 			Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"studio-f"},
 			Language: "en", PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
-			System: "contentkit", Kind: "gallery", ID: "g_temp",
+			System: "contentkit", Type: "gallery", ID: "g_temp",
 			Title: "Temporary Item", Tags: []string{"temp"}, Active: true,
 		},
-	); err != nil {
-		t.Fatalf("UpsertCatalogItems: %v", err)
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_bad_no_title",
+			Title: "", Active: true,
+		},
+	)
+	if err != nil || upRes.Accepted != 4 || len(upRes.Rejected) != 1 || upRes.Rejected[0].Index != 4 {
+		t.Fatalf("UpsertCatalogItems partial: %+v, err=%v", upRes, err)
+	}
+	allRejCat, allRejCatErr := c.UpsertCatalogItems(ctx, catalog.Item{ID: "", Title: ""})
+	if allRejCatErr == nil || allRejCat.Accepted != 0 || len(allRejCat.Rejected) != 1 {
+		t.Fatalf("UpsertCatalogItems all-rejected: res=%+v err=%v", allRejCat, allRejCatErr)
 	}
 
-	// 3. RecordBehavior / IdentifyBehavior / ListUserBehavior / UserBehaviorSummary.
+	// 3. RecordEvent / RecordEvents / Identify / ListEvents / ProfileSummary.
 	visTok := "parity_visitor_token_1234567890"
-	rec1, err := c.RecordBehavior(ctx, behavior.EventInput{
+	rec1, err := c.RecordEvent(ctx, behavior.EventInput{
 		Event:       behavior.KindContentFavorited,
 		AnonymousID: visTok,
 		Subject:     &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_mecha_1"},
 		OccurredAt:  fixedNow.Add(-2 * time.Hour),
 	})
-	if err != nil || len(rec1) != 1 {
-		t.Fatalf("RecordBehavior single: %+v, err=%v", rec1, err)
+	if err != nil || rec1.ID == "" {
+		t.Fatalf("RecordEvent single: %+v, err=%v", rec1, err)
 	}
-	backfilled, err := c.IdentifyBehavior(ctx, visTok, parityAliceID)
+	backfilled, err := c.Identify(ctx, visTok, parityAliceID)
 	if err != nil || backfilled != 1 {
-		t.Fatalf("IdentifyBehavior: backfilled=%d err=%v", backfilled, err)
+		t.Fatalf("Identify: backfilled=%d err=%v", backfilled, err)
 	}
-	rec2, err := c.RecordBehavior(ctx,
+	rec2, err := c.RecordEvents(ctx,
 		behavior.EventInput{
 			Event: behavior.KindContentCompleted, UserID: parityAliceID,
 			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_mecha_1"},
@@ -1296,7 +1502,7 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		behavior.EventInput{
 			Event: behavior.KindCheckoutCompleted, UserID: parityBobID,
 			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_fantasy_1"},
-			OccurredAt: fixedNow.Add(-15 * time.Minute),
+			OccurredAt: fixedNow.Add(-30 * time.Minute), // same timestamp to verify composite (occurred_at, id) cursor
 		},
 		behavior.EventInput{
 			Event:       behavior.KindSearchPerformed,
@@ -1323,16 +1529,61 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 			OccurredAt:  fixedNow.Add(-10 * time.Minute),
 		},
 	)
-	if err != nil || len(rec2) != 6 {
-		t.Fatalf("RecordBehavior batch: %+v, err=%v", rec2, err)
+	if err != nil || rec2.Accepted != 6 || len(rec2.Events) != 6 || len(rec2.Rejected) != 0 {
+		t.Fatalf("RecordEvents batch: %+v, err=%v", rec2, err)
 	}
-	behPage, err := c.ListUserBehavior(ctx, parityAliceID, client.BehaviorListOptions{Limit: 10})
-	if err != nil || len(behPage.Events) != 2 {
-		t.Fatalf("ListUserBehavior: %+v, err=%v", behPage, err)
+	// Partial-batch and all-rejected event parity.
+	partialEvRes, err := c.RecordEvents(ctx,
+		behavior.EventInput{Event: "page_viewed", UserID: parityBobID, OccurredAt: fixedNow.Add(-9 * time.Minute)},
+		behavior.EventInput{Event: "INVALID EVENT", UserID: parityBobID},
+	)
+	if err != nil || partialEvRes.Accepted != 1 || len(partialEvRes.Rejected) != 1 || partialEvRes.Rejected[0].Index != 1 {
+		t.Fatalf("RecordEvents partial: %+v, err=%v", partialEvRes, err)
 	}
-	summary, err := c.UserBehaviorSummary(ctx, parityAliceID, client.BehaviorSummaryOptions{SubjectSystem: "contentkit"})
+	allRejEv, allRejEvErr := c.RecordEvents(ctx, behavior.EventInput{Event: "INVALID EVENT"})
+	if allRejEvErr == nil || allRejEv.Accepted != 0 || len(allRejEv.Rejected) != 1 {
+		t.Fatalf("RecordEvents all-rejected: res=%+v err=%v", allRejEv, allRejEvErr)
+	}
+
+	behPage, err := c.ListEvents(ctx, behavior.ListEventsOptions{UserID: parityAliceID, Limit: 10})
+	if err != nil || len(behPage.Items) != 2 || behPage.HasMore || behPage.NextCursor != "" {
+		t.Fatalf("ListEvents Alice: %+v, err=%v", behPage, err)
+	}
+	// Walk Bob's events page-by-page with Limit=2 (including identical timestamps).
+	var bobSeen []string
+	var cur string
+	for {
+		pg, perr := c.ListEvents(ctx, behavior.ListEventsOptions{UserID: parityBobID, Limit: 2, Cursor: cur})
+		if perr != nil {
+			t.Fatalf("ListEvents Bob cursor=%q: %v", cur, perr)
+		}
+		for _, ev := range pg.Items {
+			bobSeen = append(bobSeen, ev.ID)
+		}
+		if cur == "" && pg.HasMore {
+			// Verify filter-mismatch cursor rejection parity.
+			if _, merr := c.ListEvents(ctx, behavior.ListEventsOptions{UserID: parityAliceID, Limit: 2, Cursor: pg.NextCursor}); merr == nil {
+				t.Fatalf("expected filter-mismatch cursor to fail")
+			}
+		}
+		if !pg.HasMore {
+			if pg.NextCursor != "" {
+				t.Fatalf("expected empty next_cursor when has_more=false, got %q", pg.NextCursor)
+			}
+			break
+		}
+		if pg.NextCursor == "" {
+			t.Fatalf("expected non-empty next_cursor when has_more=true")
+		}
+		cur = pg.NextCursor
+	}
+	if len(bobSeen) != 6 {
+		t.Fatalf("expected 6 Bob events across cursor pages, got %d", len(bobSeen))
+	}
+
+	summary, err := c.ProfileSummary(ctx, parityAliceID, client.ProfileSummaryOptions{SubjectSystem: "contentkit"})
 	if err != nil || summary.TotalEvents != 2 {
-		t.Fatalf("UserBehaviorSummary: %+v, err=%v", summary, err)
+		t.Fatalf("ProfileSummary: %+v, err=%v", summary, err)
 	}
 	searchNoRes, err := c.SearchNoResults(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
 	if err != nil || len(searchNoRes) != 1 || searchNoRes[0].Query != "unmatched query" {
@@ -1346,7 +1597,7 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	// 4. Rankings (g_fantasy_1 has checkout_completed+favorited = 8.0 > g_mecha_1 = 5.0).
 	rankings, err := c.Rankings(ctx, recommend.RankingsQuery{
 		System: "contentkit",
-		Kind:   "gallery",
+		Type:   "gallery",
 		Window: 7 * 24 * time.Hour,
 		Limit:  10,
 	})
@@ -1357,11 +1608,15 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("unexpected ranking order: %+v", rankings.Items)
 	}
 
-	// DeleteCatalogItems removes g_temp from future rankings.
-	if err := c.DeleteCatalogItems(ctx, catalog.DeleteRef{System: "contentkit", Kind: "gallery", ID: "g_temp"}); err != nil {
-		t.Fatalf("DeleteCatalogItems: %v", err)
+	// DeleteCatalogItems removes g_temp from future rankings (with partial-failure parity).
+	delRes, err := c.DeleteCatalogItems(ctx,
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_temp"},
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: ""},
+	)
+	if err != nil || delRes.Accepted != 1 || len(delRes.Rejected) != 1 || delRes.Rejected[0].Index != 1 {
+		t.Fatalf("DeleteCatalogItems partial: %+v, err=%v", delRes, err)
 	}
-	rankingsAfterDel, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Kind: "gallery", Limit: 10})
+	rankingsAfterDel, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10})
 	if err != nil || len(rankingsAfterDel.Items) != 3 {
 		t.Fatalf("Rankings after delete: %+v, err=%v", rankingsAfterDel, err)
 	}
@@ -1370,7 +1625,7 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	recs, err := c.Recommend(ctx, recommend.RecommendQuery{
 		UserID:      parityAliceID,
 		System:      "contentkit",
-		Kind:        "gallery",
+		Type:        "gallery",
 		ExcludeSeen: true,
 		Limit:       10,
 	})
@@ -1401,21 +1656,37 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("RecordFeedback: %+v, err=%v", fb, err)
 	}
 	fbPage, err := c.ListFeedback(ctx, feedback.ListOptions{CustomerID: parityAliceID, Prompt: "cancellation"})
-	if err != nil || len(fbPage.Answers) != 1 {
+	if err != nil || len(fbPage.Answers) != 1 || fbPage.HasMore {
 		t.Fatalf("ListFeedback: %+v, err=%v", fbPage, err)
 	}
 
-	// 8. Polls create / list / get / vote / close.
+	// 8. Polls create / list (with cursor pagination) / get / vote / close.
 	q, err := c.CreatePoll(ctx, polls.CreateQuestionInput{
 		Question: "Favorite genre?",
+		LiveAt:   fixedNow.Add(-2 * time.Minute),
 		Options:  []polls.OptionInput{{Label: "Mecha"}, {Label: "Fantasy"}},
 	})
 	if err != nil || len(q.Options) != 2 {
-		t.Fatalf("CreatePoll: %+v, err=%v", q, err)
+		t.Fatalf("CreatePoll 1: %+v, err=%v", q, err)
 	}
-	listedPolls, err := c.ListPolls(ctx, polls.ViewerRef{UserID: parityAliceID})
-	if err != nil || len(listedPolls) != 1 {
-		t.Fatalf("ListPolls: %+v, err=%v", listedPolls, err)
+	q2, err := c.CreatePoll(ctx, polls.CreateQuestionInput{
+		Question: "Favorite pacing?",
+		LiveAt:   fixedNow.Add(-1 * time.Minute),
+		Options:  []polls.OptionInput{{Label: "Fast"}, {Label: "Slow"}},
+	})
+	if err != nil || len(q2.Options) != 2 {
+		t.Fatalf("CreatePoll 2: %+v, err=%v", q2, err)
+	}
+	pollPage1, err := c.ListPolls(ctx, polls.ViewerRef{UserID: parityAliceID}, client.WithPollLimit(1))
+	if err != nil || len(pollPage1.Items) != 1 || !pollPage1.HasMore || pollPage1.NextCursor == "" {
+		t.Fatalf("ListPolls page 1: %+v, err=%v", pollPage1, err)
+	}
+	pollPage2, err := c.ListPolls(ctx, polls.ViewerRef{UserID: parityAliceID}, client.WithPollLimit(1), client.WithPollCursor(pollPage1.NextCursor))
+	if err != nil || len(pollPage2.Items) != 1 || pollPage2.HasMore || pollPage2.NextCursor != "" {
+		t.Fatalf("ListPolls page 2: %+v, err=%v", pollPage2, err)
+	}
+	if pollPage1.Items[0].ID == pollPage2.Items[0].ID {
+		t.Fatalf("ListPolls pagination duplicated poll %s", pollPage1.Items[0].ID)
 	}
 	loadedPoll, err := c.GetPoll(ctx, q.ID, polls.ViewerRef{UserID: parityAliceID})
 	if err != nil || loadedPoll.ID != q.ID {
@@ -1583,8 +1854,8 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	if err != nil || len(erasedSups) != 0 {
 		t.Fatalf("expected 0 suppressions after erasure, got %+v, err=%v", erasedSups, err)
 	}
-	erasedBeh, err := c.ListUserBehavior(ctx, parityAliceID, client.BehaviorListOptions{Limit: 10})
-	if err != nil || len(erasedBeh.Events) != 0 {
+	erasedBeh, err := c.ListEvents(ctx, behavior.ListEventsOptions{UserID: parityAliceID, Limit: 10})
+	if err != nil || len(erasedBeh.Items) != 0 {
 		t.Fatalf("expected 0 behavior events after erasure, got %+v, err=%v", erasedBeh, err)
 	}
 	erasedFB, err := c.ListFeedback(ctx, feedback.ListOptions{CustomerID: parityAliceID})
@@ -1592,39 +1863,59 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("feedback not properly erased: %+v, err=%v", erasedFB, err)
 	}
 
+	rejIndices := func(rejs []client.BatchRejection) []int {
+		out := make([]int, len(rejs))
+		for i, r := range rejs {
+			out[i] = r.Index
+		}
+		return out
+	}
+
 	return paritySnapshot{
-		ProfilePlan:      gotProf.Billing.PlanKey,
-		ProfileTimezone:  gotProf.Timezone,
-		Backfilled:       backfilled,
-		BehaviorCount:    len(behPage.Events),
-		SummaryTotal:     summary.TotalEvents,
-		Rankings:         rankings.Items,
-		RankingsAfterDel: rankingsAfterDel.Items,
-		Recommendations:  recs.Items,
-		SearchAnon:       searchAnon.Items,
-		SearchAlice:      searchAlice.Items,
-		SearchNoResults:  searchNoRes,
-		SearchSummary:    searchSummary,
-		FeedbackText:     fbPage.Answers[0].Text,
-		PollTotalVoters:  votedPoll.TotalVoters,
-		PollClosed:       !closedPoll.IsActive,
-		Deliverability:   delivRes,
-		ActiveSups:       len(activeSups),
-		LiftedCount:      liftedCount,
-		ErasedSups:       len(erasedSups),
-		ErasedBehavior:   len(erasedBeh.Events),
-		ErasedFeedback:   erasedFB.Answers[0].Text,
-		SegmentUserIDs:   segIDs,
-		DispSupDecision:  dispSup.Decision,
-		DispSupReason:    dispSup.Reason,
-		DispQDecision:    dispQueued.Decision,
-		CtxEmailSup:      ctxBundle.Eligibility["email"].Suppressed,
-		CtxDiscordElig:   ctxBundle.Eligibility["discord_dm"].Eligible,
-		CtxDeliveryCount: len(ctxBundle.RecentDeliveries),
-		CtxRecCount:      len(ctxBundle.Recommendations),
-		MergedTimezone:   mergedBob.Timezone,
-		MergedSMSConsent: mergedBob.Consent.SMSMarketing,
-		MergedLegacy:     mergedBob.Traits["legacy"],
+		ProfilePlan:            gotProf.Billing.PlanKey,
+		ProfileTimezone:        gotProf.Timezone,
+		Backfilled:             backfilled,
+		BehaviorCount:          len(behPage.Items),
+		EventPagedTotal:        len(bobSeen),
+		EventPartialAccepted:   partialEvRes.Accepted,
+		EventPartialRejIdx:     rejIndices(partialEvRes.Rejected),
+		EventAllRejErrored:     allRejEvErr != nil,
+		EventAllRejCount:       len(allRejEv.Rejected),
+		CatalogPartialAccepted: upRes.Accepted,
+		CatalogPartialRejIdx:   rejIndices(upRes.Rejected),
+		CatalogAllRejErrored:   allRejCatErr != nil,
+		DeletePartialAccepted:  delRes.Accepted,
+		DeletePartialRejIdx:    rejIndices(delRes.Rejected),
+		SummaryTotal:           summary.TotalEvents,
+		Rankings:               rankings.Items,
+		RankingsAfterDel:       rankingsAfterDel.Items,
+		Recommendations:        recs.Items,
+		SearchAnon:             searchAnon.Items,
+		SearchAlice:            searchAlice.Items,
+		SearchNoResults:        searchNoRes,
+		SearchSummary:          searchSummary,
+		FeedbackText:           fbPage.Answers[0].Text,
+		FeedbackHasMore:        fbPage.HasMore,
+		PollPagedTotal:         len(pollPage1.Items) + len(pollPage2.Items),
+		PollTotalVoters:        votedPoll.TotalVoters,
+		PollClosed:             !closedPoll.IsActive,
+		Deliverability:         delivRes,
+		ActiveSups:             len(activeSups),
+		LiftedCount:            liftedCount,
+		ErasedSups:             len(erasedSups),
+		ErasedBehavior:         len(erasedBeh.Items),
+		ErasedFeedback:         erasedFB.Answers[0].Text,
+		SegmentUserIDs:         segIDs,
+		DispSupDecision:        dispSup.Decision,
+		DispSupReason:          dispSup.Reason,
+		DispQDecision:          dispQueued.Decision,
+		CtxEmailSup:            ctxBundle.Eligibility["email"].Suppressed,
+		CtxDiscordElig:         ctxBundle.Eligibility["discord_dm"].Eligible,
+		CtxDeliveryCount:       len(ctxBundle.RecentDeliveries),
+		CtxRecCount:            len(ctxBundle.Recommendations),
+		MergedTimezone:         mergedBob.Timezone,
+		MergedSMSConsent:       mergedBob.Consent.SMSMarketing,
+		MergedLegacy:           mergedBob.Traits["legacy"],
 	}
 }
 

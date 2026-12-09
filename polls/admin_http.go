@@ -112,22 +112,23 @@ func (h *adminHTTPHandler) listQuestions(w http.ResponseWriter, r *http.Request)
 		limit = n
 	}
 
-	questions, err := h.adminStore.ListQuestions(r.Context(), ListQuestionsOptions{
+	page, err := h.adminStore.ListQuestions(r.Context(), ListQuestionsOptions{
 		Scope:           v.Scope,
 		Language:        q.Get("language"),
 		Subject:         subj,
 		IncludeClosed:   includeClosed,
 		IncludeInactive: includeInactive,
 		Limit:           limit,
+		Cursor:          strings.TrimSpace(q.Get("cursor")),
 	})
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	if questions == nil {
-		questions = []Question{}
+	if page.Items == nil {
+		page.Items = []Question{}
 	}
-	writeJSON(w, http.StatusOK, listQuestionsResponse{Questions: questions})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (h *adminHTTPHandler) createQuestion(w http.ResponseWriter, r *http.Request) {

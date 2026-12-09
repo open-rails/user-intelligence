@@ -392,7 +392,7 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 		Scope:        "tenant-a",
 		QuestionID:   qPost.ID,
 		OptionIDs:    []string{qPost.Options[0].ID, qPost.Options[1].ID},
-		VisitorToken: "anon-visitor-token-1",
+		AnonymousID: "anon-visitor-token-1",
 	})
 	check(t, err)
 	if voted.TotalVoters != 1 || voted.TotalVotes != 2 || !slices.Equal(voted.ViewerChoices, []string{qPost.Options[0].ID, qPost.Options[1].ID}) {
@@ -404,7 +404,7 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 		Scope:        "tenant-b",
 		QuestionID:   qPost.ID,
 		OptionIDs:    []string{qPost.Options[0].ID},
-		VisitorToken: "anon-visitor-token-1",
+		AnonymousID: "anon-visitor-token-1",
 	}); !errors.Is(err, polls.ErrNotFound) {
 		t.Fatalf("cross-scope vote: got %v, want ErrNotFound", err)
 	}
@@ -414,7 +414,7 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 		Scope:        "tenant-a",
 		QuestionID:   qFuture.ID,
 		OptionIDs:    []string{qFuture.Options[0].ID},
-		VisitorToken: "anon-visitor-token-1",
+		AnonymousID: "anon-visitor-token-1",
 	}); !errors.Is(err, polls.ErrPollClosed) {
 		t.Fatalf("future poll vote: got %v, want ErrPollClosed", err)
 	}
@@ -423,10 +423,10 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 	listed, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
 		Scope:   "tenant-a",
 		Subject: postSubj,
-		Viewer:  polls.ViewerRef{VisitorToken: "anon-visitor-token-1"},
+		Viewer:  polls.ViewerRef{AnonymousID: "anon-visitor-token-1"},
 	})
 	check(t, err)
-	if len(listed) != 1 || listed[0].ID != qPost.ID || !slices.Equal(listed[0].ViewerChoices, []string{qPost.Options[0].ID, qPost.Options[1].ID}) {
+	if len(listed.Items) != 1 || listed.Items[0].ID != qPost.ID || !slices.Equal(listed.Items[0].ViewerChoices, []string{qPost.Options[0].ID, qPost.Options[1].ID}) {
 		t.Fatalf("subject list = %+v", listed)
 	}
 
@@ -436,7 +436,7 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 		Language: "es",
 	})
 	check(t, err)
-	if len(esList) != 1 || esList[0].Language != "es" {
+	if len(esList.Items) != 1 || esList.Items[0].Language != "es" {
 		t.Fatalf("es list = %+v", esList)
 	}
 
@@ -483,7 +483,7 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 		Subject: postSubj,
 	})
 	check(t, err)
-	if len(activeAfterClose) != 0 {
+	if len(activeAfterClose.Items) != 0 {
 		t.Fatalf("closed question still in active list: %+v", activeAfterClose)
 	}
 }
@@ -517,7 +517,7 @@ func TestEraseUserTxAtomicRollbackAndScopeIsolation(t *testing.T) {
 	check(t, err)
 	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[0].ID}, UserID: bob})
 	check(t, err)
-	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[1].ID}, VisitorToken: "vis-keep"})
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: qA.ID, OptionIDs: []string{qA.Options[1].ID}, AnonymousID: "vis-keep"})
 	check(t, err)
 	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-b", QuestionID: qB.ID, OptionIDs: []string{qB.Options[0].ID}, UserID: alice})
 	check(t, err)
@@ -550,7 +550,7 @@ func TestEraseUserTxAtomicRollbackAndScopeIsolation(t *testing.T) {
 	if !slices.Equal(bobView.ViewerChoices, []string{qA.Options[0].ID}) {
 		t.Fatalf("bob choices altered: %v", bobView.ViewerChoices)
 	}
-	anonView, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{VisitorToken: "vis-keep"})
+	anonView, err := s.GetQuestion(t.Context(), "tenant-a", qA.ID, polls.ViewerRef{AnonymousID: "vis-keep"})
 	check(t, err)
 	if !slices.Equal(anonView.ViewerChoices, []string{qA.Options[1].ID}) {
 		t.Fatalf("anon choices altered: %v", anonView.ViewerChoices)
@@ -739,7 +739,7 @@ func TestMigrationUpgradeFrom0001BackfillsCounters(t *testing.T) {
 	check(t, Validate(t.Context(), pool, schema))
 
 	s := newStore(t, pool, schema, nil)
-	got, err := s.GetQuestion(t.Context(), "tenant-a", qID, polls.ViewerRef{VisitorToken: "vis-pre-1"})
+	got, err := s.GetQuestion(t.Context(), "tenant-a", qID, polls.ViewerRef{AnonymousID: "vis-pre-1"})
 	check(t, err)
 	if got.TotalVoters != 3 || got.TotalVotes != 5 {
 		t.Fatalf("backfilled totals = (voters=%d, votes=%d), want (3, 5)", got.TotalVoters, got.TotalVotes)
@@ -845,7 +845,7 @@ func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
 			tok := fmt.Sprintf("anon-conc-%d", idx)
 			o1 := q.Options[idx%4].ID
 			if _, err := s.Vote(t.Context(), polls.VoteInput{
-				Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{o1}, VisitorToken: tok,
+				Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{o1}, AnonymousID: tok,
 			}); err != nil {
 				recordErr(err)
 			}
@@ -908,11 +908,11 @@ func TestEraseVisitorHashesTx(t *testing.T) {
 	check(t, err)
 
 	// Two anonymous pre-login sessions + one unrelated visitor + one signed-in user vote.
-	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[0].ID, q.Options[1].ID}, VisitorToken: "prelogin-session-1"})
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[0].ID, q.Options[1].ID}, AnonymousID: "prelogin-session-1"})
 	check(t, err)
-	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[1].ID}, VisitorToken: "prelogin-session-2"})
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[1].ID}, AnonymousID: "prelogin-session-2"})
 	check(t, err)
-	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[2].ID}, VisitorToken: "other-visitor-keep"})
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[2].ID}, AnonymousID: "other-visitor-keep"})
 	check(t, err)
 	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[0].ID}, UserID: alice})
 	check(t, err)
@@ -934,7 +934,7 @@ func TestEraseVisitorHashesTx(t *testing.T) {
 
 	// Exact counters: 2 voters remain (other-visitor-keep + alice), 2 votes remain (opt0=1, opt1=0, opt2=1).
 	assertCountersMatchRawVotes(t, pool, s, "tenant-a", q.ID)
-	got, err := s.GetQuestion(t.Context(), "tenant-a", q.ID, polls.ViewerRef{VisitorToken: "prelogin-session-1"})
+	got, err := s.GetQuestion(t.Context(), "tenant-a", q.ID, polls.ViewerRef{AnonymousID: "prelogin-session-1"})
 	check(t, err)
 	if got.TotalVoters != 2 || got.TotalVotes != 2 || len(got.ViewerChoices) != 0 {
 		t.Fatalf("after EraseVisitorHashesTx: %+v", got)

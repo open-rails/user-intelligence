@@ -142,8 +142,8 @@ func (f ItemHydratorFunc) FetchCatalogItems(ctx context.Context, refs []ContentR
 // CatalogSink writes catalog upserts and deletions into User Intelligence.
 // *client.Client satisfies CatalogSink directly.
 type CatalogSink interface {
-	UpsertCatalogItems(ctx context.Context, items ...catalog.Item) error
-	DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) error
+	UpsertCatalogItems(ctx context.Context, items ...catalog.Item) (client.BatchResult, error)
+	DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (client.BatchResult, error)
 }
 
 var _ CatalogSink = (*client.Client)(nil)
@@ -552,7 +552,7 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 		case actionDelete:
 			toDelete = append(toDelete, catalog.DeleteRef{
 				System: s.system,
-				Kind:   ref.Kind,
+				Type:   ref.Kind,
 				ID:     ref.ContentID,
 			})
 		}
@@ -573,8 +573,13 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 			if end > len(items) {
 				end = len(items)
 			}
-			if err := s.sink.UpsertCatalogItems(ctx, items[start:end]...); err != nil {
+			res, err := s.sink.UpsertCatalogItems(ctx, items[start:end]...)
+			if err != nil {
 				return stats, fmt.Errorf("contentkit: upsert catalog items: %w", err)
+			}
+			if len(res.Rejected) > 0 {
+				return stats, fmt.Errorf("contentkit: upsert catalog items rejected %d item(s): index %d (%s): %s",
+					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
 			}
 		}
 		stats.Upserted = len(items)
@@ -586,8 +591,13 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 			if end > len(toDelete) {
 				end = len(toDelete)
 			}
-			if err := s.sink.DeleteCatalogItems(ctx, toDelete[start:end]...); err != nil {
+			res, err := s.sink.DeleteCatalogItems(ctx, toDelete[start:end]...)
+			if err != nil {
 				return stats, fmt.Errorf("contentkit: delete catalog items: %w", err)
+			}
+			if len(res.Rejected) > 0 {
+				return stats, fmt.Errorf("contentkit: delete catalog items rejected %d ref(s): index %d (%s): %s",
+					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
 			}
 		}
 		stats.Deleted = len(toDelete)

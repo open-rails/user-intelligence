@@ -9,12 +9,13 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Viewer is who a polls HTTP request belongs to, as determined by the host.
-// UserID is optional for anonymous visitors who identify with visitor_id.
+// UserID is optional for anonymous visitors who identify with anonymous_id.
 type Viewer struct {
 	Scope  string
 	UserID string
@@ -28,14 +29,14 @@ type Identify func(r *http.Request) (Viewer, error)
 // Store is the persistence subset used by the polls HTTP handler.
 // *postgres.Store implements Store.
 type Store interface {
-	ListQuestions(ctx context.Context, opts ListQuestionsOptions) ([]Question, error)
+	ListQuestions(ctx context.Context, opts ListQuestionsOptions) (QuestionPage, error)
 	GetQuestion(ctx context.Context, scope, questionID string, viewer ViewerRef) (Question, error)
 	Vote(ctx context.Context, in VoteInput) (Question, error)
 }
 
-// HeaderVisitorID is the preferred HTTP header for anonymous visitor tokens on
+// HeaderAnonymousID is the preferred HTTP header for anonymous visitor tokens on
 // poll read and vote requests (avoiding URL query-string logging).
-const HeaderVisitorID = "X-Visitor-Id"
+const HeaderAnonymousID = "X-Anonymous-Id"
 
 // MaxVoteBodyBytes bounds POST /questions/{id}/vote request bodies.
 const MaxVoteBodyBytes = 8 << 10
@@ -111,14 +112,10 @@ type httpHandler struct {
 	now      func() time.Time
 }
 
-type listQuestionsResponse struct {
-	Questions []Question `json:"questions"`
-}
-
 type voteRequest struct {
-	OptionIDs []string `json:"option_ids"`
-	OptionID  string   `json:"option_id"`
-	VisitorID string   `json:"visitor_id"`
+	OptionIDs   []string `json:"option_ids"`
+	OptionID    string   `json:"option_id"`
+	AnonymousID string   `json:"anonymous_id"`
 }
 
 func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) {
@@ -145,19 +142,19 @@ func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Vie
 	return v, true
 }
 
-func visitorIDFromRequest(r *http.Request) string {
-	if tok := strings.TrimSpace(r.Header.Get(HeaderVisitorID)); tok != "" {
+func anonymousIDFromRequest(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get(HeaderAnonymousID)); tok != "" {
 		return tok
 	}
-	return strings.TrimSpace(r.URL.Query().Get("visitor_id"))
+	return strings.TrimSpace(r.URL.Query().Get("anonymous_id"))
 }
 
-func viewerRefFromRequest(v Viewer, visitorParam string) ViewerRef {
+func viewerRefFromRequest(v Viewer, anonymousParam string) ViewerRef {
 	if v.UserID != "" {
 		return ViewerRef{UserID: v.UserID}
 	}
-	if tok := strings.TrimSpace(visitorParam); tok != "" {
-		return ViewerRef{VisitorToken: tok}
+	if tok := strings.TrimSpace(anonymousParam); tok != "" {
+		return ViewerRef{AnonymousID: tok}
 	}
 	return ViewerRef{}
 }
@@ -179,21 +176,32 @@ func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
 		}
 		subj = &Subject{System: subSys, Type: subType, ID: subID}
 	}
+	var limit int
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > MaxListLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
+			return
+		}
+		limit = n
+	}
 
-	questions, err := h.store.ListQuestions(r.Context(), ListQuestionsOptions{
+	page, err := h.store.ListQuestions(r.Context(), ListQuestionsOptions{
 		Scope:    v.Scope,
 		Language: q.Get("language"),
 		Subject:  subj,
-		Viewer:   viewerRefFromRequest(v, visitorIDFromRequest(r)),
+		Viewer:   viewerRefFromRequest(v, anonymousIDFromRequest(r)),
+		Limit:    limit,
+		Cursor:   strings.TrimSpace(q.Get("cursor")),
 	})
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	if questions == nil {
-		questions = []Question{}
+	if page.Items == nil {
+		page.Items = []Question{}
 	}
-	writeJSON(w, http.StatusOK, listQuestionsResponse{Questions: questions})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (h *httpHandler) getQuestion(w http.ResponseWriter, r *http.Request) {
@@ -202,7 +210,7 @@ func (h *httpHandler) getQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, viewerRefFromRequest(v, visitorIDFromRequest(r)))
+	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, viewerRefFromRequest(v, anonymousIDFromRequest(r)))
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -257,15 +265,15 @@ func (h *httpHandler) vote(w http.ResponseWriter, r *http.Request) {
 	if v.UserID != "" {
 		in.UserID = v.UserID
 	} else {
-		visitorID := strings.TrimSpace(req.VisitorID)
-		if visitorID == "" {
-			visitorID = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
+		anonID := strings.TrimSpace(req.AnonymousID)
+		if anonID == "" {
+			anonID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
 		}
-		if visitorID == "" {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or visitor_id")
+		if anonID == "" {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or anonymous_id")
 			return
 		}
-		in.VisitorToken = visitorID
+		in.AnonymousID = anonID
 	}
 
 	q, err := h.store.Vote(r.Context(), in)

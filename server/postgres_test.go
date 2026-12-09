@@ -86,27 +86,27 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("PUT profile = %d", resp.StatusCode)
 	}
 
-	// 2. Seed anonymous behavior event + identify -> links visitor_hash to Alice.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	// 2. Seed anonymous event + identify -> links visitor_hash to Alice.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":        "content_viewed",
 		"anonymous_id": visitorTok,
 		"subject":      map[string]any{"system": "contentkit", "type": "post", "id": "post_99"},
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST behavior event = %d", resp.StatusCode)
+		t.Fatalf("POST event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/identify", testSvcKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/identify", testSvcKey, nil, map[string]any{
 		"user_id":      testUserAlice,
 		"anonymous_id": visitorTok,
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST behavior identify = %d", resp.StatusCode)
+		t.Fatalf("POST identify = %d", resp.StatusCode)
 	}
 
-	// 3. Seed funnel events into unified behavior stream and evaluate a 2-step funnel.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	// 3. Seed funnel events into unified stream and evaluate a 2-step funnel.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":        "page_viewed",
 		"anonymous_id": visitorTok,
 		"path":         "/pricing",
@@ -115,7 +115,7 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST funnel page_viewed event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
 		"event":        "cta_clicked",
 		"anonymous_id": visitorTok,
 		"path":         "/pricing",
@@ -124,14 +124,14 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST funnel cta_clicked event = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/funnels/evaluate", testAdminKey, nil, map[string]any{
 		"steps": []map[string]any{
 			{"name": "Pricing", "event": "page_viewed", "path": "/pricing"},
 			{"name": "CTA", "event": "cta_clicked"},
 		},
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST journey funnels = %d", resp.StatusCode)
+		t.Fatalf("POST funnels/evaluate = %d", resp.StatusCode)
 	}
 	var funnelOut struct {
 		Steps []struct {
@@ -146,17 +146,17 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 
 	// 4. Seed feedback.
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
-		"customer_id": testUserAlice,
-		"prompt":      "cancellation",
-		"text":        "Leaving for now",
+		"user_id": testUserAlice,
+		"prompt":  "cancellation",
+		"text":    "Leaving for now",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST feedback = %d", resp.StatusCode)
 	}
 
-	// 5. Seed poll + anonymous pre-login vote using the same visitor token + authenticated vote on another poll.
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/admin/polls/questions", testAdminKey, nil, map[string]any{
+	// 5. Seed poll + anonymous pre-login vote using the same anonymous ID.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls", testAdminKey, nil, map[string]any{
 		"question": "Pick one",
 		"options":  []map[string]any{{"label": "A"}, {"label": "B"}},
 	})
@@ -164,15 +164,29 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&poll)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST admin poll = %d", resp.StatusCode)
+		t.Fatalf("POST poll = %d", resp.StatusCode)
 	}
-	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls/questions/"+poll.ID+"/vote", testIngestKey, nil, map[string]any{
-		"option_ids": []string{poll.Options[0].ID},
-		"visitor_id": visitorTok,
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/polls/"+poll.ID+"/vote", testIngestKey, nil, map[string]any{
+		"option_ids":   []string{poll.Options[0].ID},
+		"anonymous_id": visitorTok,
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST anon poll vote = %d", resp.StatusCode)
+	}
+
+	// Verify /v1/outreach/summary and /v1/outreach/deliveries routes work on Postgres.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/outreach/summary", testAdminKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/outreach/summary = %d, want 200", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/outreach/deliveries", testAdminKey, nil, nil)
+	var delivPage outbox.DeliveryPage
+	_ = json.NewDecoder(resp.Body).Decode(&delivPage)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || delivPage.Items == nil || delivPage.HasMore {
+		t.Fatalf("GET /v1/outreach/deliveries = %d, page=%+v", resp.StatusCode, delivPage)
 	}
 
 	// 6. Execute atomic cross-subsystem GDPR erasure.
@@ -193,19 +207,17 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("profile not properly erased: %+v", erasedProfile)
 	}
 
-	// Verify behavior events erased.
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/behavior/users/"+testUserAlice+"/events", testSvcKey, nil, nil)
-	var behList struct {
-		Events []behavior.Event `json:"events"`
-	}
+	// Verify events erased.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/events?user_id="+testUserAlice, testSvcKey, nil, nil)
+	var behList behavior.EventPage
 	_ = json.NewDecoder(resp.Body).Decode(&behList)
 	resp.Body.Close()
-	if len(behList.Events) != 0 {
-		t.Fatalf("expected 0 behavior events after erasure, got %d", len(behList.Events))
+	if len(behList.Items) != 0 || behList.HasMore {
+		t.Fatalf("expected 0 events after erasure, got %+v", behList)
 	}
 
 	// Verify feedback text blanked and new feedback fenced (403).
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/feedback?customer_id="+testUserAlice, testAdminKey, nil, nil)
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/feedback?user_id="+testUserAlice, testAdminKey, nil, nil)
 	var fbPage feedback.Page
 	_ = json.NewDecoder(resp.Body).Decode(&fbPage)
 	resp.Body.Close()
@@ -213,9 +225,9 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("feedback not blanked after erasure: %+v", fbPage)
 	}
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/feedback", testSvcKey, nil, map[string]any{
-		"customer_id": testUserAlice,
-		"prompt":      "cancellation",
-		"text":        "Should be fenced",
+		"user_id": testUserAlice,
+		"prompt":  "cancellation",
+		"text":    "Should be fenced",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
@@ -223,7 +235,7 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	}
 
 	// Verify anonymous pre-login poll vote was also erased via visitor_hash stitching!
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/admin/polls/questions/"+poll.ID, testAdminKey, nil, nil)
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/polls/"+poll.ID, testAdminKey, nil, nil)
 	var pollAfter polls.Question
 	_ = json.NewDecoder(resp.Body).Decode(&pollAfter)
 	resp.Body.Close()
