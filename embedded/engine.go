@@ -53,6 +53,12 @@ type ProfileStore interface {
 	SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error)
 }
 
+// ProfileTimezoneStore is an optional interface implemented by ProfileStore
+// backends (including *profiles/postgres.Store) that support setting IANA timezones.
+type ProfileTimezoneStore interface {
+	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
+}
+
 // BehaviorStore is the persistence interface for behavioral events.
 // *behavior/postgres.Store implements BehaviorStore directly.
 type BehaviorStore interface {
@@ -121,9 +127,10 @@ type Stores struct {
 	Polls         polls.Store
 	PollsAdmin    polls.AdminStore
 	Recommend     recommend.Engine
-	Inbox         *inbox.Inbox
-	Outbox        *outbox.Outbox
-	Eraser        UserEraser
+	Inbox          *inbox.Inbox
+	Outbox         *outbox.Outbox
+	Deliverability DeliverabilityStore
+	Eraser         UserEraser
 }
 
 // Option configures NewWithStores.
@@ -176,9 +183,10 @@ type Engine struct {
 	polls      polls.Store
 	pollsAdmin polls.AdminStore
 	recommend  recommend.Engine
-	inbox      *inbox.Inbox
-	outbox     *outbox.Outbox
-	eraser     UserEraser
+	inbox          *inbox.Inbox
+	outbox         *outbox.Outbox
+	deliverability DeliverabilityStore
+	eraser         UserEraser
 
 	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
 	pgProfiles *profilespg.Store
@@ -226,7 +234,31 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		now = time.Now
 	}
 
-	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{Schema: schema, Now: now})
+	var outRef *outbox.Outbox
+	onConsentTx := func(ctx context.Context, tx pgx.Tx, scope, userID string, c profiles.Consent) error {
+		notifyStore, nerr := notifypg.New(deps.Postgres, notifypg.Config{Schema: schema, Scope: scope})
+		if nerr != nil {
+			return fmt.Errorf("embedded: init notify store for consent sync: %w", nerr)
+		}
+		if merr := notifyStore.SetMarketingTx(ctx, tx, userID, c.EmailMarketing); merr != nil {
+			return merr
+		}
+		if outRef != nil {
+			if c.EmailMarketing {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelEmail, userID, "", outbox.ReasonUnsubscribe); lerr != nil {
+					return lerr
+				}
+			}
+			if c.DiscordDM {
+				if _, lerr := outRef.LiftSuppressionTx(ctx, tx, scope, outbox.ChannelDiscordDM, userID, "", outbox.ReasonDiscordDMClosed); lerr != nil {
+					return lerr
+				}
+			}
+		}
+		return nil
+	}
+
+	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{Schema: schema, Now: now, OnConsentTx: onConsentTx})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
 	}
@@ -253,6 +285,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 			Pool:          deps.Postgres,
 			Schema:        schema,
 			JourneySchema: schema,
+			Profiles:      profPG,
 			Logger:        log,
 			Now:           now,
 		})
@@ -260,14 +293,16 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 			return nil, fmt.Errorf("embedded: init outbox: %w", err)
 		}
 	}
+	outRef = out
 
 	inb := deps.Inbox
 	if inb == nil {
 		inb, err = inbox.New(inbox.Config{
-			Pool:   deps.Postgres,
-			Schema: schema,
-			Outbox: out,
-			Logger: log,
+			Pool:     deps.Postgres,
+			Schema:   schema,
+			Outbox:   out,
+			Profiles: profPG,
+			Logger:   log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("embedded: init inbox: %w", err)
@@ -280,27 +315,28 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	}
 
 	return &Engine{
-		pool:       deps.Postgres,
-		schema:     schema,
-		log:        log,
-		now:        now,
-		profiles:   profPG,
-		behavior:   behPG,
-		catalog:    catPG,
-		feedback:   &pgFeedbackStore{pool: deps.Postgres, schema: schema},
-		journey:    jrnPG,
-		journeyFun: jrnPG,
-		polls:      pollsPG,
-		pollsAdmin: pollsPG,
-		recommend:  rec,
-		inbox:      inb,
-		outbox:     out,
-		pgProfiles: profPG,
-		pgBehavior: behPG,
-		pgJourney:  jrnPG,
-		pgPolls:    pollsPG,
-		pruneEvery: cfg.PruneInterval,
-		pruners:    []pruner{behPG, jrnPG},
+		pool:           deps.Postgres,
+		schema:         schema,
+		log:            log,
+		now:            now,
+		profiles:       profPG,
+		behavior:       behPG,
+		catalog:        catPG,
+		feedback:       &pgFeedbackStore{pool: deps.Postgres, schema: schema},
+		journey:        jrnPG,
+		journeyFun:     jrnPG,
+		polls:          pollsPG,
+		pollsAdmin:     pollsPG,
+		recommend:      rec,
+		inbox:          inb,
+		outbox:         out,
+		deliverability: &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		pgProfiles:     profPG,
+		pgBehavior:     behPG,
+		pgJourney:      jrnPG,
+		pgPolls:        pollsPG,
+		pruneEvery:     cfg.PruneInterval,
+		pruners:        []pruner{behPG, jrnPG},
 	}, nil
 }
 
@@ -321,9 +357,10 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		polls:      stores.Polls,
 		pollsAdmin: stores.PollsAdmin,
 		recommend:  stores.Recommend,
-		inbox:      stores.Inbox,
-		outbox:     stores.Outbox,
-		eraser:     stores.Eraser,
+		inbox:          stores.Inbox,
+		outbox:         stores.Outbox,
+		deliverability: stores.Deliverability,
+		eraser:         stores.Eraser,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -375,8 +412,9 @@ func (e *Engine) Journey() journey.Recorder   { return e.journey }
 func (e *Engine) Polls() polls.Store          { return e.polls }
 func (e *Engine) PollsAdmin() polls.AdminStore { return e.pollsAdmin }
 func (e *Engine) Recommend() recommend.Engine { return e.recommend }
-func (e *Engine) Inbox() *inbox.Inbox         { return e.inbox }
-func (e *Engine) Outbox() *outbox.Outbox      { return e.outbox }
+func (e *Engine) Inbox() *inbox.Inbox                  { return e.inbox }
+func (e *Engine) Outbox() *outbox.Outbox               { return e.outbox }
+func (e *Engine) Deliverability() DeliverabilityStore  { return e.deliverability }
 
 // Start launches background retention pruners (behavior & journey) in goroutines
 // until Close is called or ctx is cancelled. Start is idempotent.
@@ -481,6 +519,10 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err != nil {
 		return err
 	}
+	storedDiscordID, err := notifyStore.DiscordUserIDTx(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
 	if err := notifyStore.EraseRecipientTx(ctx, tx, notify.User(uid)); err != nil {
 		return err
 	}
@@ -515,6 +557,16 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 		}
 		if phone := strings.TrimSpace(params.Phone); phone != "" {
 			if err := e.outbox.EraseAddressTx(ctx, tx, scope, phone); err != nil {
+				return err
+			}
+		}
+		if storedDiscordID != "" {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, storedDiscordID); err != nil {
+				return err
+			}
+		}
+		if discordID := strings.TrimSpace(params.DiscordUserID); discordID != "" && discordID != storedDiscordID {
+			if err := e.outbox.EraseAddressTx(ctx, tx, scope, discordID); err != nil {
 				return err
 			}
 		}

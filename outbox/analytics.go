@@ -176,8 +176,8 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		}
 	}
 	ch := strings.TrimSpace(opts.Channel)
-	if ch != "" && ch != ChannelEmail && ch != ChannelSMS {
-		return Analytics{}, fmt.Errorf("%w: channel must be email or sms", ErrInvalid)
+	if ch != "" && !ValidChannel(ch) {
+		return Analytics{}, fmt.Errorf("%w: channel must be email, sms, or discord_dm", ErrInvalid)
 	}
 	cat := strings.TrimSpace(opts.Category)
 	if cat != "" && (len(cat) > 128 || !utf8.ValidString(cat) || strings.ContainsRune(cat, 0)) {

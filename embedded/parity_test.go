@@ -19,6 +19,7 @@ import (
 	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/journey"
+	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/recommend"
@@ -42,10 +43,11 @@ type parityMemoryStore struct {
 	behavior  []behavior.Event
 	behLinks  map[string]string // scope:hexhash -> userID
 	catalog   map[string]catalog.Item
-	feedback  []feedback.Answer
-	journey   []journey.Event
-	questions map[string]polls.Question
-	pruned    int
+	feedback     []feedback.Answer
+	journey      []journey.Event
+	questions    map[string]polls.Question
+	suppressions []client.Suppression
+	pruned       int
 }
 
 func newParityMemoryStore(now func() time.Time) *parityMemoryStore {
@@ -146,6 +148,28 @@ func (m *parityMemoryStore) SetConsent(_ context.Context, scope, userID string, 
 	return p, nil
 }
 
+func (m *parityMemoryStore) SetTimezone(_ context.Context, scope, userID, tz string) (profiles.Profile, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := scope + ":" + userID
+	if m.erased[k] {
+		return profiles.Profile{}, profiles.ErrErased
+	}
+	cleanTZ, err := profiles.ValidateTimezone(tz)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	now := m.now().UTC()
+	p, ok := m.profiles[k]
+	if !ok {
+		p = profiles.Profile{Scope: scope, UserID: userID, CreatedAt: now}
+	}
+	p.Timezone = cleanTZ
+	p.UpdatedAt = now
+	m.profiles[k] = p
+	return p, nil
+}
+
 func (m *parityMemoryStore) EraseUser(_ context.Context, scope, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -160,9 +184,20 @@ func (m *parityMemoryStore) EraseUser(_ context.Context, scope, userID string) e
 	p.Traits = nil
 	p.Billing = profiles.Billing{}
 	p.Consent = profiles.Consent{}
+	p.Timezone = ""
 	p.ErasedAt = &now
 	p.UpdatedAt = now
 	m.profiles[k] = p
+
+	// Erase suppressions for userID in scope.
+	keptSups := m.suppressions[:0]
+	for _, s := range m.suppressions {
+		if s.Scope == scope && s.UserID == userID {
+			continue
+		}
+		keptSups = append(keptSups, s)
+	}
+	m.suppressions = keptSups
 
 	// Erase behavior events & visitor links for userID.
 	var erasedHashes [][]byte
@@ -632,10 +667,205 @@ func (p parityPolls) Vote(_ context.Context, in polls.VoteInput) (polls.Question
 	return q, nil
 }
 
+// --- Deliverability ---
+
+type parityDeliverability struct{ m *parityMemoryStore }
+
+func (d parityDeliverability) recordEvents(scope string, events []client.DeliverabilityEvent) client.DeliverabilityIngestResult {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now().UTC()
+	var res client.DeliverabilityIngestResult
+	for _, ev := range events {
+		ch := ev.Channel
+		reason := ""
+		addr := ""
+		switch ev.Kind {
+		case client.DeliverabilitySoftBounce:
+			res.Ignored++
+			continue
+		case client.DeliverabilityHardBounce:
+			if ch == "" {
+				ch = outbox.ChannelEmail
+			}
+			reason, addr = outbox.ReasonHardBounce, ev.Email
+		case client.DeliverabilitySpamComplaint:
+			if ch == "" {
+				ch = outbox.ChannelEmail
+			}
+			reason, addr = outbox.ReasonSpamComplaint, ev.Email
+		case client.DeliverabilityUnsubscribe:
+			if ch == "" {
+				ch = outbox.ChannelEmail
+			}
+			reason, addr = outbox.ReasonUnsubscribe, ev.Email
+		case client.DeliverabilitySMSStop:
+			ch, reason, addr = outbox.ChannelSMS, outbox.ReasonSMSStop, ev.Phone
+		case client.DeliverabilitySMSStart:
+			ch, addr = outbox.ChannelSMS, ev.Phone
+			h := hex.EncodeToString(outbox.HashDestination(scope, ch, addr))
+			for i := range d.m.suppressions {
+				s := &d.m.suppressions[i]
+				if s.Scope == scope && s.Channel == ch && s.Reason == outbox.ReasonSMSStop && s.LiftedAt == nil &&
+					((ev.UserID != "" && s.UserID == ev.UserID) || (h != "" && s.DestinationHash == h)) {
+					t := now
+					s.LiftedAt = &t
+					res.Lifted++
+				}
+			}
+			res.Processed++
+			continue
+		case client.DeliverabilityDiscordDMClosed:
+			ch, reason, addr = outbox.ChannelDiscordDM, outbox.ReasonDiscordDMClosed, ev.DiscordUserID
+		}
+		h := hex.EncodeToString(outbox.HashDestination(scope, ch, addr))
+		d.m.suppressions = append(d.m.suppressions, client.Suppression{
+			ID:              uuid.NewString(),
+			Scope:           scope,
+			Channel:         ch,
+			UserID:          ev.UserID,
+			DestinationHash: h,
+			Reason:          reason,
+			Source:          ev.Source,
+			CreatedAt:       now,
+		})
+		res.Suppressed++
+		res.Processed++
+	}
+	return res
+}
+
+func (d parityDeliverability) RecordDeliverabilityEvents(_ context.Context, scope string, events []client.DeliverabilityEvent) (client.DeliverabilityIngestResult, error) {
+	return d.recordEvents(scope, events), nil
+}
+
+func (d parityDeliverability) ListSuppressions(_ context.Context, scope string, opts client.ListSuppressionsOptions) ([]client.Suppression, error) {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	out := []client.Suppression{}
+	for i := len(d.m.suppressions) - 1; i >= 0; i-- {
+		s := d.m.suppressions[i]
+		if s.Scope != scope {
+			continue
+		}
+		if !opts.IncludeLifted && s.LiftedAt != nil {
+			continue
+		}
+		if opts.Channel != "" && s.Channel != opts.Channel {
+			continue
+		}
+		if opts.UserID != "" && s.UserID != opts.UserID {
+			continue
+		}
+		if opts.Reason != "" && s.Reason != opts.Reason {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func (d parityDeliverability) LiftSuppression(_ context.Context, scope string, req client.LiftSuppressionRequest) (int64, error) {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now().UTC()
+	var addr string
+	switch req.Channel {
+	case outbox.ChannelEmail:
+		addr = req.Email
+	case outbox.ChannelSMS:
+		addr = req.Phone
+	case outbox.ChannelDiscordDM:
+		addr = req.DiscordUserID
+	}
+	h := hex.EncodeToString(outbox.HashDestination(scope, req.Channel, addr))
+	var lifted int64
+	for i := range d.m.suppressions {
+		s := &d.m.suppressions[i]
+		if s.Scope != scope || s.Channel != req.Channel || s.LiftedAt != nil {
+			continue
+		}
+		if req.Reason != "" && s.Reason != req.Reason {
+			continue
+		}
+		if (req.UserID != "" && s.UserID == req.UserID) || (h != "" && s.DestinationHash == h) {
+			t := now
+			s.LiftedAt = &t
+			lifted++
+		}
+	}
+	return lifted, nil
+}
+
+type parityServerDeliverability struct{ d parityDeliverability }
+
+func (s parityServerDeliverability) RecordDeliverabilityEvents(ctx context.Context, scope string, events []server.DeliverabilityEvent) (server.DeliverabilityIngestResult, error) {
+	in := make([]client.DeliverabilityEvent, len(events))
+	for i, ev := range events {
+		in[i] = client.DeliverabilityEvent{
+			Kind:          client.DeliverabilityEventKind(ev.Kind),
+			Channel:       ev.Channel,
+			UserID:        ev.UserID,
+			Email:         ev.Email,
+			Phone:         ev.Phone,
+			DiscordUserID: ev.DiscordUserID,
+			Source:        ev.Source,
+			OccurredAt:    ev.OccurredAt,
+		}
+	}
+	res, err := s.d.RecordDeliverabilityEvents(ctx, scope, in)
+	return server.DeliverabilityIngestResult{
+		Processed:  res.Processed,
+		Suppressed: res.Suppressed,
+		Lifted:     res.Lifted,
+		Ignored:    res.Ignored,
+	}, err
+}
+
+func (s parityServerDeliverability) ListSuppressions(ctx context.Context, scope string, opts outbox.ListSuppressionsOptions) ([]outbox.Suppression, error) {
+	items, err := s.d.ListSuppressions(ctx, scope, client.ListSuppressionsOptions{
+		Channel:       opts.Channel,
+		UserID:        opts.UserID,
+		Reason:        opts.Reason,
+		IncludeLifted: opts.IncludeLifted,
+		Limit:         opts.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]outbox.Suppression, len(items))
+	for i, it := range items {
+		out[i] = outbox.Suppression{
+			ID:              it.ID,
+			Scope:           it.Scope,
+			Channel:         it.Channel,
+			UserID:          it.UserID,
+			DestinationHash: it.DestinationHash,
+			Reason:          it.Reason,
+			Source:          it.Source,
+			CreatedAt:       it.CreatedAt,
+			LiftedAt:        it.LiftedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s parityServerDeliverability) LiftSuppression(ctx context.Context, scope string, req server.LiftSuppressionRequest) (int64, error) {
+	return s.d.LiftSuppression(ctx, scope, client.LiftSuppressionRequest{
+		Channel:       req.Channel,
+		UserID:        req.UserID,
+		Email:         req.Email,
+		Phone:         req.Phone,
+		DiscordUserID: req.DiscordUserID,
+		Reason:        req.Reason,
+	})
+}
+
 // paritySnapshot captures deterministic contract outputs from running
 // runClientParitySuite so embedded and remote runs can be compared directly.
 type paritySnapshot struct {
 	ProfilePlan      string
+	ProfileTimezone  string
 	Backfilled       int64
 	BehaviorCount    int
 	SummaryTotal     int64
@@ -647,6 +877,10 @@ type paritySnapshot struct {
 	FeedbackText     string
 	PollTotalVoters  int64
 	PollClosed       bool
+	Deliverability   client.DeliverabilityIngestResult
+	ActiveSups       int
+	LiftedCount      int64
+	ErasedSups       int
 	ErasedBehavior   int
 	ErasedFeedback   string
 }
@@ -662,21 +896,22 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("Ready: %v", err)
 	}
 
-	// 1. UpsertProfile / GetProfile.
+	// 1. UpsertProfile / GetProfile (including Timezone and DiscordDM consent).
 	prof, err := c.UpsertProfile(ctx, client.ProfileUpsert{
-		UserID:  parityAliceID,
-		Traits:  map[string]any{"tier": "pro"},
-		Billing: &profiles.Billing{Status: "active", PlanKey: "pro_monthly", Active: true},
-		Consent: &profiles.Consent{EmailMarketing: true, ProactiveOutreach: true},
+		UserID:   parityAliceID,
+		Traits:   map[string]any{"tier": "pro"},
+		Billing:  &profiles.Billing{Status: "active", PlanKey: "pro_monthly", Active: true},
+		Consent:  &profiles.Consent{EmailMarketing: true, DiscordDM: true, ProactiveOutreach: true},
+		Timezone: "America/New_York",
 	})
 	if err != nil {
 		t.Fatalf("UpsertProfile: %v", err)
 	}
-	if prof.UserID != parityAliceID || !prof.Billing.Active || prof.Traits["tier"] != "pro" {
+	if prof.UserID != parityAliceID || !prof.Billing.Active || prof.Traits["tier"] != "pro" || prof.Timezone != "America/New_York" || !prof.Consent.DiscordDM {
 		t.Fatalf("unexpected upserted profile: %+v", prof)
 	}
 	gotProf, err := c.GetProfile(ctx, parityAliceID)
-	if err != nil || gotProf.Billing.PlanKey != "pro_monthly" {
+	if err != nil || gotProf.Billing.PlanKey != "pro_monthly" || gotProf.Timezone != "America/New_York" {
 		t.Fatalf("GetProfile: %+v, err=%v", gotProf, err)
 	}
 
@@ -838,13 +1073,55 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		t.Fatalf("ClosePoll: %+v, err=%v", closedPoll, err)
 	}
 
-	// 9. EraseUser verified across profiles, behavior, and feedback.
-	if err := c.EraseUser(ctx, parityAliceID, client.WithEraseEmail("alice@example.com")); err != nil {
+	// 8b. Deliverability events + suppressions list/lift.
+	delivRes, err := c.RecordDeliverabilityEvents(ctx,
+		client.DeliverabilityEvent{
+			Kind:   client.DeliverabilityHardBounce,
+			UserID: parityAliceID,
+			Email:  "alice@example.com",
+			Source: "parity_test",
+		},
+		client.DeliverabilityEvent{
+			Kind:          client.DeliverabilityDiscordDMClosed,
+			UserID:        parityAliceID,
+			DiscordUserID: "123456789012345678",
+			Source:        "parity_test",
+		},
+		client.DeliverabilityEvent{
+			Kind:  client.DeliverabilitySoftBounce,
+			Email: "alice@example.com",
+		},
+	)
+	if err != nil || delivRes.Suppressed != 2 || delivRes.Ignored != 1 {
+		t.Fatalf("RecordDeliverabilityEvents: %+v, err=%v", delivRes, err)
+	}
+	activeSups, err := c.ListSuppressions(ctx, client.ListSuppressionsOptions{UserID: parityAliceID})
+	if err != nil || len(activeSups) != 2 {
+		t.Fatalf("ListSuppressions: %+v, err=%v", activeSups, err)
+	}
+	liftedCount, err := c.LiftSuppression(ctx, client.LiftSuppressionRequest{
+		Channel: "discord_dm",
+		UserID:  parityAliceID,
+		Reason:  "discord_dm_closed",
+	})
+	if err != nil || liftedCount != 1 {
+		t.Fatalf("LiftSuppression: lifted=%d, err=%v", liftedCount, err)
+	}
+
+	// 9. EraseUser verified across profiles, suppressions, behavior, and feedback.
+	if err := c.EraseUser(ctx, parityAliceID,
+		client.WithEraseEmail("alice@example.com"),
+		client.WithEraseDiscordUserID("123456789012345678"),
+	); err != nil {
 		t.Fatalf("EraseUser: %v", err)
 	}
 	erasedProf, err := c.GetProfile(ctx, parityAliceID)
-	if err != nil || erasedProf.ErasedAt == nil || len(erasedProf.Traits) != 0 || erasedProf.Billing.Active {
+	if err != nil || erasedProf.ErasedAt == nil || len(erasedProf.Traits) != 0 || erasedProf.Billing.Active || erasedProf.Timezone != "" {
 		t.Fatalf("profile not properly erased: %+v, err=%v", erasedProf, err)
+	}
+	erasedSups, err := c.ListSuppressions(ctx, client.ListSuppressionsOptions{UserID: parityAliceID, IncludeLifted: true})
+	if err != nil || len(erasedSups) != 0 {
+		t.Fatalf("expected 0 suppressions after erasure, got %+v, err=%v", erasedSups, err)
 	}
 	erasedBeh, err := c.ListUserBehavior(ctx, parityAliceID, client.BehaviorListOptions{Limit: 10})
 	if err != nil || len(erasedBeh.Events) != 0 {
@@ -857,6 +1134,7 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 
 	return paritySnapshot{
 		ProfilePlan:      gotProf.Billing.PlanKey,
+		ProfileTimezone:  gotProf.Timezone,
 		Backfilled:       backfilled,
 		BehaviorCount:    len(behPage.Events),
 		SummaryTotal:     summary.TotalEvents,
@@ -868,6 +1146,10 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		FeedbackText:     fbPage.Answers[0].Text,
 		PollTotalVoters:  votedPoll.TotalVoters,
 		PollClosed:       !closedPoll.IsActive,
+		Deliverability:   delivRes,
+		ActiveSups:       len(activeSups),
+		LiftedCount:      liftedCount,
+		ErasedSups:       len(erasedSups),
 		ErasedBehavior:   len(erasedBeh.Events),
 		ErasedFeedback:   erasedFB.Answers[0].Text,
 	}
@@ -883,12 +1165,13 @@ func TestEmbeddedVsRemoteParity(t *testing.T) {
 		store := newParityMemoryStore(nowFn)
 		pl := parityPolls{m: store}
 		eng, err := embedded.NewWithStores(embedded.Stores{
-			Profiles:   store,
-			Behavior:   store,
-			Catalog:    parityCatalog{m: store},
-			Feedback:   parityFeedback{m: store},
-			Polls:      pl,
-			PollsAdmin: pl,
+			Profiles:       store,
+			Behavior:       store,
+			Catalog:        parityCatalog{m: store},
+			Feedback:       parityFeedback{m: store},
+			Polls:          pl,
+			PollsAdmin:     pl,
+			Deliverability: parityDeliverability{m: store},
 		}, embedded.WithNow(nowFn))
 		if err != nil {
 			t.Fatalf("embedded.NewWithStores: %v", err)
@@ -913,13 +1196,14 @@ func TestEmbeddedVsRemoteParity(t *testing.T) {
 			Keys: []server.APIKey{
 				{Scope: parityScope, Secret: paritySvcKey, Role: server.RoleService, Name: "parity"},
 			},
-			Profiles:   store,
-			Behavior:   store,
-			Catalog:    parityCatalog{m: store},
-			Feedback:   parityFeedback{m: store},
-			Polls:      pl,
-			PollsAdmin: pl,
-			Now:        nowFn,
+			Profiles:       store,
+			Behavior:       store,
+			Catalog:        parityCatalog{m: store},
+			Feedback:       parityFeedback{m: store},
+			Polls:          pl,
+			PollsAdmin:     pl,
+			Deliverability: parityServerDeliverability{d: parityDeliverability{m: store}},
+			Now:            nowFn,
 		})
 		if err != nil {
 			t.Fatalf("server.New: %v", err)

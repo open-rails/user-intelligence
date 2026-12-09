@@ -16,6 +16,8 @@ import (
 	userintelligence "github.com/open-rails/user-intelligence"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/feedback"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
+	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
 )
@@ -215,5 +217,152 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	}
 	if jrnCount != 0 {
 		t.Fatalf("expected 0 journey_events after erasure, got %d", jrnCount)
+	}
+}
+
+func TestPostgresDeliverabilityConsentSyncAndAtomicSuppressionErasure(t *testing.T) {
+	pool, schema, ts := postgresTestServer(t)
+	ctx := t.Context()
+
+	const (
+		aliceEmail     = "alice@example.com"
+		alicePhone     = "+14155550100"
+		aliceSnowflake = "123456789012345678"
+	)
+
+	// 1. Set profile with timezone & consent -> OnConsentTx syncs notification_recipients.marketing.
+	resp := doReq(t, http.MethodPut, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"timezone": "Asia/Tokyo",
+		"consent": map[string]any{
+			"email_marketing": true,
+			"sms_marketing":   true,
+			"discord_dm":      true,
+			"consent_source":  "onboarding",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile = %d", resp.StatusCode)
+	}
+
+	notifyStore, err := notifypg.New(pool, notifypg.Config{Schema: schema, Scope: testScopeA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := notifyStore.Marketing(ctx, testUserAlice)
+	if err != nil || !mc.OptedIn {
+		t.Fatalf("OnConsentTx did not sync notification_recipients.marketing: %+v, err=%v", mc, err)
+	}
+	if err := notifyStore.SetDiscordUserID(ctx, testUserAlice, aliceSnowflake); err != nil {
+		t.Fatalf("SetDiscordUserID: %v", err)
+	}
+
+	// 2. Ingest deliverability events (unsubscribe, hard_bounce, sms_stop, discord_dm_closed, soft_bounce).
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/deliverability/events", testIngestKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"kind": "unsubscribe", "user_id": testUserAlice, "email": aliceEmail},
+			{"kind": "hard_bounce", "email": aliceEmail}, // address-only suppression (no user_id)
+			{"kind": "sms_stop", "user_id": testUserAlice, "phone": alicePhone},
+			{"kind": "discord_dm_closed", "user_id": testUserAlice, "discord_user_id": aliceSnowflake},
+			{"kind": "soft_bounce", "email": aliceEmail},
+		},
+	})
+	var delivRes DeliverabilityIngestResult
+	_ = json.NewDecoder(resp.Body).Decode(&delivRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || delivRes.Suppressed != 4 || delivRes.Ignored != 1 {
+		t.Fatalf("POST deliverability = %d, res=%+v", resp.StatusCode, delivRes)
+	}
+
+	// Verify consent revoked across profiles AND notification_recipients.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	var revokedProf profiles.Profile
+	_ = json.NewDecoder(resp.Body).Decode(&revokedProf)
+	resp.Body.Close()
+	if revokedProf.Consent.EmailMarketing || revokedProf.Consent.SMSMarketing || revokedProf.Consent.DiscordDM {
+		t.Fatalf("expected all channel consents revoked, got %+v", revokedProf.Consent)
+	}
+	mc, err = notifyStore.Marketing(ctx, testUserAlice)
+	if err != nil || mc.OptedIn {
+		t.Fatalf("expected notification_recipients.marketing=false after unsubscribe event, got %+v", mc)
+	}
+
+	// 3. Explicit re-opt-in via PUT /v1/profiles lifts unsubscribe & discord_dm_closed,
+	// while NEVER auto-lifting hard_bounce or sms_stop!
+	resp = doReq(t, http.MethodPut, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"consent": map[string]any{
+			"email_marketing": true,
+			"sms_marketing":   true,
+			"discord_dm":      true,
+			"consent_source":  "reoptin",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile re-opt-in = %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/suppressions", testAdminKey, nil, nil)
+	var listResp struct {
+		Suppressions []outbox.Suppression `json:"suppressions"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET suppressions = %d", resp.StatusCode)
+	}
+	activeReasons := map[string]bool{}
+	for _, s := range listResp.Suppressions {
+		activeReasons[s.Reason] = true
+	}
+	if activeReasons[outbox.ReasonUnsubscribe] || activeReasons[outbox.ReasonDiscordDMClosed] {
+		t.Fatalf("explicit re-opt-in failed to lift unsubscribe/discord_dm_closed: %+v", listResp.Suppressions)
+	}
+	if !activeReasons[outbox.ReasonHardBounce] || !activeReasons[outbox.ReasonSMSStop] {
+		t.Fatalf("re-opt-in improperly auto-lifted hard_bounce or sms_stop: %+v", listResp.Suppressions)
+	}
+
+	// 4. sms_start lifts sms_stop.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/deliverability/events", testSvcKey, nil, map[string]any{
+		"kind":    "sms_start",
+		"user_id": testUserAlice,
+		"phone":   alicePhone,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST sms_start = %d", resp.StatusCode)
+	}
+
+	// 5. Atomic GDPR erasure wipes ALL suppressions (user-keyed AND address-only),
+	// clears notification_recipients.discord_user_id, and wipes profiles timezone/consent!
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, map[string]any{
+		"email":           aliceEmail,
+		"phone":           alicePhone,
+		"discord_user_id": aliceSnowflake,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE profile = %d, want 204", resp.StatusCode)
+	}
+
+	var supCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema, "suppressions"}.Sanitize()+` WHERE scope=$1`, testScopeA).Scan(&supCount); err != nil {
+		t.Fatal(err)
+	}
+	if supCount != 0 {
+		t.Fatalf("expected 0 rows in suppressions after atomic GDPR erasure, got %d", supCount)
+	}
+
+	discordAfter, err := notifyStore.DiscordUserID(ctx, testUserAlice)
+	if err != nil || discordAfter != "" {
+		t.Fatalf("expected discord_user_id cleared after erasure, got %q (err=%v)", discordAfter, err)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	var erasedProf profiles.Profile
+	_ = json.NewDecoder(resp.Body).Decode(&erasedProf)
+	resp.Body.Close()
+	if erasedProf.ErasedAt == nil || erasedProf.Timezone != "" || erasedProf.Consent.DiscordDM || erasedProf.Consent.ConsentedAt != nil || erasedProf.Consent.ConsentSource != "" {
+		t.Fatalf("profile new columns not wiped on erasure: %+v", erasedProf)
 	}
 }

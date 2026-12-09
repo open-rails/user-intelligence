@@ -48,7 +48,7 @@ func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.Profil
 		return profiles.Profile{}, err
 	}
 	var p profiles.Profile
-	if profile.Traits != nil || (profile.Billing == nil && profile.Consent == nil) {
+	if profile.Traits != nil || (profile.Billing == nil && profile.Consent == nil && strings.TrimSpace(profile.Timezone) == "") {
 		p, err = b.engine.profiles.UpsertTraits(ctx, b.scope, userID, profile.Traits)
 		if err != nil {
 			return profiles.Profile{}, err
@@ -62,6 +62,16 @@ func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.Profil
 	}
 	if profile.Consent != nil {
 		p, err = b.engine.profiles.SetConsent(ctx, b.scope, userID, *profile.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if tz := strings.TrimSpace(profile.Timezone); tz != "" {
+		tzStore, ok := b.engine.profiles.(ProfileTimezoneStore)
+		if !ok {
+			return profiles.Profile{}, fmt.Errorf("%w: profiles_timezone", ErrNotConfigured)
+		}
+		p, err = tzStore.SetTimezone(ctx, b.scope, userID, tz)
 		if err != nil {
 			return profiles.Profile{}, err
 		}
@@ -450,4 +460,32 @@ func (b *scopedBackend) Search(ctx context.Context, query recommend.SearchQuery)
 		res.Items = []recommend.RankedItem{}
 	}
 	return res, nil
+}
+
+func (b *scopedBackend) RecordDeliverabilityEvents(ctx context.Context, events []client.DeliverabilityEvent) (client.DeliverabilityIngestResult, error) {
+	if b.engine.deliverability == nil {
+		return client.DeliverabilityIngestResult{}, fmt.Errorf("%w: deliverability", ErrNotConfigured)
+	}
+	return b.engine.deliverability.RecordDeliverabilityEvents(ctx, b.scope, events)
+}
+
+func (b *scopedBackend) ListSuppressions(ctx context.Context, opts client.ListSuppressionsOptions) ([]client.Suppression, error) {
+	if b.engine.deliverability == nil {
+		return nil, fmt.Errorf("%w: deliverability", ErrNotConfigured)
+	}
+	items, err := b.engine.deliverability.ListSuppressions(ctx, b.scope, opts)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []client.Suppression{}
+	}
+	return items, nil
+}
+
+func (b *scopedBackend) LiftSuppression(ctx context.Context, req client.LiftSuppressionRequest) (int64, error) {
+	if b.engine.deliverability == nil {
+		return 0, fmt.Errorf("%w: deliverability", ErrNotConfigured)
+	}
+	return b.engine.deliverability.LiftSuppression(ctx, b.scope, req)
 }

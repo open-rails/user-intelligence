@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -60,12 +61,12 @@ func (o *Outbox) Run(ctx context.Context) error {
 }
 
 type claimed struct {
-	scope, id, channel, category, address string
-	messageID, userID                     *string
-	trackingToken, trackedURL             *string
-	rawContent                            []byte
-	content                               content
-	attempts                              int
+	scope, id, channel, category, classification, address string
+	messageID, userID                                     *string
+	trackingToken, trackedURL                             *string
+	rawContent                                            []byte
+	content                                               content
+	attempts                                              int
 }
 
 func (o *Outbox) scopeFiltered() bool {
@@ -76,12 +77,12 @@ func (o *Outbox) claimQuery(now time.Time) (string, []any) {
 	if o.scopeFiltered() {
 		return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
 WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE scope=$5 AND due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts,tracking_token,tracked_url`,
+RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url`,
 			[]any{now, now.Add(lease), batch, o.channels, o.cfg.Scope}
 	}
 	return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
 WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,address,content,attempts,tracking_token,tracked_url`,
+RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url`,
 		[]any{now, now.Add(lease), batch, o.channels}
 }
 
@@ -113,7 +114,7 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 	}
 	sends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
 		var c claimed
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL)
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL)
 		return c, err
 	})
 	if err != nil {
@@ -147,24 +148,52 @@ func (o *Outbox) markCorrupt(ctx context.Context, c claimed) error {
 	return err
 }
 
-// deliver sends one claimed row and settles it: sent; failed on a refusal
-// or the last attempt; else queued again after a backoff.
+// deliver sends one claimed row and settles it: suppressed if blocked by
+// suppressions/consent or Discord 50007; sent; failed on a refusal or the last
+// attempt; else queued again after a backoff.
 func (o *Outbox) deliver(ctx context.Context, c claimed) error {
+	var uid string
+	if c.userID != nil {
+		uid = *c.userID
+	}
+
+	// Re-check suppression ledger and channel opt-in right before invoking the
+	// external transport so late unsubscribes, bounces, or consent revocations
+	// settle cleanly without sending.
+	suppressed, supReason, supErr := o.IsSuppressed(ctx, c.scope, c.channel, c.classification, false, uid, c.address)
+	if supErr != nil {
+		return supErr
+	}
+	const where = ` WHERE scope=$1 AND id=$2 AND attempts=$3 AND status='sending'`
+	if suppressed {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		defer cancel()
+		now := o.cfg.Now().UTC()
+		_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
+			c.scope, c.id, c.attempts, boundedText(supReason), now)
+		return err
+	}
+
 	m := message.Message{Category: c.category, Title: c.content.Title, Body: c.content.Body, Fields: c.content.Fields,
 		Link: c.content.Link, Locale: o.resolveLocale(c.content.Locale, c.content.Brand), From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand,
 		Unsubscribe: c.content.Unsubscribe}
 	if c.messageID != nil {
 		m.ID = *c.messageID
 	}
-	if c.userID != nil {
-		m.To.UserID = *c.userID
+	if uid != "" {
+		m.To.UserID = uid
 	}
 	m.To.Name = c.content.ToName
-	sender := o.cfg.Email
+	var sender message.Sender
 	sendCtx := ctx
-	if c.channel == ChannelSMS {
+	switch c.channel {
+	case ChannelSMS:
 		sender, m.To.Phone = o.cfg.SMS, c.address
-	} else {
+	case ChannelDiscordDM:
+		sender = o.cfg.DiscordDM
+		m = WithDiscordUserID(m, c.address)
+	default:
+		sender = o.cfg.Email
 		m.To.Email = c.address
 		if o.tracker != nil && c.trackingToken != nil && *c.trackingToken != "" {
 			pixelURL := o.tracker.openURL(*c.trackingToken)
@@ -185,11 +214,24 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
 	now := o.cfg.Now().UTC()
-	const where = ` WHERE scope=$1 AND id=$2 AND attempts=$3 AND status='sending'`
 	switch {
 	case err == nil:
 		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='sent',due_at=NULL,sent_at=$4,error=NULL,updated_at=$4`+where, c.scope, c.id, c.attempts, now)
 		return err
+	case errors.Is(err, ErrDiscordDMClosed):
+		o.log.InfoContext(ctx, "outbox: suppressing recipient after discord dm closed (50007)", "scope", c.scope, "category", c.category, "channel", c.channel, "attempts", c.attempts)
+		if txErr := pgx.BeginFunc(sctx, o.cfg.Pool, func(tx pgx.Tx) error {
+			if _, uerr := tx.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
+				c.scope, c.id, c.attempts, ReasonDiscordDMClosed, now); uerr != nil {
+				return uerr
+			}
+			return o.SuppressTx(sctx, tx, c.scope, ChannelDiscordDM, uid, c.address, ReasonDiscordDMClosed, "discord_api_50007")
+		}); txErr != nil {
+			o.log.WarnContext(ctx, "outbox: failed to settle discord_dm_closed suppression", "scope", c.scope, "category", c.category, "error", txErr)
+		}
+		// Never return an error for a single closed DM recipient so remaining
+		// messages in the batch are never poisoned or stalled.
+		return nil
 	case isPermanentError(err) || c.attempts >= o.cfg.MaxAttempts:
 		reason := boundedText(outcome(err))
 		o.log.WarnContext(ctx, "outbox: send failed", "scope", c.scope, "category", c.category, "channel", c.channel, "attempts", c.attempts, "error", reason)

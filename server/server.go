@@ -43,6 +43,12 @@ type ProfileStore interface {
 	SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error)
 }
 
+// ProfileTimezoneStore is an optional interface implemented by ProfileStore
+// backends (including *profiles/postgres.Store) that support setting IANA timezones.
+type ProfileTimezoneStore interface {
+	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
+}
+
 // BehaviorStore is the persistence interface for /v1/behavior routes.
 // *behavior/postgres.Store implements BehaviorStore directly.
 type BehaviorStore interface {
@@ -93,8 +99,9 @@ type Config struct {
 	JourneyFunnel JourneyFunnelStore
 	Polls         polls.Store
 	PollsAdmin    polls.AdminStore
-	Inbox         *inbox.Inbox
-	Outbox        *outbox.Outbox
+	Inbox          *inbox.Inbox
+	Outbox         *outbox.Outbox
+	Deliverability DeliverabilityStore
 
 	// Optional Standard Webhooks receivers. Each signing secret binds
 	// cryptographically to a fixed tenant scope; payload scope fields are
@@ -127,8 +134,9 @@ type Server struct {
 	journeyFun   JourneyFunnelStore
 	polls        polls.Store
 	pollsAdmin   polls.AdminStore
-	inbox        *inbox.Inbox
-	outbox       *outbox.Outbox
+	inbox             *inbox.Inbox
+	outbox            *outbox.Outbox
+	deliverability    DeliverabilityStore
 	pgEraser          *pgAtomicEraser
 	openrailsWebhooks []compiledWebhookScope
 	authkitWebhooks   []compiledWebhookScope
@@ -187,6 +195,7 @@ func New(cfg Config) (*Server, error) {
 		pollsAdmin:   cfg.PollsAdmin,
 		inbox:             cfg.Inbox,
 		outbox:            cfg.Outbox,
+		deliverability:    cfg.Deliverability,
 		openrailsWebhooks: orWebhooks,
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -337,6 +346,9 @@ func (s *Server) buildMux() {
 		mux.Handle("/v1/outbox/", s.guard(s.handleNotConfigured("outbox"), RoleAdmin, RoleService))
 	}
 
+	// Deliverability events and suppression ledger.
+	s.registerDeliverabilityRoutes(mux)
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyError(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
@@ -452,9 +464,10 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 // --- Profiles ---
 
 type upsertProfileRequest struct {
-	Traits  map[string]any    `json:"traits,omitempty"`
-	Billing *profiles.Billing `json:"billing,omitempty"`
-	Consent *profiles.Consent `json:"consent,omitempty"`
+	Traits   map[string]any    `json:"traits,omitempty"`
+	Billing  *profiles.Billing `json:"billing,omitempty"`
+	Consent  *profiles.Consent `json:"consent,omitempty"`
+	Timezone *string           `json:"timezone,omitempty"`
 }
 
 func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -480,7 +493,7 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key
 	}
 
 	var p profiles.Profile
-	if req.Traits != nil || (req.Billing == nil && req.Consent == nil) {
+	if req.Traits != nil || (req.Billing == nil && req.Consent == nil && req.Timezone == nil) {
 		p, err = s.profiles.UpsertTraits(r.Context(), key.scope, userID, req.Traits)
 		if err != nil {
 			s.failProfiles(w, r, err)
@@ -496,6 +509,18 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key
 	}
 	if req.Consent != nil {
 		p, err = s.profiles.SetConsent(r.Context(), key.scope, userID, *req.Consent)
+		if err != nil {
+			s.failProfiles(w, r, err)
+			return
+		}
+	}
+	if req.Timezone != nil {
+		tzStore, ok := s.profiles.(ProfileTimezoneStore)
+		if !ok {
+			s.handleNotConfigured("profiles_timezone")(w, r, key)
+			return
+		}
+		p, err = tzStore.SetTimezone(r.Context(), key.scope, userID, *req.Timezone)
 		if err != nil {
 			s.failProfiles(w, r, err)
 			return
@@ -523,8 +548,9 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request, key co
 }
 
 type eraseProfileRequest struct {
-	Email string `json:"email,omitempty"`
-	Phone string `json:"phone,omitempty"`
+	Email         string `json:"email,omitempty"`
+	Phone         string `json:"phone,omitempty"`
+	DiscordUserID string `json:"discord_user_id,omitempty"`
 }
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -536,6 +562,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 
 	email := strings.TrimSpace(r.URL.Query().Get("email"))
 	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+	discordUserID := strings.TrimSpace(r.URL.Query().Get("discord_user_id"))
 
 	if r.Body != nil && r.ContentLength != 0 {
 		raw, ok := s.readBody(w, r)
@@ -556,10 +583,13 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 			if phone == "" {
 				phone = strings.TrimSpace(req.Phone)
 			}
+			if discordUserID == "" {
+				discordUserID = strings.TrimSpace(req.DiscordUserID)
+			}
 		}
 	}
 
-	if err := s.eraseUser(r.Context(), key.scope, userID, email, phone); err != nil {
+	if err := s.eraseUser(r.Context(), key.scope, userID, email, phone, discordUserID); err != nil {
 		s.internal(w, r, "erase_user", err)
 		return
 	}
@@ -569,9 +599,9 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone string) error {
+func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
 	if s.pgEraser != nil {
-		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone)
+		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone, discordUserID)
 	}
 
 	// Non-pool mode (e.g., unit tests with injected in-memory stores):
