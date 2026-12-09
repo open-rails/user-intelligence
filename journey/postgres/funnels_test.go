@@ -1,4 +1,4 @@
-package postgres
+package postgres_test
 
 import (
 	"errors"
@@ -8,7 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/journey"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -16,7 +18,7 @@ func boolPtr(v bool) *bool { return &v }
 func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 	pool, schema := database(t)
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{Now: func() time.Time { return now }})
+	s := newStore(t, pool, schema, journeypg.Config{Now: func() time.Time { return now }})
 
 	// Empty list returns non-nil empty slice.
 	empty, err := s.ListFunnels(t.Context(), "site-a")
@@ -41,9 +43,9 @@ func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 		Description:   "Landing to checkout paid",
 		WindowSeconds: 86400,
 		Steps: []journey.FunnelStepDef{
-			{Name: "Visited /subscribe", Kind: journey.KindPageViewed, Path: "/subscribe"},
-			{Name: "Clicked Buy", Kind: journey.KindCTAClicked, CTA: "buy_clicked"},
-			{Name: "Paid", Kind: journey.KindCheckoutPaid},
+			{Name: "Visited /subscribe", Event: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Clicked Buy", Event: journey.KindCTAClicked, CTA: "buy_clicked"},
+			{Name: "Paid", Event: journey.KindCheckoutPaid},
 		},
 	}
 	savedA1, err := s.SaveFunnel(t.Context(), subDef)
@@ -58,9 +60,9 @@ func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 		Slug:  "signup-flow",
 		Name:  "Sign-up Flow",
 		Steps: []journey.FunnelStepDef{
-			{Name: "Anon Buy CTA", Kind: journey.KindCTAClicked, CTA: "buy_clicked", SignedIn: boolPtr(false)},
-			{Name: "Auth Started", Kind: journey.KindAuthStarted},
-			{Name: "Auth Completed", Kind: journey.KindAuthCompleted},
+			{Name: "Anon Buy CTA", Event: journey.KindCTAClicked, CTA: "buy_clicked", SignedIn: boolPtr(false)},
+			{Name: "Auth Started", Event: journey.KindAuthStarted},
+			{Name: "Auth Completed", Event: journey.KindAuthCompleted},
 		},
 	})
 	check(t, err)
@@ -70,8 +72,8 @@ func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 		Slug:  "subscribe-flow",
 		Name:  "Site B Subscribe",
 		Steps: []journey.FunnelStepDef{
-			{Name: "Landing", Kind: journey.KindPageViewed},
-			{Name: "Paid", Kind: journey.KindCheckoutPaid},
+			{Name: "Landing", Event: journey.KindPageViewed},
+			{Name: "Paid", Event: journey.KindCheckoutPaid},
 		},
 	})
 	check(t, err)
@@ -134,11 +136,11 @@ func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 	// DB check constraints reject invalid rows directly.
 	table := pgx.Identifier{schema, "journey_funnels"}.Sanitize()
 	insert := `INSERT INTO ` + table + ` (scope,slug,name,window_seconds,steps) VALUES ($1,$2,$3,$4,$5::jsonb)`
-	validSteps := `[{"name":"A","kind":"page_viewed"},{"name":"B","kind":"checkout_paid"}]`
+	validSteps := `[{"name":"A","event":"page_viewed"},{"name":"B","event":"checkout_paid"}]`
 	badRows := map[string][]any{
 		"bad slug":        {"site-a", "Bad Slug", "Name", 0, validSteps},
 		"negative window": {"site-a", "valid-slug", "Name", -5, validSteps},
-		"one step":        {"site-a", "valid-slug", "Name", 0, `[{"name":"A","kind":"page_viewed"}]`},
+		"one step":        {"site-a", "valid-slug", "Name", 0, `[{"name":"A","event":"page_viewed"}]`},
 		"object steps":    {"site-a", "valid-slug", "Name", 0, `{}`},
 	}
 	for name, row := range badRows {
@@ -151,16 +153,18 @@ func TestNamedFunnelsCRUDAndScopeIsolation(t *testing.T) {
 func TestEvaluateTwoDistinctSavedFunnels(t *testing.T) {
 	pool, schema := database(t)
 	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{Now: func() time.Time { return t0.Add(time.Hour) }})
+	nowFn := func() time.Time { return t0.Add(time.Hour) }
+	s := newStore(t, pool, schema, journeypg.Config{Now: nowFn})
+	bs := newBehaviorStore(t, pool, schema, nowFn)
 
 	_, err := s.SaveFunnel(t.Context(), journey.FunnelDefinition{
 		Scope: "site-a",
 		Slug:  "subscribe-flow",
 		Name:  "Subscribe Funnel",
 		Steps: []journey.FunnelStepDef{
-			{Name: "Visited /subscribe", Kind: journey.KindPageViewed, Path: "/subscribe"},
-			{Name: "Clicked Buy CTA", Kind: journey.KindCTAClicked, CTA: "buy_clicked"},
-			{Name: "Completed Checkout", Kind: journey.KindCheckoutPaid},
+			{Name: "Visited /subscribe", Event: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Clicked Buy CTA", Event: journey.KindCTAClicked, CTA: "buy_clicked"},
+			{Name: "Completed Checkout", Event: journey.KindCheckoutPaid},
 		},
 	})
 	check(t, err)
@@ -170,60 +174,57 @@ func TestEvaluateTwoDistinctSavedFunnels(t *testing.T) {
 		Slug:  "signup-flow",
 		Name:  "Sign-up Funnel",
 		Steps: []journey.FunnelStepDef{
-			{Name: "Anon Buy Click", Kind: journey.KindCTAClicked, CTA: "buy_clicked", SignedIn: boolPtr(false)},
-			{Name: "Started Auth", Kind: journey.KindAuthStarted},
-			{Name: "Completed Auth", Kind: journey.KindAuthCompleted},
+			{Name: "Anon Buy Click", Event: journey.KindCTAClicked, CTA: "buy_clicked", SignedIn: boolPtr(false)},
+			{Name: "Started Auth", Event: journey.KindAuthStarted},
+			{Name: "Completed Auth", Event: journey.KindAuthCompleted},
 		},
 	})
 	check(t, err)
 
-	rec := func(in journey.EventInput) {
+	rec := func(in behavior.EventInput) {
 		t.Helper()
-		_, err := s.Record(t.Context(), in)
+		_, err := bs.Record(t.Context(), in)
 		check(t, err)
 	}
 
 	// 1. Alice (anonymous -> identified): completes BOTH subscribe-flow AND signup-flow!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(1 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-alice-funnel-1", SignedIn: false})
-	_, err = s.Identify(t.Context(), "site-a", "visitor-alice-funnel-1", alice)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, AnonymousID: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(1 * time.Minute), Event: behavior.KindCTAClicked, AnonymousID: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Event: behavior.KindAuthStarted, AnonymousID: "visitor-alice-funnel-1", SignedIn: false})
+	_, err = bs.Identify(t.Context(), "site-a", alice, "visitor-alice-funnel-1")
 	check(t, err)
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(3 * time.Minute), Kind: journey.KindAuthCompleted, UserID: alice, SignedIn: true})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(4 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: alice, ExternalID: "evt_paid_alice", SignedIn: true})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(3 * time.Minute), Event: behavior.KindAuthCompleted, UserID: alice, SignedIn: true})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(4 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: alice, IdempotencyKey: "evt_paid_alice", SignedIn: true})
 
 	// 2. Bob (already signed-in): completes subscribe-flow (steps 0, 1, 2), does NOT enter signup-flow (signed_in=true).
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindPageViewed, UserID: bob, Path: "/subscribe", SignedIn: true})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Kind: journey.KindCTAClicked, UserID: bob, Path: "/subscribe", SignedIn: true, Properties: map[string]any{"cta": "buy_clicked"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: bob, ExternalID: "evt_paid_bob", SignedIn: true})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Event: behavior.KindPageViewed, UserID: bob, Path: "/subscribe", SignedIn: true})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Event: behavior.KindCTAClicked, UserID: bob, Path: "/subscribe", SignedIn: true, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: bob, IdempotencyKey: "evt_paid_bob", SignedIn: true})
 
 	// 3. Anonymous visitor v-anon-auth: visits /subscribe, clicks buy_clicked (anon), starts auth, drops before auth_completed.
 	// subscribe-flow: steps 0, 1; signup-flow: steps 0, 1.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-anon-auth-001", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(21 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-anon-auth-001", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(22 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-anon-auth-001", SignedIn: false})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Event: behavior.KindPageViewed, AnonymousID: "visitor-anon-auth-001", Path: "/subscribe", SignedIn: false})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(21 * time.Minute), Event: behavior.KindCTAClicked, AnonymousID: "visitor-anon-auth-001", Path: "/subscribe", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(22 * time.Minute), Event: behavior.KindAuthStarted, AnonymousID: "visitor-anon-auth-001", SignedIn: false})
 
 	// 4. Anonymous visitor v-bounce: visits /subscribe and clicks a different CTA ("learn_more").
 	// subscribe-flow: step 0 only; signup-flow: 0.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(30 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-bounce-funnel1", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(31 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-bounce-funnel1", SignedIn: false, Properties: map[string]any{"cta": "learn_more"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(30 * time.Minute), Event: behavior.KindPageViewed, AnonymousID: "visitor-bounce-funnel1", Path: "/subscribe", SignedIn: false})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(31 * time.Minute), Event: behavior.KindCTAClicked, AnonymousID: "visitor-bounce-funnel1", SignedIn: false, Properties: map[string]any{"cta": "learn_more"}})
 
 	// 5. Charlie (anon -> auth): clicked buy_clicked from /pricing (NOT /subscribe), started & completed auth.
 	// subscribe-flow: 0 (never visited /subscribe); signup-flow: steps 0, 1, 2.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(40 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(41 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(42 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-charlie-funnel", SignedIn: false})
-	_, err = s.Identify(t.Context(), "site-a", "visitor-charlie-funnel", charlie)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(40 * time.Minute), Event: behavior.KindPageViewed, AnonymousID: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(41 * time.Minute), Event: behavior.KindCTAClicked, AnonymousID: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(42 * time.Minute), Event: behavior.KindAuthStarted, AnonymousID: "visitor-charlie-funnel", SignedIn: false})
+	_, err = bs.Identify(t.Context(), "site-a", charlie, "visitor-charlie-funnel")
 	check(t, err)
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(43 * time.Minute), Kind: journey.KindAuthCompleted, UserID: charlie, SignedIn: true})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(43 * time.Minute), Event: behavior.KindAuthCompleted, UserID: charlie, SignedIn: true})
 
 	// 6. Noise in another scope must never affect site-a.
-	rec(journey.EventInput{Scope: "site-b", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: frank, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-b", OccurredAt: t0.Add(time.Minute), Kind: journey.KindCTAClicked, UserID: frank, Properties: map[string]any{"cta": "buy_clicked"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-b", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: frank, ExternalID: "evt_paid_frank"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-b", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: frank, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-b", OccurredAt: t0.Add(time.Minute), Event: behavior.KindCTAClicked, UserID: frank, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(behavior.EventInput{Scope: "site-b", OccurredAt: t0.Add(2 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: frank, IdempotencyKey: "evt_paid_frank"})
 
 	// Evaluate subscribe-flow:
 	// Step 0 (/subscribe): 4 (alice, bob, v-anon-auth, v-bounce)
@@ -277,35 +278,34 @@ func TestEvaluateTwoDistinctSavedFunnels(t *testing.T) {
 func TestEvaluateFunnelStrictOrdering(t *testing.T) {
 	pool, schema := database(t)
 	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{})
+	s := newStore(t, pool, schema, journeypg.Config{})
+	bs := newBehaviorStore(t, pool, schema, nil)
 
-	rec := func(in journey.EventInput) {
+	rec := func(in behavior.EventInput) {
 		t.Helper()
-		_, err := s.Record(t.Context(), in)
+		_, err := bs.Record(t.Context(), in)
 		check(t, err)
 	}
 
 	// Alice: out-of-order! Hits step 2 (cta_clicked) BEFORE step 1 (page_viewed). Must NOT convert to step 2!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "buy"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Event: behavior.KindPageViewed, UserID: alice, Path: "/subscribe"})
 
 	// Bob: skips middle step (page_viewed -> checkout_paid without cta_clicked). Must stop at step 0!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: bob, Path: "/subscribe"})
-	_, err := s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: bob, ExternalID: "evt_bob"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: bob, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: bob, IdempotencyKey: "evt_bob"})
 
 	// Charlie: exact timestamp tie (step 0 and step 1 at t0, step 2 at t0+1m) -> converts all 3!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: charlie, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "buy"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(time.Minute), Kind: journey.KindCheckoutPaid, UserID: charlie, ExternalID: "evt_charlie"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: charlie, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(time.Minute), Event: behavior.KindCheckoutPaid, UserID: charlie, IdempotencyKey: "evt_charlie"})
 
 	res, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
 		Scope: "site-a",
 		Steps: []journey.FunnelStepDef{
-			{Name: "View", Kind: journey.KindPageViewed, Path: "/subscribe"},
-			{Name: "Click", Kind: journey.KindCTAClicked, CTA: "buy"},
-			{Name: "Pay", Kind: journey.KindCheckoutPaid},
+			{Name: "View", Event: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Click", Event: journey.KindCTAClicked, CTA: "buy"},
+			{Name: "Pay", Event: journey.KindCheckoutPaid},
 		},
 	})
 	check(t, err)
@@ -320,12 +320,12 @@ func TestEvaluateFunnelStrictOrdering(t *testing.T) {
 	}
 
 	// Single event matching two overlapping step definitions must NOT advance both steps at once.
-	rec(journey.EventInput{Scope: "site-overlap", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: dana, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-overlap", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: dana, Path: "/subscribe"})
 	overlapRes, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
 		Scope: "site-overlap",
 		Steps: []journey.FunnelStepDef{
-			{Name: "Any Page View", Kind: journey.KindPageViewed},
-			{Name: "Subscribe View", Kind: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Any Page View", Event: journey.KindPageViewed},
+			{Name: "Subscribe View", Event: journey.KindPageViewed, Path: "/subscribe"},
 		},
 	})
 	check(t, err)
@@ -337,7 +337,8 @@ func TestEvaluateFunnelStrictOrdering(t *testing.T) {
 func TestEvaluateFunnelWindowSeconds(t *testing.T) {
 	pool, schema := database(t)
 	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{})
+	s := newStore(t, pool, schema, journeypg.Config{})
+	bs := newBehaviorStore(t, pool, schema, nil)
 
 	_, err := s.SaveFunnel(t.Context(), journey.FunnelDefinition{
 		Scope:         "site-a",
@@ -345,43 +346,39 @@ func TestEvaluateFunnelWindowSeconds(t *testing.T) {
 		Name:          "10-Min Checkout",
 		WindowSeconds: 600, // 10 minutes
 		Steps: []journey.FunnelStepDef{
-			{Name: "Visit", Kind: journey.KindPageViewed, Path: "/subscribe"},
-			{Name: "Click", Kind: journey.KindCTAClicked, CTA: "buy"},
-			{Name: "Pay", Kind: journey.KindCheckoutPaid},
+			{Name: "Visit", Event: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Click", Event: journey.KindCTAClicked, CTA: "buy"},
+			{Name: "Pay", Event: journey.KindCheckoutPaid},
 		},
 	})
 	check(t, err)
 
-	rec := func(in journey.EventInput) {
+	rec := func(in behavior.EventInput) {
 		t.Helper()
-		_, err := s.Record(t.Context(), in)
+		_, err := bs.Record(t.Context(), in)
 		check(t, err)
 	}
 
 	// Alice: exact 10m boundary -> converts all 3 steps.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: alice, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Kind: journey.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "buy"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: alice, ExternalID: "evt_w_alice"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: alice, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Event: behavior.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: alice, IdempotencyKey: "evt_w_alice"})
 
 	// Bob: step 1 arrives at 11m (outside 10m window) -> stops at step 0.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: bob, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Kind: journey.KindCTAClicked, UserID: bob, Properties: map[string]any{"cta": "buy"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: bob, ExternalID: "evt_w_bob"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: bob, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Event: behavior.KindCTAClicked, UserID: bob, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: bob, IdempotencyKey: "evt_w_bob"})
 
 	// Charlie: step 1 at 5m (in window), step 2 at 12m (outside 10m window from step 0) -> stops at step 1.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: charlie, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Kind: journey.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "buy"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: charlie, ExternalID: "evt_w_charlie"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: charlie, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(5 * time.Minute), Event: behavior.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: charlie, IdempotencyKey: "evt_w_charlie"})
 
 	// Dana: first attempt at t0 bounces, re-enters step 0 at t0+2h and completes within 8m -> converts all 3 steps!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, UserID: dana, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Hour), Kind: journey.KindPageViewed, UserID: dana, Path: "/subscribe"})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2*time.Hour + 3*time.Minute), Kind: journey.KindCTAClicked, UserID: dana, Properties: map[string]any{"cta": "buy"}})
-	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2*time.Hour + 8*time.Minute), Kind: journey.KindCheckoutPaid, UserID: dana, ExternalID: "evt_w_dana"})
-	check(t, err)
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0, Event: behavior.KindPageViewed, UserID: dana, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Hour), Event: behavior.KindPageViewed, UserID: dana, Path: "/subscribe"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(2*time.Hour + 3*time.Minute), Event: behavior.KindCTAClicked, UserID: dana, Properties: map[string]any{"cta": "buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: t0.Add(2*time.Hour + 8*time.Minute), Event: behavior.KindCheckoutPaid, UserID: dana, IdempotencyKey: "evt_w_dana"})
 
 	res, err := s.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{
 		Scope: "site-a",
@@ -406,9 +403,9 @@ func TestEvaluateFunnelWindowSeconds(t *testing.T) {
 		Scope:         "site-a",
 		WindowSeconds: 0,
 		Steps: []journey.FunnelStepDef{
-			{Name: "Visit", Kind: journey.KindPageViewed, Path: "/subscribe"},
-			{Name: "Click", Kind: journey.KindCTAClicked, CTA: "buy"},
-			{Name: "Pay", Kind: journey.KindCheckoutPaid},
+			{Name: "Visit", Event: journey.KindPageViewed, Path: "/subscribe"},
+			{Name: "Click", Event: journey.KindCTAClicked, CTA: "buy"},
+			{Name: "Pay", Event: journey.KindCheckoutPaid},
 		},
 	})
 	check(t, err)
@@ -423,35 +420,36 @@ func TestEvaluateFunnelBucketsFiltersAndAdHoc(t *testing.T) {
 	pool, schema := database(t)
 	day1 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{})
+	s := newStore(t, pool, schema, journeypg.Config{})
+	bs := newBehaviorStore(t, pool, schema, nil)
 
-	rec := func(in journey.EventInput) {
+	rec := func(in behavior.EventInput) {
 		t.Helper()
-		_, err := s.Record(t.Context(), in)
+		_, err := bs.Record(t.Context(), in)
 		check(t, err)
 	}
 
 	// Alice (day 1, 10:55 -> 11:05 cross-hour conversion, US, google, /pricing/annual):
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day1.Add(55 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/pricing/annual", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day1.Add(65 * time.Minute), Kind: journey.KindCTAClicked, UserID: alice, Path: "/pricing/annual", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}, Properties: map[string]any{"cta": "annual_buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day1.Add(55 * time.Minute), Event: behavior.KindPageViewed, UserID: alice, Path: "/pricing/annual", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day1.Add(65 * time.Minute), Event: behavior.KindCTAClicked, UserID: alice, Path: "/pricing/annual", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4", Properties: map[string]any{"cta": "annual_buy"}})
 
 	// Bob (day 1, 11:10 -> drops after /pricing, US, google):
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day1.Add(70 * time.Minute), Kind: journey.KindPageViewed, UserID: bob, Path: "/pricing", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day1.Add(70 * time.Minute), Event: behavior.KindPageViewed, UserID: bob, Path: "/pricing", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4"})
 
 	// Charlie (day 1, 11:20 -> /about does NOT match /pricing*, US, google):
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day1.Add(80 * time.Minute), Kind: journey.KindPageViewed, UserID: charlie, Path: "/about", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day1.Add(80 * time.Minute), Event: behavior.KindPageViewed, UserID: charlie, Path: "/about", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4"})
 
 	// Dana (day 2, 14:15 -> converts, US, google, /pricing):
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day2.Add(15 * time.Minute), Kind: journey.KindPageViewed, UserID: dana, Path: "/pricing", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day2.Add(20 * time.Minute), Kind: journey.KindCTAClicked, UserID: dana, Path: "/pricing", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "q4"}, Properties: map[string]any{"cta": "annual_buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day2.Add(15 * time.Minute), Event: behavior.KindPageViewed, UserID: dana, Path: "/pricing", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day2.Add(20 * time.Minute), Event: behavior.KindCTAClicked, UserID: dana, Path: "/pricing", Country: "US", ProductKey: "pro", UTMSource: "google", UTMCampaign: "q4", Properties: map[string]any{"cta": "annual_buy"}})
 
 	// Erin (day 2, 14:30 -> converts, GB, newsletter, /pricing -> excluded by US/google filter):
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day2.Add(30 * time.Minute), Kind: journey.KindPageViewed, UserID: erin, Path: "/pricing", Country: "GB", ProductKey: "pro", Attribution: journey.Attribution{Source: "newsletter", Campaign: "q4"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: day2.Add(35 * time.Minute), Kind: journey.KindCTAClicked, UserID: erin, Path: "/pricing", Country: "GB", ProductKey: "pro", Attribution: journey.Attribution{Source: "newsletter", Campaign: "q4"}, Properties: map[string]any{"cta": "annual_buy"}})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day2.Add(30 * time.Minute), Event: behavior.KindPageViewed, UserID: erin, Path: "/pricing", Country: "GB", ProductKey: "pro", UTMSource: "newsletter", UTMCampaign: "q4"})
+	rec(behavior.EventInput{Scope: "site-a", OccurredAt: day2.Add(35 * time.Minute), Event: behavior.KindCTAClicked, UserID: erin, Path: "/pricing", Country: "GB", ProductKey: "pro", UTMSource: "newsletter", UTMCampaign: "q4", Properties: map[string]any{"cta": "annual_buy"}})
 
 	pricingSteps := []journey.FunnelStepDef{
-		{Name: "Pricing Prefix View", Kind: journey.KindPageViewed, Path: "/pricing*"},
-		{Name: "Annual Buy Click", Kind: journey.KindCTAClicked, CTA: "annual_buy"},
+		{Name: "Pricing Prefix View", Event: journey.KindPageViewed, Path: "/pricing*"},
+		{Name: "Annual Buy Click", Event: journey.KindCTAClicked, CTA: "annual_buy"},
 	}
 
 	// Ad-hoc inline evaluation with hour grain + Country=US + Source=google.
@@ -545,11 +543,12 @@ func TestEvaluateFunnelBucketsFiltersAndAdHoc(t *testing.T) {
 func TestEvaluateFunnelSQLParityWithReference(t *testing.T) {
 	pool, schema := database(t)
 	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
-	s := newStore(t, pool, schema, Config{})
+	s := newStore(t, pool, schema, journeypg.Config{})
+	bs := newBehaviorStore(t, pool, schema, nil)
 
-	rec := func(in journey.EventInput) {
+	rec := func(in behavior.EventInput) {
 		t.Helper()
-		_, err := s.Record(t.Context(), in)
+		_, err := bs.Record(t.Context(), in)
 		check(t, err)
 	}
 
@@ -558,23 +557,23 @@ func TestEvaluateFunnelSQLParityWithReference(t *testing.T) {
 	// - With window=0 (unlimited): BOTH 10:00 and 11:00 buckets convert all 3 steps.
 	// - With window=1800 (30m): 10:00 bucket stops at step 0 (10:10 -> 11:05 > 30m),
 	//   while 11:00 bucket converts all 3 steps (11:00 -> 11:08 <= 30m).
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/sub"})
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(60 * time.Minute), Kind: journey.KindPageViewed, UserID: alice, Path: "/sub"})
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Kind: journey.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "go"}})
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(68 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: alice, ExternalID: "evt_p_a"})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(10 * time.Minute), Event: behavior.KindPageViewed, UserID: alice, Path: "/sub"})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(60 * time.Minute), Event: behavior.KindPageViewed, UserID: alice, Path: "/sub"})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Event: behavior.KindCTAClicked, UserID: alice, Properties: map[string]any{"cta": "go"}})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(68 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: alice, IdempotencyKey: "evt_p_a"})
 
 	// Bob enters at 10:50, hits step 1 at 11:05 (within 30m), drops before step 2.
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(50 * time.Minute), Kind: journey.KindPageViewed, UserID: bob, Path: "/sub"})
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Kind: journey.KindCTAClicked, UserID: bob, Properties: map[string]any{"cta": "go"}})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(50 * time.Minute), Event: behavior.KindPageViewed, UserID: bob, Path: "/sub"})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(65 * time.Minute), Event: behavior.KindCTAClicked, UserID: bob, Properties: map[string]any{"cta": "go"}})
 
 	// Charlie hits step 1 and step 2 WITHOUT ever hitting step 0 -> contributes 0 everywhere.
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(15 * time.Minute), Kind: journey.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "go"}})
-	rec(journey.EventInput{Scope: "site-p", OccurredAt: t0.Add(16 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: charlie, ExternalID: "evt_p_c"})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(15 * time.Minute), Event: behavior.KindCTAClicked, UserID: charlie, Properties: map[string]any{"cta": "go"}})
+	rec(behavior.EventInput{Scope: "site-p", OccurredAt: t0.Add(16 * time.Minute), Event: behavior.KindCheckoutPaid, UserID: charlie, IdempotencyKey: "evt_p_c"})
 
 	steps := []journey.FunnelStepDef{
-		{Name: "View", Kind: journey.KindPageViewed, Path: "/sub"},
-		{Name: "Click", Kind: journey.KindCTAClicked, CTA: "go"},
-		{Name: "Pay", Kind: journey.KindCheckoutPaid},
+		{Name: "View", Event: journey.KindPageViewed, Path: "/sub"},
+		{Name: "Click", Event: journey.KindCTAClicked, CTA: "go"},
+		{Name: "Pay", Event: journey.KindCheckoutPaid},
 	}
 
 	// Unbounded + hourly grain.
@@ -641,17 +640,18 @@ func TestEvaluateFunnelSQLParityWithReference(t *testing.T) {
 	nyPool, err := pgxpool.NewWithConfig(t.Context(), nyCfg)
 	check(t, err)
 	defer nyPool.Close()
-	nyStore := newStore(t, nyPool, schema, Config{})
+	nyStore := newStore(t, nyPool, schema, journeypg.Config{})
+	nyBeh := newBehaviorStore(t, nyPool, schema, nil)
 
 	dstDay := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
-	_, err = nyStore.Record(t.Context(), journey.EventInput{
+	_, err = nyBeh.Record(t.Context(), behavior.EventInput{
 		Scope: "site-dst", OccurredAt: dstDay.Add(23*time.Hour + 45*time.Minute),
-		Kind: journey.KindPageViewed, UserID: dana, Path: "/sub",
+		Event: behavior.KindPageViewed, UserID: dana, Path: "/sub",
 	})
 	check(t, err)
-	_, err = nyStore.Record(t.Context(), journey.EventInput{
+	_, err = nyBeh.Record(t.Context(), behavior.EventInput{
 		Scope: "site-dst", OccurredAt: dstDay.Add(23*time.Hour + 55*time.Minute),
-		Kind: journey.KindCTAClicked, UserID: dana, Properties: map[string]any{"cta": "go"},
+		Event: behavior.KindCTAClicked, UserID: dana, Properties: map[string]any{"cta": "go"},
 	})
 	check(t, err)
 	dstRes, err := nyStore.EvaluateFunnel(t.Context(), journey.EvaluateFunnelParams{

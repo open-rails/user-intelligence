@@ -109,7 +109,6 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 	for _, candidate := range []any{
 		b.engine.profiles,
 		b.engine.behavior,
-		b.engine.journey,
 		b.engine.feedback,
 		b.engine.polls,
 		b.engine.pollsAdmin,
@@ -260,10 +259,10 @@ func (b *scopedBackend) UserBehaviorSummary(ctx context.Context, userID string, 
 		return behavior.UserSummary{}, err
 	}
 
-	kindCounts := make(map[behavior.Kind]int64)
+	eventCounts := make(map[behavior.Kind]int64)
 	var lastAt *time.Time
 	for _, ev := range events {
-		kindCounts[ev.Kind]++
+		eventCounts[ev.Event]++
 		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
 			t := ev.OccurredAt.UTC()
 			lastAt = &t
@@ -273,10 +272,26 @@ func (b *scopedBackend) UserBehaviorSummary(ctx context.Context, userID string, 
 		Scope:          b.scope,
 		UserID:         uid,
 		TotalEvents:    int64(len(events)),
-		KindCounts:     kindCounts,
+		EventCounts:    eventCounts,
 		RecentSubjects: recent,
 		LastOccurredAt: lastAt,
 	}, nil
+}
+
+func (b *scopedBackend) SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	sa, ok := b.engine.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		return nil, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
+	}
+	return sa.SearchNoResults(ctx, b.scope, opts)
+}
+
+func (b *scopedBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	sa, ok := b.engine.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
+	}
+	return sa.SearchAnalytics(ctx, b.scope, opts)
 }
 
 func (b *scopedBackend) RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error) {
@@ -301,35 +316,6 @@ func (b *scopedBackend) ListFeedback(ctx context.Context, opts feedback.ListOpti
 		page.Answers = []feedback.Answer{}
 	}
 	return page, nil
-}
-
-func (b *scopedBackend) RecordJourney(ctx context.Context, req client.JourneyEventRequest, userID string) (client.JourneyAccepted, error) {
-	if b.engine.journey == nil {
-		return client.JourneyAccepted{}, fmt.Errorf("%w: journey", ErrNotConfigured)
-	}
-	ev, err := b.engine.journey.Record(ctx, journey.EventInput{
-		Scope:        b.scope,
-		Kind:         req.Kind,
-		UserID:       userID,
-		VisitorToken: req.VisitorID,
-		SignedIn:     userID != "",
-		Path:         req.Path,
-		ProductKey:   req.ProductKey,
-		Attribution:  req.Attribution,
-		Properties:   req.Properties,
-	})
-	if err != nil {
-		return client.JourneyAccepted{}, err
-	}
-	return client.JourneyAccepted{ID: ev.ID, OccurredAt: ev.OccurredAt}, nil
-}
-
-func (b *scopedBackend) IdentifyJourney(ctx context.Context, visitorToken, userID string) error {
-	if b.engine.journey == nil {
-		return fmt.Errorf("%w: journey", ErrNotConfigured)
-	}
-	_, err := b.engine.journey.Identify(ctx, b.scope, userID, visitorToken)
-	return err
 }
 
 func (b *scopedBackend) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {

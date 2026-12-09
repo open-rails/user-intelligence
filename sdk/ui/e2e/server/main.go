@@ -24,11 +24,11 @@ import (
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
-	"github.com/open-rails/user-intelligence/journey"
-	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
@@ -99,7 +99,7 @@ func main() {
 	if err := outbox.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
-	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
+	if err := behaviorpg.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
 
@@ -117,7 +117,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	jstore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
+	bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -216,12 +216,12 @@ func main() {
 		if req.EventType != "" {
 			props["event_type"] = req.EventType
 		}
-		if _, err := jstore.IngestBillingEvent(r.Context(), journey.EventInput{
-			Scope:      scope,
-			Kind:       journey.KindCheckoutPaid,
-			UserID:     req.UserID,
-			ExternalID: req.ExternalID,
-			Properties: props,
+		if _, err := bstore.Record(r.Context(), behavior.EventInput{
+			Scope:          scope,
+			Event:          behavior.KindCheckoutPaid,
+			UserID:         req.UserID,
+			IdempotencyKey: req.ExternalID,
+			Properties:     props,
 		}); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

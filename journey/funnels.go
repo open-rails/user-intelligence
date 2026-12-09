@@ -29,13 +29,16 @@ const (
 // ErrNotFound indicates that a requested named funnel does not exist in scope.
 var ErrNotFound = errors.New("journey: not found")
 
-var funnelSlugRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,126}[a-z0-9])?$`)
+var (
+	funnelSlugRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,126}[a-z0-9])?$`)
+	stepEventRE  = regexp.MustCompile(`^[a-z][a-z0-9_.]{1,63}$`)
+)
 
 // FunnelStepDef defines one ordered step in a named click-funnel.
-// Kind is required; all non-empty matchers are AND-ed together.
+// Event is required; all non-empty matchers are AND-ed together.
 type FunnelStepDef struct {
 	Name       string    `json:"name"`
-	Kind       EventKind `json:"kind"`
+	Event      EventKind `json:"event"`
 	Path       string    `json:"path,omitempty"`
 	CTA        string    `json:"cta,omitempty"`
 	ProductKey string    `json:"product_key,omitempty"`
@@ -78,7 +81,7 @@ type EvaluateFunnelParams struct {
 type EvaluatedStep struct {
 	Index        int       `json:"index"`
 	Name         string    `json:"name"`
-	Kind         EventKind `json:"kind"`
+	Event        EventKind `json:"event"`
 	Actors       int64     `json:"actors"`
 	FromPrevRate float64   `json:"from_prev_rate"`
 	OverallRate  float64   `json:"overall_rate"`
@@ -120,8 +123,9 @@ func ValidateFunnelStep(step FunnelStepDef) (FunnelStepDef, error) {
 	if name == "" || len(name) > MaxFunnelStepNameBytes || !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
 		return FunnelStepDef{}, fmt.Errorf("%w: step name must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxFunnelStepNameBytes)
 	}
-	if !step.Kind.Valid() {
-		return FunnelStepDef{}, fmt.Errorf("%w: unknown step event kind %q", ErrInvalid, step.Kind)
+	ev := EventKind(strings.TrimSpace(string(step.Event)))
+	if !stepEventRE.MatchString(string(ev)) {
+		return FunnelStepDef{}, fmt.Errorf("%w: invalid step event %q", ErrInvalid, step.Event)
 	}
 	path, err := validateBoundedOptional("step path", step.Path, MaxPathBytes)
 	if err != nil {
@@ -147,7 +151,7 @@ func ValidateFunnelStep(step FunnelStepDef) (FunnelStepDef, error) {
 	}
 	return FunnelStepDef{
 		Name:       name,
-		Kind:       step.Kind,
+		Event:      ev,
 		Path:       path,
 		CTA:        cta,
 		ProductKey: productKey,
@@ -335,7 +339,7 @@ func ComputeEvaluatedSteps(defs []FunnelStepDef, counts []int64) []EvaluatedStep
 		steps[i] = EvaluatedStep{
 			Index:        i,
 			Name:         def.Name,
-			Kind:         def.Kind,
+			Event:        def.Event,
 			Actors:       actors,
 			FromPrevRate: fromPrev,
 			OverallRate:  overall,

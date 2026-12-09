@@ -59,6 +59,13 @@ type BehaviorStore interface {
 	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error)
 }
 
+// SearchAnalyticsStore is the optional search analytics interface satisfied by
+// *behavior/postgres.Store.
+type SearchAnalyticsStore interface {
+	SearchNoResults(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
+	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
+}
+
 // FeedbackStore is the multi-scope persistence interface for /v1/feedback routes.
 type FeedbackStore interface {
 	Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error)
@@ -95,7 +102,6 @@ type Config struct {
 	Catalog       catalog.Store
 	Intelligence  recommend.Engine
 	Feedback      FeedbackStore
-	Journey       journey.Recorder
 	JourneyFunnel JourneyFunnelStore
 	Polls         polls.Store
 	PollsAdmin    polls.AdminStore
@@ -130,7 +136,6 @@ type Server struct {
 	catalog      catalog.Store
 	intelligence recommend.Engine
 	feedback     FeedbackStore
-	journey      journey.Recorder
 	journeyFun   JourneyFunnelStore
 	polls        polls.Store
 	pollsAdmin   polls.AdminStore
@@ -184,15 +189,14 @@ func New(cfg Config) (*Server, error) {
 		pool:         cfg.Pool,
 		schema:       schema,
 		keys:         compiled,
-		profiles:     cfg.Profiles,
-		behavior:     cfg.Behavior,
-		catalog:      cfg.Catalog,
-		intelligence: cfg.Intelligence,
-		feedback:     cfg.Feedback,
-		journey:      cfg.Journey,
-		journeyFun:   cfg.JourneyFunnel,
-		polls:        cfg.Polls,
-		pollsAdmin:   cfg.PollsAdmin,
+		profiles:          cfg.Profiles,
+		behavior:          cfg.Behavior,
+		catalog:           cfg.Catalog,
+		intelligence:      cfg.Intelligence,
+		feedback:          cfg.Feedback,
+		journeyFun:        cfg.JourneyFunnel,
+		polls:             cfg.Polls,
+		pollsAdmin:        cfg.PollsAdmin,
 		inbox:             cfg.Inbox,
 		outbox:            cfg.Outbox,
 		deliverability:    cfg.Deliverability,
@@ -200,8 +204,8 @@ func New(cfg Config) (*Server, error) {
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
 		log:               log,
-		maxBodyBytes: maxBody,
-		now:          now,
+		maxBodyBytes:      maxBody,
+		now:               now,
 	}
 
 	if s.pool != nil {
@@ -212,11 +216,6 @@ func New(cfg Config) (*Server, error) {
 	if s.pollsAdmin == nil {
 		if admin, ok := s.polls.(polls.AdminStore); ok {
 			s.pollsAdmin = admin
-		}
-	}
-	if s.journeyFun == nil {
-		if jf, ok := s.journey.(JourneyFunnelStore); ok {
-			s.journeyFun = jf
 		}
 	}
 	if s.intelligence == nil && s.catalog != nil {
@@ -252,11 +251,13 @@ func (s *Server) buildMux() {
 	mux.Handle("GET /v1/profiles/{user_id}", s.guard(s.handleGetProfile, RoleService, RoleAdmin))
 	mux.Handle("DELETE /v1/profiles/{user_id}", s.guard(s.handleDeleteProfile, RoleService, RoleAdmin))
 
-	// Behavior event plane.
+	// Behavior event plane & search analytics.
 	mux.Handle("POST /v1/behavior/events", s.guard(s.handleRecordBehavior, RoleService, RoleIngest))
 	mux.Handle("POST /v1/behavior/identify", s.guard(s.handleIdentifyBehavior, RoleService, RoleIngest))
 	mux.Handle("GET /v1/behavior/users/{user_id}/events", s.guard(s.handleListUserBehavior, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/behavior/users/{user_id}/summary", s.guard(s.handleUserBehaviorSummary, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/analytics/search/no-results", s.guard(s.handleSearchNoResults, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/analytics/search/summary", s.guard(s.handleSearchAnalytics, RoleService, RoleAdmin))
 
 	// Catalog metadata sync and server-to-server intelligence reads (rankings,
 	// recommend, search). Restricted to RoleService and RoleAdmin so host app
@@ -272,20 +273,8 @@ func (s *Server) buildMux() {
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
 	mux.Handle("GET /v1/feedback", s.guard(s.handleListFeedback, RoleService, RoleAdmin))
 
-	// Journey operator funnel evaluation + browser/edge event ingest.
+	// Journey operator funnel evaluation (over unified behavior_events).
 	mux.Handle("POST /v1/journey/funnels", s.guard(s.handleEvaluateJourneyFunnel, RoleService, RoleAdmin))
-	if s.journey != nil {
-		jh := http.StripPrefix("/v1/journey", journey.Handler(s.journey, journeyIdentify, journey.WithLogger(s.log)))
-		mux.Handle("/v1/journey/", s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
-			uid, ok := s.parseOptionalHeaderUserID(w, r)
-			if !ok {
-				return
-			}
-			jh.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), authContext{scope: key.scope, userID: uid})))
-		}, RoleService, RoleIngest))
-	} else {
-		mux.Handle("/v1/journey/", s.guard(s.handleNotConfigured("journey"), RoleService, RoleIngest))
-	}
 
 	// Polls (customer + admin).
 	if s.polls != nil {
@@ -370,14 +359,6 @@ func withAuthContext(ctx context.Context, ac authContext) context.Context {
 func authFromContext(ctx context.Context) (authContext, bool) {
 	ac, ok := ctx.Value(authCtxKey{}).(authContext)
 	return ac, ok
-}
-
-func journeyIdentify(r *http.Request) (journey.Viewer, error) {
-	ac, ok := authFromContext(r.Context())
-	if !ok || ac.scope == "" {
-		return journey.Viewer{}, journey.ErrUnauthenticated
-	}
-	return journey.Viewer{Scope: ac.scope, UserID: ac.userID}, nil
 }
 
 func pollsIdentify(r *http.Request) (polls.Viewer, error) {
@@ -620,7 +601,7 @@ func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, dis
 		}
 		return nil
 	}
-	for _, st := range []any{s.profiles, s.behavior, s.journey, s.feedback, s.polls, s.pollsAdmin} {
+	for _, st := range []any{s.profiles, s.behavior, s.feedback, s.journeyFun, s.polls, s.pollsAdmin} {
 		if err := eraseStore(st); err != nil {
 			return err
 		}
@@ -644,15 +625,31 @@ func (s *Server) failProfiles(w http.ResponseWriter, r *http.Request, err error)
 // --- Behavior ---
 
 type behaviorEventPayload struct {
-	Kind         behavior.Kind     `json:"kind"`
-	UserID       string            `json:"user_id,omitempty"`
-	VisitorID    string            `json:"visitor_id,omitempty"`
-	VisitorToken string            `json:"visitor_token,omitempty"`
-	Subject      *behavior.Subject `json:"subject,omitempty"`
-	Surface      string            `json:"surface,omitempty"`
-	Value        *float64          `json:"value,omitempty"`
-	Properties   map[string]any    `json:"properties,omitempty"`
-	OccurredAt   time.Time         `json:"occurred_at,omitempty"`
+	Event             behavior.Kind     `json:"event"`
+	UserID            string            `json:"user_id,omitempty"`
+	AnonymousID       string            `json:"anonymous_id,omitempty"`
+	ItemID            string            `json:"item_id,omitempty"`
+	Subject           *behavior.Subject `json:"subject,omitempty"`
+	Surface           string            `json:"surface,omitempty"`
+	Value             *float64          `json:"value,omitempty"`
+	ValueCurrency     string            `json:"value_currency,omitempty"`
+	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	Position          *int              `json:"position,omitempty"`
+	ResultCount       *int              `json:"result_count,omitempty"`
+	SignedIn          bool              `json:"signed_in,omitempty"`
+	Country           string            `json:"country,omitempty"`
+	DeviceClass       string            `json:"device_class,omitempty"`
+	Path              string            `json:"path,omitempty"`
+	ProductKey        string            `json:"product_key,omitempty"`
+	CheckoutSessionID string            `json:"checkout_session_id,omitempty"`
+	UTMSource         string            `json:"utm_source,omitempty"`
+	UTMMedium         string            `json:"utm_medium,omitempty"`
+	UTMCampaign       string            `json:"utm_campaign,omitempty"`
+	Referrer          string            `json:"referrer,omitempty"`
+	Affiliate         string            `json:"affiliate,omitempty"`
+	Properties        map[string]any    `json:"properties,omitempty"`
+	OccurredAt        time.Time         `json:"occurred_at,omitempty"`
 }
 
 type behaviorBatchPayload struct {
@@ -687,31 +684,53 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 
 	toInput := func(p behaviorEventPayload) (behavior.EventInput, error) {
 		userID := strings.TrimSpace(p.UserID)
+		signedIn := p.SignedIn
+		skipLinkResolve := false
 		if key.role == RoleIngest {
 			if userID != "" && userID != headerUserID {
 				return behavior.EventInput{}, errors.New("ingest key may not specify arbitrary user_id in body")
 			}
+			if strings.TrimSpace(p.CheckoutSessionID) != "" {
+				return behavior.EventInput{}, errors.New("checkout_session_id is server-only")
+			}
 			userID = headerUserID
+			signedIn = userID != ""
+			skipLinkResolve = !signedIn
 		} else if userID == "" {
 			userID = headerUserID
 		}
-		visitorTok := strings.TrimSpace(p.VisitorToken)
-		if visitorTok == "" {
-			visitorTok = strings.TrimSpace(p.VisitorID)
-		}
-		if visitorTok == "" && userID == "" {
-			visitorTok = headerVisitorID
+		anonID := strings.TrimSpace(p.AnonymousID)
+		if anonID == "" && userID == "" {
+			anonID = headerVisitorID
 		}
 		return behavior.EventInput{
-			Scope:        key.scope,
-			Kind:         p.Kind,
-			UserID:       userID,
-			VisitorToken: visitorTok,
-			Subject:      p.Subject,
-			Surface:      p.Surface,
-			Value:        p.Value,
-			Properties:   p.Properties,
-			OccurredAt:   p.OccurredAt,
+			Scope:                  key.scope,
+			Event:                  p.Event,
+			UserID:                 userID,
+			AnonymousID:            anonID,
+			ItemID:                 p.ItemID,
+			Subject:                p.Subject,
+			Surface:                p.Surface,
+			Value:                  p.Value,
+			ValueCurrency:          p.ValueCurrency,
+			IdempotencyKey:         p.IdempotencyKey,
+			RequestID:              p.RequestID,
+			Position:               p.Position,
+			ResultCount:            p.ResultCount,
+			SignedIn:               signedIn,
+			Country:                p.Country,
+			DeviceClass:            p.DeviceClass,
+			Path:                   p.Path,
+			ProductKey:             p.ProductKey,
+			CheckoutSessionID:      p.CheckoutSessionID,
+			UTMSource:              p.UTMSource,
+			UTMMedium:              p.UTMMedium,
+			UTMCampaign:            p.UTMCampaign,
+			Referrer:               p.Referrer,
+			Affiliate:              p.Affiliate,
+			Properties:             p.Properties,
+			OccurredAt:             p.OccurredAt,
+			SkipVisitorLinkResolve: skipLinkResolve,
 		}, nil
 	}
 
@@ -768,9 +787,8 @@ func (s *Server) handleRecordBehavior(w http.ResponseWriter, r *http.Request, ke
 }
 
 type behaviorIdentifyPayload struct {
-	UserID       string `json:"user_id,omitempty"`
-	VisitorToken string `json:"visitor_token,omitempty"`
-	VisitorID    string `json:"visitor_id,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	AnonymousID string `json:"anonymous_id,omitempty"`
 }
 
 func (s *Server) handleIdentifyBehavior(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -809,19 +827,16 @@ func (s *Server) handleIdentifyBehavior(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	visitorToken := strings.TrimSpace(req.VisitorToken)
-	if visitorToken == "" {
-		visitorToken = strings.TrimSpace(req.VisitorID)
+	anonID := strings.TrimSpace(req.AnonymousID)
+	if anonID == "" {
+		anonID = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
 	}
-	if visitorToken == "" {
-		visitorToken = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
-	}
-	if visitorToken == "" {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "visitor_token or visitor_id is required")
+	if anonID == "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "anonymous_id is required")
 		return
 	}
 
-	backfilled, err := s.behavior.Identify(r.Context(), key.scope, userID, visitorToken)
+	backfilled, err := s.behavior.Identify(r.Context(), key.scope, userID, anonID)
 	if err != nil {
 		s.failBehavior(w, r, err)
 		return
@@ -849,7 +864,7 @@ func (s *Server) handleListUserBehavior(w http.ResponseWriter, r *http.Request, 
 		SubjectType:   strings.TrimSpace(q.Get("subject_type")),
 		Surface:       strings.TrimSpace(q.Get("surface")),
 	}
-	for _, rawKind := range q["kind"] {
+	for _, rawKind := range append(append([]string(nil), q["event"]...), q["kind"]...) {
 		for _, part := range strings.Split(rawKind, ",") {
 			if p := strings.TrimSpace(part); p != "" {
 				opts.Kinds = append(opts.Kinds, behavior.Kind(p))
@@ -939,7 +954,7 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		system = strings.TrimSpace(q.Get("system"))
 	}
 	var kinds []behavior.Kind
-	for _, rawKind := range q["kind"] {
+	for _, rawKind := range append(append([]string(nil), q["event"]...), q["kind"]...) {
 		for _, part := range strings.Split(rawKind, ",") {
 			if p := strings.TrimSpace(part); p != "" {
 				kinds = append(kinds, behavior.Kind(p))
@@ -975,10 +990,10 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	kindCounts := make(map[behavior.Kind]int64)
+	eventCounts := make(map[behavior.Kind]int64)
 	var lastAt *time.Time
 	for _, ev := range events {
-		kindCounts[ev.Kind]++
+		eventCounts[ev.Event]++
 		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
 			t := ev.OccurredAt.UTC()
 			lastAt = &t
@@ -988,10 +1003,82 @@ func (s *Server) handleUserBehaviorSummary(w http.ResponseWriter, r *http.Reques
 		Scope:          key.scope,
 		UserID:         userID,
 		TotalEvents:    int64(len(events)),
-		KindCounts:     kindCounts,
+		EventCounts:    eventCounts,
 		RecentSubjects: recent,
 		LastOccurredAt: lastAt,
 	})
+}
+
+func parseSearchAnalyticsOptions(w http.ResponseWriter, r *http.Request) (behavior.SearchAnalyticsOptions, bool) {
+	q := r.URL.Query()
+	var opts behavior.SearchAnalyticsOptions
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be RFC3339")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("until")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "until must be RFC3339")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Until = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > behavior.MaxSearchAnalyticsLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-200")
+			return behavior.SearchAnalyticsOptions{}, false
+		}
+		opts.Limit = n
+	}
+	return opts, true
+}
+
+func (s *Server) handleSearchNoResults(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	sa, ok := s.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		s.handleNotConfigured("search_analytics")(w, r, key)
+		return
+	}
+	opts, ok := parseSearchAnalyticsOptions(w, r)
+	if !ok {
+		return
+	}
+	items, err := sa.SearchNoResults(r.Context(), key.scope, opts)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []behavior.NoResultQuery{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	sa, ok := s.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		s.handleNotConfigured("search_analytics")(w, r, key)
+		return
+	}
+	opts, ok := parseSearchAnalyticsOptions(w, r)
+	if !ok {
+		return
+	}
+	summary, err := sa.SearchAnalytics(r.Context(), key.scope, opts)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if summary.TopNoResultQueries == nil {
+		summary.TopNoResultQueries = []behavior.NoResultQuery{}
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) failBehavior(w http.ResponseWriter, r *http.Request, err error) {

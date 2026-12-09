@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/feedback"
-	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
@@ -44,7 +44,6 @@ type parityMemoryStore struct {
 	behLinks  map[string]string // scope:hexhash -> userID
 	catalog   map[string]catalog.Item
 	feedback     []feedback.Answer
-	journey      []journey.Event
 	questions    map[string]polls.Question
 	suppressions []client.Suppression
 	pruned       int
@@ -321,7 +320,7 @@ func (m *parityMemoryStore) filterEventsLocked(scope string, opts behavior.ListO
 		if ev.Scope != scope || !match(ev) {
 			continue
 		}
-		if len(opts.Kinds) > 0 && !slices.Contains(opts.Kinds, ev.Kind) {
+		if len(opts.Kinds) > 0 && !slices.Contains(opts.Kinds, ev.Event) {
 			continue
 		}
 		if opts.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != opts.SubjectSystem) {
@@ -380,7 +379,7 @@ func (m *parityMemoryStore) RecentSubjects(_ context.Context, scope, userID, sys
 		if system != "" && ev.Subject.System != system {
 			continue
 		}
-		if len(kinds) > 0 && !slices.Contains(kinds, ev.Kind) {
+		if len(kinds) > 0 && !slices.Contains(kinds, ev.Event) {
 			continue
 		}
 		k := ev.Subject.System + "|" + ev.Subject.Type + "|" + ev.Subject.ID
@@ -388,7 +387,7 @@ func (m *parityMemoryStore) RecentSubjects(_ context.Context, scope, userID, sys
 		if !ok {
 			a = &agg{rs: behavior.RecentSubject{
 				Subject:        *ev.Subject,
-				LastKind:       ev.Kind,
+				LastEvent:      ev.Event,
 				LastValue:      ev.Value,
 				LastOccurredAt: ev.OccurredAt,
 			}}
@@ -397,7 +396,7 @@ func (m *parityMemoryStore) RecentSubjects(_ context.Context, scope, userID, sys
 		a.rs.EventCount++
 		if !ev.OccurredAt.Before(a.rs.LastOccurredAt) {
 			a.rs.LastOccurredAt = ev.OccurredAt
-			a.rs.LastKind = ev.Kind
+			a.rs.LastEvent = ev.Event
 			a.rs.LastValue = ev.Value
 		}
 	}
@@ -415,6 +414,136 @@ func (m *parityMemoryStore) RecentSubjects(_ context.Context, scope, userID, sys
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (m *parityMemoryStore) SearchNoResults(_ context.Context, scope string, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byQuery := map[string]*behavior.NoResultQuery{}
+	for _, ev := range m.behavior {
+		if ev.Scope != scope || ev.Event != behavior.KindSearchPerformed || ev.ResultCount == nil || *ev.ResultCount != 0 {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !ev.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		q, _ := ev.Properties["query"].(string)
+		q = strings.ToLower(strings.TrimSpace(q))
+		if q == "" {
+			continue
+		}
+		entry, ok := byQuery[q]
+		if !ok {
+			entry = &behavior.NoResultQuery{Query: q}
+			byQuery[q] = entry
+		}
+		entry.Count++
+		if ev.OccurredAt.After(entry.LastSeenAt) {
+			entry.LastSeenAt = ev.OccurredAt.UTC()
+		}
+	}
+	out := make([]behavior.NoResultQuery, 0, len(byQuery))
+	for _, e := range byQuery {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if !out[i].LastSeenAt.Equal(out[j].LastSeenAt) {
+			return out[i].LastSeenAt.After(out[j].LastSeenAt)
+		}
+		return out[i].Query < out[j].Query
+	})
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultSearchAnalyticsLimit
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *parityMemoryStore) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	top, err := m.SearchNoResults(ctx, scope, opts)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total, zero, clicks, clickedSearches, posCount int64
+	var posSum, rrSum float64
+	for _, s := range m.behavior {
+		if s.Scope != scope || s.Event != behavior.KindSearchPerformed {
+			continue
+		}
+		if !opts.Since.IsZero() && s.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !s.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		total++
+		if s.ResultCount != nil && *s.ResultCount == 0 {
+			zero++
+		}
+		if s.RequestID == "" {
+			continue
+		}
+		hadClick := false
+		bestPos := 0
+		for _, c := range m.behavior {
+			if c.Scope != scope || c.Event == behavior.KindSearchPerformed || c.RequestID != s.RequestID || c.OccurredAt.Before(s.OccurredAt) {
+				continue
+			}
+			hadClick = true
+			clicks++
+			if c.Position != nil {
+				posSum += float64(*c.Position)
+				posCount++
+				if bestPos == 0 || *c.Position < bestPos {
+					bestPos = *c.Position
+				}
+			}
+		}
+		if hadClick {
+			clickedSearches++
+		}
+		if bestPos > 0 {
+			rrSum += 1.0 / float64(bestPos)
+		}
+	}
+	var sincePtr, untilPtr *time.Time
+	if !opts.Since.IsZero() {
+		t := opts.Since.UTC()
+		sincePtr = &t
+	}
+	if !opts.Until.IsZero() {
+		t := opts.Until.UTC()
+		untilPtr = &t
+	}
+	sum := behavior.SearchAnalyticsSummary{
+		Scope:              scope,
+		Since:              sincePtr,
+		Until:              untilPtr,
+		TotalSearches:      total,
+		ZeroResultSearches: zero,
+		AttributedClicks:   clicks,
+		TopNoResultQueries: top,
+	}
+	if total > 0 {
+		sum.ZeroResultRate = float64(zero) / float64(total)
+		sum.ClickThroughRate = float64(clickedSearches) / float64(total)
+		sum.MRR = rrSum / float64(total)
+	}
+	if posCount > 0 {
+		sum.AverageClickPosition = posSum / float64(posCount)
+	}
+	return sum, nil
 }
 
 func (m *parityMemoryStore) RunPruner(ctx context.Context, _ time.Duration) error {
@@ -874,6 +1003,8 @@ type paritySnapshot struct {
 	Recommendations  []recommend.RankedItem
 	SearchAnon       []recommend.RankedItem
 	SearchAlice      []recommend.RankedItem
+	SearchNoResults  []behavior.NoResultQuery
+	SearchSummary    behavior.SearchAnalyticsSummary
 	FeedbackText     string
 	PollTotalVoters  int64
 	PollClosed       bool
@@ -945,10 +1076,10 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	// 3. RecordBehavior / IdentifyBehavior / ListUserBehavior / UserBehaviorSummary.
 	visTok := "parity_visitor_token_1234567890"
 	rec1, err := c.RecordBehavior(ctx, behavior.EventInput{
-		Kind:         behavior.KindContentFavorited,
-		VisitorToken: visTok,
-		Subject:      &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_mecha_1"},
-		OccurredAt:   fixedNow.Add(-2 * time.Hour),
+		Event:       behavior.KindContentFavorited,
+		AnonymousID: visTok,
+		Subject:     &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_mecha_1"},
+		OccurredAt:  fixedNow.Add(-2 * time.Hour),
 	})
 	if err != nil || len(rec1) != 1 {
 		t.Fatalf("RecordBehavior single: %+v, err=%v", rec1, err)
@@ -959,22 +1090,46 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	}
 	rec2, err := c.RecordBehavior(ctx,
 		behavior.EventInput{
-			Kind: behavior.KindContentCompleted, UserID: parityAliceID,
+			Event: behavior.KindContentCompleted, UserID: parityAliceID,
 			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_mecha_1"},
 			OccurredAt: fixedNow.Add(-1 * time.Hour),
 		},
 		behavior.EventInput{
-			Kind: behavior.KindContentFavorited, UserID: parityBobID,
+			Event: behavior.KindContentFavorited, UserID: parityBobID,
 			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_fantasy_1"},
 			OccurredAt: fixedNow.Add(-30 * time.Minute),
 		},
 		behavior.EventInput{
-			Kind: behavior.KindCheckoutCompleted, UserID: parityBobID,
+			Event: behavior.KindCheckoutCompleted, UserID: parityBobID,
 			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_fantasy_1"},
 			OccurredAt: fixedNow.Add(-15 * time.Minute),
 		},
+		behavior.EventInput{
+			Event:       behavior.KindSearchPerformed,
+			UserID:      parityBobID,
+			RequestID:   "req_parity_hit",
+			ResultCount: behavior.Int(2),
+			Properties:  map[string]any{"query": "dragon"},
+			OccurredAt:  fixedNow.Add(-12 * time.Minute),
+		},
+		behavior.EventInput{
+			Event:      behavior.KindContentViewed,
+			UserID:     parityBobID,
+			ItemID:     "item_parity_click",
+			RequestID:  "req_parity_hit",
+			Position:   behavior.Int(2),
+			OccurredAt: fixedNow.Add(-11 * time.Minute),
+		},
+		behavior.EventInput{
+			Event:       behavior.KindSearchPerformed,
+			UserID:      parityBobID,
+			RequestID:   "req_parity_zero",
+			ResultCount: behavior.Int(0),
+			Properties:  map[string]any{"query": "Unmatched Query"},
+			OccurredAt:  fixedNow.Add(-10 * time.Minute),
+		},
 	)
-	if err != nil || len(rec2) != 3 {
+	if err != nil || len(rec2) != 6 {
 		t.Fatalf("RecordBehavior batch: %+v, err=%v", rec2, err)
 	}
 	behPage, err := c.ListUserBehavior(ctx, parityAliceID, client.BehaviorListOptions{Limit: 10})
@@ -984,6 +1139,14 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	summary, err := c.UserBehaviorSummary(ctx, parityAliceID, client.BehaviorSummaryOptions{SubjectSystem: "contentkit"})
 	if err != nil || summary.TotalEvents != 2 {
 		t.Fatalf("UserBehaviorSummary: %+v, err=%v", summary, err)
+	}
+	searchNoRes, err := c.SearchNoResults(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
+	if err != nil || len(searchNoRes) != 1 || searchNoRes[0].Query != "unmatched query" {
+		t.Fatalf("SearchNoResults: %+v, err=%v", searchNoRes, err)
+	}
+	searchSummary, err := c.SearchAnalytics(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
+	if err != nil || searchSummary.TotalSearches != 2 || searchSummary.ZeroResultSearches != 1 || searchSummary.AttributedClicks != 1 {
+		t.Fatalf("SearchAnalytics: %+v, err=%v", searchSummary, err)
 	}
 
 	// 4. Rankings (g_fantasy_1 has checkout_completed+favorited = 8.0 > g_mecha_1 = 5.0).
@@ -1143,6 +1306,8 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		Recommendations:  recs.Items,
 		SearchAnon:       searchAnon.Items,
 		SearchAlice:      searchAlice.Items,
+		SearchNoResults:  searchNoRes,
+		SearchSummary:    searchSummary,
 		FeedbackText:     fbPage.Answers[0].Text,
 		PollTotalVoters:  votedPoll.TotalVoters,
 		PollClosed:       !closedPoll.IsActive,

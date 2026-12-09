@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -141,16 +140,13 @@ func (s *Server) initPostgresStores() error {
 		s.feedback = &pgFeedbackStore{pool: s.pool, schema: s.schema}
 	}
 
-	if s.journey == nil {
+	if s.journeyFun == nil {
 		jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init journey store: %w", err)
 		}
-		s.journey = jrnPG
-		if s.journeyFun == nil {
-			s.journeyFun = jrnPG
-		}
-	} else if st, ok := s.journey.(*journeypg.Store); ok {
+		s.journeyFun = jrnPG
+	} else if st, ok := s.journeyFun.(*journeypg.Store); ok {
 		jrnPG = st
 	}
 
@@ -308,9 +304,10 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 			return err
 		}
 
-		jrnHexHashes, err := e.journey.EraseUserReturningHashesTx(ctx, tx, scope, userID)
-		if err != nil {
-			return err
+		if e.journey != nil {
+			if err := e.journey.EraseUserTx(ctx, tx, scope, userID); err != nil {
+				return err
+			}
 		}
 
 		storedDiscordID, err := notifyStore.DiscordUserIDTx(ctx, tx, userID)
@@ -330,15 +327,8 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 			return err
 		}
 
-		visitorHashes := make([][]byte, 0, len(behHashes)+len(jrnHexHashes))
-		visitorHashes = append(visitorHashes, behHashes...)
-		for _, hexHash := range jrnHexHashes {
-			if decoded, derr := hex.DecodeString(hexHash); derr == nil && len(decoded) == 32 {
-				visitorHashes = append(visitorHashes, decoded)
-			}
-		}
-		if len(visitorHashes) > 0 {
-			if err := e.polls.EraseVisitorHashesTx(ctx, tx, scope, visitorHashes); err != nil {
+		if len(behHashes) > 0 {
+			if err := e.polls.EraseVisitorHashesTx(ctx, tx, scope, behHashes); err != nil {
 				return err
 			}
 		}

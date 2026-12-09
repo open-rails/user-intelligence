@@ -95,28 +95,62 @@ func (b *httpBackend) EraseUser(ctx context.Context, userID string, params Erase
 }
 
 type behaviorEventWire struct {
-	Kind         behavior.Kind     `json:"kind"`
-	UserID       string            `json:"user_id,omitempty"`
-	VisitorToken string            `json:"visitor_token,omitempty"`
-	Subject      *behavior.Subject `json:"subject,omitempty"`
-	Surface      string            `json:"surface,omitempty"`
-	Value        *float64          `json:"value,omitempty"`
-	Properties   map[string]any    `json:"properties,omitempty"`
-	OccurredAt   time.Time         `json:"occurred_at,omitempty"`
+	Event             behavior.Kind     `json:"event"`
+	UserID            string            `json:"user_id,omitempty"`
+	AnonymousID       string            `json:"anonymous_id,omitempty"`
+	ItemID            string            `json:"item_id,omitempty"`
+	Subject           *behavior.Subject `json:"subject,omitempty"`
+	Surface           string            `json:"surface,omitempty"`
+	Value             *float64          `json:"value,omitempty"`
+	ValueCurrency     string            `json:"value_currency,omitempty"`
+	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	Position          *int              `json:"position,omitempty"`
+	ResultCount       *int              `json:"result_count,omitempty"`
+	SignedIn          bool              `json:"signed_in,omitempty"`
+	Country           string            `json:"country,omitempty"`
+	DeviceClass       string            `json:"device_class,omitempty"`
+	Path              string            `json:"path,omitempty"`
+	ProductKey        string            `json:"product_key,omitempty"`
+	CheckoutSessionID string            `json:"checkout_session_id,omitempty"`
+	UTMSource         string            `json:"utm_source,omitempty"`
+	UTMMedium         string            `json:"utm_medium,omitempty"`
+	UTMCampaign       string            `json:"utm_campaign,omitempty"`
+	Referrer          string            `json:"referrer,omitempty"`
+	Affiliate         string            `json:"affiliate,omitempty"`
+	Properties        map[string]any    `json:"properties,omitempty"`
+	OccurredAt        time.Time         `json:"occurred_at,omitempty"`
 }
 
 func (b *httpBackend) RecordBehavior(ctx context.Context, events []behavior.EventInput) ([]behavior.Event, error) {
 	wire := make([]behaviorEventWire, len(events))
 	for i, ev := range events {
 		wire[i] = behaviorEventWire{
-			Kind:         ev.Kind,
-			UserID:       ev.UserID,
-			VisitorToken: ev.VisitorToken,
-			Subject:      ev.Subject,
-			Surface:      ev.Surface,
-			Value:        ev.Value,
-			Properties:   ev.Properties,
-			OccurredAt:   ev.OccurredAt,
+			Event:             ev.Event,
+			UserID:            ev.UserID,
+			AnonymousID:       ev.AnonymousID,
+			ItemID:            ev.ItemID,
+			Subject:           ev.Subject,
+			Surface:           ev.Surface,
+			Value:             ev.Value,
+			ValueCurrency:     ev.ValueCurrency,
+			IdempotencyKey:    ev.IdempotencyKey,
+			RequestID:         ev.RequestID,
+			Position:          ev.Position,
+			ResultCount:       ev.ResultCount,
+			SignedIn:          ev.SignedIn,
+			Country:           ev.Country,
+			DeviceClass:       ev.DeviceClass,
+			Path:              ev.Path,
+			ProductKey:        ev.ProductKey,
+			CheckoutSessionID: ev.CheckoutSessionID,
+			UTMSource:         ev.UTMSource,
+			UTMMedium:         ev.UTMMedium,
+			UTMCampaign:       ev.UTMCampaign,
+			Referrer:          ev.Referrer,
+			Affiliate:         ev.Affiliate,
+			Properties:        ev.Properties,
+			OccurredAt:        ev.OccurredAt,
 		}
 	}
 	var body any
@@ -139,8 +173,8 @@ func (b *httpBackend) IdentifyBehavior(ctx context.Context, visitorToken, userID
 		Backfilled int64 `json:"backfilled"`
 	}
 	body := map[string]string{
-		"visitor_token": visitorToken,
-		"user_id":       userID,
+		"anonymous_id": visitorToken,
+		"user_id":      userID,
 	}
 	err := b.do(ctx, http.MethodPost, "/v1/behavior/identify", true, nil, body, &resp)
 	return resp.Backfilled, err
@@ -205,6 +239,44 @@ func (b *httpBackend) UserBehaviorSummary(ctx context.Context, userID string, op
 	return out, err
 }
 
+func searchAnalyticsQueryValues(opts behavior.SearchAnalyticsOptions) url.Values {
+	q := url.Values{}
+	if !opts.Since.IsZero() {
+		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if !opts.Until.IsZero() {
+		q.Set("until", opts.Until.UTC().Format(time.RFC3339Nano))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	return q
+}
+
+func (b *httpBackend) SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	path := "/v1/analytics/search/no-results"
+	if enc := searchAnalyticsQueryValues(opts).Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var resp struct {
+		Items []behavior.NoResultQuery `json:"items"`
+	}
+	if err := b.do(ctx, http.MethodGet, path, true, nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
+}
+
+func (b *httpBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	path := "/v1/analytics/search/summary"
+	if enc := searchAnalyticsQueryValues(opts).Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out behavior.SearchAnalyticsSummary
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
+	return out, err
+}
+
 type feedbackRecordWire struct {
 	ID         string            `json:"id,omitempty"`
 	CustomerID string            `json:"customer_id,omitempty"`
@@ -262,22 +334,6 @@ func (b *httpBackend) ListFeedback(ctx context.Context, opts feedback.ListOption
 	var out feedback.Page
 	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
 	return out, err
-}
-
-func (b *httpBackend) RecordJourney(ctx context.Context, req JourneyEventRequest, userID string) (JourneyAccepted, error) {
-	var hdr map[string]string
-	if userID != "" {
-		hdr = map[string]string{HeaderUserID: userID}
-	}
-	var out JourneyAccepted
-	err := b.do(ctx, http.MethodPost, "/v1/journey/events", true, hdr, req, &out)
-	return out, err
-}
-
-func (b *httpBackend) IdentifyJourney(ctx context.Context, visitorToken, userID string) error {
-	hdr := map[string]string{HeaderUserID: userID}
-	body := map[string]string{"visitor_id": visitorToken}
-	return b.do(ctx, http.MethodPost, "/v1/journey/identify", true, hdr, body, nil)
 }
 
 func (b *httpBackend) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {

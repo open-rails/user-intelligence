@@ -25,6 +25,8 @@ import (
 	"github.com/open-rails/authkit/verify"
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/behavior"
+	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
@@ -49,9 +51,9 @@ type UserDirectory interface {
 
 var _ UserDirectory = (*authkit.UsersClient)(nil)
 
-// Migrate applies User Intelligence's four CRM migration chains
-// (notifications, feedback, journey, polls) to schema. An empty schema defaults
-// to DefaultSchema.
+// Migrate applies User Intelligence's CRM migration chains (notifications,
+// feedback, journey, behavior, polls) to schema. An empty schema defaults to
+// DefaultSchema.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if pool == nil {
 		return errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
@@ -66,11 +68,14 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
 		return err
 	}
+	if err := behaviorpg.Migrate(ctx, pool, schema); err != nil {
+		return err
+	}
 	return pollspg.Migrate(ctx, pool, schema)
 }
 
-// Validate checks, reading only, that all four CRM migration chains ran
-// unchanged in schema. An empty schema defaults to DefaultSchema.
+// Validate checks, reading only, that all CRM migration chains ran unchanged
+// in schema. An empty schema defaults to DefaultSchema.
 func Validate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if pool == nil {
 		return errors.New("user-intelligence/authkit: a PostgreSQL pool is required")
@@ -83,6 +88,9 @@ func Validate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 		return err
 	}
 	if err := journeypg.Validate(ctx, pool, schema); err != nil {
+		return err
+	}
+	if err := behaviorpg.Validate(ctx, pool, schema); err != nil {
 		return err
 	}
 	return pollspg.Validate(ctx, pool, schema)
@@ -147,6 +155,7 @@ type Config struct {
 // PostgreSQL schema and tenant scope.
 type CRM struct {
 	in             *inbox.Inbox
+	behavior       *behaviorpg.Store
 	journey        *journeypg.Store
 	polls          *pollspg.Store
 	scope          string
@@ -181,6 +190,13 @@ func New(cfg Config) (*CRM, error) {
 		}
 	}
 
+	behaviorStore, err := behaviorpg.New(cfg.Pool, behaviorpg.Config{
+		Schema: schema,
+		Logger: log,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: behavior store: %w", err)
+	}
 	journeyStore, err := journeypg.New(cfg.Pool, journeypg.Config{
 		Schema: schema,
 		Logger: log,
@@ -195,8 +211,8 @@ func New(cfg Config) (*CRM, error) {
 		return nil, fmt.Errorf("user-intelligence/authkit: polls store: %w", err)
 	}
 
-	erasers := make([]inbox.UserEraser, 0, 2+len(cfg.Erasers))
-	erasers = append(erasers, journeyStore, pollsStore)
+	erasers := make([]inbox.UserEraser, 0, 3+len(cfg.Erasers))
+	erasers = append(erasers, behaviorStore, journeyStore, pollsStore)
 	for _, e := range cfg.Erasers {
 		if e != nil {
 			erasers = append(erasers, e)
@@ -231,6 +247,7 @@ func New(cfg Config) (*CRM, error) {
 
 	return &CRM{
 		in:             in,
+		behavior:       behaviorStore,
 		journey:        journeyStore,
 		polls:          pollsStore,
 		scope:          scope,
@@ -251,7 +268,10 @@ func (c *CRM) Publisher(name string) (hnotify.Publisher, error) {
 	return c.in.Publisher(c.scope, name)
 }
 
-// Journey returns the PostgreSQL store for click-funnel events and named funnels.
+// Behavior returns the PostgreSQL store for unified behavioral and funnel events.
+func (c *CRM) Behavior() *behaviorpg.Store { return c.behavior }
+
+// Journey returns the PostgreSQL store for named funnels and drop-off analytics.
 func (c *CRM) Journey() *journeypg.Store { return c.journey }
 
 // Polls returns the PostgreSQL store for single- and multi-select user polls.
@@ -273,13 +293,13 @@ func (c *CRM) Handler() http.Handler {
 	return c.in.Handler(InboxIdentify(c.scope))
 }
 
-// JourneyHandler serves browser click-funnel routes (POST /events,
-// POST /identify), mounted with its prefix stripped behind optional AuthKit
-// verification and per-IP rate limits. Country headers are only honored when
-// RemoteAddr matches Config.TrustedProxies (and DirectPeerIP is false). Raw IPs
-// and raw User-Agent strings are never persisted.
-func (c *CRM) JourneyHandler() http.Handler {
-	return journey.Handler(c.journey, JourneyIdentify(c.scope, c.trustedProxies), journey.WithLogger(c.log))
+// BehaviorHandler serves browser event routes (POST /events, POST /identify),
+// mounted with its prefix stripped behind optional AuthKit verification and
+// per-IP rate limits. Country headers are only honored when RemoteAddr matches
+// Config.TrustedProxies (and DirectPeerIP is false). Raw IPs and raw User-Agent
+// strings are never persisted.
+func (c *CRM) BehaviorHandler() http.Handler {
+	return behavior.Handler(c.behavior, BehaviorIdentify(c.scope, c.trustedProxies), behavior.WithLogger(c.log))
 }
 
 // PollsHandler serves customer poll routes (GET /questions, GET /questions/{id},
@@ -338,16 +358,16 @@ func InboxIdentify(scope string) inbox.Identify {
 	}
 }
 
-// JourneyIdentify returns a journey.Identify backed by optional AuthKit user
+// BehaviorIdentify returns a behavior.Identify backed by optional AuthKit user
 // claims, trusted-proxy edge country derivation, and coarse device-class
 // classification. Non-user credentials never attribute events to a user.
-func JourneyIdentify(scope string, trustedProxies []netip.Prefix) journey.Identify {
+func BehaviorIdentify(scope string, trustedProxies []netip.Prefix) behavior.Identify {
 	proxies := slices.Clone(trustedProxies)
-	return func(r *http.Request) (journey.Viewer, error) {
-		v := journey.Viewer{
+	return func(r *http.Request) (behavior.Viewer, error) {
+		v := behavior.Viewer{
 			Scope:       scope,
 			Country:     CountryFromRequest(r, proxies),
-			DeviceClass: DeviceClassFromUA(r.UserAgent()),
+			DeviceClass: string(DeviceClassFromUA(r.UserAgent())),
 		}
 		if claims, ok := verify.ClaimsFromContext(r.Context()); ok && claims.IsUser() {
 			v.UserID = claims.UserID
@@ -405,6 +425,13 @@ func EraseUser(ctx context.Context, cfg PurgeConfig, userID string) error {
 		log = slog.Default()
 	}
 
+	behaviorStore, err := behaviorpg.New(cfg.Pool, behaviorpg.Config{
+		Schema: schema,
+		Logger: log,
+	})
+	if err != nil {
+		return fmt.Errorf("user-intelligence/authkit: behavior store: %w", err)
+	}
 	journeyStore, err := journeypg.New(cfg.Pool, journeypg.Config{
 		Schema: schema,
 		Logger: log,
@@ -419,8 +446,8 @@ func EraseUser(ctx context.Context, cfg PurgeConfig, userID string) error {
 		return fmt.Errorf("user-intelligence/authkit: polls store: %w", err)
 	}
 
-	erasers := make([]inbox.UserEraser, 0, 2+len(cfg.Erasers))
-	erasers = append(erasers, journeyStore, pollsStore)
+	erasers := make([]inbox.UserEraser, 0, 3+len(cfg.Erasers))
+	erasers = append(erasers, behaviorStore, journeyStore, pollsStore)
 	for _, e := range cfg.Erasers {
 		if e != nil {
 			erasers = append(erasers, e)
