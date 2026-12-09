@@ -108,6 +108,8 @@ type Config struct {
 	Inbox          *inbox.Inbox
 	Outbox         *outbox.Outbox
 	Deliverability DeliverabilityStore
+	Outreach       OutreachDispatcher
+	ProfileMerger  ProfileMerger
 
 	// Optional Standard Webhooks receivers. Each signing secret binds
 	// cryptographically to a fixed tenant scope; payload scope fields are
@@ -142,7 +144,10 @@ type Server struct {
 	inbox             *inbox.Inbox
 	outbox            *outbox.Outbox
 	deliverability    DeliverabilityStore
+	outreach          OutreachDispatcher
+	merger            ProfileMerger
 	pgEraser          *pgAtomicEraser
+	pgMerger          *pgAtomicMerger
 	openrailsWebhooks []compiledWebhookScope
 	authkitWebhooks   []compiledWebhookScope
 	webhookMaxSkew    time.Duration
@@ -200,6 +205,8 @@ func New(cfg Config) (*Server, error) {
 		inbox:             cfg.Inbox,
 		outbox:            cfg.Outbox,
 		deliverability:    cfg.Deliverability,
+		outreach:          cfg.Outreach,
+		merger:            cfg.ProfileMerger,
 		openrailsWebhooks: orWebhooks,
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -337,6 +344,10 @@ func (s *Server) buildMux() {
 
 	// Deliverability events and suppression ledger.
 	s.registerDeliverabilityRoutes(mux)
+
+	// Outreach dispatch, zero-PII AI outreach context, profile merge & segments.
+	s.registerOutreachRoutes(mux)
+	s.registerSegmentRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyError(w, http.StatusNotFound, CodeNotFound, "no such route")

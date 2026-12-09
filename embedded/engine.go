@@ -135,6 +135,8 @@ type Stores struct {
 	Inbox          *inbox.Inbox
 	Outbox         *outbox.Outbox
 	Deliverability DeliverabilityStore
+	Outreach       OutreachDispatcher
+	ProfileMerger  ProfileMerger
 	Eraser         UserEraser
 }
 
@@ -190,6 +192,8 @@ type Engine struct {
 	inbox          *inbox.Inbox
 	outbox         *outbox.Outbox
 	deliverability DeliverabilityStore
+	outreach       OutreachDispatcher
+	merger         ProfileMerger
 	eraser         UserEraser
 
 	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
@@ -362,6 +366,8 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		inbox:          stores.Inbox,
 		outbox:         stores.Outbox,
 		deliverability: stores.Deliverability,
+		outreach:       stores.Outreach,
+		merger:         stores.ProfileMerger,
 		eraser:         stores.Eraser,
 	}
 	for _, opt := range opts {
