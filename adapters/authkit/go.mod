@@ -7,7 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/authkit v1.67.0
 	github.com/open-rails/helpers v1.28.0
-	github.com/open-rails/user-intelligence v0.8.0
+	github.com/open-rails/user-intelligence v0.9.0
 )
 
 require (
@@ -60,5 +60,3 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-replace github.com/open-rails/user-intelligence => ../..
