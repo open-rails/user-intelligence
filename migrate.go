@@ -1,6 +1,6 @@
 // Package userintelligence provides the root migration and validation facade
 // for all User Intelligence PostgreSQL schema chains (notifications, feedback,
-// outbox, journey, polls, profiles, and behavior) in one call.
+// outbox, journey, polls, profiles, behavior, and catalog) in one call.
 //
 // This module is completely independent of the host's authentication system.
 package userintelligence
@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
@@ -39,11 +40,12 @@ var chains = []migrator{
 	{pollspg.Migrate, pollspg.MigrateDB, pollspg.Validate},
 	{profilespg.Migrate, profilespg.MigrateDB, profilespg.Validate},
 	{behaviorpg.Migrate, behaviorpg.MigrateDB, behaviorpg.Validate},
+	{catalogpg.Migrate, catalogpg.MigrateDB, catalogpg.Validate},
 }
 
-// Migrate applies all seven User Intelligence migration chains (notify,
-// feedback, outbox, journey, polls, profiles, behavior) in order to schema,
-// creating the schema if needed. The pool needs DDL permission.
+// Migrate applies all eight User Intelligence migration chains (notify,
+// feedback, outbox, journey, polls, profiles, behavior, catalog) in order to
+// schema, creating the schema if needed. The pool needs DDL permission.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if pool == nil {
 		return errors.New("user-intelligence: migration pool is required")
@@ -59,7 +61,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	return nil
 }
 
-// MigrateDB applies all seven User Intelligence migration chains in order over
+// MigrateDB applies all eight User Intelligence migration chains in order over
 // a host's database/sql DDL connection.
 func MigrateDB(ctx context.Context, db *sql.DB, schema string) error {
 	if db == nil {

@@ -1,0 +1,364 @@
+package recommend_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
+	"github.com/open-rails/user-intelligence/recommend"
+)
+
+const (
+	testScope   = "site-main"
+	testAliceID = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	testBobID   = "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
+)
+
+type memCatalog struct {
+	items map[string]catalog.Item
+}
+
+func newMemCatalog() *memCatalog {
+	return &memCatalog{items: map[string]catalog.Item{}}
+}
+
+func (m *memCatalog) key(scope, system, kind, id string) string {
+	return scope + "|" + system + "|" + kind + "|" + id
+}
+
+func (m *memCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
+	for _, it := range items {
+		v, err := catalog.ValidateItem(it)
+		if err != nil {
+			return err
+		}
+		v.Scope = scope
+		m.items[m.key(scope, v.System, v.Kind, v.ID)] = v
+	}
+	return nil
+}
+
+func (m *memCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
+	for _, r := range refs {
+		delete(m.items, m.key(scope, r.System, r.Kind, r.ID))
+	}
+	return nil
+}
+
+func (m *memCatalog) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
+	it, ok := m.items[m.key(scope, system, kind, id)]
+	if !ok {
+		return catalog.Item{}, catalog.ErrNotFound
+	}
+	return it, nil
+}
+
+func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	f, err := catalog.ValidateListFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	out := []catalog.Item{}
+	for _, it := range m.items {
+		if it.Scope != scope {
+			continue
+		}
+		if f.System != "" && it.System != f.System {
+			continue
+		}
+		if f.Kind != "" && it.Kind != f.Kind {
+			continue
+		}
+		if f.Language != "" && it.Language != f.Language {
+			continue
+		}
+		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if len(f.Tags) > 0 {
+			ok := true
+			for _, t := range f.Tags {
+				if !slices.Contains(it.Tags, t) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		if len(f.Creators) > 0 {
+			ok := false
+			for _, c := range f.Creators {
+				if slices.Contains(it.Creators, c) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if f.Offset >= len(out) {
+		return []catalog.Item{}, nil
+	}
+	out = out[f.Offset:]
+	if len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out, nil
+}
+
+type memBehavior struct {
+	events []behavior.Event
+}
+
+func (m *memBehavior) add(ev behavior.EventInput) {
+	v, err := behavior.Validate(ev)
+	if err != nil {
+		panic(err)
+	}
+	v.ID = uuid.NewString()
+	m.events = append(m.events, v)
+}
+
+func (m *memBehavior) filter(scope string, opts behavior.ListOptions, match func(behavior.Event) bool) []behavior.Event {
+	out := []behavior.Event{}
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if ev.Scope != scope || !match(ev) {
+			continue
+		}
+		if opts.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != opts.SubjectSystem) {
+			continue
+		}
+		if opts.SubjectType != "" && (ev.Subject == nil || ev.Subject.Type != opts.SubjectType) {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Before.IsZero() && !ev.OccurredAt.Before(opts.Before) {
+			continue
+		}
+		out = append(out, ev)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out
+}
+
+func (m *memBehavior) ListByUser(_ context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	return m.filter(scope, opts, func(ev behavior.Event) bool { return ev.UserID == userID }), nil
+}
+
+func (m *memBehavior) ListByVisitor(_ context.Context, scope, visitorToken string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	h := behavior.HashVisitor(scope, visitorToken)
+	return m.filter(scope, opts, func(ev behavior.Event) bool { return bytes.Equal(ev.VisitorHash, h) }), nil
+}
+
+func (m *memBehavior) ListSubjectEvents(_ context.Context, scope string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	return m.filter(scope, opts, func(ev behavior.Event) bool { return ev.Subject != nil }), nil
+}
+
+func TestBaselineRankingsPopularityAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	tOld := now.Add(-10 * 24 * time.Hour)
+	tMid := now.Add(-3 * 24 * time.Hour)
+	tNew := now.Add(-1 * 24 * time.Hour)
+
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_views", Title: "Views Only", Tags: []string{"art"}, PublishedAt: &tOld, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_fav", Title: "Favorited Hit", Tags: []string{"art"}, PublishedAt: &tMid, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_recent", Title: "Brand New", Tags: []string{"art"}, PublishedAt: &tNew, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_inactive", Title: "Hidden Draft", Tags: []string{"art"}, PublishedAt: &tNew, Active: false},
+	)
+
+	// Record one favorite on g_fav (weight 3.0) and one view on g_views (weight 1.0),
+	// plus an old event outside the 7d window.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_fav"}, OccurredAt: now.Add(-2 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindContentViewed, UserID: testBobID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_views"}, OccurredAt: now.Add(-2 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindCheckoutCompleted, UserID: testBobID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_views"}, OccurredAt: now.Add(-20 * 24 * time.Hour),
+	})
+	// Inactive item events must never surface in rankings.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindCheckoutCompleted, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_inactive"}, OccurredAt: now.Add(-1 * time.Hour),
+	})
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
+	res, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		System: "contentkit",
+		Kind:   "gallery",
+		Window: 7 * 24 * time.Hour,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Rankings: %v", err)
+	}
+	if res.Model != recommend.ModelBaselinePopularity || res.RequestID == "" {
+		t.Fatalf("Model = %q, RequestID = %q", res.Model, res.RequestID)
+	}
+	if len(res.Items) != 3 {
+		t.Fatalf("got %d items, want 3 active items: %+v", len(res.Items), res.Items)
+	}
+	if res.Items[0].ID != "g_fav" || res.Items[0].Reason != "popular_7d" {
+		t.Fatalf("top ranked = %+v, want g_fav popular_7d", res.Items[0])
+	}
+	if res.Items[1].ID != "g_views" {
+		t.Fatalf("second ranked = %+v, want g_views", res.Items[1])
+	}
+	if res.Items[2].ID != "g_recent" || res.Items[2].Reason != "recent" {
+		t.Fatalf("third ranked = %+v, want g_recent fallback", res.Items[2])
+	}
+}
+
+func TestBaselineRecommendAffinityExcludeAndColdStart(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_seen", Title: "Mecha One", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_creator_match", Title: "Mecha Sequel", Tags: []string{"mecha"}, Creators: []string{"studio-x"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_tag_match", Title: "Space Fleet", Tags: []string{"sci-fi"}, Creators: []string{"other"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_popular_romance", Title: "Popular Romance", Tags: []string{"romance"}, Creators: []string{"studio-r"}, Active: true},
+	)
+
+	// Alice favorited g_seen (mecha + sci-fi + studio-x).
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_seen"}, OccurredAt: now.Add(-1 * time.Hour),
+	})
+	// Bob made g_popular_romance popular globally.
+	for i := 0; i < 4; i++ {
+		beh.add(behavior.EventInput{
+			Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testBobID,
+			Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_popular_romance"}, OccurredAt: now.Add(-1 * time.Hour),
+		})
+	}
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
+
+	// Personalized for Alice with ExcludeSeen + ExcludeIDs.
+	res, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
+		UserID:      testAliceID,
+		System:      "contentkit",
+		Kind:        "gallery",
+		ExcludeSeen: true,
+		ExcludeIDs:  []string{"g_tag_match"},
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatalf("Recommend Alice: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("got %d items, want 2 (seen & excluded removed): %+v", len(res.Items), res.Items)
+	}
+	if res.Items[0].ID != "g_creator_match" || res.Items[0].Reason != "creator_affinity" {
+		t.Fatalf("top rec = %+v, want g_creator_match creator_affinity", res.Items[0])
+	}
+	if res.Items[1].ID != "g_popular_romance" {
+		t.Fatalf("second rec = %+v, want g_popular_romance", res.Items[1])
+	}
+
+	// Cold-start anonymous visitor falls back to popularity.
+	cold, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
+		VisitorToken: "cold_start_visitor_token_123456",
+		System:       "contentkit",
+		Kind:         "gallery",
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatalf("Recommend cold-start: %v", err)
+	}
+	if len(cold.Items) == 0 || cold.Items[0].ID != "g_popular_romance" || cold.Items[0].Reason != "popular_7d" {
+		t.Fatalf("cold-start top = %+v, want g_popular_romance popular_7d", cold.Items)
+	}
+}
+
+func TestBaselineSearchPersonalizedBoost(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_dragon_fantasy", Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"akira"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_dragon_mecha", Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_seed", Title: "Mecha Zero", Tags: []string{"mecha"}, Creators: []string{"sora"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "gallery", ID: "g_unrelated", Title: "Cooking Basics", Tags: []string{"food"}, Active: true},
+	)
+
+	// Alice loves mecha/sora.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Kind: behavior.KindContentFavorited, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_seed"}, OccurredAt: now.Add(-30 * time.Minute),
+	})
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
+
+	// Without personalization, identical titles tie-break alphabetically (g_dragon_fantasy < g_dragon_mecha).
+	anon, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "dragon", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search anon: %v", err)
+	}
+	if len(anon.Items) != 2 || anon.Items[0].ID != "g_dragon_fantasy" {
+		t.Fatalf("anon search = %+v, want [g_dragon_fantasy, g_dragon_mecha]", anon.Items)
+	}
+
+	// With Alice's personal affinity, g_dragon_mecha is boosted to #1 while g_unrelated stays excluded.
+	pers, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query:  "dragon",
+		UserID: testAliceID,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Search personalized: %v", err)
+	}
+	if len(pers.Items) != 2 || pers.Items[0].ID != "g_dragon_mecha" || pers.Items[0].Reason != "keyword_match" || pers.RequestID == "" {
+		t.Fatalf("personalized search = %+v, want g_dragon_mecha first with non-empty RequestID", pers)
+	}
+	if pers.Items[0].Score <= pers.Items[1].Score {
+		t.Fatalf("expected boosted score > unboosted score: %+v", pers.Items)
+	}
+}
+
+func TestValidationErrors(t *testing.T) {
+	eng := recommend.NewBaseline(newMemCatalog(), nil)
+	if _, err := eng.Rankings(t.Context(), "", recommend.RankingsQuery{}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty scope, got %v", err)
+	}
+	if _, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "   "}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for empty search query, got %v", err)
+	}
+	if _, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{UserID: "not-a-uuid"}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bad user ID, got %v", err)
+	}
+	// Window > 90d is capped rather than errored.
+	q, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{Window: 365 * 24 * time.Hour})
+	if err != nil || q.Window != recommend.MaxRankingsWindow {
+		t.Fatalf("ValidateRankingsQuery cap: window=%v err=%v", q.Window, err)
+	}
+}

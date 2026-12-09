@@ -4,7 +4,7 @@ User Intelligence is the CRM and unified customer core of a site's customers: th
 
 | Package | What it holds |
 | --- | --- |
-| `github.com/open-rails/user-intelligence` | Root migration facade: `Migrate`, `MigrateDB`, and `Validate` running all 7 PostgreSQL schema chains in one call. |
+| `github.com/open-rails/user-intelligence` | Root migration facade: `Migrate`, `MigrateDB`, and `Validate` running all 8 PostgreSQL schema chains in one call. |
 | `inbox` | What a host mounts: the inbox's and feedback's HTTP routes, the producers it admits, the notices it also sends by email or SMS, and the host's server-side access. |
 | `notify` | The inbox's own types: `Item`, `Mutation`, `Producer` binding, and the `Directory` identity plug-in. Producers publish through `github.com/open-rails/helpers/notify.Publisher`, which the inbox implements. |
 | `notify/postgres` | The inbox on the host's PostgreSQL pool: notices and work items, read, dismissal and workflow state, erasure. |
@@ -15,19 +15,58 @@ User Intelligence is the CRM and unified customer core of a site's customers: th
 | `polls` / `polls/postgres` | Single-select and multi-select polls (`max_choices >= 1`), optional external subject attachment, authenticated or privacy-preserving anonymous voting, exact unique-voter shares, HTTP routes (`GET /questions`, `GET /questions/{id}`, `POST /questions/{id}/vote`), and erasure. |
 | `profiles` / `profiles/postgres` | Unified customer profiles: bounded non-PII JSONB traits, billing state snapshot, per-channel and per-topic opt-in consent, proactive outreach guardrails (`CanSendProactive`), rolling 30-day send counters, and erasure tombstones fencing future writes. |
 | `behavior` / `behavior/postgres` | Unified customer behavioral event plane absorbing content interactions (views, progress, completions, favorites, reactions, searches, reports) and buying-funnel events, with high-entropy 32-byte SHA-256 visitor hashing, PII-stripped JSONB properties, `POST /events` + `POST /identify` HTTP handler, user memory timelines (`ListByUser`), recent-subject aggregation (`RecentSubjects`), erasure, and bounded `SKIP LOCKED` retention pruning. |
-| `server` / `cmd/user-intelligence-server` | Standalone external HTTP service with scope-bound API key auth (`service`, `ingest`, `admin`), `X-UI-Expected-Scope` / `X-UI-Bound-Scope` scope-binding guard, `/livez` + `/readyz` probes, atomic cross-subsystem GDPR erasure (`DELETE /v1/profiles/{user_id}`), and REST endpoints for every subsystem. |
-| `client` | Thin, zero-PostgreSQL Go remote client SDK (`github.com/open-rails/user-intelligence/client`) with scope-binding verification, typed `*APIError`, and no-redirect HTTP transport. |
+| `catalog` / `catalog/postgres` | Lightweight content catalog metadata (`Item`, `DeleteRef`, `ListFilter`, `Store`) synced by host apps for popularity rankings, personalized recommendations, and search (GIN indexes on `tags`, `creators`, and `search_tsv`). Pure-Go domain package with zero PostgreSQL imports. |
+| `recommend` | Pluggable intelligence read contracts (`Ranker`, `Recommender`, `Searcher`, `Engine`) and deterministic `Baseline` implementation over `catalog.Store` + `behavior.Store` (weighted age-decayed popularity rankings, tag/creator affinity recommendations with `ExcludeSeen`/`ExcludeIDs` and cold-start fallback, and affinity-boosted search). Pure Go, zero PostgreSQL imports. |
+| `embedded` | In-process User Intelligence engine (`embedded.New`, `embedded.NewWithStores`, `Engine.Scope(scope) *client.Client`, `Start`/`Close`, `EraseUserTx`) mirroring OpenRails' embedded architecture: zero HTTP, zero JSON, zero network hops. |
+| `server` / `cmd/user-intelligence-server` | Standalone external HTTP service with scope-bound API key auth (`service`, `ingest`, `admin`), `X-UI-Expected-Scope` / `X-UI-Bound-Scope` scope-binding guard, `/livez` + `/readyz` probes, atomic cross-subsystem GDPR erasure (`DELETE /v1/profiles/{user_id}`), catalog/intelligence endpoints (`PUT`/`DELETE /v1/catalog/items`, `POST /v1/rankings`, `POST /v1/recommend`, `POST /v1/search`), and REST endpoints for every subsystem. |
+| `client` | Unified, zero-PostgreSQL Go SDK (`github.com/open-rails/user-intelligence/client`): one `*client.Client` handle works identically against an in-process `embedded.Engine` (`NewWithBackend` / `Engine.Scope`) or a remote standalone/SaaS HTTP server (`New` with scope-binding verification, typed `*APIError`, and no-redirect HTTP transport). |
 | `webhook` | Stdlib-only, zero-PostgreSQL HMAC-SHA256 signed outbound webhook dispatcher and verifier (`X-UI-Timestamp`, `X-UI-Signature: v1=...`, replay protection, SSRF-safe dialer, no redirects). |
 | `adapters/authkit` | Separate Go module (`github.com/open-rails/user-intelligence/adapters/authkit`) wiring AuthKit identity, directory lookups, and `Deps.OnPurge` erasure to User Intelligence without coupling the core module to AuthKit. |
 | `sdk/ui` | `@openrails/user-intelligence-ui`: browser clients, React hooks, and components for the inbox, feedback, behavior event plane, journey tracker, polls, and email analytics. |
 
-## Deployment Modes
+## Unified Client Architecture & Deployment Modes
 
-User Intelligence supports two deployment modes — matching how `openrails` runs as an external billing-server while keeping embedded stores usable locally:
+Mirroring OpenRails' unified client design, host application servers program against a single `*client.Client` handle (`github.com/open-rails/user-intelligence/client`) regardless of whether User Intelligence runs **in-process** or as a **remote standalone/SaaS server**. An embedded-vs-remote parity suite (`embedded/parity_test.go`, `embedded/postgres_test.go`) verifies that both modes return identical results across profiles, catalog, behavior, rankings, recommendations, search, feedback, polls, and erasure.
 
-### 1. Standalone / Hosted Intelligence Server (Recommended for multi-service & SaaS hosts)
+### Server-Side Read & Hydration Flow
 
-Run `cmd/user-intelligence-server` as an external service backed by its own PostgreSQL database. Host backends talk to it over HTTP using the thin, zero-PostgreSQL Go client (`github.com/open-rails/user-intelligence/client`), verify signed outbound webhooks with `github.com/open-rails/user-intelligence/webhook`, and send browser telemetry directly with `@openrails/user-intelligence-ui`.
+The primary read/hydration path is **`frontend → app-server → user-intelligence`** (never browser-direct ID hydration):
+
+1. The host application server syncs lightweight content metadata via `UpsertCatalogItems` / `DeleteCatalogItems` (IDs, titles, tags, creators, language, active flag — no media URLs or paywall rules).
+2. `Rankings`, `Recommend`, and `Search` are strictly **server-to-server** (`RoleService` / `RoleAdmin` in standalone mode; `RoleIngest` is rejected with `403 Forbidden`) or **in-process** via `embedded.Engine.Scope(scope)`. On page/feed requests, the host application server receives ranked content IDs + scores + reasons + a UUIDv7 `RequestID` (for click/purchase attribution), caches ranked IDs if desired, applies site business rules (paywalls, entitlements, geo/NSFW/visibility filters), and hydrates media URLs from its own DB/CDN in a **single browser round-trip**.
+3. `RoleIngest` remains dedicated to fire-and-forget browser/edge telemetry writes (`POST /v1/behavior/events`, `POST /v1/behavior/identify`, `/v1/journey/*`) and self-contained CRM reads (`/v1/polls/*`).
+
+### 1. Embedded In-Process Engine (Zero Network Hops)
+
+Hosts running User Intelligence inside the same process against a host-owned PostgreSQL pool construct one `*embedded.Engine` and hand each site/tenant a cheap, concurrency-safe `*client.Client` via `Engine.Scope(scope)` — zero HTTP, zero JSON serialization, zero network hops:
+
+```go
+eng, err := embedded.New(ctx, embedded.Config{
+	Schema: "crm", // runs all 8 migration chains (or set SkipMigrations: true for read-only Validate)
+}, embedded.Deps{Postgres: pool})
+if err != nil {
+	return err
+}
+_ = eng.Start(ctx) // runs behavior & journey retention pruners in the background
+defer eng.Close(context.Background())
+
+ui := eng.Scope("site-main") // *client.Client — identical API to client.New(...)
+if err := ui.UpsertCatalogItems(ctx, catalog.Item{
+	System: "contentkit", Kind: "gallery", ID: "gal_123",
+	Title: "Starlight Anthology", Tags: []string{"sci-fi"}, Creators: []string{"studio-nova"}, Active: true,
+}); err != nil {
+	return err
+}
+recs, err := ui.Recommend(ctx, recommend.RecommendQuery{
+	UserID: userID, System: "contentkit", Kind: "gallery", ExcludeSeen: true, Limit: 24,
+})
+```
+
+### 2. Standalone / Hosted Intelligence Server (Multi-Service & SaaS)
+
+Swap only the constructor — all host call sites keep the exact same `*client.Client` methods:
+
+Run `cmd/user-intelligence-server` as an external service backed by its own PostgreSQL database. Host backends talk to it over HTTP using `client.New(...)` (zero PostgreSQL driver imports), verify signed outbound webhooks with `github.com/open-rails/user-intelligence/webhook`, and send browser telemetry directly with `@openrails/user-intelligence-ui`.
 
 ```bash
 DATABASE_URL="postgres://user:pass@localhost:5432/userintel?sslmode=disable" \
@@ -67,9 +106,9 @@ if err := webhook.Verify(endpointSecret, r.Header, rawBody, webhook.DefaultMaxSk
 }
 ```
 
-### 2. Embedded Library Mode (Local / In-Process)
+### Direct Package Wiring (Custom Embedded Hosts)
 
-Hosts that prefer running User Intelligence in-process against their own PostgreSQL pool apply all seven schema chains in one call with `userintelligence.Migrate(ctx, pool, "crm")` and wire the `*/postgres` stores and HTTP handlers (`inbox.Inbox.Handler`, `behavior.Handler`, `journey.Handler`, `polls.Handler`, `polls.AdminHandler`, `outbox.Outbox.AnalyticsHandler`) directly onto their own router.
+Hosts that only want individual subsystems or custom HTTP handlers can also apply all eight schema chains with `userintelligence.Migrate(ctx, pool, "crm")` and wire the `*/postgres` stores and HTTP handlers (`inbox.Inbox.Handler`, `behavior.Handler`, `journey.Handler`, `polls.Handler`, `polls.AdminHandler`, `outbox.Outbox.AnalyticsHandler`) directly onto their own router.
 
 ## Mounting the inbox
 
@@ -274,7 +313,7 @@ recent, err := bstore.RecentSubjects(ctx, "site", userID, "contentkit", nil, 20)
 
 ## Schema
 
-Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`) applies all seven migratekit migration chains to a host-named schema, conventionally `crm`, in one call:
+Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`) applies all eight migratekit migration chains to a host-named schema, conventionally `crm`, in one call:
 
 | Ledger App | Package | Tables |
 | --- | --- | --- |
@@ -285,8 +324,9 @@ Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`
 | `crm_polls` | `polls/postgres` | `poll_questions`, `poll_options`, `poll_votes` |
 | `crm_profiles` | `profiles/postgres` | `profiles` |
 | `crm_behavior` | `behavior/postgres` | `behavior_events`, `behavior_visitor_links` |
+| `crm_catalog` | `catalog/postgres` | `catalog_items` |
 
-Each package also exposes its own `Migrate`, `MigrateDB`, and `Validate` functions if a host only runs a subset. Applied migrations never change; `userintelligence.Validate(ctx, pool, schema)` checks all seven chains read-only without creating the schema.
+Each package also exposes its own `Migrate`, `MigrateDB`, and `Validate` functions if a host only runs a subset. Applied migrations never change; `userintelligence.Validate(ctx, pool, schema)` checks all eight chains read-only without creating the schema.
 
 ## UI package
 

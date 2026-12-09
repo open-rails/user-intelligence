@@ -16,10 +16,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 const (
@@ -594,6 +596,7 @@ type testEnv struct {
 	srv      *httptest.Server
 	profiles *memProfileStore
 	behavior *memBehaviorStore
+	catalog  *memCatalogStore
 	feedback *memFeedbackStore
 	journey  *memJourneyStore
 	polls    *memPollsStore
@@ -603,6 +606,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	prof := newMemProfileStore()
 	beh := newMemBehaviorStore()
+	cat := newMemCatalogStore()
 	fb := &memFeedbackStore{}
 	jrn := &memJourneyStore{}
 	pl := newMemPollsStore()
@@ -617,6 +621,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		},
 		Profiles:      prof,
 		Behavior:      beh,
+		Catalog:       cat,
 		Feedback:      fb,
 		Journey:       jrn,
 		JourneyFunnel: jrn,
@@ -632,6 +637,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		srv:      ts,
 		profiles: prof,
 		behavior: beh,
+		catalog:  cat,
 		feedback: fb,
 		journey:  jrn,
 		polls:    pl,
@@ -970,5 +976,266 @@ func TestParseAPIKeysEnv(t *testing.T) {
 
 	if _, err := ParseAPIKeysEnv("malformed-entry"); err == nil || !strings.Contains(err.Error(), "scope:role:secret") {
 		t.Fatalf("expected format error, got %v", err)
+	}
+}
+
+func (m *memBehaviorStore) ListByVisitor(_ context.Context, scope, visitorToken string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	h := behavior.HashVisitor(scope, visitorToken)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if ev.Scope != scope || !bytes.Equal(ev.VisitorHash, h) {
+			continue
+		}
+		if opts.SubjectSystem != "" && (ev.Subject == nil || ev.Subject.System != opts.SubjectSystem) {
+			continue
+		}
+		if opts.SubjectType != "" && (ev.Subject == nil || ev.Subject.Type != opts.SubjectType) {
+			continue
+		}
+		out = append(out, ev)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *memBehaviorStore) ListSubjectEvents(_ context.Context, scope string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if ev.Scope != scope || ev.Subject == nil {
+			continue
+		}
+		if opts.SubjectSystem != "" && ev.Subject.System != opts.SubjectSystem {
+			continue
+		}
+		if opts.SubjectType != "" && ev.Subject.Type != opts.SubjectType {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		out = append(out, ev)
+		if opts.Limit > 0 && len(out) >= opts.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+type memCatalogStore struct {
+	mu    sync.Mutex
+	items map[string]catalog.Item
+}
+
+func newMemCatalogStore() *memCatalogStore {
+	return &memCatalogStore{items: map[string]catalog.Item{}}
+}
+
+func (m *memCatalogStore) key(scope, system, kind, id string) string {
+	return scope + "|" + system + "|" + kind + "|" + id
+}
+
+func (m *memCatalogStore) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range items {
+		v, err := catalog.ValidateItem(raw)
+		if err != nil {
+			return err
+		}
+		v.Scope = scope
+		v.UpdatedAt = time.Now().UTC()
+		m.items[m.key(scope, v.System, v.Kind, v.ID)] = v
+	}
+	return nil
+}
+
+func (m *memCatalogStore) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range refs {
+		r, err := catalog.ValidateDeleteRef(raw)
+		if err != nil {
+			return err
+		}
+		delete(m.items, m.key(scope, r.System, r.Kind, r.ID))
+	}
+	return nil
+}
+
+func (m *memCatalogStore) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.items[m.key(scope, system, kind, id)]
+	if !ok {
+		return catalog.Item{}, catalog.ErrNotFound
+	}
+	return it, nil
+}
+
+func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	f, err := catalog.ValidateListFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []catalog.Item{}
+	for _, it := range m.items {
+		if it.Scope != scope {
+			continue
+		}
+		if f.System != "" && it.System != f.System {
+			continue
+		}
+		if f.Kind != "" && it.Kind != f.Kind {
+			continue
+		}
+		if f.Language != "" && it.Language != f.Language {
+			continue
+		}
+		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if len(f.Tags) > 0 {
+			ok := true
+			for _, t := range f.Tags {
+				if !slices.Contains(it.Tags, t) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
+func TestCatalogAndIntelligenceRoutes(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Ingest key cannot mutate catalog or call server-to-server intelligence reads.
+	resp := doReq(t, http.MethodPut, env.srv.URL+"/v1/catalog/items", testIngestKey, nil, map[string]any{
+		"items": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g1", "title": "Blocked", "active": true}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest PUT /v1/catalog/items = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testIngestKey, nil, map[string]any{
+		"refs": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g1"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest DELETE /v1/catalog/items = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testIngestKey, nil, map[string]any{
+		"system": "contentkit", "kind": "gallery",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest POST /v1/rankings = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/recommend", testIngestKey, nil, map[string]any{"user_id": testUserAlice})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest POST /v1/recommend = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/search", testIngestKey, nil, map[string]any{"query": "cyber"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest POST /v1/search = %d, want 403", resp.StatusCode)
+	}
+
+	// Service key upserts catalog items.
+	resp = doReq(t, http.MethodPut, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"items": []map[string]any{
+			{"system": "contentkit", "kind": "gallery", "id": "g1", "title": "Cyber Dawn", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
+			{"system": "contentkit", "kind": "gallery", "id": "g2", "title": "Cyber Dusk", "tags": []string{"sci-fi"}, "creators": []string{"nova"}, "active": true},
+			{"system": "contentkit", "kind": "gallery", "id": "g3", "title": "To Delete", "tags": []string{"misc"}, "active": true},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /v1/catalog/items = %d, want 200", resp.StatusCode)
+	}
+
+	// Record behavior event for Alice on g1.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/behavior/events", testSvcKey, nil, map[string]any{
+		"kind":    "content_favorited",
+		"user_id": testUserAlice,
+		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": "g1"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST behavior event = %d, want 202", resp.StatusCode)
+	}
+
+	// Admin and Service keys can call POST /v1/rankings, POST /v1/recommend, and POST /v1/search.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testAdminKey, nil, map[string]any{
+		"system": "contentkit", "kind": "gallery", "limit": 5,
+	})
+	var rankRes recommend.RankingsResult
+	_ = json.NewDecoder(resp.Body).Decode(&rankRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(rankRes.Items) != 3 || rankRes.Items[0].ID != "g1" || rankRes.RequestID == "" {
+		t.Fatalf("POST /v1/rankings = %d, res=%+v", resp.StatusCode, rankRes)
+	}
+
+	// Service key calls POST /v1/recommend and POST /v1/search.
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/recommend", testSvcKey, nil, map[string]any{
+		"user_id": testUserAlice, "system": "contentkit", "kind": "gallery", "exclude_seen": true,
+	})
+	var recRes recommend.RecommendResult
+	_ = json.NewDecoder(resp.Body).Decode(&recRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(recRes.Items) != 2 || recRes.Items[0].ID != "g2" || recRes.RequestID == "" {
+		t.Fatalf("POST /v1/recommend = %d, res=%+v", resp.StatusCode, recRes)
+	}
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/search", testSvcKey, nil, map[string]any{
+		"query": "cyber", "user_id": testUserAlice,
+	})
+	var searchRes recommend.SearchResult
+	_ = json.NewDecoder(resp.Body).Decode(&searchRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(searchRes.Items) != 2 || searchRes.RequestID == "" {
+		t.Fatalf("POST /v1/search = %d, res=%+v", resp.StatusCode, searchRes)
+	}
+
+	// Admin key deletes g3.
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items", testAdminKey, nil, map[string]any{
+		"refs": []map[string]any{{"system": "contentkit", "kind": "gallery", "id": "g3"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/catalog/items = %d, want 200", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/rankings", testSvcKey, nil, map[string]any{
+		"system": "contentkit", "kind": "gallery",
+	})
+	rankRes = recommend.RankingsResult{}
+	_ = json.NewDecoder(resp.Body).Decode(&rankRes)
+	resp.Body.Close()
+	if len(rankRes.Items) != 2 {
+		t.Fatalf("expected 2 items after catalog delete, got %+v", rankRes.Items)
 	}
 }

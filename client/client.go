@@ -1,26 +1,28 @@
-// Package client provides a thin, zero-PostgreSQL HTTP client SDK for the
-// standalone User Intelligence server. It depends only on the Go standard
-// library and pure domain types (profiles, behavior, feedback, journey, polls).
+// Package client provides User Intelligence's unified, zero-PostgreSQL Go SDK.
+// One *client.Client handle works identically whether backed by an in-process
+// embedded.Engine (zero HTTP/JSON/network hops via NewWithBackend) or a remote
+// standalone/SaaS User Intelligence HTTP server (via New).
+//
+// It depends only on the Go standard library and pure domain types (profiles,
+// behavior, catalog, recommend, feedback, journey, polls).
 package client
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 // DefaultTimeout is the default per-request HTTP timeout.
@@ -99,59 +101,87 @@ type Config struct {
 	Timeout time.Duration
 }
 
-// Client is a safe-for-concurrent-use HTTP client for the standalone User Intelligence server.
+// EraseParams configures optional address erasure passed to Backend.EraseUser.
+type EraseParams struct {
+	Email string `json:"email,omitempty"`
+	Phone string `json:"phone,omitempty"`
+}
+
+// PollListParams holds parsed filter options passed to Backend.ListPolls.
+type PollListParams struct {
+	Language string
+	Subject  *polls.Subject
+}
+
+// Backend executes User Intelligence operations either over HTTP (via New) or
+// directly in-process (via embedded.Engine.Scope).
+type Backend interface {
+	Live(ctx context.Context) error
+	Ready(ctx context.Context) error
+
+	UpsertProfile(ctx context.Context, profile ProfileUpsert) (profiles.Profile, error)
+	GetProfile(ctx context.Context, userID string) (profiles.Profile, error)
+	EraseUser(ctx context.Context, userID string, params EraseParams) error
+
+	RecordBehavior(ctx context.Context, events []behavior.EventInput) ([]behavior.Event, error)
+	IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error)
+	ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error)
+	UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error)
+
+	RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error)
+	ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error)
+
+	RecordJourney(ctx context.Context, req JourneyEventRequest, userID string) (JourneyAccepted, error)
+	IdentifyJourney(ctx context.Context, visitorToken, userID string) error
+	EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
+
+	ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) ([]polls.Question, error)
+	GetPoll(ctx context.Context, pollID string, viewer polls.ViewerRef) (polls.Question, error)
+	VotePoll(ctx context.Context, pollID string, optionIDs []string, viewer polls.ViewerRef) (polls.Question, error)
+	CreatePoll(ctx context.Context, req polls.CreateQuestionInput) (polls.Question, error)
+	ClosePoll(ctx context.Context, pollID string) (polls.Question, error)
+
+	UpsertCatalogItems(ctx context.Context, items []catalog.Item) error
+	DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) error
+	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
+	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
+	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
+}
+
+// Client is a safe-for-concurrent-use unified handle for User Intelligence,
+// backed either by a remote HTTP server (New) or an in-process embedded engine
+// (NewWithBackend / embedded.Engine.Scope).
 type Client struct {
-	baseURL       string
-	apiKey        string
-	expectedScope string
-	httpClient    *http.Client
+	backend Backend
 }
 
-// New validates cfg and creates a Client that never follows HTTP redirects.
+// New validates cfg and creates a Client backed by the remote HTTP transport
+// with redirects disabled so Authorization headers are never leaked.
 func New(cfg Config) (*Client, error) {
-	rawBase := strings.TrimSpace(cfg.BaseURL)
-	u, err := url.Parse(rawBase)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, fmt.Errorf("%w: BaseURL must be an http or https URL", ErrInvalidConfig)
+	b, err := newHTTPBackend(cfg)
+	if err != nil {
+		return nil, err
 	}
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" {
-		return nil, fmt.Errorf("%w: APIKey is required", ErrInvalidConfig)
-	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-
-	var hc http.Client
-	if cfg.HTTPClient != nil {
-		hc = *cfg.HTTPClient
-		if hc.Timeout <= 0 {
-			hc.Timeout = timeout
-		}
-	} else {
-		hc = http.Client{Timeout: timeout}
-	}
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	return &Client{
-		baseURL:       strings.TrimRight(rawBase, "/"),
-		apiKey:        apiKey,
-		expectedScope: strings.TrimSpace(cfg.ExpectedScope),
-		httpClient:    &hc,
-	}, nil
+	return &Client{backend: b}, nil
 }
 
-// Live checks GET /livez.
+// NewWithBackend creates a Client dispatching directly to backend without HTTP
+// or JSON serialization. Used by embedded.Engine.Scope.
+func NewWithBackend(backend Backend) *Client {
+	if backend == nil {
+		panic("client: NewWithBackend requires a non-nil Backend")
+	}
+	return &Client{backend: backend}
+}
+
+// Live checks liveness (GET /livez in remote mode).
 func (c *Client) Live(ctx context.Context) error {
-	return c.do(ctx, http.MethodGet, "/livez", false, nil, nil, nil)
+	return c.backend.Live(ctx)
 }
 
-// Ready checks GET /readyz.
+// Ready checks readiness (GET /readyz in remote mode).
 func (c *Client) Ready(ctx context.Context) error {
-	return c.do(ctx, http.MethodGet, "/readyz", false, nil, nil, nil)
+	return c.backend.Ready(ctx)
 }
 
 // --- Profiles ---
@@ -171,9 +201,8 @@ func (c *Client) UpsertProfile(ctx context.Context, profile ProfileUpsert) (prof
 	if uid == "" {
 		return profiles.Profile{}, fmt.Errorf("%w: UserID is required", profiles.ErrInvalid)
 	}
-	var out profiles.Profile
-	err := c.do(ctx, http.MethodPut, "/v1/profiles/"+url.PathEscape(uid), true, nil, profile, &out)
-	return out, err
+	profile.UserID = uid
+	return c.backend.UpsertProfile(ctx, profile)
 }
 
 // GetProfile loads one customer profile via GET /v1/profiles/{user_id}.
@@ -182,108 +211,57 @@ func (c *Client) GetProfile(ctx context.Context, userID string) (profiles.Profil
 	if uid == "" {
 		return profiles.Profile{}, fmt.Errorf("%w: userID is required", profiles.ErrInvalid)
 	}
-	var out profiles.Profile
-	err := c.do(ctx, http.MethodGet, "/v1/profiles/"+url.PathEscape(uid), true, nil, nil, &out)
-	return out, err
+	return c.backend.GetProfile(ctx, uid)
 }
 
 // EraseOption configures optional email/phone address erasure on EraseUser.
-type EraseOption func(*erasePayload)
-
-type erasePayload struct {
-	Email string `json:"email,omitempty"`
-	Phone string `json:"phone,omitempty"`
-}
+type EraseOption func(*EraseParams)
 
 // WithEraseEmail also erases outbox records addressed to email in the same transaction.
 func WithEraseEmail(email string) EraseOption {
-	return func(p *erasePayload) { p.Email = strings.TrimSpace(email) }
+	return func(p *EraseParams) { p.Email = strings.TrimSpace(email) }
 }
 
 // WithErasePhone also erases outbox records addressed to phone in the same transaction.
 func WithErasePhone(phone string) EraseOption {
-	return func(p *erasePayload) { p.Phone = strings.TrimSpace(phone) }
+	return func(p *EraseParams) { p.Phone = strings.TrimSpace(phone) }
 }
 
-// EraseUser triggers atomic cross-subsystem GDPR erasure via DELETE /v1/profiles/{user_id}.
+// EraseUser triggers atomic cross-subsystem GDPR erasure.
 func (c *Client) EraseUser(ctx context.Context, userID string, opts ...EraseOption) error {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		return fmt.Errorf("%w: userID is required", profiles.ErrInvalid)
 	}
-	var payload erasePayload
+	var params EraseParams
 	for _, opt := range opts {
 		if opt != nil {
-			opt(&payload)
+			opt(&params)
 		}
 	}
-	var body any
-	if payload.Email != "" || payload.Phone != "" {
-		body = payload
-	}
-	return c.do(ctx, http.MethodDelete, "/v1/profiles/"+url.PathEscape(uid), true, nil, body, nil)
+	return c.backend.EraseUser(ctx, uid, params)
 }
 
 // --- Behavior ---
 
-type behaviorEventWire struct {
-	Kind         behavior.Kind     `json:"kind"`
-	UserID       string            `json:"user_id,omitempty"`
-	VisitorToken string            `json:"visitor_token,omitempty"`
-	Subject      *behavior.Subject `json:"subject,omitempty"`
-	Surface      string            `json:"surface,omitempty"`
-	Value        *float64          `json:"value,omitempty"`
-	Properties   map[string]any    `json:"properties,omitempty"`
-	OccurredAt   time.Time         `json:"occurred_at,omitempty"`
-}
-
-// RecordBehavior records one or more behavioral events via POST /v1/behavior/events.
+// RecordBehavior records one or more behavioral events.
 func (c *Client) RecordBehavior(ctx context.Context, events ...behavior.EventInput) ([]behavior.Event, error) {
 	if len(events) == 0 {
 		return []behavior.Event{}, nil
 	}
-	wire := make([]behaviorEventWire, len(events))
-	for i, ev := range events {
-		wire[i] = behaviorEventWire{
-			Kind:         ev.Kind,
-			UserID:       ev.UserID,
-			VisitorToken: ev.VisitorToken,
-			Subject:      ev.Subject,
-			Surface:      ev.Surface,
-			Value:        ev.Value,
-			Properties:   ev.Properties,
-			OccurredAt:   ev.OccurredAt,
-		}
-	}
-	var body any
-	if len(wire) == 1 {
-		body = wire[0]
-	} else {
-		body = map[string]any{"events": wire}
-	}
-	var resp struct {
-		Events []behavior.Event `json:"events"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/v1/behavior/events", true, nil, body, &resp); err != nil {
+	out, err := c.backend.RecordBehavior(ctx, events)
+	if err != nil {
 		return nil, err
 	}
-	if resp.Events == nil {
-		resp.Events = []behavior.Event{}
+	if out == nil {
+		out = []behavior.Event{}
 	}
-	return resp.Events, nil
+	return out, nil
 }
 
-// IdentifyBehavior links an anonymous visitorToken to userID via POST /v1/behavior/identify.
+// IdentifyBehavior links an anonymous visitorToken to userID.
 func (c *Client) IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error) {
-	var resp struct {
-		Backfilled int64 `json:"backfilled"`
-	}
-	body := map[string]string{
-		"visitor_token": strings.TrimSpace(visitorToken),
-		"user_id":       strings.TrimSpace(userID),
-	}
-	err := c.do(ctx, http.MethodPost, "/v1/behavior/identify", true, nil, body, &resp)
-	return resp.Backfilled, err
+	return c.backend.IdentifyBehavior(ctx, strings.TrimSpace(visitorToken), strings.TrimSpace(userID))
 }
 
 // BehaviorListOptions filters ListUserBehavior.
@@ -304,50 +282,17 @@ type BehaviorPage struct {
 	NextCursor string           `json:"next_cursor"`
 }
 
-// ListUserBehavior lists a user's behavioral timeline via GET /v1/behavior/users/{user_id}/events.
+// ListUserBehavior lists a user's behavioral timeline.
 func (c *Client) ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error) {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		return BehaviorPage{}, fmt.Errorf("%w: userID is required", behavior.ErrInvalid)
 	}
-	q := url.Values{}
-	for _, k := range opts.Kinds {
-		if strings.TrimSpace(string(k)) != "" {
-			q.Add("kind", string(k))
-		}
+	page, err := c.backend.ListUserBehavior(ctx, uid, opts)
+	if page.Events == nil {
+		page.Events = []behavior.Event{}
 	}
-	if opts.SubjectSystem != "" {
-		q.Set("subject_system", opts.SubjectSystem)
-	}
-	if opts.SubjectType != "" {
-		q.Set("subject_type", opts.SubjectType)
-	}
-	if opts.Surface != "" {
-		q.Set("surface", opts.Surface)
-	}
-	if !opts.Since.IsZero() {
-		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
-	}
-	if !opts.Before.IsZero() {
-		q.Set("before", opts.Before.UTC().Format(time.RFC3339Nano))
-	}
-	if opts.Limit > 0 {
-		q.Set("limit", strconv.Itoa(opts.Limit))
-	}
-	if opts.Cursor != "" {
-		q.Set("cursor", opts.Cursor)
-	}
-
-	path := "/v1/behavior/users/" + url.PathEscape(uid) + "/events"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	var out BehaviorPage
-	err := c.do(ctx, http.MethodGet, path, true, nil, nil, &out)
-	if out.Events == nil {
-		out.Events = []behavior.Event{}
-	}
-	return out, err
+	return page, err
 }
 
 // BehaviorSummaryOptions filters UserBehaviorSummary.
@@ -357,103 +302,34 @@ type BehaviorSummaryOptions struct {
 	Limit         int
 }
 
-// UserBehaviorSummary returns aggregated recent behavioral counts and subjects
-// via GET /v1/behavior/users/{user_id}/summary.
+// UserBehaviorSummary returns aggregated recent behavioral counts and subjects.
 func (c *Client) UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error) {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		return behavior.UserSummary{}, fmt.Errorf("%w: userID is required", behavior.ErrInvalid)
 	}
-	q := url.Values{}
-	if opts.SubjectSystem != "" {
-		q.Set("subject_system", opts.SubjectSystem)
-	}
-	for _, k := range opts.Kinds {
-		if strings.TrimSpace(string(k)) != "" {
-			q.Add("kind", string(k))
-		}
-	}
-	if opts.Limit > 0 {
-		q.Set("limit", strconv.Itoa(opts.Limit))
-	}
-	path := "/v1/behavior/users/" + url.PathEscape(uid) + "/summary"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	var out behavior.UserSummary
-	err := c.do(ctx, http.MethodGet, path, true, nil, nil, &out)
-	return out, err
+	return c.backend.UserBehaviorSummary(ctx, uid, opts)
 }
 
 // --- Feedback ---
 
-type feedbackRecordWire struct {
-	ID         string            `json:"id,omitempty"`
-	CustomerID string            `json:"customer_id,omitempty"`
-	Prompt     string            `json:"prompt"`
-	Subject    *feedback.Subject `json:"subject,omitempty"`
-	Text       string            `json:"text"`
-	Producer   string            `json:"producer,omitempty"`
-	CreatedAt  time.Time         `json:"created_at,omitempty"`
-}
-
-// RecordFeedback records one customer feedback answer via POST /v1/feedback.
+// RecordFeedback records one customer feedback answer.
 func (c *Client) RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error) {
-	wire := feedbackRecordWire{
-		ID:         req.ID,
-		CustomerID: req.CustomerID,
-		Prompt:     req.Prompt,
-		Subject:    req.Subject,
-		Text:       req.Text,
-		Producer:   req.Producer,
-		CreatedAt:  req.CreatedAt,
-	}
-	var out feedback.Answer
-	err := c.do(ctx, http.MethodPost, "/v1/feedback", true, nil, wire, &out)
-	return out, err
+	return c.backend.RecordFeedback(ctx, req)
 }
 
-// ListFeedback lists feedback answers via GET /v1/feedback.
+// ListFeedback lists feedback answers.
 func (c *Client) ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error) {
-	q := url.Values{}
-	if opts.CustomerID != "" {
-		q.Set("customer_id", opts.CustomerID)
+	page, err := c.backend.ListFeedback(ctx, opts)
+	if page.Answers == nil {
+		page.Answers = []feedback.Answer{}
 	}
-	if opts.Prompt != "" {
-		q.Set("prompt", opts.Prompt)
-	}
-	if opts.Subject != nil {
-		q.Set("subject_system", opts.Subject.System)
-		q.Set("subject_type", opts.Subject.Type)
-		q.Set("subject_id", opts.Subject.ID)
-	}
-	if !opts.Since.IsZero() {
-		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
-	}
-	if !opts.Before.IsZero() {
-		q.Set("before", opts.Before.UTC().Format(time.RFC3339Nano))
-	}
-	if opts.Limit > 0 {
-		q.Set("limit", strconv.Itoa(opts.Limit))
-	}
-	if opts.Cursor != "" {
-		q.Set("cursor", opts.Cursor)
-	}
-	path := "/v1/feedback"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	var out feedback.Page
-	err := c.do(ctx, http.MethodGet, path, true, nil, nil, &out)
-	if out.Answers == nil {
-		out.Answers = []feedback.Answer{}
-	}
-	return out, err
+	return page, err
 }
 
 // --- Journey ---
 
-// JourneyEventRequest is one browser/edge buying-funnel event sent to POST /v1/journey/events.
+// JourneyEventRequest is one browser/edge buying-funnel event.
 type JourneyEventRequest struct {
 	Kind        journey.EventKind   `json:"kind"`
 	VisitorID   string              `json:"visitor_id,omitempty"`
@@ -463,36 +339,26 @@ type JourneyEventRequest struct {
 	Properties  map[string]any      `json:"properties,omitempty"`
 }
 
-// JourneyAccepted is the server acknowledgement from POST /v1/journey/events.
+// JourneyAccepted is the server acknowledgement from RecordJourney.
 type JourneyAccepted struct {
 	ID         string    `json:"id"`
 	OccurredAt time.Time `json:"occurred_at"`
 }
 
-// RecordJourney records one buying-funnel event via POST /v1/journey/events.
-// Pass a non-empty userID to attribute the event to a signed-in user via X-UI-User-Id.
+// RecordJourney records one buying-funnel event.
+// Pass a non-empty userID to attribute the event to a signed-in user.
 func (c *Client) RecordJourney(ctx context.Context, req JourneyEventRequest, userID string) (JourneyAccepted, error) {
-	var hdr map[string]string
-	if uid := strings.TrimSpace(userID); uid != "" {
-		hdr = map[string]string{HeaderUserID: uid}
-	}
-	var out JourneyAccepted
-	err := c.do(ctx, http.MethodPost, "/v1/journey/events", true, hdr, req, &out)
-	return out, err
+	return c.backend.RecordJourney(ctx, req, strings.TrimSpace(userID))
 }
 
-// IdentifyJourney stitches an anonymous visitorToken to userID via POST /v1/journey/identify.
+// IdentifyJourney stitches an anonymous visitorToken to userID.
 func (c *Client) IdentifyJourney(ctx context.Context, visitorToken, userID string) error {
-	hdr := map[string]string{HeaderUserID: strings.TrimSpace(userID)}
-	body := map[string]string{"visitor_id": strings.TrimSpace(visitorToken)}
-	return c.do(ctx, http.MethodPost, "/v1/journey/identify", true, hdr, body, nil)
+	return c.backend.IdentifyJourney(ctx, strings.TrimSpace(visitorToken), strings.TrimSpace(userID))
 }
 
-// EvaluateJourneyFunnel evaluates a saved or inline funnel via POST /v1/journey/funnels.
+// EvaluateJourneyFunnel evaluates a saved or inline buying funnel.
 func (c *Client) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
-	var out journey.EvaluatedFunnel
-	err := c.do(ctx, http.MethodPost, "/v1/journey/funnels", true, nil, params, &out)
-	return out, err
+	return c.backend.EvaluateJourneyFunnel(ctx, params)
 }
 
 // --- Polls ---
@@ -518,149 +384,107 @@ func WithPollSubject(subject polls.Subject) PollListOption {
 	}
 }
 
-func pollViewerHeaders(viewer polls.ViewerRef) map[string]string {
-	hdr := map[string]string{}
-	if uid := strings.TrimSpace(viewer.UserID); uid != "" {
-		hdr[HeaderUserID] = uid
-	} else if tok := strings.TrimSpace(viewer.VisitorToken); tok != "" {
-		hdr[polls.HeaderVisitorID] = tok
-	}
-	return hdr
-}
-
-// ListPolls lists active live polls via GET /v1/polls/questions.
-func (c *Client) ListPolls(ctx context.Context, viewer polls.ViewerRef, opts ...PollListOption) ([]polls.Question, error) {
+func parsePollListOptions(opts []PollListOption) PollListParams {
 	q := url.Values{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(q)
 		}
 	}
-	path := "/v1/polls/questions"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
+	params := PollListParams{
+		Language: strings.TrimSpace(q.Get("language")),
 	}
-	var resp struct {
-		Questions []polls.Question `json:"questions"`
+	sys := strings.TrimSpace(q.Get("subject_system"))
+	typ := strings.TrimSpace(q.Get("subject_type"))
+	id := strings.TrimSpace(q.Get("subject_id"))
+	if sys != "" || typ != "" || id != "" {
+		params.Subject = &polls.Subject{System: sys, Type: typ, ID: id}
 	}
-	if err := c.do(ctx, http.MethodGet, path, true, pollViewerHeaders(viewer), nil, &resp); err != nil {
+	return params
+}
+
+// ListPolls lists active live polls.
+func (c *Client) ListPolls(ctx context.Context, viewer polls.ViewerRef, opts ...PollListOption) ([]polls.Question, error) {
+	questions, err := c.backend.ListPolls(ctx, viewer, parsePollListOptions(opts))
+	if err != nil {
 		return nil, err
 	}
-	if resp.Questions == nil {
-		resp.Questions = []polls.Question{}
+	if questions == nil {
+		questions = []polls.Question{}
 	}
-	return resp.Questions, nil
+	return questions, nil
 }
 
-// GetPoll loads one poll question via GET /v1/polls/questions/{id}.
+// GetPoll loads one poll question.
 func (c *Client) GetPoll(ctx context.Context, pollID string, viewer polls.ViewerRef) (polls.Question, error) {
-	var out polls.Question
-	err := c.do(ctx, http.MethodGet, "/v1/polls/questions/"+url.PathEscape(strings.TrimSpace(pollID)), true, pollViewerHeaders(viewer), nil, &out)
-	return out, err
+	return c.backend.GetPoll(ctx, strings.TrimSpace(pollID), viewer)
 }
 
-// VotePoll submits a single or multi-select vote via POST /v1/polls/questions/{id}/vote.
+// VotePoll submits a single or multi-select vote.
 func (c *Client) VotePoll(ctx context.Context, pollID string, optionIDs []string, viewer polls.ViewerRef) (polls.Question, error) {
-	body := map[string]any{"option_ids": optionIDs}
-	hdr := pollViewerHeaders(viewer)
-	if strings.TrimSpace(viewer.UserID) == "" && strings.TrimSpace(viewer.VisitorToken) != "" {
-		body["visitor_id"] = strings.TrimSpace(viewer.VisitorToken)
-	}
-	var out polls.Question
-	err := c.do(ctx, http.MethodPost, "/v1/polls/questions/"+url.PathEscape(strings.TrimSpace(pollID))+"/vote", true, hdr, body, &out)
-	return out, err
+	return c.backend.VotePoll(ctx, strings.TrimSpace(pollID), optionIDs, viewer)
 }
 
-// CreatePoll creates a poll question via POST /v1/admin/polls/questions.
+// CreatePoll creates a poll question.
 func (c *Client) CreatePoll(ctx context.Context, req polls.CreateQuestionInput) (polls.Question, error) {
-	var out polls.Question
-	err := c.do(ctx, http.MethodPost, "/v1/admin/polls/questions", true, nil, req, &out)
-	return out, err
+	return c.backend.CreatePoll(ctx, req)
 }
 
-// ClosePoll closes a poll question via POST /v1/admin/polls/questions/{id}/close.
+// ClosePoll closes a poll question.
 func (c *Client) ClosePoll(ctx context.Context, pollID string) (polls.Question, error) {
-	var out polls.Question
-	err := c.do(ctx, http.MethodPost, "/v1/admin/polls/questions/"+url.PathEscape(strings.TrimSpace(pollID))+"/close", true, nil, nil, &out)
-	return out, err
+	return c.backend.ClosePoll(ctx, strings.TrimSpace(pollID))
 }
 
-// --- Core HTTP transport ---
+// --- Catalog & Intelligence ---
 
-func (c *Client) do(ctx context.Context, method, path string, authed bool, extraHeaders map[string]string, reqBody any, dst any) error {
-	var rdr io.Reader
-	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
-		if err != nil {
-			return fmt.Errorf("client: marshal request: %w", err)
-		}
-		rdr = bytes.NewReader(raw)
+// UpsertCatalogItems creates or updates one or more lightweight catalog items.
+func (c *Client) UpsertCatalogItems(ctx context.Context, items ...catalog.Item) error {
+	if len(items) == 0 {
+		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rdr)
+	return c.backend.UpsertCatalogItems(ctx, items)
+}
+
+// DeleteCatalogItems deletes one or more catalog items by composite reference.
+func (c *Client) DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	return c.backend.DeleteCatalogItems(ctx, refs)
+}
+
+// Rankings returns popular active catalog IDs ranked over query.Window.
+func (c *Client) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {
+	res, err := c.backend.Rankings(ctx, query)
 	if err != nil {
-		return fmt.Errorf("client: build request: %w", err)
+		return recommend.RankingsResult{}, err
 	}
-	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
-	if authed {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		if c.expectedScope != "" {
-			req.Header.Set(HeaderExpectedScope, c.expectedScope)
-		}
-	}
-	for k, v := range extraHeaders {
-		if v != "" {
-			req.Header.Set(k, v)
-		}
-	}
+	return res, nil
+}
 
-	resp, err := c.httpClient.Do(req)
+// Recommend returns personalized active catalog IDs for a user or visitor.
+func (c *Client) Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error) {
+	res, err := c.backend.Recommend(ctx, query)
 	if err != nil {
-		return err
+		return recommend.RecommendResult{}, err
 	}
-	defer resp.Body.Close()
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	return res, nil
+}
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+// Search searches active catalog items, optionally boosted by user/visitor affinity.
+func (c *Client) Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error) {
+	res, err := c.backend.Search(ctx, query)
 	if err != nil {
-		return fmt.Errorf("client: read response: %w", err)
+		return recommend.SearchResult{}, err
 	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var env struct {
-			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(rawResp, &env)
-		apiErr := &APIError{
-			StatusCode: resp.StatusCode,
-			Code:       env.Error.Code,
-			Message:    env.Error.Message,
-		}
-		if apiErr.Message == "" {
-			apiErr.Message = http.StatusText(resp.StatusCode)
-		}
-		return apiErr
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
-
-	// Verify X-UI-Bound-Scope on authenticated responses when ExpectedScope is set.
-	if authed && c.expectedScope != "" {
-		bound := strings.TrimSpace(resp.Header.Get(HeaderBoundScope))
-		if bound != c.expectedScope {
-			return &ScopeMismatchError{
-				Expected: c.expectedScope,
-				Actual:   bound,
-			}
-		}
-	}
-
-	if dst != nil && len(bytes.TrimSpace(rawResp)) > 0 {
-		if err := json.Unmarshal(rawResp, dst); err != nil {
-			return fmt.Errorf("client: decode response: %w", err)
-		}
-	}
-	return nil
+	return res, nil
 }

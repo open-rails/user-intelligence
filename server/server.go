@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
@@ -27,6 +28,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 // DefaultMaxBodyBytes is the default HTTP request body bound (1 MiB).
@@ -84,6 +86,8 @@ type Config struct {
 	// Optional explicit store wiring (for custom implementations or unit tests).
 	Profiles      ProfileStore
 	Behavior      BehaviorStore
+	Catalog       catalog.Store
+	Intelligence  recommend.Engine
 	Feedback      FeedbackStore
 	Journey       journey.Recorder
 	JourneyFunnel JourneyFunnelStore
@@ -107,6 +111,8 @@ type Server struct {
 	keys         []compiledKey
 	profiles     ProfileStore
 	behavior     BehaviorStore
+	catalog      catalog.Store
+	intelligence recommend.Engine
 	feedback     FeedbackStore
 	journey      journey.Recorder
 	journeyFun   JourneyFunnelStore
@@ -152,6 +158,8 @@ func New(cfg Config) (*Server, error) {
 		keys:         compiled,
 		profiles:     cfg.Profiles,
 		behavior:     cfg.Behavior,
+		catalog:      cfg.Catalog,
+		intelligence: cfg.Intelligence,
 		feedback:     cfg.Feedback,
 		journey:      cfg.Journey,
 		journeyFun:   cfg.JourneyFunnel,
@@ -178,6 +186,13 @@ func New(cfg Config) (*Server, error) {
 		if jf, ok := s.journey.(JourneyFunnelStore); ok {
 			s.journeyFun = jf
 		}
+	}
+	if s.intelligence == nil && s.catalog != nil {
+		var br recommend.BehaviorReader
+		if r, ok := s.behavior.(recommend.BehaviorReader); ok {
+			br = r
+		}
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
 	}
 
 	s.buildMux()
@@ -206,6 +221,16 @@ func (s *Server) buildMux() {
 	mux.Handle("POST /v1/behavior/identify", s.guard(s.handleIdentifyBehavior, RoleService, RoleIngest))
 	mux.Handle("GET /v1/behavior/users/{user_id}/events", s.guard(s.handleListUserBehavior, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/behavior/users/{user_id}/summary", s.guard(s.handleUserBehaviorSummary, RoleService, RoleAdmin))
+
+	// Catalog metadata sync and server-to-server intelligence reads (rankings,
+	// recommend, search). Restricted to RoleService and RoleAdmin so host app
+	// servers cache ranked IDs, enforce paywalls/geo/NSFW filters, and hydrate
+	// media URLs in a single browser round-trip.
+	mux.Handle("PUT /v1/catalog/items", s.guard(s.handleUpsertCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("DELETE /v1/catalog/items", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/rankings", s.guard(s.handleRankings, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/recommend", s.guard(s.handleRecommend, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/search", s.guard(s.handleSearch, RoleService, RoleAdmin))
 
 	// Feedback.
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
@@ -1076,6 +1101,203 @@ func (s *Server) handleEvaluateJourneyFunnel(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// --- Catalog & Intelligence ---
+
+type upsertCatalogRequest struct {
+	Items []catalog.Item `json:"items"`
+}
+
+type deleteCatalogRequest struct {
+	Refs []catalog.DeleteRef `json:"refs"`
+}
+
+func (s *Server) handleUpsertCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req upsertCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Items) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "items must be non-empty")
+		return
+	}
+	if len(req.Items) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "items exceeds maximum batch size")
+		return
+	}
+	if err := s.catalog.Upsert(r.Context(), key.scope, req.Items...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"upserted": len(req.Items)})
+}
+
+func (s *Server) handleDeleteCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req deleteCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Refs) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs must be non-empty")
+		return
+	}
+	if len(req.Refs) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs exceeds maximum batch size")
+		return
+	}
+	if err := s.catalog.Delete(r.Context(), key.scope, req.Refs...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": len(req.Refs)})
+}
+
+func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	var req recommend.RankingsQuery
+	if r.Body != nil && r.ContentLength != 0 {
+		if !requireJSON(w, r) {
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if !decodeStrictJSON(w, raw, &req) {
+				return
+			}
+		}
+	}
+	res, err := s.intelligence.Rankings(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.RecommendQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
+		req.UserID = headerUserID
+	}
+	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.VisitorToken) == "" {
+		req.VisitorToken = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
+	}
+	res, err := s.intelligence.Recommend(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.intelligence == nil {
+		s.handleNotConfigured("intelligence")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.SearchQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
+		req.UserID = headerUserID
+	}
+	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.VisitorToken) == "" {
+		req.VisitorToken = strings.TrimSpace(r.Header.Get(HeaderVisitorID))
+	}
+	res, err := s.intelligence.Search(r.Context(), key.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) failCatalog(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
+	case errors.Is(err, catalog.ErrInvalid):
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	default:
+		s.internal(w, r, "catalog", err)
+	}
+}
+
+func (s *Server) failRecommend(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, recommend.ErrInvalid), errors.Is(err, catalog.ErrInvalid), errors.Is(err, behavior.ErrInvalid):
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+	default:
+		s.internal(w, r, "intelligence", err)
+	}
 }
 
 // --- Helpers ---
