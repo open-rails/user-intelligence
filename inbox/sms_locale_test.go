@@ -173,7 +173,7 @@ func TestSMSOptInDeliverySkipsAndErasure(t *testing.T) {
 		Data:        json.RawMessage(`{"title":"Payment failed","body":"` + strings.Repeat("x", 180) + `"}`),
 	}
 	goodInSameBatch := longNotice(bob, "sub:bob-alongside")
-	must(t, pub.Publish(ctx, []hnotify.Publication{tooLongSMS, goodInSameBatch}, nil))
+	must(t, pub.Publish(ctx, []hnotify.Publication{tooLongSMS, goodInSameBatch}))
 
 	// Process sends 6 emails (alice, bob, carol, dave + too-long alice + bob-alongside) + 1 SMS (alice's valid notice only).
 	n, err := out.Process(ctx)
