@@ -129,17 +129,17 @@ func NewBaseline(catalogStore catalog.Store, behaviorStore BehaviorReader, opts 
 }
 
 type itemKey struct {
-	system string
-	kind   string
-	id     string
+	system   string
+	itemType string
+	id       string
 }
 
 func keyForItem(it catalog.Item) itemKey {
-	return itemKey{system: it.System, kind: it.Kind, id: it.ID}
+	return itemKey{system: it.System, itemType: it.Type, id: it.ID}
 }
 
 func keyForSubject(sub *behavior.Subject) itemKey {
-	return itemKey{system: sub.System, kind: sub.Type, id: sub.ID}
+	return itemKey{system: sub.System, itemType: sub.Type, id: sub.ID}
 }
 
 func (b *Baseline) weightForEvent(ev behavior.Event, now time.Time) float64 {
@@ -208,8 +208,8 @@ func sortCandidates(cands []scoredCandidate) {
 		if cands[i].item.System != cands[j].item.System {
 			return cands[i].item.System < cands[j].item.System
 		}
-		if cands[i].item.Kind != cands[j].item.Kind {
-			return cands[i].item.Kind < cands[j].item.Kind
+		if cands[i].item.Type != cands[j].item.Type {
+			return cands[i].item.Type < cands[j].item.Type
 		}
 		return cands[i].item.ID < cands[j].item.ID
 	})
@@ -223,7 +223,7 @@ func toRankedItems(cands []scoredCandidate, limit int) []RankedItem {
 	for i, c := range cands {
 		out[i] = RankedItem{
 			System: c.item.System,
-			Kind:   c.item.Kind,
+			Type:   c.item.Type,
 			ID:     c.item.ID,
 			Score:  roundScore(c.score),
 			Reason: c.reason,
@@ -274,9 +274,9 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	}
 
 	now := b.now().UTC().Truncate(time.Microsecond)
-	items, err := b.catalog.List(ctx, scope, catalog.ListFilter{
+	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
 		System:     q.System,
-		Kind:       q.Kind,
+		Type:       q.Type,
 		Tags:       q.Tags,
 		Language:   q.Language,
 		ActiveOnly: true,
@@ -285,8 +285,9 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	if err != nil {
 		return RankingsResult{}, err
 	}
+	items := page.Items
 
-	popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Kind, q.Window, now)
+	popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, q.Window, now)
 	if err != nil {
 		return RankingsResult{}, err
 	}
@@ -377,7 +378,7 @@ func (b *Baseline) buildActorAffinity(
 				item, ok = cached, true
 			} else if _, missed := extraMiss[k]; !missed && extraLookups < maxLookupExtraItems {
 				extraLookups++
-				fetched, gerr := b.catalog.Get(ctx, scope, k.system, k.kind, k.id)
+				fetched, gerr := b.catalog.Get(ctx, scope, k.system, k.itemType, k.id)
 				if gerr == nil {
 					extraCache[k] = fetched
 					item, ok = fetched, true
@@ -436,9 +437,9 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 	}
 
 	now := b.now().UTC().Truncate(time.Microsecond)
-	items, err := b.catalog.List(ctx, scope, catalog.ListFilter{
+	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
 		System:     q.System,
-		Kind:       q.Kind,
+		Type:       q.Type,
 		Tags:       q.Tags,
 		Language:   q.Language,
 		ActiveOnly: true,
@@ -447,17 +448,18 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 	if err != nil {
 		return RecommendResult{}, err
 	}
+	items := page.Items
 
 	index := make(map[itemKey]catalog.Item, len(items))
 	for _, it := range items {
 		index[keyForItem(it)] = it
 	}
 
-	aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.VisitorToken, q.System, q.Kind, index, now)
+	aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type, index, now)
 	if err != nil {
 		return RecommendResult{}, err
 	}
-	popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Kind, DefaultRankingsWindow, now)
+	popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, DefaultRankingsWindow, now)
 	if err != nil {
 		return RecommendResult{}, err
 	}
@@ -550,9 +552,9 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 	}
 
 	now := b.now().UTC().Truncate(time.Microsecond)
-	items, err := b.catalog.List(ctx, scope, catalog.ListFilter{
+	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
 		System:     q.System,
-		Kind:       q.Kind,
+		Type:       q.Type,
 		Tags:       q.Tags,
 		Language:   q.Language,
 		ActiveOnly: true,
@@ -561,12 +563,13 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 	if err != nil {
 		return SearchResult{}, err
 	}
+	items := page.Items
 
 	index := make(map[itemKey]catalog.Item, len(items))
 	for _, it := range items {
 		index[keyForItem(it)] = it
 	}
-	aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.VisitorToken, q.System, q.Kind, index, now)
+	aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type, index, now)
 	if err != nil {
 		return SearchResult{}, err
 	}

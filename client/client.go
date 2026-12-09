@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,10 +34,32 @@ const (
 	HeaderExpectedScope = "X-UI-Expected-Scope"
 	HeaderBoundScope    = "X-UI-Bound-Scope"
 	HeaderUserID        = "X-UI-User-Id"
-	HeaderVisitorID     = "X-UI-Visitor-Id"
+	HeaderAnonymousID   = "X-UI-Anonymous-Id"
 
 	maxResponseBytes = 8 << 20
 )
+
+// BatchRejection reports one rejected item in a partial-failure batch request.
+type BatchRejection struct {
+	Index   int    `json:"index"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// BatchResult reports the accepted count and per-item rejections for batch
+// writes (such as catalog upsert and delete). Rejected is always non-nil.
+type BatchResult struct {
+	Accepted int              `json:"accepted"`
+	Rejected []BatchRejection `json:"rejected"`
+}
+
+// EventBatchResult reports accepted count, per-item rejections, and persisted
+// events for POST /v1/events. Rejected and Events are always non-nil.
+type EventBatchResult struct {
+	Accepted int              `json:"accepted"`
+	Rejected []BatchRejection `json:"rejected"`
+	Events   []behavior.Event `json:"events"`
+}
 
 var (
 	// ErrInvalidConfig indicates a missing or malformed Config field.
@@ -110,8 +133,12 @@ type EraseParams struct {
 
 // PollListParams holds parsed filter options passed to Backend.ListPolls.
 type PollListParams struct {
-	Language string
-	Subject  *polls.Subject
+	Language        string
+	Subject         *polls.Subject
+	IncludeClosed   bool
+	IncludeInactive bool
+	Limit           int
+	Cursor          string
 }
 
 // Backend executes User Intelligence operations either over HTTP (via New) or
@@ -124,26 +151,26 @@ type Backend interface {
 	GetProfile(ctx context.Context, userID string) (profiles.Profile, error)
 	EraseUser(ctx context.Context, userID string, params EraseParams) error
 
-	RecordBehavior(ctx context.Context, events []behavior.EventInput) ([]behavior.Event, error)
-	IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error)
-	ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error)
-	UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error)
+	RecordEvents(ctx context.Context, events []behavior.EventInput) (EventBatchResult, error)
+	Identify(ctx context.Context, anonymousID, userID string) (int64, error)
+	ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error)
+	ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error)
 	SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
 	SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
 
 	RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error)
 	ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error)
 
-	EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
+	EvaluateFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error)
 
-	ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) ([]polls.Question, error)
+	ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) (polls.QuestionPage, error)
 	GetPoll(ctx context.Context, pollID string, viewer polls.ViewerRef) (polls.Question, error)
 	VotePoll(ctx context.Context, pollID string, optionIDs []string, viewer polls.ViewerRef) (polls.Question, error)
 	CreatePoll(ctx context.Context, req polls.CreateQuestionInput) (polls.Question, error)
 	ClosePoll(ctx context.Context, pollID string) (polls.Question, error)
 
-	UpsertCatalogItems(ctx context.Context, items []catalog.Item) error
-	DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) error
+	UpsertCatalogItems(ctx context.Context, items []catalog.Item) (BatchResult, error)
+	DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error)
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
@@ -259,73 +286,70 @@ func (c *Client) EraseUser(ctx context.Context, userID string, opts ...EraseOpti
 	return c.backend.EraseUser(ctx, uid, params)
 }
 
-// --- Behavior ---
+// --- Events & Profile Summary ---
 
-// RecordBehavior records one or more behavioral events.
-func (c *Client) RecordBehavior(ctx context.Context, events ...behavior.EventInput) ([]behavior.Event, error) {
+// RecordEvents records one or more events via POST /v1/events with per-item
+// partial-failure reporting. Valid events persist in one transaction; invalid
+// items are reported in EventBatchResult.Rejected. When every event is
+// rejected, RecordEvents returns (result, err) with Accepted == 0 and Rejected
+// populated.
+func (c *Client) RecordEvents(ctx context.Context, events ...behavior.EventInput) (EventBatchResult, error) {
 	if len(events) == 0 {
-		return []behavior.Event{}, nil
+		return EventBatchResult{Rejected: []BatchRejection{}, Events: []behavior.Event{}}, nil
 	}
-	out, err := c.backend.RecordBehavior(ctx, events)
+	res, err := c.backend.RecordEvents(ctx, events)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	if res.Events == nil {
+		res.Events = []behavior.Event{}
+	}
+	return res, err
+}
+
+// RecordEvent records one event via POST /v1/events and returns the persisted
+// event.
+func (c *Client) RecordEvent(ctx context.Context, event behavior.EventInput) (behavior.Event, error) {
+	res, err := c.RecordEvents(ctx, event)
 	if err != nil {
-		return nil, err
+		return behavior.Event{}, err
 	}
-	if out == nil {
-		out = []behavior.Event{}
+	if len(res.Events) == 0 {
+		return behavior.Event{}, fmt.Errorf("%w: event was rejected", behavior.ErrInvalid)
 	}
-	return out, nil
+	return res.Events[0], nil
 }
 
-// IdentifyBehavior links an anonymous visitorToken to userID.
-func (c *Client) IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error) {
-	return c.backend.IdentifyBehavior(ctx, strings.TrimSpace(visitorToken), strings.TrimSpace(userID))
+// Identify links an anonymous ID to userID via POST /v1/identify and returns
+// the number of backfilled events.
+func (c *Client) Identify(ctx context.Context, anonymousID, userID string) (int64, error) {
+	return c.backend.Identify(ctx, strings.TrimSpace(anonymousID), strings.TrimSpace(userID))
 }
 
-// BehaviorListOptions filters ListUserBehavior.
-type BehaviorListOptions struct {
-	Kinds         []behavior.Kind
-	SubjectSystem string
-	SubjectType   string
-	Surface       string
-	Since         time.Time
-	Before        time.Time
-	Limit         int
-	Cursor        string
-}
-
-// BehaviorPage is one newest-first page of behavioral events.
-type BehaviorPage struct {
-	Events     []behavior.Event `json:"events"`
-	NextCursor string           `json:"next_cursor"`
-}
-
-// ListUserBehavior lists a user's behavioral timeline.
-func (c *Client) ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error) {
-	uid := strings.TrimSpace(userID)
-	if uid == "" {
-		return BehaviorPage{}, fmt.Errorf("%w: userID is required", behavior.ErrInvalid)
-	}
-	page, err := c.backend.ListUserBehavior(ctx, uid, opts)
-	if page.Events == nil {
-		page.Events = []behavior.Event{}
+// ListEvents lists cursor-paginated events via GET /v1/events.
+func (c *Client) ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	page, err := c.backend.ListEvents(ctx, opts)
+	if page.Items == nil {
+		page.Items = []behavior.Event{}
 	}
 	return page, err
 }
 
-// BehaviorSummaryOptions filters UserBehaviorSummary.
-type BehaviorSummaryOptions struct {
+// ProfileSummaryOptions filters ProfileSummary.
+type ProfileSummaryOptions struct {
 	SubjectSystem string
-	Kinds         []behavior.Kind
+	Events        []behavior.Kind
 	Limit         int
 }
 
-// UserBehaviorSummary returns aggregated recent behavioral counts and subjects.
-func (c *Client) UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error) {
+// ProfileSummary returns aggregated recent behavioral counts and subjects via
+// GET /v1/profiles/{user_id}/summary.
+func (c *Client) ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error) {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		return behavior.UserSummary{}, fmt.Errorf("%w: userID is required", behavior.ErrInvalid)
 	}
-	return c.backend.UserBehaviorSummary(ctx, uid, opts)
+	return c.backend.ProfileSummary(ctx, uid, opts)
 }
 
 // SearchNoResults returns the top normalized zero-result search queries.
@@ -369,11 +393,11 @@ func (c *Client) ListFeedback(ctx context.Context, opts feedback.ListOptions) (f
 	return page, err
 }
 
-// --- Journey ---
+// --- Funnels ---
 
-// EvaluateJourneyFunnel evaluates a saved or inline buying funnel.
-func (c *Client) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
-	return c.backend.EvaluateJourneyFunnel(ctx, params)
+// EvaluateFunnel evaluates a saved or inline buying funnel via POST /v1/funnels/evaluate.
+func (c *Client) EvaluateFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+	return c.backend.EvaluateFunnel(ctx, params)
 }
 
 // --- Polls ---
@@ -399,6 +423,38 @@ func WithPollSubject(subject polls.Subject) PollListOption {
 	}
 }
 
+// WithPollIncludeClosed includes closed polls in ListPolls results.
+func WithPollIncludeClosed(v bool) PollListOption {
+	return func(q url.Values) {
+		q.Set("include_closed", strconv.FormatBool(v))
+	}
+}
+
+// WithPollIncludeInactive includes inactive/draft/scheduled polls in ListPolls results.
+func WithPollIncludeInactive(v bool) PollListOption {
+	return func(q url.Values) {
+		q.Set("include_inactive", strconv.FormatBool(v))
+	}
+}
+
+// WithPollLimit bounds the number of polls returned per page (1-100).
+func WithPollLimit(limit int) PollListOption {
+	return func(q url.Values) {
+		if limit > 0 {
+			q.Set("limit", strconv.Itoa(limit))
+		}
+	}
+}
+
+// WithPollCursor sets the pagination cursor for ListPolls.
+func WithPollCursor(cursor string) PollListOption {
+	return func(q url.Values) {
+		if c := strings.TrimSpace(cursor); c != "" {
+			q.Set("cursor", c)
+		}
+	}
+}
+
 func parsePollListOptions(opts []PollListOption) PollListParams {
 	q := url.Values{}
 	for _, opt := range opts {
@@ -408,6 +464,22 @@ func parsePollListOptions(opts []PollListOption) PollListParams {
 	}
 	params := PollListParams{
 		Language: strings.TrimSpace(q.Get("language")),
+		Cursor:   strings.TrimSpace(q.Get("cursor")),
+	}
+	if v := strings.TrimSpace(q.Get("include_closed")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			params.IncludeClosed = b
+		}
+	}
+	if v := strings.TrimSpace(q.Get("include_inactive")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			params.IncludeInactive = b
+		}
+	}
+	if v := strings.TrimSpace(q.Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			params.Limit = n
+		}
 	}
 	sys := strings.TrimSpace(q.Get("subject_system"))
 	typ := strings.TrimSpace(q.Get("subject_type"))
@@ -418,16 +490,16 @@ func parsePollListOptions(opts []PollListOption) PollListParams {
 	return params
 }
 
-// ListPolls lists active live polls.
-func (c *Client) ListPolls(ctx context.Context, viewer polls.ViewerRef, opts ...PollListOption) ([]polls.Question, error) {
-	questions, err := c.backend.ListPolls(ctx, viewer, parsePollListOptions(opts))
+// ListPolls lists cursor-paginated polls via GET /v1/polls.
+func (c *Client) ListPolls(ctx context.Context, viewer polls.ViewerRef, opts ...PollListOption) (polls.QuestionPage, error) {
+	page, err := c.backend.ListPolls(ctx, viewer, parsePollListOptions(opts))
 	if err != nil {
-		return nil, err
+		return polls.QuestionPage{Items: []polls.Question{}}, err
 	}
-	if questions == nil {
-		questions = []polls.Question{}
+	if page.Items == nil {
+		page.Items = []polls.Question{}
 	}
-	return questions, nil
+	return page, nil
 }
 
 // GetPoll loads one poll question.
@@ -452,20 +524,30 @@ func (c *Client) ClosePoll(ctx context.Context, pollID string) (polls.Question, 
 
 // --- Catalog & Intelligence ---
 
-// UpsertCatalogItems creates or updates one or more lightweight catalog items.
-func (c *Client) UpsertCatalogItems(ctx context.Context, items ...catalog.Item) error {
+// UpsertCatalogItems creates or updates one or more lightweight catalog items
+// via POST /v1/catalog/items with per-item partial-failure reporting.
+func (c *Client) UpsertCatalogItems(ctx context.Context, items ...catalog.Item) (BatchResult, error) {
 	if len(items) == 0 {
-		return nil
+		return BatchResult{Rejected: []BatchRejection{}}, nil
 	}
-	return c.backend.UpsertCatalogItems(ctx, items)
+	res, err := c.backend.UpsertCatalogItems(ctx, items)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
 }
 
-// DeleteCatalogItems deletes one or more catalog items by composite reference.
-func (c *Client) DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) error {
+// DeleteCatalogItems deletes one or more catalog items by composite reference
+// via DELETE /v1/catalog/items with per-item partial-failure reporting.
+func (c *Client) DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (BatchResult, error) {
 	if len(refs) == 0 {
-		return nil
+		return BatchResult{Rejected: []BatchRejection{}}, nil
 	}
-	return c.backend.DeleteCatalogItems(ctx, refs)
+	res, err := c.backend.DeleteCatalogItems(ctx, refs)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
 }
 
 // Rankings returns popular active catalog IDs ranked over query.Window.

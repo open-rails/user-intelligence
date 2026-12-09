@@ -64,24 +64,24 @@ type stubCatalogSink struct {
 	deleteErr error
 }
 
-func (s *stubCatalogSink) UpsertCatalogItems(_ context.Context, items ...catalog.Item) error {
+func (s *stubCatalogSink) UpsertCatalogItems(_ context.Context, items ...catalog.Item) (client.BatchResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.upsertErr != nil {
-		return s.upsertErr
+		return client.BatchResult{Rejected: []client.BatchRejection{}}, s.upsertErr
 	}
 	s.upserted = append(s.upserted, items...)
-	return nil
+	return client.BatchResult{Accepted: len(items), Rejected: []client.BatchRejection{}}, nil
 }
 
-func (s *stubCatalogSink) DeleteCatalogItems(_ context.Context, refs ...catalog.DeleteRef) error {
+func (s *stubCatalogSink) DeleteCatalogItems(_ context.Context, refs ...catalog.DeleteRef) (client.BatchResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deleteErr != nil {
-		return s.deleteErr
+		return client.BatchResult{Rejected: []client.BatchRejection{}}, s.deleteErr
 	}
 	s.deleted = append(s.deleted, refs...)
-	return nil
+	return client.BatchResult{Accepted: len(refs), Rejected: []client.BatchRejection{}}, nil
 }
 
 func TestCatalogSyncerCoalescing(t *testing.T) {
@@ -122,7 +122,7 @@ func TestCatalogSyncerCoalescing(t *testing.T) {
 			pub := now
 			out = append(out, catalog.Item{
 				// Deliberately leave System empty to verify DefaultSystem ("contentkit") is filled.
-				Kind:        r.Kind,
+				Type:        r.Kind,
 				ID:          r.ContentID,
 				Title:       "Title " + r.ContentID,
 				Tags:        []string{"sci-fi"},
@@ -175,9 +175,9 @@ func TestCatalogSyncerCoalescing(t *testing.T) {
 	}
 
 	wantDeleted := []catalog.DeleteRef{
-		{System: DefaultSystem, Kind: "gallery", ID: "gal_1"},
-		{System: DefaultSystem, Kind: "gallery", ID: "gal_3"},
-		{System: DefaultSystem, Kind: "gallery", ID: "gal_4"},
+		{System: DefaultSystem, Type: "gallery", ID: "gal_1"},
+		{System: DefaultSystem, Type: "gallery", ID: "gal_3"},
+		{System: DefaultSystem, Type: "gallery", ID: "gal_4"},
 	}
 	if !slices.Equal(sink.deleted, wantDeleted) {
 		t.Fatalf("deleted refs = %+v, want %+v", sink.deleted, wantDeleted)
@@ -210,7 +210,7 @@ func TestCatalogSyncerRetainsCursorOnSinkError(t *testing.T) {
 	}
 
 	hydrator := ItemHydratorFunc(func(_ context.Context, refs []ContentRef) ([]catalog.Item, error) {
-		return []catalog.Item{{Kind: refs[0].Kind, ID: refs[0].ContentID, Title: "T", Active: true}}, nil
+		return []catalog.Item{{Type: refs[0].Kind, ID: refs[0].ContentID, Title: "T", Active: true}}, nil
 	})
 
 	sink := &stubCatalogSink{upsertErr: errors.New("db unavailable")}
@@ -267,7 +267,7 @@ func TestCatalogSyncerCursorExpiredResync(t *testing.T) {
 	}
 
 	hydrator := ItemHydratorFunc(func(_ context.Context, refs []ContentRef) ([]catalog.Item, error) {
-		return []catalog.Item{{Kind: refs[0].Kind, ID: refs[0].ContentID, Title: "Fresh", Active: true}}, nil
+		return []catalog.Item{{Type: refs[0].Kind, ID: refs[0].ContentID, Title: "Fresh", Active: true}}, nil
 	})
 	sink := &stubCatalogSink{}
 
@@ -327,7 +327,7 @@ func TestCatalogSyncerRunDrainsHasMore(t *testing.T) {
 		if calls.Add(1) >= 2 {
 			cancel()
 		}
-		return []catalog.Item{{Kind: refs[0].Kind, ID: refs[0].ContentID, Title: refs[0].ContentID, Active: true}}, nil
+		return []catalog.Item{{Type: refs[0].Kind, ID: refs[0].ContentID, Title: refs[0].ContentID, Active: true}}, nil
 	})
 	sink := &stubCatalogSink{}
 
@@ -486,8 +486,8 @@ func TestLazyRankingsCacheHitMissTTLExpiryAndCallbacks(t *testing.T) {
 				Model:       "baseline_v1",
 				GeneratedAt: getNow(),
 				Items: []recommend.RankedItem{
-					{System: "contentkit", Kind: "gallery", ID: "g1", Score: float64(version)},
-					{System: "contentkit", Kind: "gallery", ID: "g2", Score: 0.5},
+					{System: "contentkit", Type: "gallery", ID: "g1", Score: float64(version)},
+					{System: "contentkit", Type: "gallery", ID: "g2", Score: 0.5},
 				},
 			}, nil
 		},
@@ -512,7 +512,7 @@ func TestLazyRankingsCacheHitMissTTLExpiryAndCallbacks(t *testing.T) {
 		t.Fatalf("NewLazyRankingsCache: %v", err)
 	}
 
-	q := recommend.RankingsQuery{System: "contentkit", Kind: "gallery", Window: 7 * 24 * time.Hour, Limit: 20}
+	q := recommend.RankingsQuery{System: "contentkit", Type: "gallery", Window: 7 * 24 * time.Hour, Limit: 20}
 
 	// 1. Cold miss -> fetches from Source and invokes SnapshotWriter + OnRefresh.
 	res1, err := cache.Get(context.Background(), "trending:7d", q)
@@ -578,7 +578,7 @@ func TestLazyRankingsCacheSingleflightDeduplication(t *testing.T) {
 			<-release
 			return recommend.RankingsResult{
 				Model: "baseline_v1",
-				Items: []recommend.RankedItem{{System: "contentkit", Kind: "gallery", ID: "hot_1", Score: 99}},
+				Items: []recommend.RankedItem{{System: "contentkit", Type: "gallery", ID: "hot_1", Score: 99}},
 			}, nil
 		},
 	}
@@ -592,7 +592,7 @@ func TestLazyRankingsCacheSingleflightDeduplication(t *testing.T) {
 	}
 
 	const workers = 20
-	q := recommend.RankingsQuery{System: "contentkit", Kind: "gallery", Limit: 10}
+	q := recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10}
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	ids := make(chan string, workers)
@@ -658,7 +658,7 @@ func TestLazyRankingsCacheStaleFallback(t *testing.T) {
 			}
 			return recommend.RankingsResult{
 				Model: "baseline_v1",
-				Items: []recommend.RankedItem{{System: "contentkit", Kind: "gallery", ID: "g_stale", Score: 10}},
+				Items: []recommend.RankedItem{{System: "contentkit", Type: "gallery", ID: "g_stale", Score: 10}},
 			}, nil
 		},
 	}
@@ -677,7 +677,7 @@ func TestLazyRankingsCacheStaleFallback(t *testing.T) {
 		t.Fatalf("NewLazyRankingsCache: %v", err)
 	}
 
-	q := recommend.RankingsQuery{System: "contentkit", Kind: "gallery"}
+	q := recommend.RankingsQuery{System: "contentkit", Type: "gallery"}
 	if _, err := cache.Get(context.Background(), "home", q); err != nil {
 		t.Fatalf("initial Get: %v", err)
 	}

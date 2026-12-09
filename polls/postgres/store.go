@@ -262,31 +262,43 @@ func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewe
 	return result, nil
 }
 
-// ListQuestions lists questions in scope ordered newest live_at first,
-// defaulting to active, live, open questions with exact vote stats and viewer_choices.
-func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+// ListQuestions lists a newest-first cursor-paginated page of questions in
+// scope (ordered live_at DESC, id DESC), defaulting to active, live, open
+// questions with exact vote stats and viewer_choices.
+func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
+	page := polls.QuestionPage{Items: []polls.Question{}}
 	scope, err := polls.ValidateScope(opts.Scope)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	lang, err := polls.ValidateLanguage(opts.Language)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	subj, err := polls.ValidateSubject(opts.Subject)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	uid, vhash, err := polls.ValidateViewerRef(scope, opts.Viewer)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	if opts.Limit < 0 || opts.Limit > polls.MaxListLimit {
-		return nil, fmt.Errorf("%w: limit must be 0-%d", polls.ErrInvalid, polls.MaxListLimit)
+		return page, fmt.Errorf("%w: limit must be 0-%d", polls.ErrInvalid, polls.MaxListLimit)
 	}
 	limit := opts.Limit
 	if limit == 0 {
 		limit = polls.DefaultListLimit
+	}
+
+	fp := polls.QuestionFilterFingerprint(lang, subj, opts.IncludeClosed, opts.IncludeInactive)
+	var cur *polls.QuestionCursor
+	if rawCur := opts.Cursor; rawCur != "" {
+		c, cerr := polls.DecodeQuestionCursor(rawCur, scope, fp)
+		if cerr != nil {
+			return page, cerr
+		}
+		cur = &c
 	}
 
 	now := s.now().UTC().Truncate(time.Microsecond)
@@ -310,6 +322,9 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 			` AND subject_type=` + arg(subj.Type) +
 			` AND subject_id=` + arg(subj.ID)
 	}
+	if cur != nil {
+		where += ` AND (live_at, id) < (` + arg(cur.LiveAt) + `::timestamptz, ` + arg(cur.ID) + `::uuid)`
+	}
 
 	var out []polls.Question
 	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
@@ -317,7 +332,7 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		AccessMode: pgx.ReadOnly,
 	}, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
-			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE `+where+` ORDER BY live_at DESC, id DESC LIMIT `+arg(limit),
+			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE `+where+` ORDER BY live_at DESC, id DESC LIMIT `+arg(limit+1),
 			args...,
 		)
 		if err != nil {
@@ -329,6 +344,12 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		if err != nil {
 			return fmt.Errorf("polls: list questions scan: %w", err)
 		}
+		if len(out) > limit {
+			out = out[:limit]
+			last := out[limit-1]
+			page.NextCursor = polls.EncodeQuestionCursor(scope, fp, last.LiveAt, last.ID)
+			page.HasMore = true
+		}
 		if len(out) == 0 {
 			out = []polls.Question{}
 			return nil
@@ -336,9 +357,10 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		return s.hydrateQuestions(ctx, tx, scope, out, uid, vhash)
 	})
 	if err != nil {
-		return nil, err
+		return polls.QuestionPage{Items: []polls.Question{}}, err
 	}
-	return out, nil
+	page.Items = out
+	return page, nil
 }
 
 // Vote atomically records or replaces a viewer's option selections inside a

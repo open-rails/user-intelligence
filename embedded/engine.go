@@ -65,6 +65,7 @@ type BehaviorStore interface {
 	RecordBatch(ctx context.Context, inputs []behavior.EventInput) ([]behavior.Event, error)
 	Identify(ctx context.Context, scope, userID, visitorToken string) (int64, error)
 	ListByUser(ctx context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error)
+	ListEventsPage(ctx context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error)
 	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []behavior.Kind, limit int) ([]behavior.RecentSubject, error)
 }
 

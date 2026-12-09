@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image/gif"
 	"math"
 	"net/http"
@@ -987,5 +989,78 @@ func TestSummaryLastTouchAttributionAndMultiCurrencyRevenue(t *testing.T) {
 	must(t, err)
 	if custom.Totals.Converted != 1 || math.Abs(custom.Totals.AttributedRevenue["GBP"]-42.50) > 1e-9 {
 		t.Fatalf("custom revenue attribution = %+v, want converted=1 GBP=42.5", custom.Totals)
+	}
+}
+
+func TestListDeliveriesAndHTTPPagination(t *testing.T) {
+	pool, schema := database(t)
+	_, sender := trackedMail(t, smtptest.Options{})
+	o, clk := newOutbox(t, outbox.Config{
+		Pool:   pool,
+		Schema: schema,
+		Scope:  "site",
+		Email:  sender,
+	})
+
+	ctx := t.Context()
+	for i := 0; i < 3; i++ {
+		clk.Add(time.Minute)
+		must(t, o.Email().Send(ctx, message.Message{
+			ID:       fmt.Sprintf("deliv-%d", i),
+			To:       message.Recipient{UserID: ana, Email: "ana@example.com"},
+			Category: "billing",
+			Title:    "Notice",
+			Body:     "Body",
+		}))
+	}
+	_, err := o.Process(ctx)
+	must(t, err)
+
+	// Walk via Go API with Limit=2.
+	p1, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:  ana,
+		Channel: outbox.ChannelEmail,
+		Status:  "sent",
+		Limit:   2,
+	})
+	must(t, err)
+	if len(p1.Items) != 2 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("ListDeliveries page 1 = %+v", p1)
+	}
+	p2, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:  ana,
+		Channel: outbox.ChannelEmail,
+		Status:  "sent",
+		Limit:   2,
+		Cursor:  p1.NextCursor,
+	})
+	must(t, err)
+	if len(p2.Items) != 1 || p2.HasMore || p2.NextCursor != "" {
+		t.Fatalf("ListDeliveries page 2 = %+v", p2)
+	}
+	// Cross-filter cursor fails with ErrInvalid.
+	if _, err := o.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID: bob,
+		Limit:  2,
+		Cursor: p1.NextCursor,
+	}); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("cross-filter cursor: got %v, want ErrInvalid", err)
+	}
+
+	// Verify GET /deliveries on AnalyticsHandler.
+	h := o.AnalyticsHandler(func(_ *http.Request) (outbox.Operator, error) {
+		return outbox.Operator{Scope: "site"}, nil
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/deliveries?user_id="+ana+"&limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /deliveries status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var hp outbox.DeliveryPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &hp); err != nil {
+		t.Fatalf("decode delivery page: %v", err)
+	}
+	if len(hp.Items) != 2 || !hp.HasMore || hp.NextCursor == "" {
+		t.Fatalf("GET /deliveries page = %+v", hp)
 	}
 }

@@ -113,7 +113,7 @@ test("createBehaviorClient records single and batch events, identifies visitors,
 test("unified apiKey, getAccessToken, and headers options work across inbox, polls, analytics, and journey clients", async () => {
   const { calls, fetch: mockFetch } = makeMockFetch((call) => {
     if (call.url.includes("/questions")) {
-      return Response.json({ questions: [] }, { status: 200 })
+      return Response.json({ items: [], next_cursor: "", has_more: false }, { status: 200 })
     }
     if (call.url.includes("/summary")) {
       return Response.json(
@@ -145,7 +145,7 @@ test("unified apiKey, getAccessToken, and headers options work across inbox, pol
   assert.equal(calls[0]?.headers.get("Authorization"), "Bearer ui_svc_1")
   assert.equal(calls[0]?.headers.get("X-UI-User-Id"), "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f")
 
-  // PollsClient with apiKey (ingest) still sends X-Visitor-Id for anonymous visitors.
+  // PollsClient with apiKey (ingest) still sends X-Anonymous-Id for anonymous visitors.
   const polls = createPollsClient({
     baseUrl: "https://ui.example.com/v1/polls",
     apiKey: "ui_ing_1",
@@ -154,7 +154,7 @@ test("unified apiKey, getAccessToken, and headers options work across inbox, pol
   })
   await polls.listQuestions()
   assert.equal(calls[1]?.headers.get("Authorization"), "Bearer ui_ing_1")
-  assert.equal(calls[1]?.headers.get("X-Visitor-Id"), "vis_anon_poll_12345")
+  assert.equal(calls[1]?.headers.get("X-Anonymous-Id"), "vis_anon_poll_12345")
 
   // EmailAnalyticsClient accepts apiKey.
   const analytics = createEmailAnalyticsClient({

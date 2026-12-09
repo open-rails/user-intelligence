@@ -122,7 +122,7 @@ type behaviorEventWire struct {
 	OccurredAt        time.Time         `json:"occurred_at,omitempty"`
 }
 
-func (b *httpBackend) RecordBehavior(ctx context.Context, events []behavior.EventInput) ([]behavior.Event, error) {
+func (b *httpBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (EventBatchResult, error) {
 	wire := make([]behaviorEventWire, len(events))
 	for i, ev := range events {
 		wire[i] = behaviorEventWire{
@@ -159,39 +159,53 @@ func (b *httpBackend) RecordBehavior(ctx context.Context, events []behavior.Even
 	} else {
 		body = map[string]any{"events": wire}
 	}
-	var resp struct {
-		Events []behavior.Event `json:"events"`
+	var res EventBatchResult
+	err := b.doWithErrorDst(ctx, http.MethodPost, "/v1/events", true, nil, body, &res, &res)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
 	}
-	if err := b.do(ctx, http.MethodPost, "/v1/behavior/events", true, nil, body, &resp); err != nil {
-		return nil, err
+	if res.Events == nil {
+		res.Events = []behavior.Event{}
 	}
-	return resp.Events, nil
+	return res, err
 }
 
-func (b *httpBackend) IdentifyBehavior(ctx context.Context, visitorToken, userID string) (int64, error) {
+func (b *httpBackend) Identify(ctx context.Context, anonymousID, userID string) (int64, error) {
 	var resp struct {
 		Backfilled int64 `json:"backfilled"`
 	}
 	body := map[string]string{
-		"anonymous_id": visitorToken,
+		"anonymous_id": anonymousID,
 		"user_id":      userID,
 	}
-	err := b.do(ctx, http.MethodPost, "/v1/behavior/identify", true, nil, body, &resp)
+	err := b.do(ctx, http.MethodPost, "/v1/identify", true, nil, body, &resp)
 	return resp.Backfilled, err
 }
 
-func (b *httpBackend) ListUserBehavior(ctx context.Context, userID string, opts BehaviorListOptions) (BehaviorPage, error) {
+func (b *httpBackend) ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
 	q := url.Values{}
-	for _, k := range opts.Kinds {
+	if uid := strings.TrimSpace(opts.UserID); uid != "" {
+		q.Set("user_id", uid)
+	}
+	if ev := strings.TrimSpace(string(opts.Event)); ev != "" {
+		q.Add("event", ev)
+	}
+	for _, k := range opts.Events {
 		if strings.TrimSpace(string(k)) != "" {
-			q.Add("kind", string(k))
+			q.Add("event", string(k))
 		}
+	}
+	if opts.ItemID != "" {
+		q.Set("item_id", opts.ItemID)
 	}
 	if opts.SubjectSystem != "" {
 		q.Set("subject_system", opts.SubjectSystem)
 	}
 	if opts.SubjectType != "" {
 		q.Set("subject_type", opts.SubjectType)
+	}
+	if opts.SubjectID != "" {
+		q.Set("subject_id", opts.SubjectID)
 	}
 	if opts.Surface != "" {
 		q.Set("surface", opts.Surface)
@@ -208,29 +222,29 @@ func (b *httpBackend) ListUserBehavior(ctx context.Context, userID string, opts 
 	if opts.Cursor != "" {
 		q.Set("cursor", opts.Cursor)
 	}
-	path := "/v1/behavior/users/" + url.PathEscape(userID) + "/events"
+	path := "/v1/events"
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	var out BehaviorPage
+	var out behavior.EventPage
 	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
 	return out, err
 }
 
-func (b *httpBackend) UserBehaviorSummary(ctx context.Context, userID string, opts BehaviorSummaryOptions) (behavior.UserSummary, error) {
+func (b *httpBackend) ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error) {
 	q := url.Values{}
 	if opts.SubjectSystem != "" {
 		q.Set("subject_system", opts.SubjectSystem)
 	}
-	for _, k := range opts.Kinds {
+	for _, k := range opts.Events {
 		if strings.TrimSpace(string(k)) != "" {
-			q.Add("kind", string(k))
+			q.Add("event", string(k))
 		}
 	}
 	if opts.Limit > 0 {
 		q.Set("limit", strconv.Itoa(opts.Limit))
 	}
-	path := "/v1/behavior/users/" + url.PathEscape(userID) + "/summary"
+	path := "/v1/profiles/" + url.PathEscape(userID) + "/summary"
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
@@ -278,24 +292,24 @@ func (b *httpBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchA
 }
 
 type feedbackRecordWire struct {
-	ID         string            `json:"id,omitempty"`
-	CustomerID string            `json:"customer_id,omitempty"`
-	Prompt     string            `json:"prompt"`
-	Subject    *feedback.Subject `json:"subject,omitempty"`
-	Text       string            `json:"text"`
-	Producer   string            `json:"producer,omitempty"`
-	CreatedAt  time.Time         `json:"created_at,omitempty"`
+	ID        string            `json:"id,omitempty"`
+	UserID    string            `json:"user_id,omitempty"`
+	Prompt    string            `json:"prompt"`
+	Subject   *feedback.Subject `json:"subject,omitempty"`
+	Text      string            `json:"text"`
+	Producer  string            `json:"producer,omitempty"`
+	CreatedAt time.Time         `json:"created_at,omitempty"`
 }
 
 func (b *httpBackend) RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error) {
 	wire := feedbackRecordWire{
-		ID:         req.ID,
-		CustomerID: req.CustomerID,
-		Prompt:     req.Prompt,
-		Subject:    req.Subject,
-		Text:       req.Text,
-		Producer:   req.Producer,
-		CreatedAt:  req.CreatedAt,
+		ID:        req.ID,
+		UserID:    req.CustomerID,
+		Prompt:    req.Prompt,
+		Subject:   req.Subject,
+		Text:      req.Text,
+		Producer:  req.Producer,
+		CreatedAt: req.CreatedAt,
 	}
 	var out feedback.Answer
 	err := b.do(ctx, http.MethodPost, "/v1/feedback", true, nil, wire, &out)
@@ -305,7 +319,7 @@ func (b *httpBackend) RecordFeedback(ctx context.Context, req feedback.Input) (f
 func (b *httpBackend) ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error) {
 	q := url.Values{}
 	if opts.CustomerID != "" {
-		q.Set("customer_id", opts.CustomerID)
+		q.Set("user_id", opts.CustomerID)
 	}
 	if opts.Prompt != "" {
 		q.Set("prompt", opts.Prompt)
@@ -336,9 +350,9 @@ func (b *httpBackend) ListFeedback(ctx context.Context, opts feedback.ListOption
 	return out, err
 }
 
-func (b *httpBackend) EvaluateJourneyFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+func (b *httpBackend) EvaluateFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
 	var out journey.EvaluatedFunnel
-	err := b.do(ctx, http.MethodPost, "/v1/journey/funnels", true, nil, params, &out)
+	err := b.do(ctx, http.MethodPost, "/v1/funnels/evaluate", true, nil, params, &out)
 	return out, err
 }
 
@@ -346,13 +360,13 @@ func pollViewerHeaders(viewer polls.ViewerRef) map[string]string {
 	hdr := map[string]string{}
 	if uid := strings.TrimSpace(viewer.UserID); uid != "" {
 		hdr[HeaderUserID] = uid
-	} else if tok := strings.TrimSpace(viewer.VisitorToken); tok != "" {
-		hdr[polls.HeaderVisitorID] = tok
+	} else if tok := strings.TrimSpace(viewer.AnonymousID); tok != "" {
+		hdr[HeaderAnonymousID] = tok
 	}
 	return hdr
 }
 
-func (b *httpBackend) ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) ([]polls.Question, error) {
+func (b *httpBackend) ListPolls(ctx context.Context, viewer polls.ViewerRef, params PollListParams) (polls.QuestionPage, error) {
 	q := url.Values{}
 	if params.Language != "" {
 		q.Set("language", params.Language)
@@ -362,56 +376,76 @@ func (b *httpBackend) ListPolls(ctx context.Context, viewer polls.ViewerRef, par
 		q.Set("subject_type", params.Subject.Type)
 		q.Set("subject_id", params.Subject.ID)
 	}
-	path := "/v1/polls/questions"
+	if params.IncludeClosed {
+		q.Set("include_closed", "true")
+	}
+	if params.IncludeInactive {
+		q.Set("include_inactive", "true")
+	}
+	if params.Limit > 0 {
+		q.Set("limit", strconv.Itoa(params.Limit))
+	}
+	if params.Cursor != "" {
+		q.Set("cursor", params.Cursor)
+	}
+	path := "/v1/polls"
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	var resp struct {
-		Questions []polls.Question `json:"questions"`
+	var page polls.QuestionPage
+	if err := b.do(ctx, http.MethodGet, path, true, pollViewerHeaders(viewer), nil, &page); err != nil {
+		return polls.QuestionPage{Items: []polls.Question{}}, err
 	}
-	if err := b.do(ctx, http.MethodGet, path, true, pollViewerHeaders(viewer), nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Questions, nil
+	return page, nil
 }
 
 func (b *httpBackend) GetPoll(ctx context.Context, pollID string, viewer polls.ViewerRef) (polls.Question, error) {
 	var out polls.Question
-	err := b.do(ctx, http.MethodGet, "/v1/polls/questions/"+url.PathEscape(pollID), true, pollViewerHeaders(viewer), nil, &out)
+	err := b.do(ctx, http.MethodGet, "/v1/polls/"+url.PathEscape(pollID), true, pollViewerHeaders(viewer), nil, &out)
 	return out, err
 }
 
 func (b *httpBackend) VotePoll(ctx context.Context, pollID string, optionIDs []string, viewer polls.ViewerRef) (polls.Question, error) {
 	body := map[string]any{"option_ids": optionIDs}
 	hdr := pollViewerHeaders(viewer)
-	if strings.TrimSpace(viewer.UserID) == "" && strings.TrimSpace(viewer.VisitorToken) != "" {
-		body["visitor_id"] = strings.TrimSpace(viewer.VisitorToken)
+	if strings.TrimSpace(viewer.UserID) == "" && strings.TrimSpace(viewer.AnonymousID) != "" {
+		body["anonymous_id"] = strings.TrimSpace(viewer.AnonymousID)
 	}
 	var out polls.Question
-	err := b.do(ctx, http.MethodPost, "/v1/polls/questions/"+url.PathEscape(pollID)+"/vote", true, hdr, body, &out)
+	err := b.do(ctx, http.MethodPost, "/v1/polls/"+url.PathEscape(pollID)+"/vote", true, hdr, body, &out)
 	return out, err
 }
 
 func (b *httpBackend) CreatePoll(ctx context.Context, req polls.CreateQuestionInput) (polls.Question, error) {
 	var out polls.Question
-	err := b.do(ctx, http.MethodPost, "/v1/admin/polls/questions", true, nil, req, &out)
+	err := b.do(ctx, http.MethodPost, "/v1/polls", true, nil, req, &out)
 	return out, err
 }
 
 func (b *httpBackend) ClosePoll(ctx context.Context, pollID string) (polls.Question, error) {
 	var out polls.Question
-	err := b.do(ctx, http.MethodPost, "/v1/admin/polls/questions/"+url.PathEscape(pollID)+"/close", true, nil, nil, &out)
+	err := b.do(ctx, http.MethodPost, "/v1/polls/"+url.PathEscape(pollID)+"/close", true, nil, nil, &out)
 	return out, err
 }
 
-func (b *httpBackend) UpsertCatalogItems(ctx context.Context, items []catalog.Item) error {
+func (b *httpBackend) UpsertCatalogItems(ctx context.Context, items []catalog.Item) (BatchResult, error) {
 	body := map[string]any{"items": items}
-	return b.do(ctx, http.MethodPut, "/v1/catalog/items", true, nil, body, nil)
+	var res BatchResult
+	err := b.doWithErrorDst(ctx, http.MethodPost, "/v1/catalog/items", true, nil, body, &res, &res)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
 }
 
-func (b *httpBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) error {
+func (b *httpBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error) {
 	body := map[string]any{"refs": refs}
-	return b.do(ctx, http.MethodDelete, "/v1/catalog/items", true, nil, body, nil)
+	var res BatchResult
+	err := b.doWithErrorDst(ctx, http.MethodDelete, "/v1/catalog/items", true, nil, body, &res, &res)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
 }
 
 func (b *httpBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {
@@ -485,6 +519,10 @@ func (b *httpBackend) LiftSuppression(ctx context.Context, req LiftSuppressionRe
 }
 
 func (b *httpBackend) do(ctx context.Context, method, path string, authed bool, extraHeaders map[string]string, reqBody any, dst any) error {
+	return b.doWithErrorDst(ctx, method, path, authed, extraHeaders, reqBody, dst, nil)
+}
+
+func (b *httpBackend) doWithErrorDst(ctx context.Context, method, path string, authed bool, extraHeaders map[string]string, reqBody any, dst any, errDst any) error {
 	var rdr io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -525,6 +563,9 @@ func (b *httpBackend) do(ctx context.Context, method, path string, authed bool, 
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if errDst != nil && len(bytes.TrimSpace(rawResp)) > 0 {
+			_ = json.Unmarshal(rawResp, errDst)
+		}
 		var env struct {
 			Error struct {
 				Code    string `json:"code"`

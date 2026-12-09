@@ -604,6 +604,80 @@ func (s *Store) ListSubjectEvents(ctx context.Context, scope string, opts behavi
 	return out, nil
 }
 
+// ListEventsPage returns a newest-first cursor-paginated page of behavioral
+// events in scope (ordered by occurred_at DESC, id DESC) using a composite
+// (occurred_at, id) keyset cursor bound to scope and active filters.
+func (s *Store) ListEventsPage(ctx context.Context, scope string, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	page := behavior.EventPage{Items: []behavior.Event{}}
+	norm, err := behavior.ValidateListEventsOptions(scope, opts)
+	if err != nil {
+		return page, err
+	}
+
+	args := []any{norm.Scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1`
+	if norm.UserID != "" {
+		where += ` AND user_id=` + arg(norm.UserID) + `::uuid`
+	}
+	if len(norm.Events) > 0 {
+		kinds := make([]string, len(norm.Events))
+		for i, k := range norm.Events {
+			kinds[i] = string(k)
+		}
+		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if norm.SubjectSystem != "" {
+		where += ` AND subject_system=` + arg(norm.SubjectSystem)
+	}
+	if norm.SubjectType != "" {
+		where += ` AND subject_type=` + arg(norm.SubjectType)
+	}
+	if norm.SubjectID != "" {
+		where += ` AND subject_id=` + arg(norm.SubjectID)
+	}
+	if norm.Surface != "" {
+		where += ` AND surface=` + arg(norm.Surface)
+	}
+	if !norm.Since.IsZero() {
+		where += ` AND occurred_at>=` + arg(norm.Since)
+	}
+	if !norm.Before.IsZero() {
+		where += ` AND occurred_at<` + arg(norm.Before)
+	}
+	if norm.Cursor != nil {
+		where += ` AND (occurred_at, id) < (` + arg(norm.Cursor.At) + `::timestamptz, ` + arg(norm.Cursor.ID) + `::uuid)`
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(norm.Limit+1),
+		args...,
+	)
+	if err != nil {
+		return page, fmt.Errorf("behavior: list events page: %w", err)
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return page, fmt.Errorf("behavior: list events page scan: %w", err)
+	}
+	if len(items) > norm.Limit {
+		items = items[:norm.Limit]
+		last := items[norm.Limit-1]
+		page.NextCursor = behavior.EncodeEventCursor(norm.Scope, norm.Filter, last.OccurredAt, last.ID)
+		page.HasMore = true
+	}
+	if items == nil {
+		items = []behavior.Event{}
+	}
+	page.Items = items
+	return page, nil
+}
+
 // RecentSubjects returns the distinct subjects a user recently interacted with
 // in scope, optionally filtered by subject system and event kinds, ordered most
 // recent first.

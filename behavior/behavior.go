@@ -10,11 +10,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -192,6 +194,56 @@ type ListOptions struct {
 	Limit         int // defaults to DefaultListLimit (50) if 0; max MaxListLimit (500)
 }
 
+// ListEventsOptions filters Store.ListEventsPage (newest first: occurred_at DESC, id DESC).
+// All filter fields are optional; specify either ItemID or Subject* filters, not both.
+type ListEventsOptions struct {
+	UserID        string
+	Event         Kind
+	Events        []Kind
+	ItemID        string
+	SubjectSystem string
+	SubjectType   string
+	SubjectID     string
+	Surface       string
+	Since         time.Time
+	Before        time.Time
+	Limit         int // defaults to DefaultListLimit (50) if 0; max MaxListLimit (500)
+	Cursor        string
+}
+
+// EventPage is one newest-first cursor-paginated page of behavioral events.
+// Items is always non-nil; HasMore is true iff NextCursor is non-empty.
+type EventPage struct {
+	Items      []Event `json:"items"`
+	NextCursor string  `json:"next_cursor"`
+	HasMore    bool    `json:"has_more"`
+}
+
+// EventCursor holds the decoded composite (occurred_at, id) keyset cursor for
+// ListEventsPage along with its bound scope and filter fingerprint.
+type EventCursor struct {
+	Scope  string    `json:"s"`
+	Filter string    `json:"f"`
+	At     time.Time `json:"t"`
+	ID     string    `json:"id"`
+}
+
+// NormalizedListEventsOptions is the validated, canonical form of ListEventsOptions.
+type NormalizedListEventsOptions struct {
+	Scope         string
+	UserID        string
+	Events        []Kind
+	SubjectSystem string
+	SubjectType   string
+	SubjectID     string
+	Surface       string
+	Since         time.Time
+	Before        time.Time
+	Limit         int
+	Filter        string
+	Cursor        *EventCursor
+}
+
 // RecentSubject summarizes one distinct subject a user recently interacted with,
 // ordered most recent first, for Site-LLM context and recommendation pipelines.
 type RecentSubject struct {
@@ -259,6 +311,7 @@ type Store interface {
 	ListByUser(ctx context.Context, scope, userID string, opts ListOptions) ([]Event, error)
 	ListByVisitor(ctx context.Context, scope, visitorToken string, opts ListOptions) ([]Event, error)
 	ListSubjectEvents(ctx context.Context, scope string, opts ListOptions) ([]Event, error)
+	ListEventsPage(ctx context.Context, scope string, opts ListEventsOptions) (EventPage, error)
 	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []Kind, limit int) ([]RecentSubject, error)
 }
 
@@ -755,5 +808,136 @@ func Validate(in EventInput) (Event, error) {
 		Affiliate:         affiliate,
 		Properties:        props,
 		OccurredAt:        occurredAt,
+	}, nil
+}
+
+// EncodeEventCursor encodes a composite (occurred_at, id) keyset cursor bound
+// to scope and filterFingerprint as unpadded base64url JSON.
+func EncodeEventCursor(scope, filterFingerprint string, occurredAt time.Time, id string) string {
+	b, _ := json.Marshal(EventCursor{
+		Scope:  scope,
+		Filter: filterFingerprint,
+		At:     occurredAt.UTC(),
+		ID:     id,
+	})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ValidateListEventsOptions validates and normalizes scope and opts for
+// Store.ListEventsPage, verifying any cursor against the bound scope and filter
+// fingerprint.
+func ValidateListEventsOptions(scope string, opts ListEventsOptions) (NormalizedListEventsOptions, error) {
+	scope, err := ValidateScope(scope)
+	if err != nil {
+		return NormalizedListEventsOptions{}, err
+	}
+	var userID string
+	if raw := strings.TrimSpace(opts.UserID); raw != "" {
+		userID, err = ValidateUserID(raw)
+		if err != nil {
+			return NormalizedListEventsOptions{}, err
+		}
+	}
+
+	rawKinds := make([]Kind, 0, len(opts.Events)+1)
+	if strings.TrimSpace(string(opts.Event)) != "" {
+		rawKinds = append(rawKinds, opts.Event)
+	}
+	rawKinds = append(rawKinds, opts.Events...)
+	var events []Kind
+	if len(rawKinds) > 0 {
+		events = make([]Kind, 0, len(rawKinds))
+		for _, k := range rawKinds {
+			vk, kerr := ValidateKind(k)
+			if kerr != nil {
+				return NormalizedListEventsOptions{}, kerr
+			}
+			events = append(events, vk)
+		}
+		slices.Sort(events)
+		events = slices.Compact(events)
+	}
+
+	itemID := strings.TrimSpace(opts.ItemID)
+	subSys := strings.TrimSpace(opts.SubjectSystem)
+	subType := strings.TrimSpace(opts.SubjectType)
+	subID := strings.TrimSpace(opts.SubjectID)
+	if itemID != "" && (subSys != "" || subType != "" || subID != "") {
+		return NormalizedListEventsOptions{}, fmt.Errorf("%w: specify either item_id or subject filters, not both", ErrInvalid)
+	}
+	if itemID != "" {
+		if len(itemID) > MaxSubjectIDBytes || !utf8.ValidString(itemID) || strings.ContainsRune(itemID, 0) {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: item_id must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxSubjectIDBytes)
+		}
+		subSys = DefaultSubjectSystem
+		subType = DefaultSubjectType
+		subID = itemID
+	} else {
+		if subSys != "" && !ValidKey(subSys) {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid subject_system %q", ErrInvalid, subSys)
+		}
+		if subType != "" && !ValidKey(subType) {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid subject_type %q", ErrInvalid, subType)
+		}
+		if subID != "" && (len(subID) > MaxSubjectIDBytes || !utf8.ValidString(subID) || strings.ContainsRune(subID, 0)) {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: subject_id must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxSubjectIDBytes)
+		}
+	}
+
+	surface, err := ValidateSurface(opts.Surface)
+	if err != nil {
+		return NormalizedListEventsOptions{}, err
+	}
+
+	var since, before time.Time
+	if !opts.Since.IsZero() {
+		since = opts.Since.UTC()
+	}
+	if !opts.Before.IsZero() {
+		before = opts.Before.UTC()
+	}
+	if !since.IsZero() && !before.IsZero() && !since.Before(before) {
+		return NormalizedListEventsOptions{}, fmt.Errorf("%w: since must precede before", ErrInvalid)
+	}
+
+	if opts.Limit < 0 || opts.Limit > MaxListLimit {
+		return NormalizedListEventsOptions{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxListLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = DefaultListLimit
+	}
+
+	fpRaw, _ := json.Marshal([]any{userID, events, subSys, subType, subID, surface, since, before})
+	filter := fmt.Sprintf("%x", sha256.Sum256(fpRaw))
+
+	var cur *EventCursor
+	if rawCur := strings.TrimSpace(opts.Cursor); rawCur != "" {
+		if len(rawCur) > 1024 {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
+		}
+		decoded, derr := base64.RawURLEncoding.DecodeString(rawCur)
+		var c EventCursor
+		if derr != nil || json.Unmarshal(decoded, &c) != nil ||
+			c.Scope != scope || c.Filter != filter || c.At.IsZero() || uuid.Validate(c.ID) != nil {
+			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
+		}
+		c.At = c.At.UTC()
+		cur = &c
+	}
+
+	return NormalizedListEventsOptions{
+		Scope:         scope,
+		UserID:        userID,
+		Events:        events,
+		SubjectSystem: subSys,
+		SubjectType:   subType,
+		SubjectID:     subID,
+		Surface:       surface,
+		Since:         since,
+		Before:        before,
+		Limit:         limit,
+		Filter:        filter,
+		Cursor:        cur,
 	}, nil
 }

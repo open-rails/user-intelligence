@@ -323,9 +323,9 @@ type stubPollsStore struct {
 	lastVote polls.VoteInput
 }
 
-func (s *stubPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) ([]polls.Question, error) {
+func (s *stubPollsStore) ListQuestions(_ context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
 	s.lastList = opts
-	return []polls.Question{}, nil
+	return polls.QuestionPage{Items: []polls.Question{}}, nil
 }
 
 func (s *stubPollsStore) GetQuestion(_ context.Context, scope, questionID string, _ polls.ViewerRef) (polls.Question, error) {
@@ -343,19 +343,19 @@ func TestPollsIdentifyWithHandler(t *testing.T) {
 	const userID = "19b55f14-408f-4cc3-bc72-a4028825ff19"
 	h := polls.Handler(store, PollsIdentify(scope))
 
-	// Anonymous list passes visitor_id query param.
-	req := httptest.NewRequest(http.MethodGet, "/questions?visitor_id=vis-99&language=en", nil)
+	// Anonymous list passes anonymous_id query param.
+	req := httptest.NewRequest(http.MethodGet, "/questions?anonymous_id=vis-99&language=en", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /questions status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if store.lastList.Scope != scope || store.lastList.Viewer.VisitorToken != "vis-99" || store.lastList.Language != "en" {
+	if store.lastList.Scope != scope || store.lastList.Viewer.AnonymousID != "vis-99" || store.lastList.Language != "en" {
 		t.Fatalf("unexpected list opts: %+v", store.lastList)
 	}
 
 	// Non-user credential does not attribute vote to user ID.
-	req = httptest.NewRequest(http.MethodPost, "/questions/poll-1/vote", strings.NewReader(`{"option_ids":["opt-1"],"visitor_id":"vis-99"}`))
+	req = httptest.NewRequest(http.MethodPost, "/questions/poll-1/vote", strings.NewReader(`{"option_ids":["opt-1"],"anonymous_id":"vis-99"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenPersonalAccessToken, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -363,7 +363,7 @@ func TestPollsIdentifyWithHandler(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PAT POST /vote status = %d, want 200: %s", w.Code, w.Body.String())
 	}
-	if store.lastVote.UserID != "" || store.lastVote.VisitorToken != "vis-99" {
+	if store.lastVote.UserID != "" || store.lastVote.AnonymousID != "vis-99" {
 		t.Fatalf("PAT vote = %+v, want anonymous visitor vote", store.lastVote)
 	}
 

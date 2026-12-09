@@ -622,3 +622,57 @@ func TestMigration0002BackfillsLegacyJourneyTables(t *testing.T) {
 		t.Fatalf("backfilled visitor links = %d, want 1", linkCount)
 	}
 }
+
+func TestListEventsPageCompositeCursor(t *testing.T) {
+	pool, schema := database(t)
+	ts := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return ts }})
+	check(t, err)
+
+	// Record 3 events for alice at the exact same timestamp to exercise composite (occurred_at, id) keyset pagination.
+	_, err = s.RecordBatch(t.Context(), []behavior.EventInput{
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", OccurredAt: ts},
+		{Scope: "site-a", Event: behavior.KindPageViewed, UserID: bob, OccurredAt: ts},
+	})
+	check(t, err)
+
+	var seen []string
+	var cur string
+	for {
+		page, perr := s.ListEventsPage(t.Context(), "site-a", behavior.ListEventsOptions{
+			UserID: alice,
+			Event:  behavior.KindContentViewed,
+			ItemID: "item_1",
+			Limit:  2,
+			Cursor: cur,
+		})
+		check(t, perr)
+		for _, ev := range page.Items {
+			seen = append(seen, ev.ID)
+		}
+		if cur == "" && page.HasMore {
+			if _, ferr := s.ListEventsPage(t.Context(), "site-a", behavior.ListEventsOptions{
+				UserID: bob,
+				Limit:  2,
+				Cursor: page.NextCursor,
+			}); !errors.Is(ferr, behavior.ErrInvalid) {
+				t.Fatalf("cross-filter cursor: got %v, want ErrInvalid", ferr)
+			}
+		}
+		if !page.HasMore {
+			if page.NextCursor != "" {
+				t.Fatalf("expected empty next_cursor when has_more=false, got %q", page.NextCursor)
+			}
+			break
+		}
+		cur = page.NextCursor
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 unique events across composite cursor pages, got %d (%v)", len(seen), seen)
+	}
+	if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
+		t.Fatalf("duplicate event IDs returned across pages: %v", seen)
+	}
+}

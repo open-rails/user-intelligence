@@ -51,6 +51,7 @@ type Origin struct {
 type Page struct {
 	Items      []Notification `json:"items"`
 	NextCursor string         `json:"next_cursor"`
+	HasMore    bool           `json:"has_more"`
 }
 
 // Wire is the recipient's view of a stored item.
@@ -238,7 +239,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	out := Page{Items: make([]Notification, len(page.Items)), NextCursor: page.NextCursor}
+	out := Page{Items: make([]Notification, len(page.Items)), NextCursor: page.NextCursor, HasMore: page.HasMore}
 	for i, n := range page.Items {
 		out.Items[i] = Wire(n)
 	}

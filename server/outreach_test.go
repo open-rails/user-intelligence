@@ -414,14 +414,14 @@ func TestPostgresServerOutreachMergeAndZeroPIIContext(t *testing.T) {
 	}
 
 	// Seed behavior event + visitor link on source.
-	if _, err := c.RecordBehavior(ctx, behavior.EventInput{
+	if _, err := c.RecordEvent(ctx, behavior.EventInput{
 		Event:       behavior.KindContentViewed,
 		AnonymousID: "visitor_token_merge_0001",
 		ItemID:      "item-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.IdentifyBehavior(ctx, "visitor_token_merge_0001", srcID); err != nil {
+	if _, err := c.Identify(ctx, "visitor_token_merge_0001", srcID); err != nil {
 		t.Fatal(err)
 	}
 

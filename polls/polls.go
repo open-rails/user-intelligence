@@ -6,6 +6,8 @@ package polls
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -132,10 +134,10 @@ type CreateQuestionInput struct {
 func Bool(v bool) *bool { return &v }
 
 // ViewerRef identifies whose selections to populate in Question.ViewerChoices.
-// Set at most one of UserID or VisitorToken; leaving both empty yields empty ViewerChoices.
+// Set at most one of UserID or AnonymousID; leaving both empty yields empty ViewerChoices.
 type ViewerRef struct {
-	UserID       string
-	VisitorToken string
+	UserID      string
+	AnonymousID string
 }
 
 // ListQuestionsOptions filters ListQuestions.
@@ -147,16 +149,34 @@ type ListQuestionsOptions struct {
 	IncludeClosed   bool
 	IncludeInactive bool
 	Limit           int
+	Cursor          string
+}
+
+// QuestionPage is one newest-first cursor-paginated page of poll questions.
+// Items is always non-nil; HasMore is true iff NextCursor is non-empty.
+type QuestionPage struct {
+	Items      []Question `json:"items"`
+	NextCursor string     `json:"next_cursor"`
+	HasMore    bool       `json:"has_more"`
+}
+
+// QuestionCursor holds the decoded composite (live_at, id) keyset cursor for
+// ListQuestions bound to scope and filter fingerprint.
+type QuestionCursor struct {
+	Scope  string    `json:"s"`
+	Filter string    `json:"f"`
+	LiveAt time.Time `json:"t"`
+	ID     string    `json:"id"`
 }
 
 // VoteInput submits a viewer's selection(s) on a poll question.
-// Specify either UserID (authenticated) or VisitorToken (anonymous), never both.
+// Specify either UserID (authenticated) or AnonymousID (anonymous), never both.
 type VoteInput struct {
-	Scope        string   `json:"scope"`
-	QuestionID   string   `json:"question_id"`
-	OptionIDs    []string `json:"option_ids"`
-	UserID       string   `json:"user_id,omitempty"`
-	VisitorToken string   `json:"visitor_token,omitempty"`
+	Scope       string   `json:"scope"`
+	QuestionID  string   `json:"question_id"`
+	OptionIDs   []string `json:"option_ids"`
+	UserID      string   `json:"user_id,omitempty"`
+	AnonymousID string   `json:"anonymous_id,omitempty"`
 }
 
 // ValidatedVote is the canonical representation of a VoteInput ready for storage.
@@ -262,9 +282,9 @@ func ValidateSubject(s *Subject) (*Subject, error) {
 // returns canonical (userID, visitorHash).
 func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
 	uidRaw := strings.TrimSpace(v.UserID)
-	tokRaw := strings.TrimSpace(v.VisitorToken)
+	tokRaw := strings.TrimSpace(v.AnonymousID)
 	if uidRaw != "" && tokRaw != "" {
-		return "", nil, fmt.Errorf("%w: viewer must specify either user_id or visitor_token, not both", ErrInvalid)
+		return "", nil, fmt.Errorf("%w: viewer must specify either user_id or anonymous_id, not both", ErrInvalid)
 	}
 	if uidRaw != "" {
 		uid, err := ValidateUserID(uidRaw)
@@ -281,6 +301,45 @@ func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
 		return "", HashVisitor(scope, tok), nil
 	}
 	return "", nil, nil
+}
+
+// QuestionFilterFingerprint returns a deterministic SHA-256 fingerprint for
+// ListQuestions filter parameters so cursors cannot cross filters.
+func QuestionFilterFingerprint(language string, subject *Subject, includeClosed, includeInactive bool) string {
+	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// EncodeQuestionCursor encodes a composite (live_at, id) keyset cursor bound to
+// scope and filterFingerprint as unpadded base64url JSON.
+func EncodeQuestionCursor(scope, filterFingerprint string, liveAt time.Time, id string) string {
+	b, _ := json.Marshal(QuestionCursor{
+		Scope:  scope,
+		Filter: filterFingerprint,
+		LiveAt: liveAt.UTC(),
+		ID:     id,
+	})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DecodeQuestionCursor decodes and verifies a poll keyset cursor against scope
+// and filterFingerprint.
+func DecodeQuestionCursor(raw, scope, filterFingerprint string) (QuestionCursor, error) {
+	if len(raw) > 1024 {
+		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
+	}
+	var c QuestionCursor
+	if err := json.Unmarshal(b, &c); err != nil ||
+		c.Scope != scope || c.Filter != filterFingerprint ||
+		c.LiveAt.IsZero() || uuid.Validate(c.ID) != nil {
+		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
+	}
+	c.LiveAt = c.LiveAt.UTC()
+	return c, nil
 }
 
 // ValidateCreateQuestion checks in and returns its canonical copy.
@@ -398,12 +457,12 @@ func ValidateVote(in VoteInput) (ValidatedVote, error) {
 	}
 
 	uidRaw := strings.TrimSpace(in.UserID)
-	tokRaw := strings.TrimSpace(in.VisitorToken)
+	tokRaw := strings.TrimSpace(in.AnonymousID)
 	if uidRaw != "" && tokRaw != "" {
-		return ValidatedVote{}, fmt.Errorf("%w: vote must specify either user_id or visitor_token, not both", ErrInvalid)
+		return ValidatedVote{}, fmt.Errorf("%w: vote must specify either user_id or anonymous_id, not both", ErrInvalid)
 	}
 	if uidRaw == "" && tokRaw == "" {
-		return ValidatedVote{}, fmt.Errorf("%w: vote requires authenticated user_id or visitor_token", ErrInvalid)
+		return ValidatedVote{}, fmt.Errorf("%w: vote requires authenticated user_id or anonymous_id", ErrInvalid)
 	}
 
 	var userID string

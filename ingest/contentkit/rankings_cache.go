@@ -272,7 +272,7 @@ func rankingsQueryFingerprint(q recommend.RankingsQuery) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(q.System))
 	b.WriteByte('|')
-	b.WriteString(strings.TrimSpace(q.Kind))
+	b.WriteString(strings.TrimSpace(q.Type))
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatInt(int64(q.Window), 10))
 	b.WriteByte('|')

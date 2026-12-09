@@ -58,7 +58,7 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 	if err := st.Upsert(ctx, "site-a",
 		catalog.Item{
 			System:      "contentkit",
-			Kind:        "gallery",
+			Type:        "gallery",
 			ID:          "gal_1",
 			Title:       "Cyber City",
 			Description: "Neon future anthology",
@@ -71,7 +71,7 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 		},
 		catalog.Item{
 			System:      "contentkit",
-			Kind:        "gallery",
+			Type:        "gallery",
 			ID:          "gal_2",
 			Title:       "Star Voyage",
 			Description: "Space opera",
@@ -83,7 +83,7 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 		},
 		catalog.Item{
 			System:      "contentkit",
-			Kind:        "gallery",
+			Type:        "gallery",
 			ID:          "gal_3",
 			Title:       "Archived Draft",
 			Tags:        []string{"Sci-Fi"},
@@ -109,17 +109,52 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 	}
 
 	// Filter active only + tag.
-	items, err := st.List(ctx, "site-a", catalog.ListFilter{
+	page, err := st.List(ctx, "site-a", catalog.ListFilter{
 		System:     "contentkit",
-		Kind:       "gallery",
+		Type:       "gallery",
 		Tags:       []string{"sci-fi"},
 		ActiveOnly: true,
 	})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if len(items) != 2 || items[0].ID != "gal_2" || items[1].ID != "gal_1" {
-		t.Fatalf("unexpected active list order: %+v", items)
+	if len(page.Items) != 2 || page.Items[0].ID != "gal_2" || page.Items[1].ID != "gal_1" || page.HasMore || page.NextCursor != "" {
+		t.Fatalf("unexpected active list order: %+v", page)
+	}
+
+	// Cursor pagination walks non-null published_at then NULLS LAST deterministically.
+	var walked []string
+	var cur string
+	for {
+		p, err := st.List(ctx, "site-a", catalog.ListFilter{
+			System: "contentkit",
+			Type:   "gallery",
+			Limit:  1,
+			Cursor: cur,
+		})
+		if err != nil {
+			t.Fatalf("List paged: %v", err)
+		}
+		for _, it := range p.Items {
+			walked = append(walked, it.ID)
+		}
+		if p.HasMore != (p.NextCursor != "") {
+			t.Fatalf("HasMore (%v) != (NextCursor != \"\") (%q)", p.HasMore, p.NextCursor)
+		}
+		if !p.HasMore {
+			break
+		}
+		cur = p.NextCursor
+		// Cursor bound to filter cannot cross filters or scopes.
+		if _, err := st.List(ctx, "site-a", catalog.ListFilter{ActiveOnly: true, Limit: 1, Cursor: cur}); !errors.Is(err, catalog.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for filter-mismatched cursor, got %v", err)
+		}
+		if _, err := st.List(ctx, "site-b", catalog.ListFilter{System: "contentkit", Type: "gallery", Limit: 1, Cursor: cur}); !errors.Is(err, catalog.ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for scope-mismatched cursor, got %v", err)
+		}
+	}
+	if !slices.Equal(walked, []string{"gal_2", "gal_1", "gal_3"}) {
+		t.Fatalf("walked cursor pages = %v, want [gal_2 gal_1 gal_3]", walked)
 	}
 
 	// Filter by creator + language.
@@ -128,14 +163,14 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 		Language:   "en",
 		ActiveOnly: true,
 	})
-	if err != nil || len(byCreator) != 1 || byCreator[0].ID != "gal_1" {
+	if err != nil || len(byCreator.Items) != 1 || byCreator.Items[0].ID != "gal_1" {
 		t.Fatalf("List by creator: %+v, err=%v", byCreator, err)
 	}
 
 	// Upsert updates existing row in place.
 	if err := st.Upsert(ctx, "site-a", catalog.Item{
 		System: "contentkit",
-		Kind:   "gallery",
+		Type:   "gallery",
 		ID:     "gal_1",
 		Title:  "Cyber City Remastered",
 		Tags:   []string{"sci-fi"},
@@ -149,7 +184,7 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 	}
 
 	// Delete removes item.
-	if err := st.Delete(ctx, "site-a", catalog.DeleteRef{System: "contentkit", Kind: "gallery", ID: "gal_1"}); err != nil {
+	if err := st.Delete(ctx, "site-a", catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "gal_1"}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := st.Get(ctx, "site-a", "contentkit", "gallery", "gal_1"); !errors.Is(err, catalog.ErrNotFound) {

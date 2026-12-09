@@ -190,6 +190,7 @@ func (s *Store) List(ctx context.Context, o feedback.ListOptions) (feedback.Page
 		last := out.Answers[o.Limit-1]
 		b, _ := json.Marshal(cursor{Scope: s.scope, Filter: filter, At: last.CreatedAt, ID: last.ID})
 		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		out.HasMore = true
 	}
 	return out, nil
 }

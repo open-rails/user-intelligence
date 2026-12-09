@@ -144,16 +144,27 @@ type serverOpenRailsSink struct {
 	behavior BehaviorStore
 }
 
-func (s *serverOpenRailsSink) RecordBehavior(ctx context.Context, events ...behavior.EventInput) ([]behavior.Event, error) {
+func (s *serverOpenRailsSink) RecordEvents(ctx context.Context, events ...behavior.EventInput) (client.EventBatchResult, error) {
 	if len(events) == 0 {
-		return nil, nil
+		return client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}, nil
 	}
 	scoped := make([]behavior.EventInput, len(events))
 	for i, ev := range events {
 		ev.Scope = s.scope
 		scoped[i] = ev
 	}
-	return s.behavior.RecordBatch(ctx, scoped)
+	stored, err := s.behavior.RecordBatch(ctx, scoped)
+	if err != nil {
+		return client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}, err
+	}
+	if stored == nil {
+		stored = []behavior.Event{}
+	}
+	return client.EventBatchResult{
+		Accepted: len(stored),
+		Rejected: []client.BatchRejection{},
+		Events:   stored,
+	}, nil
 }
 
 func (s *serverOpenRailsSink) UpsertProfile(ctx context.Context, p client.ProfileUpsert) (profiles.Profile, error) {
