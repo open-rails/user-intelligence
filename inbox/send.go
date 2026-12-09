@@ -400,7 +400,9 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 					}
 					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
 						if errors.Is(err, outbox.ErrSMSTooLong) || errors.Is(err, outbox.ErrInvalidPhone) {
-							return fmt.Errorf("%w: %w", hnotify.ErrInvalid, err)
+							in.log.WarnContext(ctx, "inbox: skipping invalid sms for recipient",
+								"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
+							continue
 						}
 						return err
 					}

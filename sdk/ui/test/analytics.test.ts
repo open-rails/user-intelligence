@@ -161,4 +161,35 @@ test("createEmailAnalyticsClient maps HTTP errors and network failures to InboxE
       return true
     }
   )
+
+  const htmlClient = createEmailAnalyticsClient({
+    baseUrl: "/api/admin/email-analytics",
+    fetch: async () => new Response("<html>gateway</html>", { status: 200 }),
+  })
+  await assert.rejects(
+    () => htmlClient.getSummary(),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 200)
+      assert.equal(err.code, "invalid_response")
+      return true
+    }
+  )
+
+  const badTokenClient = createEmailAnalyticsClient({
+    baseUrl: "/api/admin/email-analytics",
+    getAccessToken: async () => {
+      throw new Error("auth provider offline")
+    },
+    fetch: async () => Response.json(sampleSummary),
+  })
+  await assert.rejects(
+    () => badTokenClient.getSummary(),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 0)
+      assert.equal(err.message, "auth provider offline")
+      return true
+    }
+  )
 })

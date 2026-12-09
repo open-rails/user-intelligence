@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 )
 
 type stubStore struct {
@@ -85,8 +86,8 @@ func decodeErrCode(t *testing.T, rr *httptest.ResponseRecorder) string {
 
 func TestHandlerListAndGetQuestions(t *testing.T) {
 	st := &stubStore{
-		listResult: []Question{{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, Options: []Option{}, ViewerChoices: []string{}}},
-		getResult:  Question{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, Options: []Option{}, ViewerChoices: []string{testOpt1}},
+		listResult: []Question{{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, IsActive: true, Options: []Option{}, ViewerChoices: []string{}}},
+		getResult:  Question{ID: testQID, Scope: "site-main", Question: "Fav?", MaxChoices: 2, IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
 	}
 	var currentUser string
 	h := Handler(st, func(_ *http.Request) (Viewer, error) {
@@ -232,5 +233,115 @@ func TestHandlerIdentifyUnauthenticated(t *testing.T) {
 	rr := getReq(h, "/questions")
 	if rr.Code != http.StatusUnauthorized || decodeErrCode(t, rr) != CodeUnauthenticated {
 		t.Fatalf("unauthenticated: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHandlerDraftFutureAndClosedVisibility(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+
+	cases := []struct {
+		name       string
+		q          Question
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "active live poll visible",
+			q:          Question{ID: testQID, Scope: "site-main", IsActive: true, LiveAt: past, Options: []Option{}, ViewerChoices: []string{}},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "closed poll visible for final results",
+			q:          Question{ID: testQID, Scope: "site-main", IsActive: false, LiveAt: past, ClosesAt: &past, Options: []Option{}, ViewerChoices: []string{}},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "unpublished draft hidden as 404",
+			q:          Question{ID: testQID, Scope: "site-main", IsActive: false, LiveAt: past, ClosesAt: nil, Options: []Option{}, ViewerChoices: []string{}},
+			wantStatus: http.StatusNotFound,
+			wantCode:   CodeNotFound,
+		},
+		{
+			name:       "future-scheduled poll hidden as 404",
+			q:          Question{ID: testQID, Scope: "site-main", IsActive: true, LiveAt: future, Options: []Option{}, ViewerChoices: []string{}},
+			wantStatus: http.StatusNotFound,
+			wantCode:   CodeNotFound,
+		},
+		{
+			name:       "future-scheduled closed poll hidden as 404",
+			q:          Question{ID: testQID, Scope: "site-main", IsActive: false, LiveAt: future, ClosesAt: &future, Options: []Option{}, ViewerChoices: []string{}},
+			wantStatus: http.StatusNotFound,
+			wantCode:   CodeNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &stubStore{getResult: tc.q}
+			h := Handler(st, func(_ *http.Request) (Viewer, error) {
+				return Viewer{Scope: "site-main"}, nil
+			}, WithNow(func() time.Time { return now }))
+			rr := getReq(h, "/questions/"+testQID)
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (body=%s)", rr.Code, tc.wantStatus, rr.Body.String())
+			}
+			if tc.wantCode != "" && decodeErrCode(t, rr) != tc.wantCode {
+				t.Fatalf("code=%q, want %q", decodeErrCode(t, rr), tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestHandlerVisitorIDHeaderPrecedence(t *testing.T) {
+	st := &stubStore{
+		listResult: []Question{},
+		getResult:  Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
+		voteResult: Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
+	}
+	var currentUser string
+	h := Handler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-main", UserID: currentUser}, nil
+	})
+
+	// Header X-Visitor-Id takes precedence over ?visitor_id= query param.
+	req := httptest.NewRequest(http.MethodGet, "/questions?visitor_id=from-query", nil)
+	req.Header.Set(HeaderVisitorID, "from-header")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions: status=%d", rr.Code)
+	}
+	if st.listOpts[0].Viewer.VisitorToken != "from-header" {
+		t.Fatalf("list ViewerToken = %q, want from-header", st.listOpts[0].Viewer.VisitorToken)
+	}
+
+	// GET /questions/{id} reads X-Visitor-Id header cleanly without query param.
+	req = httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
+	req.Header.Set(HeaderVisitorID, "from-header-get")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || st.getCalls[0].viewer.VisitorToken != "from-header-get" {
+		t.Fatalf("GET /questions/{id}: status=%d viewer=%+v", rr.Code, st.getCalls)
+	}
+
+	// POST /questions/{id}/vote falls back to X-Visitor-Id when body omits visitor_id.
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/vote", bytes.NewBufferString(`{"option_ids":["`+testOpt1+`"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderVisitorID, "from-header-vote")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || st.voteCalls[0].VisitorToken != "from-header-vote" {
+		t.Fatalf("POST vote header fallback: status=%d calls=%+v body=%s", rr.Code, st.voteCalls, rr.Body.String())
+	}
+
+	// Signed-in user ignores X-Visitor-Id header.
+	currentUser = testUserA
+	req = httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
+	req.Header.Set(HeaderVisitorID, "ignored-when-signed-in")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || st.getCalls[1].viewer.UserID != testUserA || st.getCalls[1].viewer.VisitorToken != "" {
+		t.Fatalf("signed-in GET leaked header visitor token: %+v", st.getCalls[1].viewer)
 	}
 }

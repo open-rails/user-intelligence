@@ -170,12 +170,19 @@ func (s *Store) Record(ctx context.Context, in journey.EventInput) (journey.Even
 		}
 	}
 
+	userExpr := `$4::uuid`
+	if ev.UserID == "" && ev.SignedIn && ev.VisitorHash != "" {
+		// Only resolve an existing visitor link when the caller asserted a
+		// signed-in session (browser POST /events always sends SignedIn=false
+		// when unauthenticated, preventing unauthenticated timeline poisoning).
+		userExpr = `coalesce($4::uuid, (SELECT user_id FROM ` + s.links + ` WHERE scope=$1 AND visitor_hash=$5))`
+	}
 	query := `INSERT INTO ` + s.events + ` (
 	scope,occurred_at,kind,user_id,visitor_hash,external_id,signed_in,country,device_class,
 	path,product_key,checkout_session_id,utm_source,utm_medium,utm_campaign,referrer,affiliate,properties
 ) VALUES (
 	$1,$2,$3,
-	coalesce($4::uuid, (SELECT user_id FROM ` + s.links + ` WHERE scope=$1 AND visitor_hash=$5)),
+	` + userExpr + `,
 	$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb
 )`
 	if ev.ExternalID != "" {
@@ -246,23 +253,41 @@ func (s *Store) Identify(ctx context.Context, scope, visitorToken, userID string
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var linkedUserID string
 		err := tx.QueryRow(ctx,
-			`INSERT INTO `+s.links+` (scope,visitor_hash,user_id,linked_at) VALUES ($1,$2,$3,$4)
-ON CONFLICT (scope, visitor_hash) DO NOTHING RETURNING user_id::text`,
-			scope, visitorHash, uid, now,
+			`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
+			scope, visitorHash,
 		).Scan(&linkedUserID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			if selErr := tx.QueryRow(ctx,
-				`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
-				scope, visitorHash,
-			).Scan(&linkedUserID); selErr != nil {
-				return selErr
+			var linkCount int
+			if err := tx.QueryRow(ctx,
+				`SELECT count(*) FROM `+s.links+` WHERE scope=$1 AND user_id=$2`,
+				scope, uid,
+			).Scan(&linkCount); err != nil {
+				return err
 			}
-			// Already linked to another user: never steal the link or events.
-			if linkedUserID != uid {
-				return nil
+			if linkCount >= journey.MaxVisitorLinksPerUser {
+				return fmt.Errorf("%w: visitor link limit reached", journey.ErrInvalid)
+			}
+			err = tx.QueryRow(ctx,
+				`INSERT INTO `+s.links+` (scope,visitor_hash,user_id,linked_at) VALUES ($1,$2,$3,$4)
+ON CONFLICT (scope, visitor_hash) DO NOTHING RETURNING user_id::text`,
+				scope, visitorHash, uid, now,
+			).Scan(&linkedUserID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if selErr := tx.QueryRow(ctx,
+					`SELECT user_id::text FROM `+s.links+` WHERE scope=$1 AND visitor_hash=$2`,
+					scope, visitorHash,
+				).Scan(&linkedUserID); selErr != nil {
+					return selErr
+				}
+			} else if err != nil {
+				return err
 			}
 		} else if err != nil {
 			return err
+		}
+		// Already linked to another user: never steal the link or events.
+		if linkedUserID != uid {
+			return nil
 		}
 
 		tag, err := tx.Exec(ctx,
@@ -913,8 +938,32 @@ func (s *Store) RunPruner(ctx context.Context, interval time.Duration) error {
 	}
 }
 
-// EraseUserTx atomically deletes all visitor links and journey events for
-// userID in scope inside the host's account-erasure transaction.
+// EraseUser atomically deletes all visitor links and journey events (including
+// older unlinked events matching any deleted visitor_hash) for userID in scope
+// in a new transaction, and erases downstream mirror data if Sink implements
+// journey.ErasableSink.
+func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
+	scope, err := journey.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	uid, err := journey.ValidateUserID(userID)
+	if err != nil {
+		return err
+	}
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return s.eraseUserTx(ctx, tx, scope, uid)
+	}); err != nil {
+		return err
+	}
+	return s.eraseSink(ctx, scope, uid)
+}
+
+// EraseUserTx atomically deletes all visitor links and journey events (both
+// linked events and any remaining unlinked events sharing the user's deleted
+// visitor hashes) for userID in scope inside the host's account-erasure
+// transaction. If the configured Sink implements journey.ErasableSink, it is
+// also invoked.
 func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	if tx == nil {
 		return fmt.Errorf("%w: transaction required", journey.ErrInvalid)
@@ -927,11 +976,34 @@ func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM `+s.links+` WHERE scope=$1 AND user_id=$2`, scope, uid); err != nil {
-		return fmt.Errorf("journey: erase visitor links: %w", err)
+	if err := s.eraseUserTx(ctx, tx, scope, uid); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM `+s.events+` WHERE scope=$1 AND user_id=$2`, scope, uid); err != nil {
-		return fmt.Errorf("journey: erase events: %w", err)
+	return s.eraseSink(ctx, scope, uid)
+}
+
+func (s *Store) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, uid string) error {
+	if _, err := tx.Exec(ctx,
+		`WITH deleted_links AS (
+	DELETE FROM `+s.links+`
+	WHERE scope=$1 AND user_id=$2
+	RETURNING visitor_hash
+)
+DELETE FROM `+s.events+`
+WHERE scope=$1
+  AND (user_id=$2 OR visitor_hash IN (SELECT visitor_hash FROM deleted_links))`,
+		scope, uid,
+	); err != nil {
+		return fmt.Errorf("journey: erase user data: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) eraseSink(ctx context.Context, scope, uid string) error {
+	if es, ok := s.sink.(journey.ErasableSink); ok {
+		if err := es.EraseUser(ctx, scope, uid); err != nil {
+			return fmt.Errorf("journey: erase sink: %w", err)
+		}
 	}
 	return nil
 }

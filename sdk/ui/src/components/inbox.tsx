@@ -26,9 +26,13 @@ export function NotificationInbox({
   const [filter, setFilter] = useState(initialFilter)
   const inbox = useNotificationInbox(client, { pageSize, unread: filter === "unread", dismissed: filter === "archived" })
   const filterButton = useRef<HTMLButtonElement>(null)
+  const onErrorRef = useRef(onError)
   useEffect(() => {
-    if (inbox.error) onError?.(inbox.error)
-  }, [inbox.error, onError])
+    onErrorRef.current = onError
+  }, [onError])
+  useEffect(() => {
+    if (inbox.error) onErrorRef.current?.(inbox.error)
+  }, [inbox.error])
 
   return (
     <section {...rootProps(appearance, className)} data-uii="notification-inbox" aria-labelledby={heading}>
@@ -135,9 +139,13 @@ function Row({
   const read = useTask()
   const dismiss = useTask()
   const error = read.error ?? dismiss.error
+  const onErrorRef = useRef(onError)
   useEffect(() => {
-    if (error) onError?.(error)
-  }, [error, onError])
+    onErrorRef.current = onError
+  }, [onError])
+  useEffect(() => {
+    if (error) onErrorRef.current?.(error)
+  }, [error])
   const label = useId()
   const status = item.status === "open" ? t.open : item.status === "resolved" ? t.resolved : item.status === "dismissed" ? t.dismissed : undefined
   return (

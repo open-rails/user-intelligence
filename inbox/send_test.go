@@ -1,9 +1,14 @@
 package inbox
 
 import (
+	"encoding/base64"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -108,5 +113,67 @@ func TestCheckAddressAndBrandFrom(t *testing.T) {
 	}
 	if err := checkBrandFrom("", message.Address{Email: "a@b.example"}); err == nil {
 		t.Error("empty brand key accepted")
+	}
+}
+
+func TestNewUnsubscriberRequiresWhsecPrefixAndTokenVersions(t *testing.T) {
+	sec := webhook.NewSecret()
+	rawBase64 := strings.TrimPrefix(sec, "whsec_")
+
+	// Raw base64 missing the mandatory "whsec_" prefix must be rejected.
+	if _, err := newUnsubscriber(Unsubscribe{
+		BaseURL: "https://shop.example/api/inbox",
+		Secrets: []string{rawBase64},
+	}); err == nil {
+		t.Fatal("newUnsubscriber accepted secret without whsec_ prefix")
+	}
+
+	// Negative MaxAge rejected.
+	if _, err := newUnsubscriber(Unsubscribe{
+		BaseURL: "https://shop.example/api/inbox",
+		Secrets: []string{sec},
+		MaxAge:  -time.Minute,
+	}); err == nil {
+		t.Fatal("newUnsubscriber accepted negative MaxAge")
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	u, err := newUnsubscriber(Unsubscribe{
+		BaseURL: "https://shop.example/api/inbox",
+		Secrets: []string{sec},
+	})
+	if err != nil {
+		t.Fatalf("newUnsubscriber failed: %v", err)
+	}
+	u.now = func() time.Time { return now }
+
+	const uid = "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	link := u.link("site", uid)
+	token := strings.TrimPrefix(link, "https://shop.example/api/inbox/unsubscribe/")
+	scope, gotUID, issuedAt, ok := u.verify(token)
+	if !ok || scope != "site" || gotUID != uid || !issuedAt.Equal(now) {
+		t.Fatalf("v2 verify = (%q, %q, %v, %t), want (site, %s, %v, true)", scope, gotUID, issuedAt, ok, uid, now)
+	}
+
+	// Backwards-compatible legacy v1 token verifies cleanly when MaxAge == 0.
+	id := uuid.MustParse(uid)
+	v1Payload := append(id[:], "site"...)
+	v1Token := base64.RawURLEncoding.EncodeToString(v1Payload) + "." + base64.RawURLEncoding.EncodeToString(mac(u.keys[0], v1Payload))
+	scope, gotUID, issuedAt, ok = u.verify(v1Token)
+	if !ok || scope != "site" || gotUID != uid || !issuedAt.IsZero() {
+		t.Fatalf("v1 verify = (%q, %q, %v, %t), want (site, %s, zero, true)", scope, gotUID, issuedAt, ok, uid)
+	}
+
+	// MaxAge rejects expired v2 tokens and legacy v1 tokens without issuedAt.
+	u.maxAge = time.Hour
+	if _, _, _, ok := u.verify(token); !ok {
+		t.Fatal("fresh v2 token rejected under MaxAge")
+	}
+	if _, _, _, ok := u.verify(v1Token); ok {
+		t.Fatal("legacy v1 token accepted when MaxAge > 0")
+	}
+	now = now.Add(2 * time.Hour)
+	if _, _, _, ok := u.verify(token); ok {
+		t.Fatal("expired v2 token accepted past MaxAge")
 	}
 }

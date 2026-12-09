@@ -285,6 +285,10 @@ FROM o_actors`
 		var upperBound string
 		if winArg != "" {
 			upperBound = ` AND m.occurred_at <= eb.bucket + ` + bucketSpan + ` + (` + winArg + ` * interval '1 second')`
+		} else if norm.Grain == "hour" {
+			upperBound = ` AND m.occurred_at <= eb.bucket + interval '31 days'`
+		} else {
+			upperBound = ` AND m.occurred_at <= eb.bucket + interval '366 days'`
 		}
 		ctes = append(ctes,
 			`entry_buckets AS (

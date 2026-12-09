@@ -82,9 +82,9 @@ func TestEraseUserTxErasesJourneyAtomically(t *testing.T) {
 	must(t, err)
 
 	// Seed journey events + visitor links in tenant-a (alice & bob) and tenant-b (alice).
-	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-a", Kind: journey.KindPageViewed, VisitorToken: "vis-alice-a"})
+	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-a", Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-a-0001"})
 	must(t, err)
-	_, err = journeyStore.Identify(ctx, "tenant-a", "vis-alice-a", alice)
+	_, err = journeyStore.Identify(ctx, "tenant-a", "visitor-alice-a-0001", alice)
 	must(t, err)
 	_, err = journeyStore.Record(ctx, journey.EventInput{Scope: "tenant-a", Kind: journey.KindPageViewed, UserID: bob})
 	must(t, err)

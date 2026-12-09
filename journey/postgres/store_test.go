@@ -79,12 +79,20 @@ func newStore(t *testing.T, pool *pgxpool.Pool, schema string, cfg Config) *Stor
 type captureSink struct {
 	mu     sync.Mutex
 	events []journey.Event
+	erased []struct{ scope, userID string }
 }
 
 func (c *captureSink) Write(_ context.Context, events []journey.Event) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.events = append(c.events, events...)
+	return nil
+}
+
+func (c *captureSink) EraseUser(_ context.Context, scope, userID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.erased = append(c.erased, struct{ scope, userID string }{scope, userID})
 	return nil
 }
 
@@ -104,7 +112,7 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 		Scope:        "site-a",
 		OccurredAt:   now.Add(-31 * 24 * time.Hour),
 		Kind:         journey.KindPageViewed,
-		VisitorToken: "vis-shared",
+		VisitorToken: "visitor-shared-0001",
 		Path:         "/old-landing",
 	})
 	check(t, err)
@@ -114,7 +122,7 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 		Scope:        "site-a",
 		OccurredAt:   now.Add(-2 * time.Hour),
 		Kind:         journey.KindPageViewed,
-		VisitorToken: "vis-shared",
+		VisitorToken: "visitor-shared-0001",
 		Path:         "/pricing",
 		Country:      "US",
 		DeviceClass:  journey.DeviceDesktop,
@@ -125,7 +133,7 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 		Scope:        "site-a",
 		OccurredAt:   now.Add(-1 * time.Hour),
 		Kind:         journey.KindCTAClicked,
-		VisitorToken: "vis-shared",
+		VisitorToken: "visitor-shared-0001",
 		ProductKey:   "pro",
 	})
 	check(t, err)
@@ -135,12 +143,12 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 		Scope:        "site-b",
 		OccurredAt:   now.Add(-1 * time.Hour),
 		Kind:         journey.KindPageViewed,
-		VisitorToken: "vis-shared",
+		VisitorToken: "visitor-shared-0001",
 	})
 	check(t, err)
 
 	// Alice identifies -> backfills only the 2 recent events in site-a.
-	backfilled, err := s.Identify(t.Context(), "site-a", "vis-shared", strings.ToUpper(alice))
+	backfilled, err := s.Identify(t.Context(), "site-a", "visitor-shared-0001", strings.ToUpper(alice))
 	check(t, err)
 	if backfilled != 2 {
 		t.Fatalf("backfilled = %d, want 2", backfilled)
@@ -148,7 +156,7 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 
 	// Bob attempts to identify with the same visitor token on a shared device:
 	// first-link-wins prevents hijacking Alice's link or events.
-	bobBackfilled, err := s.Identify(t.Context(), "site-a", "vis-shared", bob)
+	bobBackfilled, err := s.Identify(t.Context(), "site-a", "visitor-shared-0001", bob)
 	check(t, err)
 	if bobBackfilled != 0 {
 		t.Fatalf("bob backfilled = %d, want 0", bobBackfilled)
@@ -159,7 +167,7 @@ func TestIdentifyStitchingAndSharedDeviceSafety(t *testing.T) {
 		Scope:        "site-a",
 		OccurredAt:   now.Add(5 * time.Minute),
 		Kind:         journey.KindAuthCompleted,
-		VisitorToken: "vis-shared",
+		VisitorToken: "visitor-shared-0001",
 		SignedIn:     true,
 	})
 	check(t, err)
@@ -253,9 +261,9 @@ func TestFunnelNonBuyersDropoffAndMultiScopeIsolation(t *testing.T) {
 	}
 
 	// 1. Alice: full paying funnel (anonymous page_viewed + cta_clicked -> stitched -> auth_completed -> checkout_created -> checkout_paid).
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, VisitorToken: "v-alice", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-alice", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
-	_, err := s.Identify(t.Context(), "site-a", "v-alice", alice)
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-alice-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	_, err := s.Identify(t.Context(), "site-a", "visitor-alice-0001", alice)
 	check(t, err)
 	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(3 * time.Minute), Kind: journey.KindAuthCompleted, UserID: alice, SignedIn: true, Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
 	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(4 * time.Minute), Kind: journey.KindCheckoutCreated, UserID: alice, ExternalID: "evt_c_alice", SignedIn: true, Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
@@ -264,12 +272,12 @@ func TestFunnelNonBuyersDropoffAndMultiScopeIsolation(t *testing.T) {
 	check(t, err)
 
 	// 2. Anonymous bounce (pre_checkout_bounce).
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "v-bounce", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(10 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-bounce-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
 
 	// 3. Anonymous login wall drop (login_wall_drop).
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "v-loginwall", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-loginwall", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
-	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(13 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "v-loginwall", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(11 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-loginwall-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(12 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-loginwall-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
+	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(13 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-loginwall-0001", Country: "US", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
 
 	// 4. Bob: auth_to_checkout_drop (signed in, completed auth, never created checkout).
 	record(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Kind: journey.KindPageViewed, UserID: bob, SignedIn: true, Country: "GB", ProductKey: "pro", Attribution: journey.Attribution{Source: "google", Campaign: "launch"}})
@@ -457,10 +465,10 @@ func TestPruneAndRunPruner(t *testing.T) {
 	s := newStore(t, pool, schema, Config{Now: func() time.Time { return now }})
 
 	// 1. Expired unlinked (35 days old > 30d default) -> deleted.
-	_, err := s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-35 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "v-old"})
+	_, err := s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-35 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "visitor-old-000001"})
 	check(t, err)
 	// 2. Recent unlinked (10 days old < 30d) -> kept.
-	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-10 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "v-recent"})
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-10 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "visitor-recent-0001"})
 	check(t, err)
 	// 3. Expired linked (200 days old > 180d default) -> deleted.
 	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-200 * 24 * time.Hour), Kind: journey.KindPageViewed, UserID: alice})
@@ -482,7 +490,7 @@ func TestPruneAndRunPruner(t *testing.T) {
 	}
 
 	// Verify RunPruner runs immediately and terminates cleanly on cancel.
-	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-40 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "v-old-2"})
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-40 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "visitor-old-000002"})
 	check(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -508,20 +516,25 @@ func TestPruneAndRunPruner(t *testing.T) {
 
 func TestEraseUserTxAtomicAndRollbackSafe(t *testing.T) {
 	pool, schema := database(t)
-	s := newStore(t, pool, schema, Config{})
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	sink := &captureSink{}
+	s := newStore(t, pool, schema, Config{Sink: sink, Now: func() time.Time { return now }})
 
-	// Seed Alice in site-a (with visitor link + events), Bob in site-a, and Alice in site-b.
-	_, err := s.Record(t.Context(), journey.EventInput{Scope: "site-a", Kind: journey.KindPageViewed, VisitorToken: "vis-alice"})
+	// Seed Alice in site-a: an OLD (>30d) unlinked event sharing visitor_hash,
+	// a recent linked event, plus Bob in site-a and Alice in site-b.
+	_, err := s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-45 * 24 * time.Hour), Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-erase1"})
 	check(t, err)
-	_, err = s.Identify(t.Context(), "site-a", "vis-alice", alice)
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now.Add(-time.Hour), Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-erase1"})
 	check(t, err)
-	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", Kind: journey.KindCTAClicked, UserID: alice})
+	_, err = s.Identify(t.Context(), "site-a", "visitor-alice-erase1", alice)
 	check(t, err)
-	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", Kind: journey.KindPageViewed, UserID: bob})
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now, Kind: journey.KindCTAClicked, UserID: alice})
 	check(t, err)
-	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-b", Kind: journey.KindPageViewed, VisitorToken: "vis-alice"})
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: now, Kind: journey.KindPageViewed, UserID: bob})
 	check(t, err)
-	_, err = s.Identify(t.Context(), "site-b", "vis-alice", alice)
+	_, err = s.Record(t.Context(), journey.EventInput{Scope: "site-b", OccurredAt: now, Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-erase1"})
+	check(t, err)
+	_, err = s.Identify(t.Context(), "site-b", "visitor-alice-erase1", alice)
 	check(t, err)
 
 	// Nil tx rejected.
@@ -541,7 +554,11 @@ func TestEraseUserTxAtomicAndRollbackSafe(t *testing.T) {
 		t.Fatalf("after rollback alice timeline len = %d, want 2", len(tl))
 	}
 
-	// Committed transaction deletes Alice's events + visitor links in site-a only.
+	// Committed transaction deletes Alice's linked AND older unlinked events
+	// matching deleted visitor_hash in site-a only, and notifies ErasableSink.
+	sink.mu.Lock()
+	sink.erased = nil
+	sink.mu.Unlock()
 	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
 		return s.EraseUserTx(t.Context(), tx, "site-a", strings.ToUpper(alice))
 	}))
@@ -551,10 +568,22 @@ func TestEraseUserTxAtomicAndRollbackSafe(t *testing.T) {
 	if len(tl) != 0 {
 		t.Fatalf("after erase alice site-a timeline len = %d, want 0", len(tl))
 	}
+	var unlinkedRemaining int
+	check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+s.events+` WHERE scope='site-a' AND visitor_hash=$1`,
+		journey.HashVisitor("site-a", "visitor-alice-erase1")).Scan(&unlinkedRemaining))
+	if unlinkedRemaining != 0 {
+		t.Fatalf("older unlinked events sharing deleted visitor_hash survived erasure: %d", unlinkedRemaining)
+	}
 	var linkCount int
 	check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+s.links+` WHERE scope='site-a' AND user_id=$1`, alice).Scan(&linkCount))
 	if linkCount != 0 {
 		t.Fatalf("after erase alice site-a link count = %d, want 0", linkCount)
+	}
+	sink.mu.Lock()
+	erasedCalls := len(sink.erased)
+	sink.mu.Unlock()
+	if erasedCalls != 1 {
+		t.Fatalf("ErasableSink.EraseUser calls = %d, want 1", erasedCalls)
 	}
 
 	// Bob in site-a and Alice in site-b must remain untouched.
@@ -599,24 +628,24 @@ func TestHTTPHandlerEndToEndWithPostgres(t *testing.T) {
 	}
 
 	// Anonymous page_viewed + cta_clicked.
-	rr := post("/events", map[string]any{"kind": "page_viewed", "visitor_id": "v-e2e", "signed_in": false, "path": "/pricing"})
+	rr := post("/events", map[string]any{"kind": "page_viewed", "visitor_id": "visitor-e2e-000001", "signed_in": false, "path": "/pricing"})
 	if rr.Code != http.StatusAccepted || rr.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("page_viewed: code=%d cc=%q body=%s", rr.Code, rr.Header().Get("Cache-Control"), rr.Body.String())
 	}
-	rr = post("/events", map[string]any{"kind": "cta_clicked", "visitor_id": "v-e2e", "signed_in": false, "product_key": "pro"})
+	rr = post("/events", map[string]any{"kind": "cta_clicked", "visitor_id": "visitor-e2e-000001", "signed_in": false, "product_key": "pro"})
 	if rr.Code != http.StatusAccepted {
 		t.Fatalf("cta_clicked: code=%d body=%s", rr.Code, rr.Body.String())
 	}
 
 	// Billing kind refused from browser.
-	rr = post("/events", map[string]any{"kind": "checkout_paid", "visitor_id": "v-e2e"})
+	rr = post("/events", map[string]any{"kind": "checkout_paid", "visitor_id": "visitor-e2e-000001"})
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("checkout_paid from browser: code=%d, want 400", rr.Code)
 	}
 
 	// User signs in and calls /identify -> backfills both anonymous events.
 	user = alice
-	rr = post("/identify", map[string]any{"visitor_id": "v-e2e"})
+	rr = post("/identify", map[string]any{"visitor_id": "visitor-e2e-000001"})
 	if rr.Code != http.StatusNoContent || rr.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("identify: code=%d cc=%q body=%s", rr.Code, rr.Header().Get("Cache-Control"), rr.Body.String())
 	}
@@ -716,18 +745,18 @@ func TestMigrationUpgradeFrom0001AndPruneIndexPlans(t *testing.T) {
 	s := newStore(t, pool, schema, Config{Now: func() time.Time { return now }})
 	_, err = s.Record(t.Context(), journey.EventInput{
 		Scope: "site-a", OccurredAt: now.Add(-200 * 24 * time.Hour),
-		Kind: journey.KindPageViewed, VisitorToken: "v-stale-orphan",
+		Kind: journey.KindPageViewed, VisitorToken: "visitor-stale-orphan-1",
 	})
 	check(t, err)
 	_, err = s.Record(t.Context(), journey.EventInput{
 		Scope: "site-a", OccurredAt: now.Add(-20 * 24 * time.Hour),
-		Kind: journey.KindPageViewed, VisitorToken: "v-stale-with-event",
+		Kind: journey.KindPageViewed, VisitorToken: "visitor-stale-active-1",
 	})
 	check(t, err)
 	// Insert links directly with old linked_at (>180d) and recent linked_at.
-	staleOrphanHash := journey.HashVisitor("site-a", "v-stale-orphan")
-	staleActiveHash := journey.HashVisitor("site-a", "v-stale-with-event")
-	recentOrphanHash := journey.HashVisitor("site-a", "v-recent-orphan")
+	staleOrphanHash := journey.HashVisitor("site-a", "visitor-stale-orphan-1")
+	staleActiveHash := journey.HashVisitor("site-a", "visitor-stale-active-1")
+	recentOrphanHash := journey.HashVisitor("site-a", "visitor-recent-orphan1")
 	_, err = pool.Exec(t.Context(),
 		`INSERT INTO `+s.links+` (scope, visitor_hash, user_id, linked_at) VALUES
 		('site-a', $1, $4, $5),
@@ -948,5 +977,42 @@ LEFT JOIN LATERAL (
 	)
 	if !strings.Contains(nbPlan, "journey_events_user_idx") {
 		t.Errorf("HighIntentNonBuyers lateral plan missing journey_events_user_idx:\n%s", nbPlan)
+	}
+}
+
+func TestUnauthenticatedEventDoesNotPoisonLinkedUserAndIdentifyCap(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, Config{})
+
+	const tok = "visitor-linked-cap-001"
+	_, err := s.Identify(t.Context(), "site-a", tok, alice)
+	check(t, err)
+
+	// Unauthenticated event (UserID == "", SignedIn == false) sharing tok must
+	// NOT auto-attach to alice's timeline.
+	ev, err := s.Record(t.Context(), journey.EventInput{
+		Scope:        "site-a",
+		Kind:         journey.KindPageViewed,
+		VisitorToken: tok,
+		SignedIn:     false,
+		Path:         "/spoofed",
+	})
+	check(t, err)
+	if ev.UserID != "" {
+		t.Fatalf("unauthenticated event attached to user_id %q, want empty", ev.UserID)
+	}
+
+	// Identify caps new orphan visitor links per (scope, user_id).
+	for i := 1; i < journey.MaxVisitorLinksPerUser; i++ {
+		_, err := s.Identify(t.Context(), "site-a", fmt.Sprintf("visitor-link-slot-%04d", i), alice)
+		check(t, err)
+	}
+	// Re-identifying an already-linked token remains idempotent even at the cap.
+	if _, err := s.Identify(t.Context(), "site-a", tok, alice); err != nil {
+		t.Fatalf("re-identifying existing token failed at cap: %v", err)
+	}
+	// A brand-new token past the cap is refused with ErrInvalid.
+	if _, err := s.Identify(t.Context(), "site-a", "visitor-link-overflow-99", alice); !errors.Is(err, journey.ErrInvalid) {
+		t.Fatalf("overflow Identify error = %v, want ErrInvalid", err)
 	}
 }

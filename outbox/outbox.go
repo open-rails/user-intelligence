@@ -12,9 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
@@ -35,9 +38,16 @@ type Config struct {
 	Pool   *pgxpool.Pool
 	Schema string
 	// Scope is the default tenant namespace messages are recorded in, as the
-	// inbox's. May be empty for a multi-scope outbox used through ForScope
-	// and EraseUserTx; Run and Process always work across every scope.
+	// inbox's. When Scope is non-empty and ProcessAllScopes is false (the
+	// default), Run and Process only claim and expire rows in Scope so hosts
+	// sharing one outbox table never send each other's messages. Leave Scope
+	// empty (or set ProcessAllScopes: true) for a dedicated multi-scope worker.
 	Scope string
+	// ProcessAllScopes, when true, allows Run and Process to claim and expire
+	// rows across every scope even when Scope is non-empty. Keep false (the
+	// default) whenever multiple sites share one outbox table with different
+	// mailers, brands, or tracking secrets.
+	ProcessAllScopes bool
 	// Email and SMS are the direct senders (helpers' message/email and
 	// message/twilio); nil turns the channel off. With neither (and no
 	// SMSSender), the outbox sends nothing but still lists, erases and expires
@@ -297,7 +307,7 @@ func (o *Outbox) addressed(channel string, m message.Message) (message.Message, 
 	if err := m.Validate(); err != nil {
 		return m, err
 	}
-	to := message.Recipient{UserID: m.To.UserID, Name: m.To.Name}
+	to := message.Recipient{UserID: canonicalUserID(m.To.UserID), Name: m.To.Name}
 	if channel == ChannelEmail {
 		to.Email = strings.TrimSpace(m.To.Email)
 		if to.Email == "" {
@@ -309,7 +319,7 @@ func (o *Outbox) addressed(channel string, m message.Message) (message.Message, 
 			return m, message.ErrNoAddress
 		}
 		if !ValidE164(to.Phone) {
-			return m, fmt.Errorf("%w: %q", ErrInvalidPhone, to.Phone)
+			return m, ErrInvalidPhone
 		}
 		if err := checkSMSBody(FormatSMS(m, o.smsDomain), o.smsMaxLength); err != nil {
 			return m, err
@@ -400,7 +410,7 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
 VALUES ($1,$2,$3,$4,$5,false,$6,$7,'queued',0,$8,$8,$8,$9,$10) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, text(m.ID), text(m.To.UserID), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
+		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, m.To.Email+m.To.Phone, data, now, trackingToken, trackedURL).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", data, nil
 	}
@@ -417,7 +427,7 @@ func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string)
 		return errors.New("outbox: a user and an ID prefix are required")
 	}
 	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status='queued' AND starts_with(message_id,$3)`,
-		o.cfg.Scope, strings.TrimSpace(userID), prefix)
+		o.cfg.Scope, canonicalUserID(userID), prefix)
 	return err
 }
 
@@ -447,24 +457,94 @@ func (c *channel) sendNow(ctx context.Context, m message.Message) error {
 	defer cancel()
 	_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,sensitive,status,attempts,error,sent_at,created_at,updated_at)
 VALUES ($1,$2,$3,$4,$5,true,$6,1,$7,$8,$9,$9) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
-		c.o.cfg.Scope, text(m.ID), text(m.To.UserID), c.name, m.Category, status, text(reason), sentAt, now)
+		c.o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), c.name, m.Category, status, text(reason), sentAt, now)
 	if rerr != nil {
 		c.o.log.WarnContext(ctx, "outbox: a sensitive send went unrecorded", "category", m.Category, "channel", c.name, "status", status, "error", rerr)
 	}
 	return err
 }
 
-// outcome is what the record of a sensitive send keeps of its error: the
-// refusal's reason, never the provider's text, which can quote the address.
+var (
+	emailRedactRE = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	phoneRedactRE = regexp.MustCompile(`(^|[\s<(\["':=])(\+[1-9](?:[\s.\-]?\d){6,14})\b`)
+)
+
+// sanitizeErrorText strips invalid UTF-8/NUL bytes and redacts email addresses
+// and international phone numbers so recipient PII never reaches logs,
+// outbox.error, or FailureSummary.
+func sanitizeErrorText(s string) string {
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
+	s = emailRedactRE.ReplaceAllString(s, "[redacted-email]")
+	s = phoneRedactRE.ReplaceAllString(s, "${1}[redacted-phone]")
+	return strings.TrimSpace(s)
+}
+
+// isPermanentError reports whether err is a permanent delivery or validation
+// failure that should not be retried.
+func isPermanentError(err error) bool {
+	return message.IsRefused(err) ||
+		errors.Is(err, message.ErrNoAddress) ||
+		errors.Is(err, ErrInvalidPhone) ||
+		errors.Is(err, ErrSMSTooLong)
+}
+
+// outcome classifies a delivery error into a short, PII-free reason safe for
+// persistence in outbox.error, structured logs, and FailureSummary aggregation.
+// Raw provider text (which often quotes recipient emails or phone numbers) is
+// never stored.
 func outcome(err error) string {
 	var r *message.Refused
 	if errors.As(err, &r) {
-		return "refused: " + r.Reason
+		reason := sanitizeErrorText(r.Reason)
+		if reason == "" {
+			return "refused"
+		}
+		return "refused: " + reason
 	}
-	if errors.Is(err, message.ErrNoAddress) {
+	switch {
+	case errors.Is(err, message.ErrNoAddress):
 		return "no address"
+	case errors.Is(err, ErrInvalidPhone):
+		return "invalid phone"
+	case errors.Is(err, ErrSMSTooLong):
+		return "sms too long"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "failed"
 	}
-	return "failed"
+}
+
+// canonicalUserID trims v and, when it parses as a valid UUID, normalizes it
+// to canonical lowercase hyphenated form so case differences never miss
+// lookups, cancellations, or GDPR erasures. Non-UUID IDs are returned trimmed.
+func canonicalUserID(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if u, err := uuid.Parse(v); err == nil {
+		return u.String()
+	}
+	return v
+}
+
+// boundedText prepares an error string for the error column: valid UTF-8
+// without NUL, redacted, within 1024 bytes.
+func boundedText(s string) string {
+	s = sanitizeErrorText(s)
+	if len(s) > 1024 {
+		s = s[:1024]
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	if s == "" {
+		return "failed"
+	}
+	return s
 }
 
 // text is v, or nil for SQL NULL when it is empty.

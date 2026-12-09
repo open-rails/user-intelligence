@@ -1,4 +1,4 @@
-import { InboxError, readInboxError } from "./errors.js"
+import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./errors.js"
 import type { FeedbackAnswer, FeedbackInput, NotificationItem, NotificationListOptions, NotificationPage } from "./types.js"
 
 export interface InboxClientOptions {
@@ -42,8 +42,14 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
     path: string,
     { signal, query, body }: { signal?: AbortSignal; query?: URLSearchParams; body?: unknown } = {}
   ): Promise<T> => {
-    const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-    const headers = new Headers(extra)
+    let headers: Headers
+    try {
+      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
+      headers = new Headers(extra)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw toInboxError(error)
+    }
     headers.set("Accept", "application/json")
     if (body !== undefined) headers.set("Content-Type", "application/json")
     const search = query?.toString()
@@ -56,7 +62,7 @@ export function createInboxClient(options: InboxClientOptions): InboxClient {
       throw new InboxError(0, "network_error", error instanceof Error ? error.message : String(error))
     }
     if (!res.ok) throw await readInboxError(res)
-    return (await res.json()) as T
+    return readInboxJSON<T>(res)
   }
   const item = (id: string) => `/me/notifications/${encodeURIComponent(id)}`
   const change = async (id: string, operation: "read" | "dismiss", on: boolean, signal?: AbortSignal) => {

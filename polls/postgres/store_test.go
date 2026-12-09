@@ -894,3 +894,52 @@ func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
 		t.Errorf("user vote lookup plan missing poll_votes_question_user_idx:\n%s", userPlan)
 	}
 }
+
+func TestEraseVisitorHashesTx(t *testing.T) {
+	pool, schema := database(t)
+	s := newStore(t, pool, schema, nil)
+
+	q, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:      "tenant-a",
+		Question:   "Pre-login anonymous votes erasure",
+		MaxChoices: 2,
+		Options:    []polls.OptionInput{{Label: "A"}, {Label: "B"}, {Label: "C"}},
+	})
+	check(t, err)
+
+	// Two anonymous pre-login sessions + one unrelated visitor + one signed-in user vote.
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[0].ID, q.Options[1].ID}, VisitorToken: "prelogin-session-1"})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[1].ID}, VisitorToken: "prelogin-session-2"})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[2].ID}, VisitorToken: "other-visitor-keep"})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{Scope: "tenant-a", QuestionID: q.ID, OptionIDs: []string{q.Options[0].ID}, UserID: alice})
+	check(t, err)
+
+	// Invalid hash length rejected.
+	err = pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseVisitorHashesTx(t.Context(), tx, "tenant-a", [][]byte{[]byte("too-short")})
+	})
+	if !errors.Is(err, polls.ErrInvalid) {
+		t.Fatalf("short hash error = %v, want ErrInvalid", err)
+	}
+
+	// Erase both pre-login visitor hashes atomically (including a duplicate to verify deduplication).
+	h1 := polls.HashVisitor("tenant-a", "prelogin-session-1")
+	h2 := polls.HashVisitor("tenant-a", "prelogin-session-2")
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseVisitorHashesTx(t.Context(), tx, "tenant-a", [][]byte{h1, h2, h1})
+	}))
+
+	// Exact counters: 2 voters remain (other-visitor-keep + alice), 2 votes remain (opt0=1, opt1=0, opt2=1).
+	assertCountersMatchRawVotes(t, pool, s, "tenant-a", q.ID)
+	got, err := s.GetQuestion(t.Context(), "tenant-a", q.ID, polls.ViewerRef{VisitorToken: "prelogin-session-1"})
+	check(t, err)
+	if got.TotalVoters != 2 || got.TotalVotes != 2 || len(got.ViewerChoices) != 0 {
+		t.Fatalf("after EraseVisitorHashesTx: %+v", got)
+	}
+	if got.Options[0].VoteCount != 1 || got.Options[1].VoteCount != 0 || got.Options[2].VoteCount != 1 {
+		t.Fatalf("unexpected option counts after visitor hash erasure: %+v", got.Options)
+	}
+}

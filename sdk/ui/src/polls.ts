@@ -1,4 +1,4 @@
-import { InboxError, readInboxError } from "./client/errors.js"
+import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./client/errors.js"
 
 /** External subject a poll may attach to, such as a ContentKit post or channel. */
 export interface PollSubject {
@@ -79,32 +79,69 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
   const base = options.baseUrl.replace(/\/+$/, "")
   const send = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
 
-  const resolveVisitorId = async (override?: string): Promise<string | undefined> => {
-    const raw = override ?? (options.getVisitorId ? await options.getVisitorId() : undefined)
-    const trimmed = raw?.trim()
-    return trimmed ? trimmed : undefined
+  const resolveVisitorId = async (override?: string, signal?: AbortSignal): Promise<string | undefined> => {
+    try {
+      const raw = override ?? (options.getVisitorId ? await options.getVisitorId() : undefined)
+      const trimmed = raw?.trim()
+      return trimmed ? trimmed : undefined
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw toInboxError(error)
+    }
   }
 
-  const buildHeaders = async (hasBody: boolean): Promise<Headers> => {
-    const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-    const headers = new Headers(extra)
-    headers.set("Accept", "application/json")
-    if (hasBody) headers.set("Content-Type", "application/json")
-    if (options.getAccessToken) {
-      const token = await options.getAccessToken()
-      if (token && token.trim() !== "") {
-        headers.set("Authorization", `Bearer ${token.trim()}`)
+  const buildHeaders = async (
+    hasBody: boolean,
+    signal?: AbortSignal
+  ): Promise<{ headers: Headers; authenticated: boolean }> => {
+    try {
+      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
+      const headers = new Headers(extra)
+      headers.set("Accept", "application/json")
+      if (hasBody) headers.set("Content-Type", "application/json")
+      let authenticated = headers.has("Authorization")
+      if (options.getAccessToken) {
+        const token = await options.getAccessToken()
+        if (token && token.trim() !== "") {
+          headers.set("Authorization", `Bearer ${token.trim()}`)
+          authenticated = true
+        }
       }
+      return { headers, authenticated }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw toInboxError(error)
     }
-    return headers
   }
 
   const request = async <T>(
     method: string,
     path: string,
-    { signal, query, body }: { signal?: AbortSignal; query?: URLSearchParams; body?: unknown } = {}
+    {
+      signal,
+      query,
+      body,
+      visitorIdOverride,
+      sendVisitorHeader = false,
+      attachVisitorToBody = false,
+    }: {
+      signal?: AbortSignal
+      query?: URLSearchParams
+      body?: Record<string, unknown>
+      visitorIdOverride?: string
+      sendVisitorHeader?: boolean
+      attachVisitorToBody?: boolean
+    } = {}
   ): Promise<T> => {
-    const headers = await buildHeaders(body !== undefined)
+    const { headers, authenticated } = await buildHeaders(body !== undefined, signal)
+    let payload = body
+    if (!authenticated && (sendVisitorHeader || attachVisitorToBody)) {
+      const visitorId = await resolveVisitorId(visitorIdOverride, signal)
+      if (visitorId) {
+        if (sendVisitorHeader) headers.set("X-Visitor-Id", visitorId)
+        if (attachVisitorToBody && payload) payload = { ...payload, visitor_id: visitorId }
+      }
+    }
     const search = query?.toString()
     const url = base + path + (search ? `?${search}` : "")
     let res: Response
@@ -113,14 +150,14 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
         method,
         headers,
         signal,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: payload === undefined ? undefined : JSON.stringify(payload),
       })
     } catch (error) {
       if (signal?.aborted) throw error
       throw new InboxError(0, "network_error", error instanceof Error ? error.message : String(error))
     }
     if (!res.ok) throw await readInboxError(res)
-    return (await res.json()) as T
+    return readInboxJSON<T>(res)
   }
 
   return {
@@ -132,27 +169,28 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
         query.set("subject_type", listOpts.subject.type)
         query.set("subject_id", listOpts.subject.id)
       }
-      const visitorId = await resolveVisitorId(listOpts.visitorId)
-      if (visitorId) query.set("visitor_id", visitorId)
-      const data = await request<ListQuestionsResponse>("GET", "/questions", { signal, query })
+      const data = await request<ListQuestionsResponse>("GET", "/questions", {
+        signal,
+        query,
+        visitorIdOverride: listOpts.visitorId,
+        sendVisitorHeader: true,
+      })
       return data.questions ?? []
     },
 
     async getQuestion(questionId, signal) {
-      const query = new URLSearchParams()
-      const visitorId = await resolveVisitorId()
-      if (visitorId) query.set("visitor_id", visitorId)
-      return request<PollQuestion>("GET", `/questions/${encodeURIComponent(questionId)}`, { signal, query })
+      return request<PollQuestion>("GET", `/questions/${encodeURIComponent(questionId)}`, {
+        signal,
+        sendVisitorHeader: true,
+      })
     },
 
     async vote(questionId, optionIds, signal) {
       const ids = Array.isArray(optionIds) ? [...optionIds] : [optionIds]
-      const payload: Record<string, unknown> = { option_ids: ids }
-      const visitorId = await resolveVisitorId()
-      if (visitorId) payload.visitor_id = visitorId
       return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/vote`, {
         signal,
-        body: payload,
+        body: { option_ids: ids },
+        attachVisitorToBody: true,
       })
     },
   }

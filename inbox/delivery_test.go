@@ -889,3 +889,87 @@ func TestPerBrandFromAndGreeting(t *testing.T) {
 		t.Error("CRLF in Producer.From was accepted")
 	}
 }
+
+// With IgnoreStaleAfterOptIn enabled, an old unsubscribe link issued before
+// the user's latest marketing re-opt-in cannot forcibly clear the new opt-in,
+// while a link issued after the re-opt-in still unsubscribes.
+func TestUnsubscribeIgnoreStaleAfterOptIn(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	must(t, outbox.Migrate(ctx, pool, schema))
+	srv := smtptest.Start(t, smtptest.Options{})
+	server, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <billing@shop.example>"})
+	must(t, err)
+	mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"}})
+	must(t, err)
+	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: mail})
+	must(t, err)
+
+	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, users []string) (map[string]message.Recipient, error) {
+		found := map[string]message.Recipient{}
+		for _, u := range users {
+			if u == bob {
+				found[u] = message.Recipient{Email: "bob@example.com"}
+			}
+		}
+		return found, nil
+	})
+	billing := inbox.Producer{
+		Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
+		Visibility: notify.VisibilityTenant,
+		Rules:      map[string]inbox.Rule{offer: {Email: true, Marketing: true}},
+	}
+	s := mount(t, inbox.Config{
+		Pool: pool, Schema: schema, Producers: []inbox.Producer{billing}, Outbox: out, Contacts: contacts,
+		Unsubscribe: &inbox.Unsubscribe{
+			BaseURL:               unsubscribeAt,
+			Secrets:               []string{webhook.NewSecret()},
+			IgnoreStaleAfterOptIn: true,
+		},
+	}, map[string]inbox.Viewer{"bob": {Scope: "site", UserID: bob}})
+
+	store, err := s.inbox.Store("site")
+	must(t, err)
+	must(t, store.SetMarketing(ctx, bob, true))
+	pub := s.publisher("site", "billing")
+	publish(t, pub, offered(bob, "offer:old"))
+	_, err = out.Process(ctx)
+	must(t, err)
+	oldLink := strings.Trim(srv.Wait(t, 1, 5*time.Second)[0].Header.Get("List-Unsubscribe"), "<>")
+	oldLocal := s.url + strings.TrimPrefix(oldLink, unsubscribeAt)
+
+	post := func(target string) response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "POST", target, strings.NewReader(url.Values{"List-Unsubscribe": {"One-Click"}}.Encode()))
+		must(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return s.do(req)
+	}
+
+	// Unsubscribe with old link, then re-opt-in after a brief tick so marketing_set_at > oldLink issuedAt.
+	post(oldLocal).want(t, http.StatusOK, "")
+	time.Sleep(2 * time.Millisecond)
+	must(t, store.SetMarketing(ctx, bob, true))
+
+	// Replaying the stale old link must leave bob opted in.
+	post(oldLocal).want(t, http.StatusOK, "")
+	c, err := store.Marketing(ctx, bob)
+	must(t, err)
+	if !c.OptedIn {
+		t.Fatal("stale unsubscribe link cleared newer marketing re-opt-in")
+	}
+
+	// A fresh link issued after re-opt-in unsubscribes normally.
+	time.Sleep(2 * time.Millisecond)
+	publish(t, pub, offered(bob, "offer:new"))
+	_, err = out.Process(ctx)
+	must(t, err)
+	newLink := strings.Trim(srv.Wait(t, 2, 5*time.Second)[1].Header.Get("List-Unsubscribe"), "<>")
+	newLocal := s.url + strings.TrimPrefix(newLink, unsubscribeAt)
+	post(newLocal).want(t, http.StatusOK, "")
+	c, err = store.Marketing(ctx, bob)
+	must(t, err)
+	if c.OptedIn {
+		t.Fatal("fresh unsubscribe link failed to unsubscribe after re-opt-in")
+	}
+}

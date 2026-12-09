@@ -114,7 +114,7 @@ func (a *smsSenderAdapter) Send(ctx context.Context, m message.Message) error {
 		return message.ErrNoAddress
 	}
 	if !ValidE164(to) {
-		return fmt.Errorf("%w: %q", ErrInvalidPhone, to)
+		return ErrInvalidPhone
 	}
 	if err := m.Validate(); err != nil {
 		return err

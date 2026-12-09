@@ -68,7 +68,7 @@ func TestHandlerEventsBrowserKindsAndCacheControl(t *testing.T) {
 	for _, kind := range BrowserEventKinds {
 		rr := postJSON(h, "/events", map[string]any{
 			"kind":        kind,
-			"visitor_id":  "vis-abc",
+			"visitor_id":  "visitor-token-abc123",
 			"signed_in":   false,
 			"path":        "/pricing",
 			"product_key": "pro",
@@ -99,7 +99,7 @@ func TestHandlerRejectsBillingKindsEmptyIdentityAndUnknownFields(t *testing.T) {
 	for _, kind := range BillingEventKinds {
 		rr := postJSON(h, "/events", map[string]any{
 			"kind":       kind,
-			"visitor_id": "vis-abc",
+			"visitor_id": "visitor-token-abc123",
 		})
 		if rr.Code != http.StatusBadRequest {
 			t.Errorf("billing kind %s: status = %d, want 400", kind, rr.Code)
@@ -117,10 +117,29 @@ func TestHandlerRejectsBillingKindsEmptyIdentityAndUnknownFields(t *testing.T) {
 		t.Fatalf("empty identity: status = %d, want 400", rr.Code)
 	}
 
+	// Short / predictable visitor_id rejected with 400.
+	rr = postJSON(h, "/events", map[string]any{
+		"kind":       KindPageViewed,
+		"visitor_id": "1",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("short visitor_id: status = %d, want 400", rr.Code)
+	}
+
+	// Browser-supplied checkout_session_id rejected with 400.
+	rr = postJSON(h, "/events", map[string]any{
+		"kind":                KindPageViewed,
+		"visitor_id":          "visitor-token-abc123",
+		"checkout_session_id": "cs_spoofed_123",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("browser checkout_session_id: status = %d, want 400", rr.Code)
+	}
+
 	// Unknown / raw IP top-level field rejected by DisallowUnknownFields.
 	rr = postJSON(h, "/events", map[string]any{
 		"kind":       KindPageViewed,
-		"visitor_id": "vis-abc",
+		"visitor_id": "visitor-token-abc123",
 		"ip":         "203.0.113.1",
 	})
 	if rr.Code != http.StatusBadRequest {
@@ -130,7 +149,7 @@ func TestHandlerRejectsBillingKindsEmptyIdentityAndUnknownFields(t *testing.T) {
 	// Raw IP inside properties rejected by Validate.
 	rr = postJSON(h, "/events", map[string]any{
 		"kind":       KindPageViewed,
-		"visitor_id": "vis-abc",
+		"visitor_id": "visitor-token-abc123",
 		"properties": map[string]any{"client_ip": "203.0.113.1"},
 	})
 	if rr.Code != http.StatusBadRequest {
@@ -150,7 +169,7 @@ func TestHandlerIdentifyRequiresAuth(t *testing.T) {
 	})
 
 	// Anonymous viewer rejected with 401.
-	rr := postJSON(h, "/identify", map[string]any{"visitor_id": "vis-1"})
+	rr := postJSON(h, "/identify", map[string]any{"visitor_id": "visitor-token-0001"})
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous identify: status = %d, want 401", rr.Code)
 	}
@@ -165,15 +184,56 @@ func TestHandlerIdentifyRequiresAuth(t *testing.T) {
 		t.Fatalf("empty visitor_id: status = %d, want 400", rr.Code)
 	}
 
-	// Signed-in user with visitor_id succeeds with 204 No Content.
+	// Signed-in user with short visitor_id rejected with 400.
 	rr = postJSON(h, "/identify", map[string]any{"visitor_id": "vis-1"})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("short visitor_id on identify: status = %d, want 400", rr.Code)
+	}
+
+	// Signed-in user with high-entropy visitor_id succeeds with 204 No Content.
+	rr = postJSON(h, "/identify", map[string]any{"visitor_id": "visitor-token-0001"})
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("authenticated identify: status = %d, want 204, body = %s", rr.Code, rr.Body.String())
 	}
 	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", cc)
 	}
-	if len(rec.identified) != 1 || rec.identified[0].user != testUserA || rec.identified[0].visitor != "vis-1" {
+	if len(rec.identified) != 1 || rec.identified[0].user != testUserA || rec.identified[0].visitor != "visitor-token-0001" {
 		t.Fatalf("unexpected identify calls: %+v", rec.identified)
+	}
+}
+
+func TestHandlerDerivesSignedInStrictlyServerSide(t *testing.T) {
+	rec := &stubRecorder{}
+	var currentUser string
+	h := Handler(rec, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-main", UserID: currentUser}, nil
+	})
+
+	// Anonymous caller trying to spoof signed_in: true is recorded as SignedIn=false.
+	rr := postJSON(h, "/events", map[string]any{
+		"kind":       KindPageViewed,
+		"visitor_id": "visitor-token-spoof-1",
+		"signed_in":  true,
+	})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("anonymous event with signed_in=true: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rec.recorded[0].SignedIn {
+		t.Fatal("anonymous caller spoofed signed_in=true")
+	}
+
+	// Signed-in caller passing signed_in: false is recorded as SignedIn=true.
+	currentUser = testUserA
+	rr = postJSON(h, "/events", map[string]any{
+		"kind":       KindPageViewed,
+		"visitor_id": "visitor-token-spoof-1",
+		"signed_in":  false,
+	})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("authenticated event with signed_in=false: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if !rec.recorded[1].SignedIn {
+		t.Fatal("authenticated caller had signed_in overridden to false")
 	}
 }

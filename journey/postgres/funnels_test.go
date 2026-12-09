@@ -184,10 +184,10 @@ func TestEvaluateTwoDistinctSavedFunnels(t *testing.T) {
 	}
 
 	// 1. Alice (anonymous -> identified): completes BOTH subscribe-flow AND signup-flow!
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, VisitorToken: "v-alice", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(1 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-alice", Path: "/subscribe", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "v-alice", SignedIn: false})
-	_, err = s.Identify(t.Context(), "site-a", "v-alice", alice)
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0, Kind: journey.KindPageViewed, VisitorToken: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(1 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-alice-funnel-1", Path: "/subscribe", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(2 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-alice-funnel-1", SignedIn: false})
+	_, err = s.Identify(t.Context(), "site-a", "visitor-alice-funnel-1", alice)
 	check(t, err)
 	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(3 * time.Minute), Kind: journey.KindAuthCompleted, UserID: alice, SignedIn: true})
 	_, err = s.IngestBillingEvent(t.Context(), journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(4 * time.Minute), Kind: journey.KindCheckoutPaid, UserID: alice, ExternalID: "evt_paid_alice", SignedIn: true})
@@ -201,21 +201,21 @@ func TestEvaluateTwoDistinctSavedFunnels(t *testing.T) {
 
 	// 3. Anonymous visitor v-anon-auth: visits /subscribe, clicks buy_clicked (anon), starts auth, drops before auth_completed.
 	// subscribe-flow: steps 0, 1; signup-flow: steps 0, 1.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "v-anon-auth", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(21 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-anon-auth", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(22 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "v-anon-auth", SignedIn: false})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(20 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-anon-auth-001", Path: "/subscribe", SignedIn: false})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(21 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-anon-auth-001", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(22 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-anon-auth-001", SignedIn: false})
 
 	// 4. Anonymous visitor v-bounce: visits /subscribe and clicks a different CTA ("learn_more").
 	// subscribe-flow: step 0 only; signup-flow: 0.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(30 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "v-bounce", Path: "/subscribe", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(31 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-bounce", SignedIn: false, Properties: map[string]any{"cta": "learn_more"}})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(30 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-bounce-funnel1", Path: "/subscribe", SignedIn: false})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(31 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-bounce-funnel1", SignedIn: false, Properties: map[string]any{"cta": "learn_more"}})
 
 	// 5. Charlie (anon -> auth): clicked buy_clicked from /pricing (NOT /subscribe), started & completed auth.
 	// subscribe-flow: 0 (never visited /subscribe); signup-flow: steps 0, 1, 2.
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(40 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "v-charlie", Path: "/pricing", SignedIn: false})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(41 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "v-charlie", Path: "/pricing", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
-	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(42 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "v-charlie", SignedIn: false})
-	_, err = s.Identify(t.Context(), "site-a", "v-charlie", charlie)
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(40 * time.Minute), Kind: journey.KindPageViewed, VisitorToken: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(41 * time.Minute), Kind: journey.KindCTAClicked, VisitorToken: "visitor-charlie-funnel", Path: "/pricing", SignedIn: false, Properties: map[string]any{"cta": "buy_clicked"}})
+	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(42 * time.Minute), Kind: journey.KindAuthStarted, VisitorToken: "visitor-charlie-funnel", SignedIn: false})
+	_, err = s.Identify(t.Context(), "site-a", "visitor-charlie-funnel", charlie)
 	check(t, err)
 	rec(journey.EventInput{Scope: "site-a", OccurredAt: t0.Add(43 * time.Minute), Kind: journey.KindAuthCompleted, UserID: charlie, SignedIn: true})
 

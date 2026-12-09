@@ -262,7 +262,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	h := journey.Handler(recStore, JourneyIdentify(scope, trusted))
 
 	// Anonymous event from trusted proxy records visitor_id, country, and mobile device class.
-	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"vis-1","path":"/en/subscribe"}`))
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.RemoteAddr = "10.244.0.10:55555"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("CF-IPCountry", "jp")
@@ -277,7 +277,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	}
 
 	// Spoofed CF-IPCountry from untrusted peer is dropped.
-	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"vis-1","path":"/en/subscribe"}`))
+	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.RemoteAddr = "198.51.100.7:55555"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("CF-IPCountry", "jp")
@@ -291,7 +291,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	}
 
 	// Non-user credential (API key) never attributes event to a user.
-	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"vis-1","path":"/en/subscribe"}`))
+	req = httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"kind":"page_viewed","visitor_id":"visitor-token-0001","path":"/en/subscribe"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenAPIKey, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -304,7 +304,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	}
 
 	// Authenticated identify stitches visitor to user.
-	req = httptest.NewRequest(http.MethodPost, "/identify", strings.NewReader(`{"visitor_id":"vis-1"}`))
+	req = httptest.NewRequest(http.MethodPost, "/identify", strings.NewReader(`{"visitor_id":"visitor-token-0001"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenUser, UserID: userID}))
 	w = httptest.NewRecorder()
@@ -312,7 +312,7 @@ func TestJourneyIdentifyWithHandler(t *testing.T) {
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("authenticated POST /identify status = %d, want 204: %s", w.Code, w.Body.String())
 	}
-	if recStore.lastScope != scope || recStore.lastVisitor != "vis-1" || recStore.lastUserID != userID {
+	if recStore.lastScope != scope || recStore.lastVisitor != "visitor-token-0001" || recStore.lastUserID != userID {
 		t.Fatalf("unexpected identify args: scope=%q visitor=%q user=%q", recStore.lastScope, recStore.lastVisitor, recStore.lastUserID)
 	}
 }
