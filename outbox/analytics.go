@@ -23,6 +23,12 @@ const (
 	DefaultRecentFailuresLimit = 10
 	// MaxRecentFailuresLimit bounds SummaryOptions.RecentFailuresLimit.
 	MaxRecentFailuresLimit = 50
+	// MaxConversionEvents bounds the number of conversion event names accepted
+	// by Summary and GET /summary.
+	MaxConversionEvents = 20
+	// MaxSummaryRange bounds the maximum lookback window for Summary queries
+	// and GET /summary?range=all.
+	MaxSummaryRange = 365 * 24 * time.Hour
 )
 
 // DefaultConversionEvents are the journey event kinds or properties.event_type
@@ -161,8 +167,13 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 	if o.cfg.Scope == "" {
 		return Analytics{}, errors.New("outbox: a scope is required")
 	}
-	if !opts.Since.IsZero() && !opts.Before.IsZero() && !opts.Since.Before(opts.Before) {
-		return Analytics{}, fmt.Errorf("%w: since must be before before", ErrInvalid)
+	if !opts.Since.IsZero() && !opts.Before.IsZero() {
+		if !opts.Since.Before(opts.Before) {
+			return Analytics{}, fmt.Errorf("%w: since must be before before", ErrInvalid)
+		}
+		if opts.Before.Sub(opts.Since) > MaxSummaryRange {
+			return Analytics{}, fmt.Errorf("%w: time range must not exceed 365 days", ErrInvalid)
+		}
 	}
 	ch := strings.TrimSpace(opts.Channel)
 	if ch != "" && ch != ChannelEmail && ch != ChannelSMS {
@@ -513,6 +524,10 @@ LIMIT ` + limitArg
 		if err := frows.Scan(&f.Category, &f.Channel, &f.Error, &f.Count, &f.LastFailedAt); err != nil {
 			return Analytics{}, err
 		}
+		f.Error = sanitizeErrorText(f.Error)
+		if f.Error == "" {
+			f.Error = "failed"
+		}
 		out.RecentFailures = append(out.RecentFailures, f)
 	}
 	if err := frows.Err(); err != nil {
@@ -527,6 +542,9 @@ func normalizeConversionEvents(raw []string) ([]string, error) {
 		out := make([]string, len(DefaultConversionEvents))
 		copy(out, DefaultConversionEvents)
 		return out, nil
+	}
+	if len(raw) > MaxConversionEvents {
+		return nil, fmt.Errorf("%w: at most %d conversion events are allowed", ErrInvalid, MaxConversionEvents)
 	}
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))

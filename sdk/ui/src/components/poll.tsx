@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { rootProps, type InboxAppearance } from "../appearance.js"
 import { toInboxError, type InboxError } from "../client/errors.js"
 import type { PollQuestion, PollsClient } from "../polls.js"
@@ -105,19 +105,46 @@ export function Poll({ client, question: initialQuestion, questionId, onVoted, o
   const [selected, setSelected] = useState<string[]>(() => initialQuestion?.viewer_choices ?? [])
   const [editing, setEditing] = useState(false)
   const submitTask = useTask()
+  const { reset: resetSubmit } = submitTask
+  const onErrorRef = useRef(onError)
+  const onVotedRef = useRef(onVoted)
+  const voteControllerRef = useRef<AbortController | null>(null)
+  const activeQuestionIdRef = useRef<string | null>(initialQuestion?.id ?? questionId ?? null)
+
+  useEffect(() => {
+    onErrorRef.current = onError
+  }, [onError])
+
+  useEffect(() => {
+    onVotedRef.current = onVoted
+  }, [onVoted])
+
+  useEffect(() => {
+    return () => {
+      voteControllerRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     if (initialQuestion) {
+      voteControllerRef.current?.abort()
+      voteControllerRef.current = null
+      activeQuestionIdRef.current = initialQuestion.id
+      resetSubmit()
       setQuestion(initialQuestion)
       setSelected(initialQuestion.viewer_choices)
       setEditing(false)
       setLoading(false)
       setLoadError(null)
     }
-  }, [initialQuestion])
+  }, [initialQuestion, resetSubmit])
 
   useEffect(() => {
     if (initialQuestion || !questionId) return
+    voteControllerRef.current?.abort()
+    voteControllerRef.current = null
+    activeQuestionIdRef.current = questionId
+    resetSubmit()
     const controller = new AbortController()
     setLoading(true)
     setLoadError(null)
@@ -125,6 +152,7 @@ export function Poll({ client, question: initialQuestion, questionId, onVoted, o
       .getQuestion(questionId, controller.signal)
       .then((loaded) => {
         if (controller.signal.aborted) return
+        activeQuestionIdRef.current = loaded.id
         setQuestion(loaded)
         setSelected(loaded.viewer_choices)
         setEditing(false)
@@ -135,14 +163,14 @@ export function Poll({ client, question: initialQuestion, questionId, onVoted, o
         const normalized = toInboxError(err)
         setLoadError(normalized)
         setLoading(false)
-        onError?.(normalized)
+        onErrorRef.current?.(normalized)
       })
     return () => controller.abort()
-  }, [client, initialQuestion, questionId, onError])
+  }, [client, initialQuestion, questionId, resetSubmit])
 
   useEffect(() => {
-    if (submitTask.error) onError?.(submitTask.error)
-  }, [submitTask.error, onError])
+    if (submitTask.error) onErrorRef.current?.(submitTask.error)
+  }, [submitTask.error])
 
   const root = rootProps(appearance, className ? `uii-poll ${className}` : "uii-poll")
 
@@ -251,12 +279,27 @@ export function Poll({ client, question: initialQuestion, questionId, onVoted, o
       onSubmit={(event) => {
         event.preventDefault()
         if (selected.length === 0 || submitTask.busy) return
+        const targetQuestionId = question.id
+        const choices = [...selected]
+        const controller = new AbortController()
+        voteControllerRef.current?.abort()
+        voteControllerRef.current = controller
         void submitTask.run(async () => {
-          const updated = await client.vote(question.id, selected)
-          setQuestion(updated)
-          setSelected(updated.viewer_choices)
-          setEditing(false)
-          onVoted?.(updated)
+          try {
+            const updated = await client.vote(targetQuestionId, choices, controller.signal)
+            if (controller.signal.aborted || activeQuestionIdRef.current !== targetQuestionId) return
+            setQuestion(updated)
+            setSelected(updated.viewer_choices)
+            setEditing(false)
+            onVotedRef.current?.(updated)
+          } catch (err) {
+            if (controller.signal.aborted || activeQuestionIdRef.current !== targetQuestionId) return
+            throw err
+          } finally {
+            if (voteControllerRef.current === controller) {
+              voteControllerRef.current = null
+            }
+          }
         })
       }}
     >

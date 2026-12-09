@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { rootProps, type InboxAppearance } from "../appearance.js"
 import type {
   EmailAnalyticsChannel,
@@ -226,9 +226,13 @@ export function EmailAnalyticsDashboard({
     conversionEvents,
   })
 
+  const onErrorRef = useRef(onError)
   useEffect(() => {
-    if (error) onError?.(error)
-  }, [error, onError])
+    onErrorRef.current = onError
+  }, [onError])
+  useEffect(() => {
+    if (error) onErrorRef.current?.(error)
+  }, [error])
 
   const root = rootProps(appearance, ["uii-analytics", className].filter(Boolean).join(" "))
   const showChannelBadge = useMemo(() => {

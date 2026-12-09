@@ -162,7 +162,8 @@ func TestSMSOptInDeliverySkipsAndErasure(t *testing.T) {
 	publish(t, pub, longNotice(alice, "sub:withdrawn"))
 	withdraw(t, pub, withdrawal(alice, "sub:withdrawn"))
 
-	// Notice with SMS > 160 chars and no concise override is rejected as hnotify.ErrInvalid.
+	// Oversized SMS for one recipient is isolated (logged & skipped) without
+	// poisoning the batch transaction for other recipients or dropping in-app notices/emails.
 	tooLongSMS := hnotify.Publication{
 		RecipientID: alice,
 		ID:          "sub:too-long",
@@ -171,17 +172,16 @@ func TestSMSOptInDeliverySkipsAndErasure(t *testing.T) {
 		CreatedAt:   time.Now(),
 		Data:        json.RawMessage(`{"title":"Payment failed","body":"` + strings.Repeat("x", 180) + `"}`),
 	}
-	if err := pub.Publish(ctx, []hnotify.Publication{tooLongSMS}, nil); !errors.Is(err, hnotify.ErrInvalid) {
-		t.Fatalf("oversized SMS publish error = %v, want ErrInvalid", err)
-	}
+	goodInSameBatch := longNotice(bob, "sub:bob-alongside")
+	must(t, pub.Publish(ctx, []hnotify.Publication{tooLongSMS, goodInSameBatch}))
 
-	// Process sends 4 emails (alice, bob, carol, dave) + 1 SMS (alice only).
+	// Process sends 6 emails (alice, bob, carol, dave + too-long alice + bob-alongside) + 1 SMS (alice's valid notice only).
 	n, err := out.Process(ctx)
 	must(t, err)
-	if n != 5 {
-		t.Fatalf("claimed %d, want 5 (4 emails + 1 verified SMS)", n)
+	if n != 7 {
+		t.Fatalf("claimed %d, want 7 (6 emails + 1 verified valid SMS)", n)
 	}
-	srv.Wait(t, 4, 5*time.Second)
+	srv.Wait(t, 6, 5*time.Second)
 	gotSMS := sms.messages()
 	if len(gotSMS) != 1 {
 		t.Fatalf("sent %d SMS, want 1: %+v", len(gotSMS), gotSMS)

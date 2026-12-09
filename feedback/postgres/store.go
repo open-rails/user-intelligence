@@ -199,9 +199,9 @@ func fingerprint(o feedback.ListOptions) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-// EraseCustomerTx blanks the text of every answer the customer gave in this
-// scope and stamps erased_at, in the host's account erasure. The rows stay
-// without the words.
+// EraseCustomerTx blanks the text and clears the subject reference of every
+// answer the customer gave in this scope and stamps erased_at, in the host's
+// account erasure. The rows stay without the words or subject metadata.
 func (s *Store) EraseCustomerTx(ctx context.Context, tx pgx.Tx, customerID string) error {
 	if tx == nil {
 		return fmt.Errorf("%w: transaction required", feedback.ErrInvalid)
@@ -210,6 +210,6 @@ func (s *Store) EraseCustomerTx(ctx context.Context, tx pgx.Tx, customerID strin
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET text='',erased_at=now() WHERE scope=$1 AND customer_id=$2 AND erased_at IS NULL`, s.scope, id)
+	_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET text='',subject_system=NULL,subject_type=NULL,subject_id=NULL,erased_at=coalesce(erased_at,now()) WHERE scope=$1 AND customer_id=$2 AND (erased_at IS NULL OR subject_id IS NOT NULL)`, s.scope, id)
 	return err
 }

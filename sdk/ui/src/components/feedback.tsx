@@ -35,9 +35,13 @@ export function FeedbackBox({ client, prompt, subject, onSubmitted, onError, app
   const [sent, setSent] = useState(false)
   const send = useTask()
   const thanks = useRef<HTMLParagraphElement>(null)
+  const onErrorRef = useRef(onError)
   useEffect(() => {
-    if (send.error) onError?.(send.error)
-  }, [send.error, onError])
+    onErrorRef.current = onError
+  }, [onError])
+  useEffect(() => {
+    if (send.error) onErrorRef.current?.(send.error)
+  }, [send.error])
   // The send button is gone; the thanks take its focus.
   useEffect(() => {
     if (sent) thanks.current?.focus()

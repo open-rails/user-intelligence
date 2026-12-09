@@ -86,35 +86,83 @@ test("createPollsClient lists questions with filters, loads one question, and su
   assert.equal(listed[0]?.id, sampleQuestion.id)
   assert.equal(
     calls[0]?.url,
-    "/api/polls/questions?language=en&subject_system=contentkit&subject_type=post&subject_id=post_42&visitor_id=vis-anon-1"
+    "/api/polls/questions?language=en&subject_system=contentkit&subject_type=post&subject_id=post_42"
   )
   assert.equal(calls[0]?.headers.get("Authorization"), null)
+  assert.equal(calls[0]?.headers.get("X-Visitor-Id"), "vis-anon-1")
 
+  // Anonymous getQuestion sends X-Visitor-Id header and never puts visitor_id in the URL.
+  const anonLoaded = await client.getQuestion(sampleQuestion.id)
+  assert.equal(anonLoaded.total_voters, 2)
+  assert.equal(calls[1]?.url, `/api/polls/questions/${sampleQuestion.id}`)
+  assert.equal(calls[1]?.headers.get("X-Visitor-Id"), "vis-anon-1")
+
+  // Anonymous vote sends visitor_id in the JSON body.
+  await client.vote(sampleQuestion.id, ["0193a6f2-0000-7000-8000-000000000011"])
+  assert.deepEqual(calls[2]?.body, {
+    option_ids: ["0193a6f2-0000-7000-8000-000000000011"],
+    visitor_id: "vis-anon-1",
+  })
+
+  // Signed-in requests omit X-Visitor-Id header and omit visitor_id from URL and vote body.
   token = "jwt-123"
   const loaded = await client.getQuestion(sampleQuestion.id)
   assert.equal(loaded.total_voters, 2)
-  assert.equal(calls[1]?.url, `/api/polls/questions/${sampleQuestion.id}?visitor_id=vis-anon-1`)
-  assert.equal(calls[1]?.headers.get("Authorization"), "Bearer jwt-123")
+  assert.equal(calls[3]?.url, `/api/polls/questions/${sampleQuestion.id}`)
+  assert.equal(calls[3]?.headers.get("Authorization"), "Bearer jwt-123")
+  assert.equal(calls[3]?.headers.get("X-Visitor-Id"), null)
 
   const votedMulti = await client.vote(sampleQuestion.id, [
     "0193a6f2-0000-7000-8000-000000000011",
     "0193a6f2-0000-7000-8000-000000000012",
   ])
   assert.equal(votedMulti.id, sampleQuestion.id)
-  assert.equal(calls[2]?.method, "POST")
-  assert.equal(calls[2]?.url, `/api/polls/questions/${sampleQuestion.id}/vote`)
-  assert.equal(calls[2]?.headers.get("Content-Type"), "application/json")
-  assert.deepEqual(calls[2]?.body, {
+  assert.equal(calls[4]?.method, "POST")
+  assert.equal(calls[4]?.url, `/api/polls/questions/${sampleQuestion.id}/vote`)
+  assert.equal(calls[4]?.headers.get("Content-Type"), "application/json")
+  assert.equal(calls[4]?.headers.get("X-Visitor-Id"), null)
+  assert.deepEqual(calls[4]?.body, {
     option_ids: ["0193a6f2-0000-7000-8000-000000000011", "0193a6f2-0000-7000-8000-000000000012"],
-    visitor_id: "vis-anon-1",
   })
 
   // Single string optionId is normalized to option_ids: [id].
   await client.vote(sampleQuestion.id, "0193a6f2-0000-7000-8000-000000000011")
-  assert.deepEqual(calls[3]?.body, {
+  assert.deepEqual(calls[5]?.body, {
     option_ids: ["0193a6f2-0000-7000-8000-000000000011"],
-    visitor_id: "vis-anon-1",
   })
+})
+
+test("createPollsClient wraps non-JSON 2xx responses and token/header provider errors as InboxError", async () => {
+  const htmlClient = createPollsClient({
+    baseUrl: "/api/polls",
+    fetch: async () => new Response("<html>proxy error</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+  })
+  await assert.rejects(
+    () => htmlClient.getQuestion(sampleQuestion.id),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 200)
+      assert.equal(err.code, "invalid_response")
+      return true
+    }
+  )
+
+  const tokenFailClient = createPollsClient({
+    baseUrl: "/api/polls",
+    getAccessToken: async () => {
+      throw new Error("token refresh failed")
+    },
+    fetch: async () => Response.json(sampleQuestion),
+  })
+  await assert.rejects(
+    () => tokenFailClient.getQuestion(sampleQuestion.id),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 0)
+      assert.equal(err.message, "token refresh failed")
+      return true
+    }
+  )
 })
 
 test("createPollsClient surfaces structured poll errors and network errors as InboxError", async () => {

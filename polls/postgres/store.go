@@ -234,21 +234,32 @@ func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewe
 		return polls.Question{}, err
 	}
 
-	q, err := scanQuestion(s.pool.QueryRow(ctx,
-		`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL`,
-		scope, qid,
-	))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return polls.Question{}, polls.ErrNotFound
-	}
+	var result polls.Question
+	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	}, func(tx pgx.Tx) error {
+		q, err := scanQuestion(tx.QueryRow(ctx,
+			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL`,
+			scope, qid,
+		))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return polls.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("polls: get question: %w", err)
+		}
+		list := []polls.Question{q}
+		if err := s.hydrateQuestions(ctx, tx, scope, list, uid, vhash); err != nil {
+			return err
+		}
+		result = list[0]
+		return nil
+	})
 	if err != nil {
-		return polls.Question{}, fmt.Errorf("polls: get question: %w", err)
-	}
-	list := []polls.Question{q}
-	if err := s.hydrateQuestions(ctx, s.pool, scope, list, uid, vhash); err != nil {
 		return polls.Question{}, err
 	}
-	return list[0], nil
+	return result, nil
 }
 
 // ListQuestions lists questions in scope ordered newest live_at first,
@@ -300,23 +311,31 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 			` AND subject_id=` + arg(subj.ID)
 	}
 
-	rows, err := s.pool.Query(ctx,
-		`SELECT `+questionColumns+` FROM `+s.questions+` WHERE `+where+` ORDER BY live_at DESC, id DESC LIMIT `+arg(limit),
-		args...,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("polls: list questions: %w", err)
-	}
-	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (polls.Question, error) {
-		return scanQuestion(row)
+	var out []polls.Question
+	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx,
+			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE `+where+` ORDER BY live_at DESC, id DESC LIMIT `+arg(limit),
+			args...,
+		)
+		if err != nil {
+			return fmt.Errorf("polls: list questions: %w", err)
+		}
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (polls.Question, error) {
+			return scanQuestion(row)
+		})
+		if err != nil {
+			return fmt.Errorf("polls: list questions scan: %w", err)
+		}
+		if len(out) == 0 {
+			out = []polls.Question{}
+			return nil
+		}
+		return s.hydrateQuestions(ctx, tx, scope, out, uid, vhash)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("polls: list questions scan: %w", err)
-	}
-	if len(out) == 0 {
-		return []polls.Question{}, nil
-	}
-	if err := s.hydrateQuestions(ctx, s.pool, scope, out, uid, vhash); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -555,6 +574,89 @@ WHERE q.scope = $1 AND q.id = d.question_id`,
 		scope, uid, lockedIDs,
 	); err != nil {
 		return fmt.Errorf("polls: erase votes: %w", err)
+	}
+	return nil
+}
+
+// EraseVisitorHashesTx atomically deletes anonymous pre-login poll votes
+// matching any of hashes (32-byte SHA-256 digests from polls.HashVisitor) in
+// scope and decrements the affected questions' total_voters and options'
+// vote_count inside the host's account-erasure transaction.
+func (s *Store) EraseVisitorHashesTx(ctx context.Context, tx pgx.Tx, scope string, hashes [][]byte) error {
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", polls.ErrInvalid)
+	}
+	scope, err := polls.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	unique := make([][]byte, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 32 {
+			return fmt.Errorf("%w: visitor hash must be 32 bytes", polls.ErrInvalid)
+		}
+		key := string(h)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cp := make([]byte, 32)
+		copy(cp, h)
+		unique = append(unique, cp)
+	}
+
+	// Lock affected questions in canonical ID order first so concurrent Vote
+	// and erasure transactions never invert lock acquisition order.
+	lockRows, err := tx.Query(ctx,
+		`SELECT id::text FROM `+s.questions+`
+WHERE scope = $1
+  AND id IN (SELECT DISTINCT question_id FROM `+s.votes+` WHERE scope = $1 AND visitor_hash = ANY($2::bytea[]))
+ORDER BY id ASC
+FOR NO KEY UPDATE`,
+		scope, unique,
+	)
+	if err != nil {
+		return fmt.Errorf("polls: lock questions for visitor erasure: %w", err)
+	}
+	lockedIDs, err := pgx.CollectRows(lockRows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("polls: lock questions rows: %w", err)
+	}
+	if len(lockedIDs) == 0 {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx,
+		`WITH deleted AS (
+	DELETE FROM `+s.votes+`
+	WHERE scope = $1 AND visitor_hash = ANY($2::bytea[]) AND question_id = ANY($3::uuid[])
+	RETURNING question_id, option_id, visitor_hash
+),
+opt_dec AS (
+	UPDATE `+s.options+` o
+	SET vote_count = o.vote_count - d.cnt
+	FROM (
+		SELECT option_id, count(*)::bigint AS cnt
+		FROM deleted
+		GROUP BY option_id
+	) d
+	WHERE o.scope = $1 AND o.id = d.option_id
+)
+UPDATE `+s.questions+` q
+SET total_voters = q.total_voters - d.voters
+FROM (
+	SELECT question_id, count(DISTINCT visitor_hash)::bigint AS voters
+	FROM deleted
+	GROUP BY question_id
+) d
+WHERE q.scope = $1 AND q.id = d.question_id`,
+		scope, unique, lockedIDs,
+	); err != nil {
+		return fmt.Errorf("polls: erase visitor votes: %w", err)
 	}
 	return nil
 }

@@ -167,28 +167,37 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "kind must be one of page_viewed, cta_clicked, auth_started, auth_completed")
 		return
 	}
+	if strings.TrimSpace(req.CheckoutSessionID) != "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "checkout_session_id is server-only")
+		return
+	}
 	visitorID := strings.TrimSpace(req.VisitorID)
 	if v.UserID == "" && visitorID == "" {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "event requires authenticated user or visitor_id")
 		return
 	}
-	signedIn := v.UserID != ""
-	if req.SignedIn != nil {
-		signedIn = *req.SignedIn
+	if visitorID != "" {
+		var err error
+		visitorID, err = ValidateVisitorToken(visitorID)
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
 	}
+	// SignedIn is derived strictly server-side from verified authentication.
+	signedIn := v.UserID != ""
 	ev, err := h.store.Record(r.Context(), EventInput{
-		Scope:             v.Scope,
-		Kind:              req.Kind,
-		UserID:            v.UserID,
-		VisitorToken:      visitorID,
-		SignedIn:          signedIn,
-		Country:           v.Country,
-		DeviceClass:       v.DeviceClass,
-		Path:              req.Path,
-		ProductKey:        req.ProductKey,
-		CheckoutSessionID: req.CheckoutSessionID,
-		Attribution:       req.Attribution,
-		Properties:        req.Properties,
+		Scope:        v.Scope,
+		Kind:         req.Kind,
+		UserID:       v.UserID,
+		VisitorToken: visitorID,
+		SignedIn:     signedIn,
+		Country:      v.Country,
+		DeviceClass:  v.DeviceClass,
+		Path:         req.Path,
+		ProductKey:   req.ProductKey,
+		Attribution:  req.Attribution,
+		Properties:   req.Properties,
 	})
 	if err != nil {
 		h.fail(w, r, err)
@@ -220,6 +229,11 @@ func (h *httpHandler) identifyVisitor(w http.ResponseWriter, r *http.Request) {
 	visitorID := strings.TrimSpace(req.VisitorID)
 	if visitorID == "" {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "visitor_id is required")
+		return
+	}
+	visitorID, err := ValidateVisitorToken(visitorID)
+	if err != nil {
+		h.fail(w, r, err)
 		return
 	}
 	if _, err := h.store.Identify(r.Context(), v.Scope, visitorID, v.UserID); err != nil {

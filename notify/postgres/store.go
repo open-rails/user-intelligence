@@ -350,6 +350,26 @@ func (s *Store) TransitionTx(ctx context.Context, tx pgx.Tx, r notify.Recipient,
 	return scan(tx.QueryRow(ctx, `UPDATE `+s.table+` SET status=$5,resolved_at=CASE WHEN $5='open' THEN NULL ELSE clock_timestamp() END,updated_at=clock_timestamp(),revision=revision+1 WHERE scope=$1 AND audience=$2 AND recipient=$3 AND id=$4 RETURNING `+columns, s.scope, r.Audience, r.ID, id, status))
 }
 
+// CheckNotErasedTx locks r's recipient row in tx and returns
+// notify.ErrRecipientErased if r has been permanently erased in this scope.
+func (s *Store) CheckNotErasedTx(ctx context.Context, tx pgx.Tx, r notify.Recipient) error {
+	if tx == nil {
+		return fmt.Errorf("%w: transaction required", hnotify.ErrInvalid)
+	}
+	r, err := notify.ValidateRecipient(r)
+	if err != nil {
+		return err
+	}
+	h, err := s.lock(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if h.erased {
+		return notify.ErrRecipientErased
+	}
+	return nil
+}
+
 // EraseRecipient deletes an inbox, clears marketing consent and permanently
 // fences delayed publications. This is account erasure, not the operation for
 // dismissing one item.

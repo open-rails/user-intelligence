@@ -1,4 +1,4 @@
-import { InboxError, readInboxError } from "./client/errors.js"
+import { InboxError, readInboxError, readInboxJSON, toInboxError } from "./client/errors.js"
 
 /** Supported preset lookback ranges for the email analytics summary endpoint. */
 export type EmailAnalyticsRange = "7d" | "30d" | "90d" | "all"
@@ -104,17 +104,22 @@ export function createEmailAnalyticsClient(options: EmailAnalyticsClientOptions)
     for (const listener of listeners) listener()
   }
 
-  const buildHeaders = async (): Promise<Headers> => {
-    const extra = typeof options.headers === "function" ? await options.headers() : options.headers
-    const headers = new Headers(extra)
-    headers.set("Accept", "application/json")
-    if (options.getAccessToken) {
-      const token = await options.getAccessToken()
-      if (token && token.trim() !== "") {
-        headers.set("Authorization", `Bearer ${token.trim()}`)
+  const buildHeaders = async (signal?: AbortSignal): Promise<Headers> => {
+    try {
+      const extra = typeof options.headers === "function" ? await options.headers() : options.headers
+      const headers = new Headers(extra)
+      headers.set("Accept", "application/json")
+      if (options.getAccessToken) {
+        const token = await options.getAccessToken()
+        if (token && token.trim() !== "") {
+          headers.set("Authorization", `Bearer ${token.trim()}`)
+        }
       }
+      return headers
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw toInboxError(error)
     }
-    return headers
   }
 
   return {
@@ -136,7 +141,7 @@ export function createEmailAnalyticsClient(options: EmailAnalyticsClientOptions)
       }
       const search = query.toString()
       const url = `${base}/summary${search ? `?${search}` : ""}`
-      const headers = await buildHeaders()
+      const headers = await buildHeaders(signal)
       let res: Response
       try {
         res = await send(url, { method: "GET", headers, signal })
@@ -145,7 +150,7 @@ export function createEmailAnalyticsClient(options: EmailAnalyticsClientOptions)
         throw new InboxError(0, "network_error", error instanceof Error ? error.message : String(error))
       }
       if (!res.ok) throw await readInboxError(res)
-      return (await res.json()) as EmailAnalyticsSummary
+      return readInboxJSON<EmailAnalyticsSummary>(res)
     },
     subscribe(listener) {
       listeners.add(listener)

@@ -164,9 +164,14 @@ func TestEraseUserBlanksFeedback(t *testing.T) {
 		t.Fatalf("erasure removed rows: %+v", erased)
 	}
 	for _, a := range erased {
-		if a.Text != "" || a.ErasedAt == nil || a.Prompt != "cancellation" || a.Subject == nil || *a.Subject != subscription {
+		if a.Text != "" || a.ErasedAt == nil || a.Prompt != "cancellation" || a.Subject != nil {
 			t.Fatalf("erased answer %+v", a)
 		}
+	}
+	// An erased user's late feedback submission is fenced with 403 forbidden.
+	s.call("POST", "/me/feedback", "alice", cancellation("Late feedback after erasure.")).want(t, http.StatusForbidden, inbox.CodeForbidden)
+	if afterFence := answers(t, s.inbox, "tenant-a", feedback.ListOptions{CustomerID: alice}); len(afterFence) != 2 {
+		t.Fatalf("erased user recorded new feedback after erasure: %+v", afterFence)
 	}
 	if got := texts(answers(t, s.inbox, "tenant-a", feedback.ListOptions{CustomerID: bob})); !slices.Equal(got, []string{"Found another site."}) {
 		t.Fatalf("bob's answers: %q", got)
