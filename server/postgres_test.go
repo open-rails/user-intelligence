@@ -105,7 +105,7 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 		t.Fatalf("POST behavior identify = %d", resp.StatusCode)
 	}
 
-	// 3. Seed funnel event into unified behavior stream and evaluate funnel.
+	// 3. Seed funnel events into unified behavior stream and evaluate a 2-step funnel.
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
 		"event":        "page_viewed",
 		"anonymous_id": visitorTok,
@@ -113,11 +113,21 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST funnel behavior event = %d", resp.StatusCode)
+		t.Fatalf("POST funnel page_viewed event = %d", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/behavior/events", testIngestKey, nil, map[string]any{
+		"event":        "cta_clicked",
+		"anonymous_id": visitorTok,
+		"path":         "/pricing",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST funnel cta_clicked event = %d", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/journey/funnels", testAdminKey, nil, map[string]any{
 		"steps": []map[string]any{
 			{"name": "Pricing", "event": "page_viewed", "path": "/pricing"},
+			{"name": "CTA", "event": "cta_clicked"},
 		},
 	})
 	if resp.StatusCode != http.StatusOK {
@@ -130,8 +140,8 @@ func TestPostgresStandaloneLifecycleAndAtomicErasure(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&funnelOut)
 	resp.Body.Close()
-	if len(funnelOut.Steps) != 1 || funnelOut.Steps[0].Actors != 1 {
-		t.Fatalf("expected 1 funnel actor before erasure, got %+v", funnelOut)
+	if len(funnelOut.Steps) != 2 || funnelOut.Steps[0].Actors != 1 || funnelOut.Steps[1].Actors != 1 {
+		t.Fatalf("expected 1 funnel actor across both steps before erasure, got %+v", funnelOut)
 	}
 
 	// 4. Seed feedback.
