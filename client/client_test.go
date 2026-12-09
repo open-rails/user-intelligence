@@ -14,11 +14,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/feedback"
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/recommend"
 	"github.com/open-rails/user-intelligence/server"
 )
 
@@ -35,6 +37,7 @@ type wireStore struct {
 	erased    map[string]bool
 	behavior  []behavior.Event
 	behLinks  map[string]string
+	catalog   map[string]catalog.Item
 	feedback  []feedback.Answer
 	journey   []journey.Event
 	questions map[string]polls.Question
@@ -46,6 +49,7 @@ func newWireStore() *wireStore {
 		profiles:  map[string]profiles.Profile{},
 		erased:    map[string]bool{},
 		behLinks:  map[string]string{},
+		catalog:   map[string]catalog.Item{},
 		questions: map[string]polls.Question{},
 		votes:     map[string]map[string][]string{},
 	}
@@ -213,6 +217,90 @@ func (w *wireStore) RecentSubjects(_ context.Context, scope, userID, _ string, _
 	return out, nil
 }
 
+func (w *wireStore) ListByVisitor(_ context.Context, scope, visitorToken string, _ behavior.ListOptions) ([]behavior.Event, error) {
+	h := behavior.HashVisitor(scope, visitorToken)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(w.behavior) - 1; i >= 0; i-- {
+		ev := w.behavior[i]
+		if ev.Scope == scope && bytes.Equal(ev.VisitorHash, h) {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+func (w *wireStore) ListSubjectEvents(_ context.Context, scope string, _ behavior.ListOptions) ([]behavior.Event, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := []behavior.Event{}
+	for i := len(w.behavior) - 1; i >= 0; i-- {
+		ev := w.behavior[i]
+		if ev.Scope == scope && ev.Subject != nil {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+type wireCatalog struct{ w *wireStore }
+
+func (c wireCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	for _, it := range items {
+		v, err := catalog.ValidateItem(it)
+		if err != nil {
+			return err
+		}
+		v.Scope = scope
+		c.w.catalog[scope+"|"+v.System+"|"+v.Kind+"|"+v.ID] = v
+	}
+	return nil
+}
+
+func (c wireCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	for _, r := range refs {
+		delete(c.w.catalog, scope+"|"+r.System+"|"+r.Kind+"|"+r.ID)
+	}
+	return nil
+}
+
+func (c wireCatalog) Get(_ context.Context, scope, system, kind, id string) (catalog.Item, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	it, ok := c.w.catalog[scope+"|"+system+"|"+kind+"|"+id]
+	if !ok {
+		return catalog.Item{}, catalog.ErrNotFound
+	}
+	return it, nil
+}
+
+func (c wireCatalog) List(_ context.Context, scope string, f catalog.ListFilter) ([]catalog.Item, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	out := []catalog.Item{}
+	for _, it := range c.w.catalog {
+		if it.Scope != scope {
+			continue
+		}
+		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if f.System != "" && it.System != f.System {
+			continue
+		}
+		if f.Kind != "" && it.Kind != f.Kind {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
 type wireFeedback struct{ w *wireStore }
 
 func (f wireFeedback) Record(_ context.Context, _ string, in feedback.Input) (feedback.Answer, error) {
@@ -365,6 +453,7 @@ func TestClientEndToEndWithServer(t *testing.T) {
 		},
 		Profiles:      store,
 		Behavior:      store,
+		Catalog:       wireCatalog{w: store},
 		Feedback:      wireFeedback{w: store},
 		Journey:       wireJourney{w: store},
 		JourneyFunnel: wireJourney{w: store},
@@ -439,6 +528,30 @@ func TestClientEndToEndWithServer(t *testing.T) {
 	summary, err := c.UserBehaviorSummary(ctx, aliceID, client.BehaviorSummaryOptions{SubjectSystem: "contentkit"})
 	if err != nil || summary.TotalEvents != 3 {
 		t.Fatalf("UserBehaviorSummary: %+v, err=%v", summary, err)
+	}
+
+	// Catalog upsert / delete + Rankings / Recommend / Search.
+	if err := c.UpsertCatalogItems(ctx,
+		catalog.Item{System: "contentkit", Kind: "post", ID: "post_1", Title: "Go Patterns", Tags: []string{"golang"}, Creators: []string{"alice-author"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "post", ID: "post_2", Title: "Go Concurrency", Tags: []string{"golang"}, Creators: []string{"alice-author"}, Active: true},
+		catalog.Item{System: "contentkit", Kind: "post", ID: "post_3", Title: "Temporary Post", Tags: []string{"temp"}, Active: true},
+	); err != nil {
+		t.Fatalf("UpsertCatalogItems: %v", err)
+	}
+	if err := c.DeleteCatalogItems(ctx, catalog.DeleteRef{System: "contentkit", Kind: "post", ID: "post_3"}); err != nil {
+		t.Fatalf("DeleteCatalogItems: %v", err)
+	}
+	rankings, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Kind: "post", Limit: 10})
+	if err != nil || len(rankings.Items) != 2 || rankings.Items[0].ID != "post_1" {
+		t.Fatalf("Rankings: %+v, err=%v", rankings, err)
+	}
+	recs, err := c.Recommend(ctx, recommend.RecommendQuery{UserID: aliceID, System: "contentkit", Kind: "post", ExcludeSeen: true, Limit: 10})
+	if err != nil || len(recs.Items) != 1 || recs.Items[0].ID != "post_2" {
+		t.Fatalf("Recommend: %+v, err=%v", recs, err)
+	}
+	srch, err := c.Search(ctx, recommend.SearchQuery{Query: "concurrency", UserID: aliceID, Limit: 10})
+	if err != nil || len(srch.Items) != 1 || srch.Items[0].ID != "post_2" {
+		t.Fatalf("Search: %+v, err=%v", srch, err)
 	}
 
 	// Feedback record + list.

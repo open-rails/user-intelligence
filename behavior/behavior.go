@@ -8,6 +8,7 @@ package behavior
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -51,9 +52,11 @@ const (
 	MaxSurfaceBytes      = 64
 	MaxPropertiesBytes   = 4096
 	MaxBatchSize         = 500
-	DefaultListLimit     = 50
-	MaxListLimit         = 500
-	DefaultPruneBatch    = 1000
+	DefaultListLimit             = 50
+	MaxListLimit                 = 500
+	DefaultSubjectEventListLimit = 2000
+	MaxSubjectEventListLimit     = 10000
+	DefaultPruneBatch            = 1000
 	MaxPruneBatch        = 1000
 
 	// DefaultUnlinkedRetain is how long anonymous unlinked events are kept.
@@ -149,6 +152,17 @@ type PruneOptions struct {
 	UnlinkedRetain time.Duration // defaults to store's UnlinkedRetain (30d)
 	LinkedRetain   time.Duration // defaults to store's LinkedRetain (180d)
 	BatchSize      int           // defaults to DefaultPruneBatch (1000); max MaxPruneBatch (1000)
+}
+
+// Store is the persistence interface for behavioral events.
+// *behavior/postgres.Store implements Store directly.
+type Store interface {
+	Recorder
+	RecordBatch(ctx context.Context, inputs []EventInput) ([]Event, error)
+	ListByUser(ctx context.Context, scope, userID string, opts ListOptions) ([]Event, error)
+	ListByVisitor(ctx context.Context, scope, visitorToken string, opts ListOptions) ([]Event, error)
+	ListSubjectEvents(ctx context.Context, scope string, opts ListOptions) ([]Event, error)
+	RecentSubjects(ctx context.Context, scope, userID, system string, kinds []Kind, limit int) ([]RecentSubject, error)
 }
 
 // Float64 returns a pointer to v for optional numeric EventInput.Value fields.

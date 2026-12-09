@@ -47,8 +47,11 @@ type Store struct {
 	now            func() time.Time
 }
 
-// Compile-time check that *Store satisfies behavior.Recorder.
-var _ behavior.Recorder = (*Store)(nil)
+// Compile-time checks that *Store satisfies behavior.Recorder and behavior.Store.
+var (
+	_ behavior.Recorder = (*Store)(nil)
+	_ behavior.Store    = (*Store)(nil)
+)
 
 // New binds an existing pool; it neither migrates nor opens connections.
 func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
@@ -299,6 +302,52 @@ WHERE scope = $1
 	return backfilled, nil
 }
 
+func buildListFilters(opts behavior.ListOptions, arg func(any) string) (string, error) {
+	if !opts.Since.IsZero() && !opts.Before.IsZero() && !opts.Since.Before(opts.Before) {
+		return "", fmt.Errorf("%w: since must precede before", behavior.ErrInvalid)
+	}
+	var where string
+	if len(opts.Kinds) > 0 {
+		kinds := make([]string, len(opts.Kinds))
+		for i, k := range opts.Kinds {
+			vk, err := behavior.ValidateKind(k)
+			if err != nil {
+				return "", err
+			}
+			kinds[i] = string(vk)
+		}
+		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if sys := strings.TrimSpace(opts.SubjectSystem); sys != "" {
+		if !behavior.ValidKey(sys) {
+			return "", fmt.Errorf("%w: invalid subject_system %q", behavior.ErrInvalid, sys)
+		}
+		where += ` AND subject_system=` + arg(sys)
+	}
+	if typ := strings.TrimSpace(opts.SubjectType); typ != "" {
+		if !behavior.ValidKey(typ) {
+			return "", fmt.Errorf("%w: invalid subject_type %q", behavior.ErrInvalid, typ)
+		}
+		where += ` AND subject_type=` + arg(typ)
+	}
+	if opts.Surface != "" {
+		surf, err := behavior.ValidateSurface(opts.Surface)
+		if err != nil {
+			return "", err
+		}
+		if surf != "" {
+			where += ` AND surface=` + arg(surf)
+		}
+	}
+	if !opts.Since.IsZero() {
+		where += ` AND occurred_at>=` + arg(opts.Since.UTC())
+	}
+	if !opts.Before.IsZero() {
+		where += ` AND occurred_at<` + arg(opts.Before.UTC())
+	}
+	return where, nil
+}
+
 // ListByUser returns a user's behavioral events in scope ordered newest first
 // (occurred_at DESC, id DESC) for Site-LLM user memory and recommender input.
 func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behavior.ListOptions) ([]behavior.Event, error) {
@@ -309,9 +358,6 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 	uid, err := behavior.ValidateUserID(userID)
 	if err != nil {
 		return nil, err
-	}
-	if !opts.Since.IsZero() && !opts.Before.IsZero() && !opts.Since.Before(opts.Before) {
-		return nil, fmt.Errorf("%w: since must precede before", behavior.ErrInvalid)
 	}
 	if opts.Limit < 0 || opts.Limit > behavior.MaxListLimit {
 		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxListLimit)
@@ -326,46 +372,11 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	where := `scope=$1 AND user_id=$2`
-
-	if len(opts.Kinds) > 0 {
-		kinds := make([]string, len(opts.Kinds))
-		for i, k := range opts.Kinds {
-			vk, err := behavior.ValidateKind(k)
-			if err != nil {
-				return nil, err
-			}
-			kinds[i] = string(vk)
-		}
-		where += ` AND kind = ANY(` + arg(kinds) + `::text[])`
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
 	}
-	if sys := strings.TrimSpace(opts.SubjectSystem); sys != "" {
-		if !behavior.ValidKey(sys) {
-			return nil, fmt.Errorf("%w: invalid subject_system %q", behavior.ErrInvalid, sys)
-		}
-		where += ` AND subject_system=` + arg(sys)
-	}
-	if typ := strings.TrimSpace(opts.SubjectType); typ != "" {
-		if !behavior.ValidKey(typ) {
-			return nil, fmt.Errorf("%w: invalid subject_type %q", behavior.ErrInvalid, typ)
-		}
-		where += ` AND subject_type=` + arg(typ)
-	}
-	if opts.Surface != "" {
-		surf, err := behavior.ValidateSurface(opts.Surface)
-		if err != nil {
-			return nil, err
-		}
-		if surf != "" {
-			where += ` AND surface=` + arg(surf)
-		}
-	}
-	if !opts.Since.IsZero() {
-		where += ` AND occurred_at>=` + arg(opts.Since.UTC())
-	}
-	if !opts.Before.IsZero() {
-		where += ` AND occurred_at<` + arg(opts.Before.UTC())
-	}
+	where := `scope=$1 AND user_id=$2` + extra
 
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
@@ -379,6 +390,101 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 	})
 	if err != nil {
 		return nil, fmt.Errorf("behavior: list by user scan: %w", err)
+	}
+	if out == nil {
+		out = []behavior.Event{}
+	}
+	return out, nil
+}
+
+// ListByVisitor returns a visitor's behavioral events in scope (matched by
+// scope-salted SHA-256 of visitorToken) ordered newest first.
+func (s *Store) ListByVisitor(ctx context.Context, scope, visitorToken string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := behavior.ValidateVisitorToken(visitorToken)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxListLimit {
+		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxListLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultListLimit
+	}
+	visitorHash := behavior.HashVisitor(scope, tok)
+
+	args := []any{scope, visitorHash}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
+	}
+	where := `scope=$1 AND visitor_hash=$2` + extra
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list by visitor: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list by visitor scan: %w", err)
+	}
+	if out == nil {
+		out = []behavior.Event{}
+	}
+	return out, nil
+}
+
+// ListSubjectEvents returns recent scope-wide behavioral events referencing a
+// non-null subject, ordered newest first, for popularity rankings and priors.
+func (s *Store) ListSubjectEvents(ctx context.Context, scope string, opts behavior.ListOptions) ([]behavior.Event, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxSubjectEventListLimit {
+		return nil, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxSubjectEventListLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultSubjectEventListLimit
+	}
+
+	args := []any{scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	extra, err := buildListFilters(opts, arg)
+	if err != nil {
+		return nil, err
+	}
+	where := `scope=$1 AND subject_id IS NOT NULL` + extra
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list subject events: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (behavior.Event, error) {
+		return scanEvent(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list subject events scan: %w", err)
 	}
 	if out == nil {
 		out = []behavior.Event{}

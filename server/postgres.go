@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
@@ -21,6 +22,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 // PostgresConfig configures a standalone Server backed automatically by all
@@ -30,6 +32,7 @@ type PostgresConfig struct {
 	Schema       string // default "crm"
 	Keys         []APIKey
 	AppID        string
+	Intelligence recommend.Engine
 	Outbox       *outbox.Outbox
 	Inbox        *inbox.Inbox
 	Logger       *slog.Logger
@@ -47,6 +50,7 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		Pool:         cfg.Pool,
 		Schema:       cfg.Schema,
 		Keys:         cfg.Keys,
+		Intelligence: cfg.Intelligence,
 		Outbox:       cfg.Outbox,
 		Inbox:        cfg.Inbox,
 		Logger:       cfg.Logger,
@@ -82,6 +86,24 @@ func (s *Server) initPostgresStores() error {
 		s.behavior = behPG
 	} else if st, ok := s.behavior.(*behaviorpg.Store); ok {
 		behPG = st
+	}
+
+	if s.catalog == nil {
+		catPG, err := catalogpg.New(s.pool, catalogpg.Config{Schema: s.schema, Now: s.now})
+		if err != nil {
+			return fmt.Errorf("server: init catalog store: %w", err)
+		}
+		s.catalog = catPG
+	}
+
+	if s.intelligence == nil {
+		var br recommend.BehaviorReader
+		if r, ok := s.behavior.(recommend.BehaviorReader); ok {
+			br = r
+		} else {
+			br = behPG
+		}
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
 	}
 
 	if s.feedback == nil {

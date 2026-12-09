@@ -69,7 +69,7 @@ func TestMigrateAndValidateAllChains(t *testing.T) {
 		t.Fatal("Migrate with empty schema: expected error")
 	}
 
-	// Migrate applies all 7 chains cleanly and is idempotent.
+	// Migrate applies all 8 chains cleanly and is idempotent.
 	if err := Migrate(t.Context(), pool, schema); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMigrateAndValidateAllChains(t *testing.T) {
 		t.Fatalf("MigrateDB: %v", err)
 	}
 
-	// Validate passes read-only across all 7 chains.
+	// Validate passes read-only across all 8 chains.
 	if err := Validate(t.Context(), pool, schema); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -108,6 +108,7 @@ func TestMigrateAndValidateAllChains(t *testing.T) {
 		"profiles",
 		"behavior_events",
 		"behavior_visitor_links",
+		"catalog_items",
 	}
 	for _, tbl := range expectedTables {
 		var ok bool
