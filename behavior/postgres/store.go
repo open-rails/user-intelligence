@@ -26,6 +26,9 @@ const defaultPruneEvery = time.Hour
 // Config binds a behavior store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// UnlinkedRetain overrides the default 30-day retention for anonymous
 	// unlinked events when RunPruner runs or Prune receives <= 0.
 	UnlinkedRetain time.Duration
@@ -41,6 +44,7 @@ type Config struct {
 // Store persists and queries behavioral events across scopes in one PostgreSQL schema.
 type Store struct {
 	pool            *pgxpool.Pool
+	readPool        *pgxpool.Pool
 	events          string
 	links           string
 	eventSchemas    string
@@ -85,8 +89,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
 	return &Store{
 		pool:            pool,
+		readPool:        readPool,
 		events:          schema + `.behavior_events`,
 		links:           schema + `.behavior_visitor_links`,
 		eventSchemas:    schema + `.behavior_event_schemas`,
@@ -440,7 +449,7 @@ func (s *Store) ListVisitorLinks(ctx context.Context, scope string, since time.T
 		args = append(args, since.UTC())
 	}
 	query += ` ORDER BY linked_at ASC`
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("behavior: list visitor links: %w", err)
 	}
@@ -475,7 +484,7 @@ func (s *Store) ListVisitorLinksByUser(ctx context.Context, scope, userID string
 	if err != nil || uid == uuid.Nil {
 		return []activity.Link{}, nil
 	}
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT visitor_hash, user_id::text FROM `+s.links+` WHERE scope=$1 AND user_id=$2::uuid ORDER BY linked_at ASC`,
 		scope, uid)
 	if err != nil {
@@ -577,7 +586,7 @@ func (s *Store) ListByUser(ctx context.Context, scope, userID string, opts behav
 	}
 	where := `scope=$1 AND user_id=$2` + extra
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
 		args...,
 	)
@@ -627,7 +636,7 @@ func (s *Store) ListByVisitor(ctx context.Context, scope, visitorToken string, o
 	}
 	where := `scope=$1 AND visitor_hash=$2` + extra
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
 		args...,
 	)
@@ -672,7 +681,7 @@ func (s *Store) ListSubjectEvents(ctx context.Context, scope string, opts behavi
 	}
 	where := `scope=$1 AND subject_id IS NOT NULL` + extra
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(limit),
 		args...,
 	)
@@ -739,7 +748,7 @@ func (s *Store) ListEventsPage(ctx context.Context, scope string, opts behavior.
 		where += ` AND (occurred_at, id) < (` + arg(norm.Cursor.At) + `::timestamptz, ` + arg(norm.Cursor.ID) + `::uuid)`
 	}
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE `+where+` ORDER BY occurred_at DESC, id DESC LIMIT `+arg(norm.Limit+1),
 		args...,
 	)
@@ -841,7 +850,7 @@ JOIN latest l
  AND l.subject_id = a.subject_id
 ORDER BY a.last_occurred_at DESC, a.subject_system ASC, a.subject_type ASC, a.subject_id ASC`
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("behavior: recent subjects: %w", err)
 	}
@@ -912,7 +921,7 @@ GROUP BY lower(trim(properties->>'query'))
 ORDER BY cnt DESC, last_seen_at DESC, query ASC
 LIMIT ` + limitArg
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("behavior: search no-results: %w", err)
 	}
@@ -1013,7 +1022,7 @@ SELECT
 		avgClickPos        float64
 		sumRR              float64
 	)
-	if err := s.pool.QueryRow(ctx, query, args...).Scan(
+	if err := s.readPool.QueryRow(ctx, query, args...).Scan(
 		&totalSearches,
 		&zeroResultSearches,
 		&clickedSearches,

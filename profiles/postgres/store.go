@@ -37,6 +37,9 @@ func (f SegmentEventResolverFunc) SubjectsMatchingEvent(ctx context.Context, sco
 // Config binds a profiles store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// Now overrides the clock for tests; nil uses time.Now.
 	Now func() time.Time
 	// OnConsentTx, when set, runs inside SetConsent / SetConsentTx in the same
@@ -53,6 +56,7 @@ type Config struct {
 // Store persists and queries customer profiles across scopes in one PostgreSQL schema.
 type Store struct {
 	pool          *pgxpool.Pool
+	readPool      *pgxpool.Pool
 	profiles      string
 	now           func() time.Time
 	onConsentTx   func(context.Context, pgx.Tx, string, string, profiles.Consent) error
@@ -72,8 +76,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
 	return &Store{
 		pool:          pool,
+		readPool:      readPool,
 		profiles:      schema + `.profiles`,
 		now:           now,
 		onConsentTx:   cfg.OnConsentTx,
@@ -519,7 +528,7 @@ func (s *Store) Get(ctx context.Context, scope, userID string) (profiles.Profile
 	}
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
 
-	p, err := scanProfile(s.pool.QueryRow(ctx,
+	p, err := scanProfile(s.readPool.QueryRow(ctx,
 		`SELECT `+profileSelectCols("$3")+` FROM `+s.profiles+` WHERE scope=$1 AND user_id=$2`,
 		scope, uid, cutoff,
 	))
@@ -589,7 +598,7 @@ func (s *Store) GetMany(ctx context.Context, scope string, userIDs []string) (ma
 	}
 
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+profileSelectCols("$3")+` FROM `+s.profiles+` WHERE scope=$1 AND user_id = ANY($2::uuid[])`,
 		scope, dedup, cutoff,
 	)

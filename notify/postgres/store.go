@@ -23,6 +23,9 @@ import (
 // Config binds a store to one tenant scope in a migrated schema.
 type Config struct {
 	Schema, Scope string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// AppID, when set, is the trusted presentation boundary: reads and writes
 	// see tenant-wide items and this app's only.
 	AppID string
@@ -69,6 +72,7 @@ type Change struct {
 // isolation boundaries; authorization remains with the host.
 type Store struct {
 	pool                           *pgxpool.Pool
+	readPool                       *pgxpool.Pool
 	schemaName                     string
 	scope, appID                   string
 	directory                      notify.Directory
@@ -89,7 +93,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || !validName(cfg.Scope) || cfg.AppID != "" && !validName(cfg.AppID) {
 		return nil, fmt.Errorf("%w: pool and scope required", hnotify.ErrInvalid)
 	}
-	return &Store{pool: pool, schemaName: cfg.Schema, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
+	return &Store{pool: pool, readPool: readPool, schemaName: cfg.Schema, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 
@@ -206,7 +214,7 @@ func (s *Store) Marketing(ctx context.Context, userID string) (notify.Consent, e
 	if err != nil {
 		return c, err
 	}
-	err = s.pool.QueryRow(ctx, `SELECT marketing,marketing_set_at FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+	err = s.readPool.QueryRow(ctx, `SELECT marketing,marketing_set_at FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
 		s.scope, r.Audience, r.ID).Scan(&c.OptedIn, &c.SetAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, nil
@@ -292,7 +300,7 @@ func (s *Store) DiscordUserID(ctx context.Context, userID string) (string, error
 		return "", err
 	}
 	var snowflake string
-	err = s.pool.QueryRow(ctx, `SELECT coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
+	err = s.readPool.QueryRow(ctx, `SELECT coalesce(discord_user_id,'') FROM `+s.recipients+` WHERE scope=$1 AND audience=$2 AND recipient=$3`,
 		s.scope, r.Audience, r.ID).Scan(&snowflake)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
@@ -368,7 +376,7 @@ func (s *Store) ListRecipients(ctx context.Context, recipients []notify.Recipien
 		return out, nil
 	}
 	query, args := s.listRecipientsQuery(audiences, ids, o, c)
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return out, fmt.Errorf("notify: list: %w", err)
 	}

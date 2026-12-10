@@ -819,7 +819,7 @@ func (o *Outbox) ListDeliverySummaries(ctx context.Context, scope, userID string
 	if limit < 1 || limit > 100 {
 		return nil, fmt.Errorf("%w: limit must be 1-100", ErrInvalid)
 	}
-	rows, err := o.cfg.Pool.Query(ctx,
+	rows, err := o.readPool.Query(ctx,
 		`SELECT id::text,channel,category,classification,status,coalesce(experiment_key,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at
 FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2

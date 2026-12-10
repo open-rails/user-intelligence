@@ -33,8 +33,9 @@ import (
 // PostgresConfig configures a standalone Server backed automatically by all
 // PostgreSQL User Intelligence stores in one call.
 type PostgresConfig struct {
-	Pool         *pgxpool.Pool
-	Schema         string // default "crm"
+	Pool     *pgxpool.Pool
+	ReadPool *pgxpool.Pool // optional read-only replica pool; nil falls back to Pool
+	Schema   string        // default "crm"
 	Keys              []APIKey
 	QueryTokenIssuers []querytoken.IssuerConfig
 	QueryTokenKeys    []querytoken.SigningKey
@@ -68,6 +69,7 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 	}
 	return New(Config{
 		Pool:           cfg.Pool,
+		ReadPool:       cfg.ReadPool,
 		Schema:         cfg.Schema,
 		Keys:              cfg.Keys,
 		QueryTokenIssuers: cfg.QueryTokenIssuers,
@@ -128,7 +130,7 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	if s.behavior == nil {
-		behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
+		behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, ReadPool: s.readPool, Logger: s.log, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init behavior store: %w", err)
 		}
@@ -155,6 +157,7 @@ func (s *Server) initPostgresStores() error {
 	if s.profiles == nil {
 		profPG, err = profilespg.New(s.pool, profilespg.Config{
 			Schema:        s.schema,
+			ReadPool:      s.readPool,
 			Now:           s.now,
 			OnConsentTx:   onConsentTx,
 			EventResolver: segResolver,
@@ -168,7 +171,7 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	if s.catalog == nil {
-		catPG, err := catalogpg.New(s.pool, catalogpg.Config{Schema: s.schema, Now: s.now})
+		catPG, err := catalogpg.New(s.pool, catalogpg.Config{Schema: s.schema, ReadPool: s.readPool, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init catalog store: %w", err)
 		}
@@ -186,11 +189,11 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	if s.feedback == nil {
-		s.feedback = &pgFeedbackStore{pool: s.pool, schema: s.schema}
+		s.feedback = &pgFeedbackStore{pool: s.pool, readPool: s.readPool, schema: s.schema}
 	}
 
 	if s.journeyFun == nil {
-		jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
+		jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, ReadPool: s.readPool, Logger: s.log, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init journey store: %w", err)
 		}
@@ -200,7 +203,7 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	if s.polls == nil {
-		pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, Now: s.now})
+		pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, ReadPool: s.readPool, Now: s.now})
 		if err != nil {
 			return fmt.Errorf("server: init polls store: %w", err)
 		}
@@ -215,6 +218,7 @@ func (s *Server) initPostgresStores() error {
 	if profPG == nil {
 		if profPG, err = profilespg.New(s.pool, profilespg.Config{
 			Schema:        s.schema,
+			ReadPool:      s.readPool,
 			Now:           s.now,
 			OnConsentTx:   onConsentTx,
 			EventResolver: segResolver,
@@ -226,6 +230,7 @@ func (s *Server) initPostgresStores() error {
 	if s.outbox == nil {
 		s.outbox, err = outbox.New(outbox.Config{
 			Pool:          s.pool,
+			ReadPool:      s.readPool,
 			Schema:        s.schema,
 			JourneySchema: s.schema,
 			Profiles:      profPG,
@@ -243,6 +248,7 @@ func (s *Server) initPostgresStores() error {
 	if s.inbox == nil {
 		s.inbox, err = inbox.New(inbox.Config{
 			Pool:     s.pool,
+			ReadPool: s.readPool,
 			Schema:   s.schema,
 			Outbox:   s.outbox,
 			Profiles: profPG,
@@ -265,7 +271,7 @@ func (s *Server) initPostgresStores() error {
 	// Ensure atomic cross-subsystem GDPR erasure always has Postgres stores for
 	// every migrated User Intelligence table even if a caller overrode one handler.
 	if behPG == nil {
-		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
+		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, ReadPool: s.readPool, Logger: s.log, Now: s.now}); err != nil {
 			return err
 		}
 	}
@@ -273,12 +279,12 @@ func (s *Server) initPostgresStores() error {
 		s.readingStateStore = behPG
 	}
 	if jrnPG == nil {
-		if jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
+		if jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, ReadPool: s.readPool, Logger: s.log, Now: s.now}); err != nil {
 			return err
 		}
 	}
 	if pollsPG == nil {
-		if pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, Now: s.now}); err != nil {
+		if pollsPG, err = pollspg.New(s.pool, pollspg.Config{Schema: s.schema, ReadPool: s.readPool, Now: s.now}); err != nil {
 			return err
 		}
 	}
@@ -306,8 +312,9 @@ func (s *Server) initPostgresStores() error {
 }
 
 type pgFeedbackStore struct {
-	pool   *pgxpool.Pool
-	schema string
+	pool     *pgxpool.Pool
+	readPool *pgxpool.Pool
+	schema   string
 }
 
 func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error) {
@@ -336,7 +343,7 @@ func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.
 }
 
 func (s *pgFeedbackStore) List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error) {
-	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope, ReadPool: s.readPool})
 	if err != nil {
 		return feedback.Page{}, err
 	}

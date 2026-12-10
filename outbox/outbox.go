@@ -35,8 +35,13 @@ const (
 // Config is the host's outbox.
 type Config struct {
 	// Pool reaches the schema Migrate prepared.
-	Pool   *pgxpool.Pool
-	Schema string
+	Pool *pgxpool.Pool
+	// ReadPool optionally routes pure read-only history, suppression-list, and
+	// analytics queries to a read replica. Nil falls back to Pool. Writes,
+	// worker claims, pruners, and pre-send suppression/guardrail checks always
+	// use Pool.
+	ReadPool *pgxpool.Pool
+	Schema   string
 	// Scope is the default tenant namespace messages are recorded in, as the
 	// inbox's. When Scope is non-empty and ProcessAllScopes is false (the
 	// default), Run and Process only claim and expire rows in Scope so hosts
@@ -125,6 +130,7 @@ type Config struct {
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
 	cfg           Config
+	readPool      *pgxpool.Pool
 	rawSchema     string
 	table         string
 	suppressions  string
@@ -229,8 +235,13 @@ func New(cfg Config) (*Outbox, error) {
 		journeyTable = jname + ".journey_events"
 		eventsTable = jname + ".behavior_events"
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = cfg.Pool
+	}
 	o := &Outbox{
 		cfg:           cfg,
+		readPool:      readPool,
 		rawSchema:     cfg.Schema,
 		table:         name + ".outbox",
 		suppressions:  name + ".suppressions",

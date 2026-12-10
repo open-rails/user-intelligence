@@ -104,6 +104,10 @@ type Config struct {
 	// individual stores are left nil), and atomic cross-subsystem GDPR erasure
 	// in a single PostgreSQL transaction.
 	Pool *pgxpool.Pool
+	// ReadPool optionally supplies a read-only PostgreSQL replica pool for pure
+	// read-only queries across automatically initialized stores. Nil falls back
+	// to Pool.
+	ReadPool *pgxpool.Pool
 	// Schema is the PostgreSQL schema containing User Intelligence tables;
 	// defaults to "crm".
 	Schema string
@@ -166,6 +170,7 @@ type Config struct {
 // Server serves the standalone User Intelligence HTTP API.
 type Server struct {
 	pool          *pgxpool.Pool
+	readPool      *pgxpool.Pool
 	schema        string
 	keys          []compiledKey
 	queryVerifier *querytoken.Verifier
@@ -252,8 +257,13 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = cfg.Pool
+	}
 	s := &Server{
 		pool:              cfg.Pool,
+		readPool:          readPool,
 		schema:            schema,
 		keys:              compiled,
 		queryVerifier:     queryVerifier,

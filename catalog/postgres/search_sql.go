@@ -38,7 +38,7 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 	}
 	s.capsMu.RUnlock()
 
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.readPool.Query(ctx, `
 		SELECT e.extname, n.nspname
 		FROM pg_extension e
 		JOIN pg_namespace n ON n.oid = e.extnamespace
@@ -72,7 +72,7 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 
 	if pgroongaRawSchema != "" {
 		var hasCond, hasIdx bool
-		if err := s.pool.QueryRow(ctx, `
+		if err := s.readPool.QueryRow(ctx, `
 			SELECT
 				EXISTS (
 					SELECT 1 FROM pg_proc p
@@ -216,7 +216,7 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		return nil, err
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := s.readPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("catalog: begin search tx: %w", err)
 	}

@@ -33,6 +33,7 @@ func run(logger *slog.Logger) error {
 	if databaseURL == "" {
 		return errors.New("DATABASE_URL is required")
 	}
+	databaseReadURL := strings.TrimSpace(os.Getenv("DATABASE_READ_URL"))
 	schema := strings.TrimSpace(os.Getenv("UI_SCHEMA"))
 	if schema == "" {
 		schema = userintelligence.DefaultSchema
@@ -75,6 +76,18 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	var readPool *pgxpool.Pool
+	if databaseReadURL != "" {
+		readPool, err = pgxpool.New(ctx, databaseReadURL)
+		if err != nil {
+			return err
+		}
+		defer readPool.Close()
+		if err := readPool.Ping(ctx); err != nil {
+			return err
+		}
+	}
+
 	if autoMigrate {
 		logger.Info("running user-intelligence schema migrations", "schema", schema)
 		if err := userintelligence.Migrate(ctx, pool, schema); err != nil {
@@ -84,6 +97,7 @@ func run(logger *slog.Logger) error {
 
 	srvHandler, err := server.NewPostgres(server.PostgresConfig{
 		Pool:              pool,
+		ReadPool:          readPool,
 		Schema:            schema,
 		Keys:              keys,
 		QueryTokenIssuers: queryTokenIssuers,

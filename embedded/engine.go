@@ -163,8 +163,14 @@ type Config struct {
 
 // Deps supplies host-owned runtime dependencies to New.
 type Deps struct {
-	// Postgres is the host-owned PostgreSQL pool (required). The Engine never closes it.
+	// Postgres is the host-owned primary read-write PostgreSQL pool (required).
+	// The Engine never closes it. Migrations, schema validation, writes,
+	// transactions, pruners, and post-write reads always use Postgres.
 	Postgres *pgxpool.Pool
+	// PostgresRead optionally supplies a host-owned read-only PostgreSQL
+	// replica pool for pure read-only queries. When nil, reads fall back to
+	// Postgres. The Engine never closes it.
+	PostgresRead *pgxpool.Pool
 	// Inbox optionally supplies a pre-configured Inbox instance.
 	Inbox *inbox.Inbox
 	// Outbox optionally supplies a pre-configured Outbox instance.
@@ -236,10 +242,11 @@ type pruner interface {
 
 // Engine hosts User Intelligence in-process against PostgreSQL or custom stores.
 type Engine struct {
-	pool   *pgxpool.Pool
-	schema string
-	log    *slog.Logger
-	now    func() time.Time
+	pool     *pgxpool.Pool
+	readPool *pgxpool.Pool
+	schema   string
+	log      *slog.Logger
+	now      func() time.Time
 
 	profiles   ProfileStore
 	behavior   BehaviorStore
@@ -310,6 +317,10 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := deps.PostgresRead
+	if readPool == nil {
+		readPool = deps.Postgres
+	}
 
 	var outRef *outbox.Outbox
 	onConsentTx := func(ctx context.Context, tx pgx.Tx, scope, userID string, c profiles.Consent) error {
@@ -335,7 +346,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		return nil
 	}
 
-	behPG, err := behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, Logger: log, Now: now})
+	behPG, err := behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init behavior store: %w", err)
 	}
@@ -370,6 +381,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 
 	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{
 		Schema:        schema,
+		ReadPool:      readPool,
 		Now:           now,
 		OnConsentTx:   onConsentTx,
 		EventResolver: segResolver,
@@ -377,15 +389,15 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
 	}
-	catPG, err := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, Now: now})
+	catPG, err := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, ReadPool: readPool, Now: now})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init catalog store: %w", err)
 	}
-	jrnPG, err := journeypg.New(deps.Postgres, journeypg.Config{Schema: schema, Logger: log, Now: now})
+	jrnPG, err := journeypg.New(deps.Postgres, journeypg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init journey store: %w", err)
 	}
-	pollsPG, err := pollspg.New(deps.Postgres, pollspg.Config{Schema: schema, Now: now})
+	pollsPG, err := pollspg.New(deps.Postgres, pollspg.Config{Schema: schema, ReadPool: readPool, Now: now})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init polls store: %w", err)
 	}
@@ -394,6 +406,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	if out == nil {
 		out, err = outbox.New(outbox.Config{
 			Pool:          deps.Postgres,
+			ReadPool:      readPool,
 			Schema:        schema,
 			JourneySchema: schema,
 			Profiles:      profPG,
@@ -412,6 +425,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	if inb == nil {
 		inb, err = inbox.New(inbox.Config{
 			Pool:     deps.Postgres,
+			ReadPool: readPool,
 			Schema:   schema,
 			Outbox:   out,
 			Profiles: profPG,
@@ -448,13 +462,14 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 
 	return &Engine{
 		pool:              deps.Postgres,
+		readPool:          readPool,
 		schema:            schema,
 		log:               log,
 		now:               now,
 		profiles:          profPG,
 		behavior:          behPG,
 		catalog:           catPG,
-		feedback:          &pgFeedbackStore{pool: deps.Postgres, schema: schema},
+		feedback:          &pgFeedbackStore{pool: deps.Postgres, readPool: readPool, schema: schema},
 		journeyFun:        jrnPG,
 		polls:             pollsPG,
 		pollsAdmin:        pollsPG,
@@ -638,7 +653,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 // Close stops background pruners and drains any configured reading_state
 // extractor and activity writer (bounded by ctx if non-nil). It never closes
-// the host-owned PostgreSQL pool.
+// the host-owned PostgreSQL pools.
 func (e *Engine) Close(ctx context.Context) error {
 	e.mu.Lock()
 	cancel := e.cancel
@@ -903,8 +918,9 @@ func newActivityAttributionQuery(eq activity.EventQueryStore, lister activity.Vi
 }
 
 type pgFeedbackStore struct {
-	pool   *pgxpool.Pool
-	schema string
+	pool     *pgxpool.Pool
+	readPool *pgxpool.Pool
+	schema   string
 }
 
 func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error) {
@@ -933,7 +949,7 @@ func (s *pgFeedbackStore) Record(ctx context.Context, scope string, in feedback.
 }
 
 func (s *pgFeedbackStore) List(ctx context.Context, scope string, opts feedback.ListOptions) (feedback.Page, error) {
-	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope})
+	fbStore, err := feedbackpg.New(s.pool, feedbackpg.Config{Schema: s.schema, Scope: scope, ReadPool: s.readPool})
 	if err != nil {
 		return feedback.Page{}, err
 	}

@@ -55,7 +55,7 @@ func (s *Store) AppErasedRecipients(ctx context.Context, audience notify.Audienc
 		afterID = id
 	}
 	query, args := s.appErasedRecipientsQuery(audience, appID, afterID, limit)
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

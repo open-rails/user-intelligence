@@ -204,7 +204,7 @@ func (o *Outbox) ListDeliveries(ctx context.Context, opts ListDeliveriesOptions)
 		where += ` AND (created_at, id) < (` + arg(cur.At) + `::timestamptz, ` + arg(cur.ID) + `::uuid)`
 	}
 
-	rows, err := o.cfg.Pool.Query(ctx,
+	rows, err := o.readPool.Query(ctx,
 		`SELECT id::text,coalesce(message_id,''),coalesce(user_id,''),channel,category,classification,sensitive,coalesce(address,''),content,
 status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
 WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(limit+1),
@@ -251,7 +251,7 @@ func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
 	if !opts.Before.IsZero() {
 		before = &opts.Before
 	}
-	rows, err := o.cfg.Pool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,classification,sensitive,coalesce(address,''),content,
+	rows, err := o.readPool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,classification,sensitive,coalesce(address,''),content,
 status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,id DESC LIMIT $4`,
 		o.cfg.Scope, canonicalUserID(opts.UserID), before, opts.Limit)

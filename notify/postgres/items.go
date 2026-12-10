@@ -21,7 +21,7 @@ func (s *Store) GetRecipients(ctx context.Context, rs []notify.Recipient, id str
 	if len(ids) == 0 {
 		return notify.Item{}, notify.ErrNotFound
 	}
-	return scan(s.pool.QueryRow(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE scope=$1 AND (audience,recipient) IN (SELECT * FROM unnest($2::text[],$3::uuid[])) AND id=$4 `+s.readFilter(5), s.scope, audiences, ids, id, s.appID))
+	return scan(s.readPool.QueryRow(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE scope=$1 AND (audience,recipient) IN (SELECT * FROM unnest($2::text[],$3::uuid[])) AND id=$4 `+s.readFilter(5), s.scope, audiences, ids, id, s.appID))
 }
 
 // SetRead changes only local read state. It never resolves an actionable item.

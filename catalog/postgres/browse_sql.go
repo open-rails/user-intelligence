@@ -187,7 +187,7 @@ func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (str
 }
 
 func (s *Store) beginReadOnlyDiscoveryTx(ctx context.Context) (pgx.Tx, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := s.readPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("catalog: begin discovery tx: %w", err)
 	}

@@ -497,7 +497,7 @@ func (o *Outbox) ListSuppressions(ctx context.Context, scope string, opts ListSu
 	}
 	limitArg := arg(limit)
 
-	rows, err := o.cfg.Pool.Query(ctx,
+	rows, err := o.readPool.Query(ctx,
 		`SELECT id::text,scope,channel,coalesce(user_id,''),destination_hash,reason,source,created_at,lifted_at
 FROM `+o.suppressions+`
 WHERE `+where+`

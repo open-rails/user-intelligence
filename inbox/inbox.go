@@ -192,8 +192,11 @@ func (f UserEraserFunc) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userI
 type Config struct {
 	// Pool reaches the schema notify/postgres.Migrate and
 	// feedback/postgres.Migrate prepared.
-	Pool   *pgxpool.Pool
-	Schema string
+	Pool *pgxpool.Pool
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to Pool.
+	ReadPool *pgxpool.Pool
+	Schema   string
 	// AppID is this deployment's app. Reads show tenant-wide notifications
 	// and this app's; empty shows every app's and admits no app-visible
 	// producer.
@@ -415,7 +418,7 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 // Store is scope's inbox as this deployment shows it: the host's server-side
 // reads, read and dismissal changes, workflow transitions and erasure.
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
-	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
+	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
 	if in.cfg.Outbox != nil {
 		if len(in.rules) > 0 {
 			cfg.Prepare = in.prepare()
@@ -435,7 +438,7 @@ func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 // Feedback is scope's customer feedback: the host's server-side Record (an
 // importer's answers) and List (staff reads).
 func (in *Inbox) Feedback(scope string) (*feedbackpg.Store, error) {
-	return feedbackpg.New(in.cfg.Pool, feedbackpg.Config{Schema: in.cfg.Schema, Scope: scope})
+	return feedbackpg.New(in.cfg.Pool, feedbackpg.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool})
 }
 
 // EraseUser erases what User Intelligence holds of a user in scope, in a new

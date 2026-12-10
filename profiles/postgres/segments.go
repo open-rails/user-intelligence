@@ -174,7 +174,7 @@ WHERE ` + where + `
 ORDER BY p.user_id ASC
 LIMIT ` + limitArg
 
-	rows, err := s.pool.Query(ctx, sqlQuery, args...)
+	rows, err := s.readPool.Query(ctx, sqlQuery, args...)
 	if err != nil {
 		return profiles.SegmentPage{}, fmt.Errorf("profiles: query segments: %w", err)
 	}
