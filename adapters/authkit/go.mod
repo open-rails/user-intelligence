@@ -7,10 +7,8 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/authkit v1.67.0
 	github.com/open-rails/helpers v1.28.0
-	github.com/open-rails/user-intelligence v0.9.0
+	github.com/open-rails/user-intelligence v0.10.0
 )
-
-replace github.com/open-rails/user-intelligence => ../..
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
