@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/activity"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -35,6 +36,10 @@ type PostgresConfig struct {
 	Intelligence recommend.Engine
 	Outbox            *outbox.Outbox
 	Inbox             *inbox.Inbox
+	ActivityWriter    activity.Writer
+	ActivityEraser    activity.Eraser
+	ReadingStateSink  activity.ReadingStateSink
+	ReadingState      *activity.ReadingStateExtractor
 	OpenRailsWebhooks []OpenRailsWebhookConfig
 	AuthKitWebhooks   []AuthKitWebhookConfig
 	WebhookMaxSkew    time.Duration
@@ -56,6 +61,10 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		Intelligence: cfg.Intelligence,
 		Outbox:            cfg.Outbox,
 		Inbox:             cfg.Inbox,
+		ActivityWriter:    cfg.ActivityWriter,
+		ActivityEraser:    cfg.ActivityEraser,
+		ReadingStateSink:  cfg.ReadingStateSink,
+		ReadingState:      cfg.ReadingState,
 		OpenRailsWebhooks: cfg.OpenRailsWebhooks,
 		AuthKitWebhooks:   cfg.AuthKitWebhooks,
 		WebhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -225,13 +234,15 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	s.pgEraser = &pgAtomicEraser{
-		pool:     s.pool,
-		schema:   s.schema,
-		profiles: profPG,
-		behavior: behPG,
-		journey:  jrnPG,
-		polls:    pollsPG,
-		outbox:   s.outbox,
+		pool:           s.pool,
+		schema:         s.schema,
+		profiles:       profPG,
+		behavior:       behPG,
+		journey:        jrnPG,
+		polls:          pollsPG,
+		outbox:         s.outbox,
+		activityEraser: s.activityEraser,
+		now:            s.now,
 	}
 	s.pgMerger = &pgAtomicMerger{
 		pool:     s.pool,
@@ -283,13 +294,15 @@ func (s *pgFeedbackStore) List(ctx context.Context, scope string, opts feedback.
 }
 
 type pgAtomicEraser struct {
-	pool     *pgxpool.Pool
-	schema   string
-	profiles *profilespg.Store
-	behavior *behaviorpg.Store
-	journey  *journeypg.Store
-	polls    *pollspg.Store
-	outbox   *outbox.Outbox
+	pool           *pgxpool.Pool
+	schema         string
+	profiles       *profilespg.Store
+	behavior       *behaviorpg.Store
+	journey        *journeypg.Store
+	polls          *pollspg.Store
+	outbox         *outbox.Outbox
+	activityEraser activity.Eraser
+	now            func() time.Time
 }
 
 func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
@@ -364,6 +377,16 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 				if err := e.outbox.EraseAddressTx(ctx, tx, scope, discordUserID); err != nil {
 					return err
 				}
+			}
+		}
+
+		if e.activityEraser != nil {
+			now := time.Now().UTC()
+			if e.now != nil {
+				now = e.now().UTC()
+			}
+			if err := e.activityEraser.Erase(ctx, scope, activitySubjects(scope, userID, behHashes), now); err != nil {
+				return fmt.Errorf("server: erase activity: %w", err)
 			}
 		}
 

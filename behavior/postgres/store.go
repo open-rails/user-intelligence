@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 )
@@ -412,6 +413,46 @@ WHERE scope = $1
 		return 0, fmt.Errorf("behavior: identify: %w", err)
 	}
 	return backfilled, nil
+}
+
+// ListVisitorLinks returns anonymous-to-account visitor links for scope
+// (optionally filtered to links created at or after since) mapped to
+// deterministic activity.Link subject UUIDs so ClickHouse daily rollups can
+// stitch anonymous activity rows to signed-in accounts.
+func (s *Store) ListVisitorLinks(ctx context.Context, scope string, since time.Time) ([]activity.Link, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT visitor_hash, user_id::text FROM ` + s.links + ` WHERE scope=$1`
+	args := []any{scope}
+	if !since.IsZero() {
+		query += ` AND linked_at >= $2`
+		args = append(args, since.UTC())
+	}
+	query += ` ORDER BY linked_at ASC`
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list visitor links: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (activity.Link, error) {
+		var hash []byte
+		var userID string
+		if err := row.Scan(&hash, &userID); err != nil {
+			return activity.Link{}, err
+		}
+		return activity.Link{
+			Anonymous: activity.SubjectUUID(scope, "", hash),
+			Account:   activity.SubjectUUID(scope, userID, nil),
+		}, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list visitor links scan: %w", err)
+	}
+	if out == nil {
+		out = []activity.Link{}
+	}
+	return out, nil
 }
 
 func buildListFilters(opts behavior.ListOptions, arg func(any) string) (string, error) {

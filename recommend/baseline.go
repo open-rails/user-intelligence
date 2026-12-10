@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -275,12 +276,15 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 
 	now := b.now().UTC().Truncate(time.Microsecond)
 	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
-		System:     q.System,
-		Type:       q.Type,
-		Tags:       q.Tags,
-		Language:   q.Language,
-		ActiveOnly: true,
-		Limit:      catalog.MaxListLimit,
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ActiveOnly:         true,
+		Limit:              catalog.MaxListLimit,
 	})
 	if err != nil {
 		return RankingsResult{}, err
@@ -292,9 +296,20 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		return RankingsResult{}, err
 	}
 
+	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
+	for _, id := range q.ExcludeIDs {
+		excludeIDs[id] = struct{}{}
+	}
+
 	popReason := windowReason(q.Window)
 	cands := make([]scoredCandidate, 0, len(items))
 	for _, it := range items {
+		if _, excluded := excludeIDs[it.ID]; excluded {
+			continue
+		}
+		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
+			continue
+		}
 		sc := popScores[keyForItem(it)]
 		reason := popReason
 		if sc == 0 {
@@ -438,12 +453,15 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 
 	now := b.now().UTC().Truncate(time.Microsecond)
 	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
-		System:     q.System,
-		Type:       q.Type,
-		Tags:       q.Tags,
-		Language:   q.Language,
-		ActiveOnly: true,
-		Limit:      catalog.MaxListLimit,
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ActiveOnly:         true,
+		Limit:              catalog.MaxListLimit,
 	})
 	if err != nil {
 		return RecommendResult{}, err
@@ -473,6 +491,9 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 	for _, it := range items {
 		k := keyForItem(it)
 		if _, excluded := excludeIDs[it.ID]; excluded {
+			continue
+		}
+		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
 			continue
 		}
 		if q.ExcludeSeen {
@@ -553,12 +574,15 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 
 	now := b.now().UTC().Truncate(time.Microsecond)
 	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
-		System:     q.System,
-		Type:       q.Type,
-		Tags:       q.Tags,
-		Language:   q.Language,
-		ActiveOnly: true,
-		Limit:      catalog.MaxListLimit,
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ActiveOnly:         true,
+		Limit:              catalog.MaxListLimit,
 	})
 	if err != nil {
 		return SearchResult{}, err
@@ -580,8 +604,19 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		tokens = []string{queryLower}
 	}
 
+	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
+	for _, id := range q.ExcludeIDs {
+		excludeIDs[id] = struct{}{}
+	}
+
 	cands := make([]scoredCandidate, 0)
 	for _, it := range items {
+		if _, excluded := excludeIDs[it.ID]; excluded {
+			continue
+		}
+		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
+			continue
+		}
 		titleLower := strings.ToLower(it.Title)
 		descLower := strings.ToLower(it.Description)
 
@@ -630,4 +665,23 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		Model:       ModelBaselineSearch,
 		GeneratedAt: now,
 	}, nil
+}
+
+func matchesAccessAndCountry(it catalog.Item, allowedTiers []string, country string) bool {
+	if len(allowedTiers) > 0 && len(it.AccessTiers) > 0 {
+		overlap := false
+		for _, tier := range it.AccessTiers {
+			if slices.Contains(allowedTiers, tier) {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			return false
+		}
+	}
+	if country != "" && slices.Contains(it.BlockedCountries, country) {
+		return false
+	}
+	return true
 }

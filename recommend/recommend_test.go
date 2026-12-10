@@ -106,6 +106,21 @@ func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFi
 				continue
 			}
 		}
+		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
+			ok := false
+			for _, tier := range it.AccessTiers {
+				if slices.Contains(f.AllowedAccessTiers, tier) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
+			continue
+		}
 		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -358,5 +373,79 @@ func TestValidationErrors(t *testing.T) {
 	q, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{Window: 365 * 24 * time.Hour})
 	if err != nil || q.Window != recommend.MaxRankingsWindow {
 		t.Fatalf("ValidateRankingsQuery cap: window=%v err=%v", q.Window, err)
+	}
+	if _, err := recommend.ValidateSearchQuery(recommend.SearchQuery{Query: "ok", Country: "USA"}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for invalid country, got %v", err)
+	}
+}
+
+func TestBaselineAlgoliaFacets(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_free", Title: "Starlight Free",
+			Tags: []string{"sci-fi"}, Creators: []string{"rin"}, Language: "en", Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_supporter", Title: "Starlight Supporter",
+			Tags: []string{"sci-fi"}, Creators: []string{"rin"}, Language: "en",
+			AccessTiers: []string{"supporter", "vip"}, BlockedCountries: []string{"JP"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_vip", Title: "Starlight VIP",
+			Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+			AccessTiers: []string{"vip"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_ja", Title: "Starlight JA",
+			Tags: []string{"sci-fi"}, Creators: []string{"rin"}, Language: "ja", Active: true,
+		},
+	)
+
+	eng := recommend.NewBaseline(cat, nil, recommend.WithNow(func() time.Time { return now }))
+
+	// Rankings with language + allowed_access_tiers + country + creators + exclude_ids.
+	r1, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		Language:           "en",
+		AllowedAccessTiers: []string{"supporter"},
+		Country:            "US",
+		Creators:           []string{"rin"},
+		ExcludeIDs:         []string{"g_free"},
+	})
+	if err != nil {
+		t.Fatalf("Rankings: %v", err)
+	}
+	if len(r1.Items) != 1 || r1.Items[0].ID != "g_supporter" {
+		t.Fatalf("Rankings filtered = %+v, want [g_supporter]", r1.Items)
+	}
+
+	// Same query from JP geo-blocks g_supporter, leaving only g_free (when not excluded).
+	r2, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
+		Language:           "en",
+		AllowedAccessTiers: []string{"supporter"},
+		Country:            "jp",
+		Creators:           []string{"rin"},
+	})
+	if err != nil {
+		t.Fatalf("Recommend: %v", err)
+	}
+	if len(r2.Items) != 1 || r2.Items[0].ID != "g_free" {
+		t.Fatalf("Recommend JP filtered = %+v, want [g_free]", r2.Items)
+	}
+
+	// Search honors allowed_access_tiers, country, creators, exclude_ids.
+	s1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query:              "starlight",
+		Language:           "en",
+		AllowedAccessTiers: []string{"vip"},
+		Country:            "JP",
+		ExcludeIDs:         []string{"g_free"},
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(s1.Items) != 1 || s1.Items[0].ID != "g_vip" {
+		t.Fatalf("Search filtered = %+v, want [g_vip]", s1.Items)
 	}
 }
