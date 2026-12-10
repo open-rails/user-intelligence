@@ -116,6 +116,82 @@ jobs:
       run: go vet ./...
     - name: test
       run: go test ./... -count=1 -race -p 2
+  activity-clickhouse:
+    name: ClickHouse activity (PostgreSQL + ClickHouse 25.8)
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push'
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: userintel
+          POSTGRES_PASSWORD: userintel
+          POSTGRES_DB: userintel_test
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -U userintel" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      USER_INTELLIGENCE_TEST_URL: postgres://userintel:userintel@localhost:5432/userintel_test?sslmode=disable
+      USER_INTELLIGENCE_CH_ADDR: 127.0.0.1:9000
+      USER_INTELLIGENCE_CH_TLS_ADDR: localhost:9440
+      USER_INTELLIGENCE_CH_USER: userintel
+      USER_INTELLIGENCE_CH_PASSWORD: userintel
+      USER_INTELLIGENCE_CH_CLUSTER: userintel
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Start ClickHouse 25.8 with Keeper and TLS
+      run: |
+        dir="$RUNNER_TEMP/clickhouse-tls"
+        mkdir -p "$dir"
+        (
+          cd "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=user-intelligence CI CA" -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile san.ext -out server.crt
+          chmod 644 server.key server.crt ca.crt
+        )
+        echo "USER_INTELLIGENCE_CH_CA_FILE=$dir/ca.crt" >> "$GITHUB_ENV"
+        docker create --name ui-clickhouse \
+          -p 9000:9000 -p 9440:9440 \
+          -e CLICKHOUSE_USER=userintel \
+          -e CLICKHOUSE_PASSWORD=userintel \
+          -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+          clickhouse/clickhouse-server@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77 # 25.8
+        docker cp .github/clickhouse/keeper.xml ui-clickhouse:/etc/clickhouse-server/config.d/keeper.xml
+        docker cp .github/clickhouse/tls.xml ui-clickhouse:/etc/clickhouse-server/config.d/tls.xml
+        docker cp "$dir" ui-clickhouse:/etc/clickhouse-server/tls
+        docker start ui-clickhouse
+        for _ in $(seq 1 90); do
+          if (exec 3<>/dev/tcp/127.0.0.1/9440) 2>/dev/null &&
+            docker exec ui-clickhouse clickhouse-client --user userintel --password userintel -q "SELECT count() FROM system.zookeeper WHERE path = '/'" >/dev/null 2>&1; then
+            exit 0
+          fi
+          sleep 1
+        done
+        docker logs ui-clickhouse
+        exit 1
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: activity/clickhouse/go.mod
+        cache-dependency-path: |
+          go.sum
+          activity/clickhouse/go.sum
+    - name: build
+      working-directory: activity/clickhouse
+      run: go build ./...
+    - name: vet
+      working-directory: activity/clickhouse
+      run: go vet ./...
+    - name: test
+      working-directory: activity/clickhouse
+      run: go test ./... -count=1 -race -p 2
+    - name: Stop ClickHouse
+      if: always()
+      run: docker rm -f ui-clickhouse || true
   ui:
     name: Inbox UI (browser)
     # Playwright 1.60 has no browsers for the ubuntu-latest image (26.04).
