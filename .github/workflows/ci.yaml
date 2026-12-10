@@ -87,7 +87,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: doujins/postgres-pgvector-pgroonga:18-trixie
+        image: groonga/pgroonga:4.1.0-debian-18
         env:
           POSTGRES_USER: userintel
           POSTGRES_PASSWORD: userintel
