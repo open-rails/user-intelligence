@@ -24,8 +24,9 @@ const (
 )
 
 type searchCapabilities struct {
-	pgroongaSchema string // sanitized SQL identifier when pgroonga is installed
-	pgtrgmSchema   string // sanitized SQL identifier when pg_trgm is installed
+	pgroongaSchema       string // sanitized SQL identifier when pgroonga is installed
+	pgroongaUseCondition bool   // true when pgroonga_condition() and search_terms PGroonga index both exist
+	pgtrgmSchema         string // sanitized SQL identifier when pg_trgm is installed
 }
 
 func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities, error) {
@@ -50,6 +51,7 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 	defer rows.Close()
 
 	var caps searchCapabilities
+	var pgroongaRawSchema string
 	for rows.Next() {
 		var ext, nsp string
 		if err := rows.Scan(&ext, &nsp); err != nil {
@@ -59,12 +61,32 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 		switch ext {
 		case "pgroonga":
 			caps.pgroongaSchema = quoted
+			pgroongaRawSchema = nsp
 		case "pg_trgm":
 			caps.pgtrgmSchema = quoted
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return searchCapabilities{}, fmt.Errorf("catalog: read search extensions: %w", err)
+	}
+
+	if pgroongaRawSchema != "" {
+		var hasCond, hasIdx bool
+		if err := s.pool.QueryRow(ctx, `
+			SELECT
+				EXISTS (
+					SELECT 1 FROM pg_proc p
+					JOIN pg_namespace n ON n.oid = p.pronamespace
+					WHERE n.nspname = $1 AND p.proname = 'pgroonga_condition'
+				),
+				EXISTS (
+					SELECT 1 FROM pg_indexes
+					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
+				)
+		`, pgroongaRawSchema, s.schema).Scan(&hasCond, &hasIdx); err != nil {
+			return searchCapabilities{}, fmt.Errorf("catalog: probe pgroonga condition: %w", err)
+		}
+		caps.pgroongaUseCondition = hasCond && hasIdx
 	}
 
 	s.capsMu.Lock()
@@ -270,11 +292,19 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 
 	// Route 4 (optional): PGroonga prefix/term search on search_terms.
+	// When pgroonga_condition() and the search_terms index both exist, pass
+	// schema_name + index_name explicitly so PGroonga applies the index's
+	// NormalizerNFKC150("unify_kana", true) even when PostgreSQL chooses a
+	// sequential scan on small tables.
 	if caps.pgroongaSchema != "" {
 		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
 			pgQArg := arg(pgQ)
+			pgExpr := pgQArg
+			if caps.pgroongaUseCondition {
+				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, schema_name => ` + arg(s.schema) + `, index_name => 'catalog_items_search_terms_pgroonga_idx')`
+			}
 			routes = append(routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
-				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgQArg+
+				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+
 				` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 		}
 	}
