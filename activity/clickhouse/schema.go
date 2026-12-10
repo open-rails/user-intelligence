@@ -190,7 +190,10 @@ func rewriteSingleNodeEngines(sql string) string {
 	return sql
 }
 
-var createTableRe = regexp.MustCompile(`(?i)(CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+)([A-Za-z_][A-Za-z0-9_]*)`)
+var (
+	createTableRe = regexp.MustCompile(`(?i)(CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+)([A-Za-z_][A-Za-z0-9_]*)`)
+	alterTableRe  = regexp.MustCompile(`(?i)(ALTER\s+TABLE\s+)([A-Za-z_][A-Za-z0-9_]*)(\s)`)
+)
 
 func renderStandaloneSQL(sql, database, cluster string) string {
 	onCluster := ""
@@ -200,6 +203,7 @@ func renderStandaloneSQL(sql, database, cluster string) string {
 	sql = strings.ReplaceAll(sql, "{{ON_CLUSTER}}", onCluster)
 	sql = strings.ReplaceAll(sql, "${ON_CLUSTER}", onCluster)
 	sql = createTableRe.ReplaceAllString(sql, "${1}"+database+".${2}")
+	sql = alterTableRe.ReplaceAllString(sql, "${1}"+database+".${2}${3}")
 	return sql
 }
 
@@ -261,7 +265,8 @@ type tableSpec struct {
 
 const lc = "LowCardinality(String)"
 
-// expectedSchema is what this version reads and writes: migrations/0001_activity.up.sql.
+// expectedSchema is what this version reads and writes: migrations/0001_activity.up.sql
+// + migrations/0002_unified_events.up.sql.
 var expectedSchema = map[string]tableSpec{
 	"activity": {
 		engine:       "MergeTree",
@@ -273,6 +278,7 @@ var expectedSchema = map[string]tableSpec{
 			{"request_id", "UUID"}, {"surface", lc}, {"position", "UInt16"}, {"active_ms", "UInt32"}, {"furthest", "UInt32"},
 			{"current", "UInt32"}, {"length", "UInt32"}, {"unit", lc}, {"value", "Int8"}, {"reason", lc}, {"query", "String"},
 			{"results", "Array(UUID)"}, {"ingested_at", "DateTime64(3, 'UTC')"},
+			{"event_id", "String"}, {"event", lc}, {"signal", lc}, {"currency", lc}, {"amount", "Float64"}, {"properties", "String"},
 		},
 	},
 	"content_daily": {

@@ -147,4 +147,64 @@ func TestHandlerEventsAndIdentify(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown route = %d, want 404", w.Code)
 	}
+
+	// 10. ServerOnly events (e.g. checkout_paid, commerce.purchase) rejected with 403 forbidden on browser POST /events.
+	for _, evName := range []string{"checkout_paid", "commerce.purchase", "checkout_created"} {
+		w = post("/events", `{"event":"`+evName+`","surface":"checkout"}`, "application/json")
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("browser %s = %d (%s), want 403", evName, w.Code, w.Body.String())
+		}
+		var errResp struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil || errResp.Error.Code != CodeForbidden {
+			t.Fatalf("browser %s error body = %s, want code=%q", evName, w.Body.String(), CodeForbidden)
+		}
+	}
+}
+
+func TestHandlerStrictSchemaAndCustomServerOnly(t *testing.T) {
+	const vtok = "vis_0123456789abcdef0123456789abcdef"
+	sc, err := NewSchema(SchemaSpec{
+		Strict: true,
+		Rules: []EventRule{
+			{Event: "custom_click", Signal: SignalStep},
+			{Event: "custom_billing", Signal: SignalConversion, Weight: 5.0, ServerOnly: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSchema: %v", err)
+	}
+	rec := &fakeRecorder{}
+	h := Handler(rec, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-one"}, nil
+	}, WithEventSchema(sc))
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Unregistered event rejected with 400 in strict mode.
+	w := post(`{"event":"typo_event","anonymous_id":"` + vtok + `"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("strict unregistered = %d (%s), want 400", w.Code, w.Body.String())
+	}
+
+	// Registered browser-allowed custom event accepted with 202.
+	w = post(`{"event":"custom_click","anonymous_id":"` + vtok + `"}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("strict registered custom_click = %d (%s), want 202", w.Code, w.Body.String())
+	}
+
+	// Registered ServerOnly custom event rejected with 403 forbidden.
+	w = post(`{"event":"custom_billing","anonymous_id":"` + vtok + `"}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("strict custom_billing = %d (%s), want 403", w.Code, w.Body.String())
+	}
 }

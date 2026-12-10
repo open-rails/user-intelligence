@@ -707,3 +707,71 @@ func TestListVisitorLinks(t *testing.T) {
 		t.Fatalf("ListVisitorLinks(since) = %+v, want only bob", recent)
 	}
 }
+
+func TestEventSchemaPersistence(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	// Empty scope returns non-strict empty rules without error.
+	got, err := s.GetSchema(t.Context(), "site-a")
+	check(t, err)
+	if got.Strict || len(got.Rules) != 0 {
+		t.Fatalf("initial GetSchema = %+v, want strict=false rules=[]", got)
+	}
+
+	// PutSchema upserts custom rules + PropertyMap + Strict flag.
+	saved, err := s.PutSchema(t.Context(), "site-a", behavior.SchemaSpec{
+		Strict: true,
+		Rules: []behavior.EventRule{
+			{
+				Event:               "episode_progress",
+				Signal:              behavior.SignalProgress,
+				Weight:              1.5,
+				ExtractReadingState: true,
+				PropertyMap:         &behavior.PropertyMap{Current: "pos_sec", Furthest: "max_sec", Length: "duration_sec"},
+			},
+			{
+				Event:      "vip_upgrade",
+				Signal:     behavior.SignalConversion,
+				Weight:     5.0,
+				ServerOnly: true,
+			},
+		},
+	})
+	check(t, err)
+	if !saved.Strict || len(saved.Rules) != 2 || saved.Rules[0].Event != "episode_progress" {
+		t.Fatalf("PutSchema returned %+v", saved)
+	}
+
+	// Reload verifies round-trip and scope isolation.
+	reloaded, err := s.GetSchema(t.Context(), "site-a")
+	check(t, err)
+	if !reloaded.Strict || len(reloaded.Rules) != 2 || reloaded.Rules[0].PropertyMap == nil || reloaded.Rules[0].PropertyMap.Length != "duration_sec" {
+		t.Fatalf("reloaded GetSchema = %+v", reloaded)
+	}
+	other, err := s.GetSchema(t.Context(), "site-b")
+	check(t, err)
+	if other.Strict || len(other.Rules) != 0 {
+		t.Fatalf("scope isolation violated: site-b got %+v", other)
+	}
+
+	// Registry backed by Postgres store survives cache invalidation.
+	reg := behavior.NewSchemaRegistry(s, nil)
+	spec, err := reg.UpsertRules(t.Context(), "site-a", behavior.EventRule{
+		Event:   "bookmark_removed",
+		Signal:  behavior.SignalNegative,
+		Exclude: true,
+	})
+	check(t, err)
+	if len(spec.Rules) != 3 {
+		t.Fatalf("UpsertRules len = %d, want 3", len(spec.Rules))
+	}
+	reg.Invalidate("site-a")
+	reloadedSpec, err := reg.GetSpec(t.Context(), "site-a")
+	check(t, err)
+	if !reloadedSpec.Strict || len(reloadedSpec.Rules) != 3 {
+		t.Fatalf("registry reload = %+v", reloadedSpec)
+	}
+}

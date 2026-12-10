@@ -14,12 +14,14 @@ import (
 
 // Actions an activity row records.
 const (
-	ActionOpen     = "open"
-	ActionProgress = "progress"
-	ActionReaction = "reaction"
-	ActionFavorite = "favorite"
-	ActionHide     = "hide"
-	ActionSearch   = "search"
+	ActionOpen       = "open"
+	ActionProgress   = "progress"
+	ActionReaction   = "reaction"
+	ActionFavorite   = "favorite"
+	ActionHide       = "hide"
+	ActionSearch     = "search"
+	ActionConversion = "conversion"
+	ActionStep       = "step"
 )
 
 // Units of a progress row's points.
@@ -75,6 +77,12 @@ type Row struct {
 	Reason      string
 	Query       string
 	Results     []uuid.UUID
+	EventID     string
+	Event       string
+	Signal      string
+	Currency    string
+	Amount      float64
+	Properties  string
 }
 
 // Thresholds classify a person × content × day by the fraction read, so a

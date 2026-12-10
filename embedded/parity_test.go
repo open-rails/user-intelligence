@@ -2246,15 +2246,27 @@ func TestActivityRoutingSearchFacetsAndErasureParity(t *testing.T) {
 			t.Fatalf("RecordEvents mixed batch = %+v, err=%v", res, err)
 		}
 
-		// Only cta_clicked and checkout_paid hit Postgres behavior_events!
+		// Unified ClickHouse routing (#42): ALL 4 events (content_viewed,
+		// content_progress, cta_clicked, checkout_paid) route to ActivityWriter
+		// with ZERO Postgres behavior_events writes!
 		store.mu.Lock()
-		pgKinds := make([]behavior.Kind, 0, len(store.behavior))
-		for _, ev := range store.behavior {
-			pgKinds = append(pgKinds, ev.Event)
-		}
+		pgCount := len(store.behavior)
 		store.mu.Unlock()
-		if !slices.Equal(pgKinds, []behavior.Kind{behavior.KindCTAClicked, behavior.KindCheckoutPaid}) {
-			t.Fatalf("Postgres behavior_events = %v, want only [cta_clicked checkout_paid]", pgKinds)
+		if pgCount != 0 {
+			t.Fatalf("Postgres behavior_events count = %d, want 0 when ActivityWriter is attached", pgCount)
+		}
+		act.mu.Lock()
+		var actEvents []string
+		for _, r := range act.rows[parityScope] {
+			if r.Event != "" {
+				actEvents = append(actEvents, r.Event)
+			}
+		}
+		act.mu.Unlock()
+		for _, wantEv := range []string{"content_viewed", "content_progress", "cta_clicked", "checkout_paid"} {
+			if !slices.Contains(actEvents, wantEv) {
+				t.Fatalf("ActivityWriter missing %q; got %v", wantEv, actEvents)
+			}
 		}
 
 		// Flush ReadingStateExtractor and verify collapsed Complete delta for galFreeID.
@@ -2527,4 +2539,190 @@ func TestEmbeddedDiscoveryHandlerParity(t *testing.T) {
 	if nilResp.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("nil verifier = %d, want 501", nilResp.StatusCode)
 	}
+}
+
+func TestEventSchemaEmbeddedRemoteParity(t *testing.T) {
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	runParity := func(t *testing.T, c *client.Client, act *mockActivityRecorder) {
+		ctx := t.Context()
+
+		// 1. Default schema is non-strict with zero custom rules.
+		initSpec, err := c.GetEventSchema(ctx)
+		if err != nil || initSpec.Strict || len(initSpec.Rules) != 0 {
+			t.Fatalf("initial GetEventSchema = %+v, err=%v", initSpec, err)
+		}
+
+		// 2. RegisterEventSchema upserts a custom progress rule with PropertyMap.
+		regSpec, err := c.RegisterEventSchema(ctx, behavior.EventRule{
+			Event:               "comic_page_read",
+			Signal:              behavior.SignalProgress,
+			Weight:              2.0,
+			ExtractReadingState: true,
+			PropertyMap:         &behavior.PropertyMap{Current: "pg", Furthest: "max_pg", Length: "total_pg"},
+		})
+		if err != nil || len(regSpec.Rules) != 1 || regSpec.Rules[0].Event != "comic_page_read" {
+			t.Fatalf("RegisterEventSchema = %+v, err=%v", regSpec, err)
+		}
+
+		// 3. Record custom event -> mapped to ActionProgress using custom PropertyMap!
+		if _, err := c.RecordEvent(ctx, behavior.EventInput{
+			Event:      "comic_page_read",
+			UserID:     parityAliceID,
+			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "11111111-1111-4111-8111-111111111111"},
+			Properties: map[string]any{"pg": 7, "max_pg": 9, "total_pg": 12, "unit": "page"},
+		}); err != nil {
+			t.Fatalf("RecordEvent(comic_page_read): %v", err)
+		}
+		act.mu.Lock()
+		rows := append([]activity.Row(nil), act.rows[parityScope]...)
+		act.mu.Unlock()
+		if len(rows) != 1 || rows[0].Action != activity.ActionProgress || rows[0].Current != 7 || rows[0].Furthest != 9 || rows[0].Length != 12 {
+			t.Fatalf("mapped custom row = %+v", rows)
+		}
+
+		// 4. PutEventSchema replaces rules and turns on Strict=true.
+		putSpec, err := c.PutEventSchema(ctx, behavior.SchemaSpec{
+			Strict: true,
+			Rules: []behavior.EventRule{
+				{Event: "vip_unlock", Signal: behavior.SignalConversion, Weight: 5.0, ServerOnly: true},
+			},
+		})
+		if err != nil || !putSpec.Strict || len(putSpec.Rules) != 1 || putSpec.Rules[0].Event != "vip_unlock" {
+			t.Fatalf("PutEventSchema = %+v, err=%v", putSpec, err)
+		}
+
+		// 5. GetEventSchema matches PutEventSchema identically.
+		gotSpec, err := c.GetEventSchema(ctx)
+		if err != nil || !reflect.DeepEqual(gotSpec, putSpec) {
+			t.Fatalf("GetEventSchema = %+v, want %+v, err=%v", gotSpec, putSpec, err)
+		}
+
+		// 6. Strict mode rejects unregistered events and accepts registered custom event.
+		if _, err := c.RecordEvent(ctx, behavior.EventInput{
+			Event:  "comic_page_read",
+			UserID: parityAliceID,
+		}); err == nil {
+			t.Fatal("expected strict mode to reject replaced event comic_page_read")
+		}
+		if _, err := c.RecordEvent(ctx, behavior.EventInput{
+			Event:         "vip_unlock",
+			UserID:        parityAliceID,
+			Value:         behavior.Float64(9.99),
+			ValueCurrency: "USD",
+		}); err != nil {
+			t.Fatalf("RecordEvent(vip_unlock): %v", err)
+		}
+	}
+
+	t.Run("embedded", func(t *testing.T) {
+		store := newParityMemoryStore(nowFn)
+		act := newMockActivityRecorder()
+		eng, err := embedded.NewWithStores(embedded.Stores{
+			Profiles:       store,
+			Behavior:       store,
+			ActivityWriter: act,
+		}, embedded.WithNow(nowFn))
+		if err != nil {
+			t.Fatalf("embedded.NewWithStores: %v", err)
+		}
+		runParity(t, eng.Scope(parityScope), act)
+	})
+
+	t.Run("remote", func(t *testing.T) {
+		store := newParityMemoryStore(nowFn)
+		act := newMockActivityRecorder()
+		adminSecret := "ui_adm_parity_schema_key_001"
+		srv, err := server.New(server.Config{
+			Keys: []server.APIKey{
+				{Scope: parityScope, Secret: adminSecret, Role: server.RoleAdmin, Name: "schema-admin"},
+				{Scope: parityScope, Secret: paritySvcKey, Role: server.RoleService, Name: "schema-svc"},
+			},
+			Profiles:       store,
+			Behavior:       store,
+			ActivityWriter: act,
+			Now:            nowFn,
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		adminClient, err := client.New(client.Config{
+			BaseURL:       ts.URL,
+			APIKey:        adminSecret,
+			ExpectedScope: parityScope,
+		})
+		if err != nil {
+			t.Fatalf("client.New(admin): %v", err)
+		}
+		svcClient, err := client.New(client.Config{
+			BaseURL:       ts.URL,
+			APIKey:        paritySvcKey,
+			ExpectedScope: parityScope,
+		})
+		if err != nil {
+			t.Fatalf("client.New(svc): %v", err)
+		}
+
+		// Admin manages schema; Service records events using the persisted schema.
+		ctx := t.Context()
+		initSpec, err := adminClient.GetEventSchema(ctx)
+		if err != nil || initSpec.Strict || len(initSpec.Rules) != 0 {
+			t.Fatalf("remote initial GetEventSchema = %+v, err=%v", initSpec, err)
+		}
+		regSpec, err := adminClient.RegisterEventSchema(ctx, behavior.EventRule{
+			Event:               "comic_page_read",
+			Signal:              behavior.SignalProgress,
+			Weight:              2.0,
+			ExtractReadingState: true,
+			PropertyMap:         &behavior.PropertyMap{Current: "pg", Furthest: "max_pg", Length: "total_pg"},
+		})
+		if err != nil || len(regSpec.Rules) != 1 {
+			t.Fatalf("remote RegisterEventSchema = %+v, err=%v", regSpec, err)
+		}
+		if _, err := svcClient.RecordEvent(ctx, behavior.EventInput{
+			Event:      "comic_page_read",
+			UserID:     parityAliceID,
+			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "11111111-1111-4111-8111-111111111111"},
+			Properties: map[string]any{"pg": 7, "max_pg": 9, "total_pg": 12, "unit": "page"},
+		}); err != nil {
+			t.Fatalf("remote RecordEvent(comic_page_read): %v", err)
+		}
+		act.mu.Lock()
+		rows := append([]activity.Row(nil), act.rows[parityScope]...)
+		act.mu.Unlock()
+		if len(rows) != 1 || rows[0].Action != activity.ActionProgress || rows[0].Current != 7 || rows[0].Furthest != 9 || rows[0].Length != 12 {
+			t.Fatalf("remote mapped custom row = %+v", rows)
+		}
+		putSpec, err := adminClient.PutEventSchema(ctx, behavior.SchemaSpec{
+			Strict: true,
+			Rules: []behavior.EventRule{
+				{Event: "vip_unlock", Signal: behavior.SignalConversion, Weight: 5.0, ServerOnly: true},
+			},
+		})
+		if err != nil || !putSpec.Strict || len(putSpec.Rules) != 1 {
+			t.Fatalf("remote PutEventSchema = %+v, err=%v", putSpec, err)
+		}
+		gotSpec, err := svcClient.GetEventSchema(ctx)
+		if err != nil || !reflect.DeepEqual(gotSpec, putSpec) {
+			t.Fatalf("remote svc GetEventSchema = %+v, want %+v, err=%v", gotSpec, putSpec, err)
+		}
+		if _, err := svcClient.RecordEvent(ctx, behavior.EventInput{
+			Event:  "comic_page_read",
+			UserID: parityAliceID,
+		}); err == nil {
+			t.Fatal("expected remote strict mode to reject comic_page_read")
+		}
+		if _, err := svcClient.RecordEvent(ctx, behavior.EventInput{
+			Event:         "vip_unlock",
+			UserID:        parityAliceID,
+			Value:         behavior.Float64(9.99),
+			ValueCurrency: "USD",
+		}); err != nil {
+			t.Fatalf("remote RecordEvent(vip_unlock): %v", err)
+		}
+	})
 }

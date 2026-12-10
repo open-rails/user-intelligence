@@ -46,6 +46,9 @@ func TestOutcomeValueModel(t *testing.T) {
 	if activity.SegmentOf("player") != activity.Video {
 		t.Fatalf("SegmentOf(player) = %q, want video", activity.SegmentOf("player"))
 	}
+	if activity.SegmentOf("video") != activity.Video {
+		t.Fatalf("SegmentOf(video) = %q, want video", activity.SegmentOf("video"))
+	}
 	if activity.SegmentOf("post") != activity.Post {
 		t.Fatalf("SegmentOf(post) = %q, want post", activity.SegmentOf("post"))
 	}
@@ -220,13 +223,151 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 		t.Fatalf("unhide explicit 0 = %+v (ok=%v), want Value=0", unhrow, ok)
 	}
 
-	// Non-content event rejected.
-	if _, ok := activity.FromBehaviorEvent(behavior.EventInput{
-		Scope:  "site-a",
-		Event:  behavior.KindCheckoutPaid,
-		UserID: userUUID.String(),
-	}, now); ok {
-		t.Fatal("expected non-content event to return false")
+	// Unified ClickHouse mapping (#42): non-content events (e.g. checkout_paid)
+	// also map cleanly to ClickHouse activity rows with signal/action/currency/amount.
+	paidVal := 19.99
+	paidRow, ok := activity.FromBehaviorEvent(behavior.EventInput{
+		Scope:         "site-a",
+		Event:         behavior.KindCheckoutPaid,
+		UserID:        userUUID.String(),
+		Value:         &paidVal,
+		ValueCurrency: "USD",
+	}, now)
+	if !ok {
+		t.Fatal("expected checkout_paid to map to unified ClickHouse activity row")
+	}
+	if paidRow.Action != activity.ActionConversion || paidRow.Event != string(behavior.KindCheckoutPaid) ||
+		paidRow.Signal != string(behavior.SignalConversion) || paidRow.Currency != "USD" ||
+		!almostEqual(paidRow.Amount, 19.99) || paidRow.EventID == "" {
+		t.Fatalf("unexpected checkout_paid row: %+v", paidRow)
+	}
+	// When no user properties and no _meta fields are present, Properties is empty string "".
+	if paidRow.Properties != "" {
+		t.Fatalf("expected empty Properties for metadata-free checkout_paid, got %q", paidRow.Properties)
+	}
+}
+
+func TestFromBehaviorEventWithSchemaPropertyMapSignFromValueAndMeta(t *testing.T) {
+	userUUID := uuid.MustParse("4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f")
+	contentUUID := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	sc, err := behavior.NewSchema(behavior.SchemaSpec{
+		Rules: []behavior.EventRule{
+			{
+				Event:               "lesson_finished",
+				Signal:              behavior.SignalProgress,
+				Completed:           true,
+				ExtractReadingState: true,
+				PropertyMap: &behavior.PropertyMap{
+					Current:  "sec_pos",
+					Furthest: "sec_max",
+					Length:   "sec_total",
+					ActiveMS: "watch_ms",
+					Unit:     "metric",
+					Domain:   "site_host",
+					Language: "lang_code",
+				},
+			},
+			{
+				Event:         "story_rated",
+				Signal:        behavior.SignalPositive,
+				Action:        activity.ActionReaction,
+				Weight:        3.0,
+				SignFromValue: true,
+				PropertyMap:   &behavior.PropertyMap{Value: "dir", Reason: "why"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSchema: %v", err)
+	}
+
+	// Custom PropertyMap + Completed auto-fills Furthest = Length when Furthest == 0.
+	row, rule, ok := activity.FromBehaviorEventWithSchema(sc, behavior.EventInput{
+		Scope:             "site-a",
+		Event:             "lesson_finished",
+		UserID:            userUUID.String(),
+		Subject:           &behavior.Subject{System: "lms", Type: "video", ID: contentUUID.String()},
+		IdempotencyKey:    "idem_lesson_1",
+		RequestID:         "req_custom_42",
+		SignedIn:          true,
+		Country:           "US",
+		DeviceClass:       behavior.DeviceDesktop,
+		Path:              "/courses/go",
+		ProductKey:        "pro_plan",
+		UTMSource:         "newsletter",
+		UTMCampaign:       "launch",
+		Properties: map[string]any{
+			"sec_pos":   90,
+			"sec_total": 120,
+			"watch_ms":  45000,
+			"metric":    "second",
+			"site_host": "learn.example",
+			"lang_code": "EN",
+			"cta":       "next_lesson",
+			"_meta":     map[string]any{"si": false, "cc": "SPOOF"}, // must be stripped
+		},
+	}, now)
+	if !ok || !rule.ExtractReadingState {
+		t.Fatalf("FromBehaviorEventWithSchema(lesson_finished) ok=%v rule=%+v", ok, rule)
+	}
+	if row.Action != activity.ActionProgress || row.Event != "lesson_finished" || row.Signal != "progress" ||
+		row.Current != 90 || row.Length != 120 || row.Furthest != 120 || row.ActiveMS != 45000 ||
+		row.Unit != "second" || row.Domain != "learn.example" || row.Language != "en" {
+		t.Fatalf("PropertyMap / Completed mismatch: %+v", row)
+	}
+
+	// _meta round-trip preserves dimensions and strips caller-spoofed _meta.
+	userProps, meta := activity.DecodeEventProperties(row.Properties)
+	if userProps["cta"] != "next_lesson" {
+		t.Fatalf("userProps = %+v, want cta=next_lesson", userProps)
+	}
+	if _, leaked := userProps["_meta"]; leaked {
+		t.Fatal("_meta must never leak into decoded userProps")
+	}
+	if !meta.SignedIn || meta.Country != "US" || meta.DeviceClass != behavior.DeviceDesktop ||
+		meta.Path != "/courses/go" || meta.ProductKey != "pro_plan" ||
+		meta.UTMSource != "newsletter" || meta.UTMCampaign != "launch" ||
+		meta.IdempotencyKey != "idem_lesson_1" || meta.RequestID != "req_custom_42" ||
+		meta.SubjectSystem != "lms" {
+		t.Fatalf("decoded meta mismatch: %+v", meta)
+	}
+
+	// SignFromValue negative (-1), positive (+1), and clear (0).
+	for _, tc := range []struct {
+		dir  int
+		want int8
+	}{
+		{1, 1},
+		{-1, -1},
+		{0, 0},
+	} {
+		r, _, ok := activity.FromBehaviorEventWithSchema(sc, behavior.EventInput{
+			Scope:      "site-a",
+			Event:      "story_rated",
+			UserID:     userUUID.String(),
+			Properties: map[string]any{"dir": tc.dir, "why": "not_into"},
+		}, now)
+		if !ok || r.Value != tc.want || r.Reason != "not_into" {
+			t.Fatalf("SignFromValue(dir=%d) = val=%d reason=%q ok=%v, want val=%d", tc.dir, r.Value, r.Reason, ok, tc.want)
+		}
+	}
+
+	// search_result_clicked maps to ActionOpen with ExtractReadingState=false and preserves RequestID/Position/Surface.
+	pos := 2
+	clickRow, clickRule, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
+		Scope:     "site-a",
+		Event:     behavior.KindSearchResultClicked,
+		UserID:    userUUID.String(),
+		ItemID:    contentUUID.String(),
+		RequestID: "req_search_1",
+		Position:  &pos,
+		Surface:   "search_results",
+	}, now)
+	if !ok || clickRule.ExtractReadingState || clickRow.Action != activity.ActionOpen ||
+		clickRow.Position != 2 || clickRow.Surface != "search_results" || clickRow.RequestID != activity.RequestUUID("req_search_1") {
+		t.Fatalf("search_result_clicked row=%+v rule=%+v ok=%v", clickRow, clickRule, ok)
 	}
 }
 
@@ -499,15 +640,34 @@ func TestBehaviorHandlerActivityRouting(t *testing.T) {
 		t.Fatalf("ReadingState deltas = %+v", sink.byScope["site-a"])
 	}
 
-	// CRM/funnel cta_clicked still writes to Postgres!
+	// Unified ClickHouse routing (#42): ALL valid browser events (including cta_clicked
+	// and search_result_clicked) route to ActivityWriter with ZERO Postgres writes,
+	// while ReadingStateExtractor only extracts events with ExtractReadingState=true!
 	w = post(`{"event":"cta_clicked","surface":"upgrade_banner"}`)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("cta_clicked = %d (%s), want 202", w.Code, w.Body.String())
 	}
-	if len(rec.recorded) != 1 || rec.recorded[0].Event != behavior.KindCTAClicked {
-		t.Fatalf("cta_clicked should write to Postgres, recorded=%+v", rec.recorded)
+	w = post(`{"event":"search_result_clicked","item_id":"` + contentID + `","request_id":"req_s1","position":1,"surface":"search"}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("search_result_clicked = %d (%s), want 202", w.Code, w.Body.String())
 	}
-	if len(aw.rows["site-a"]) != 1 {
-		t.Fatalf("cta_clicked should not write to ActivityWriter, got %d rows", len(aw.rows["site-a"]))
+	if len(rec.recorded) != 0 {
+		t.Fatalf("expected 0 Postgres behavior_events writes when ActivityWriter attached, got %+v", rec.recorded)
+	}
+	if len(aw.rows["site-a"]) != 3 {
+		t.Fatalf("ActivityWriter rows = %d, want 3 (content_progress + cta_clicked + search_result_clicked)", len(aw.rows["site-a"]))
+	}
+	if aw.rows["site-a"][1].Action != activity.ActionStep || aw.rows["site-a"][1].Event != "cta_clicked" {
+		t.Fatalf("unexpected cta_clicked row: %+v", aw.rows["site-a"][1])
+	}
+	if aw.rows["site-a"][2].Action != activity.ActionOpen || aw.rows["site-a"][2].Position != 1 {
+		t.Fatalf("unexpected search_result_clicked row: %+v", aw.rows["site-a"][2])
+	}
+	// Flush ReadingStateExtractor again: search_result_clicked has ExtractReadingState=false so no new delta!
+	if err := rs.Flush(t.Context()); err != nil {
+		t.Fatalf("rs.Flush 2: %v", err)
+	}
+	if len(sink.byScope["site-a"]) != 1 {
+		t.Fatalf("search_result_clicked should not trigger ReadingStateExtractor, deltas=%+v", sink.byScope["site-a"])
 	}
 }

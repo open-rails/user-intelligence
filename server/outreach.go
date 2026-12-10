@@ -213,7 +213,27 @@ func (s *Server) handleGetOutreachContext(w http.ResponseWriter, r *http.Request
 		RecentSubjects: []behavior.RecentSubject{},
 	}
 	recentEvents := []behavior.Event{}
-	if s.behavior != nil {
+	if s.activityEvents != nil {
+		links, lerr := s.listVisitorLinks(ctx, key.scope)
+		if lerr != nil {
+			s.failBehavior(w, r, lerr)
+			return
+		}
+		page, perr := s.activityEvents.ListEvents(ctx, key.scope, behavior.ListEventsOptions{
+			UserID: uid,
+			Limit:  behavior.MaxListLimit,
+		}, links)
+		if perr != nil {
+			s.failBehavior(w, r, perr)
+			return
+		}
+		behSummary = summarizeUserEvents(key.scope, uid, page.Items, 20)
+		if len(page.Items) > eventsLimit {
+			recentEvents = page.Items[:eventsLimit]
+		} else if len(page.Items) > 0 {
+			recentEvents = page.Items
+		}
+	} else if s.behavior != nil {
 		recentSubj, serr := s.behavior.RecentSubjects(ctx, key.scope, uid, "", nil, 20)
 		if serr != nil {
 			s.failBehavior(w, r, serr)

@@ -21,7 +21,7 @@ var Segments = []string{Gallery, Video, Post}
 // SegmentOf is the segment of a content kind with this presentation.
 func SegmentOf(presentation string) string {
 	switch presentation {
-	case "player":
+	case "player", "video":
 		return Video
 	case "post":
 		return Post

@@ -231,6 +231,24 @@ func (b *httpBackend) ListEvents(ctx context.Context, opts behavior.ListEventsOp
 	return out, err
 }
 
+func (b *httpBackend) GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error) {
+	var out behavior.SchemaSpec
+	err := b.do(ctx, http.MethodGet, "/v1/events/schema", true, nil, nil, &out)
+	return out, err
+}
+
+func (b *httpBackend) RegisterEventSchema(ctx context.Context, rules []behavior.EventRule) (behavior.SchemaSpec, error) {
+	var out behavior.SchemaSpec
+	err := b.do(ctx, http.MethodPost, "/v1/events/schema", true, nil, map[string]any{"rules": rules}, &out)
+	return out, err
+}
+
+func (b *httpBackend) PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error) {
+	var out behavior.SchemaSpec
+	err := b.do(ctx, http.MethodPut, "/v1/events/schema", true, nil, spec, &out)
+	return out, err
+}
+
 func (b *httpBackend) ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error) {
 	q := url.Values{}
 	if opts.SubjectSystem != "" {

@@ -118,12 +118,26 @@ type Config struct {
 	Now func() time.Time
 	// Recommender overrides the default recommend.NewBaseline intelligence engine.
 	Recommender recommend.Engine
-	// ActivityWriter optionally routes high-volume content activity events and
-	// search queries directly to ClickHouse (skipping Postgres behavior_events).
+	// EventSchema optionally supplies a default declarative *behavior.Schema
+	// template used for event validation, ClickHouse mapping, and Baseline
+	// recommendation scoring. Nil uses behavior.DefaultSchema().
+	EventSchema *behavior.Schema
+	// EventRegistry optionally supplies a per-scope *behavior.SchemaRegistry.
+	// When nil, New automatically initializes one backed by Postgres
+	// behavior_event_schemas and seeded from EventSchema.
+	EventRegistry *behavior.SchemaRegistry
+	// ActivityWriter optionally routes 100% of behavioral, funnel, commerce,
+	// and custom events directly to ClickHouse (eliminating Postgres
+	// behavior_events writes).
 	ActivityWriter activity.Writer
 	// ActivityEraser optionally records fail-closed GDPR subject erasures in
 	// ClickHouse alongside PostgreSQL erasure.
 	ActivityEraser activity.Eraser
+	// ActivityEvents optionally supplies a ClickHouse EventQueryStore for
+	// unified event reads, funnels, search analytics, segment event filters,
+	// and outbox abort/attribution queries. Automatically detected when nil
+	// and ActivityEraser implements activity.EventQueryStore.
+	ActivityEvents activity.EventQueryStore
 	// ReadingStateSink optionally receives collapsed signed-in reading_state
 	// deltas extracted from content activity (auto-creates ReadingState when
 	// ReadingState is nil).
@@ -160,8 +174,11 @@ type Stores struct {
 	Outreach         OutreachDispatcher
 	ProfileMerger    ProfileMerger
 	Eraser           UserEraser
+	EventSchema      *behavior.Schema
+	EventRegistry    *behavior.SchemaRegistry
 	ActivityWriter   activity.Writer
 	ActivityEraser   activity.Eraser
+	ActivityEvents   activity.EventQueryStore
 	ReadingStateSink activity.ReadingStateSink
 	ReadingState     *activity.ReadingStateExtractor
 }
@@ -221,8 +238,11 @@ type Engine struct {
 	outreach       OutreachDispatcher
 	merger         ProfileMerger
 	eraser         UserEraser
+	eventSchema    *behavior.Schema
+	eventRegistry  *behavior.SchemaRegistry
 	activityWriter activity.Writer
 	activityEraser activity.Eraser
+	activityEvents activity.EventQueryStore
 	readingState   *activity.ReadingStateExtractor
 
 	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
@@ -295,13 +315,35 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		return nil
 	}
 
-	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{Schema: schema, Now: now, OnConsentTx: onConsentTx})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
-	}
 	behPG, err := behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, Logger: log, Now: now})
 	if err != nil {
 		return nil, fmt.Errorf("embedded: init behavior store: %w", err)
+	}
+
+	actEvents := cfg.ActivityEvents
+	if actEvents == nil {
+		if eq, ok := cfg.ActivityEraser.(activity.EventQueryStore); ok {
+			actEvents = eq
+		}
+	}
+
+	var segResolver profilespg.SegmentEventResolver
+	var abortEvents outbox.AbortEventChecker
+	var attrQuery outbox.AttributionQuery
+	if actEvents != nil {
+		segResolver = newActivitySegmentResolver(actEvents, behPG)
+		abortEvents = newActivityAbortChecker(actEvents, behPG)
+		attrQuery = newActivityAttributionQuery(actEvents, behPG)
+	}
+
+	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{
+		Schema:        schema,
+		Now:           now,
+		OnConsentTx:   onConsentTx,
+		EventResolver: segResolver,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
 	}
 	catPG, err := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, Now: now})
 	if err != nil {
@@ -323,6 +365,8 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 			Schema:        schema,
 			JourneySchema: schema,
 			Profiles:      profPG,
+			AbortEvents:   abortEvents,
+			Attribution:   attrQuery,
 			Logger:        log,
 			Now:           now,
 		})
@@ -346,9 +390,18 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		}
 	}
 
+	evSchema := cfg.EventSchema
+	if evSchema == nil {
+		evSchema = behavior.DefaultSchema()
+	}
+	evRegistry := cfg.EventRegistry
+	if evRegistry == nil {
+		evRegistry = behavior.NewSchemaRegistry(behPG, evSchema)
+	}
+
 	rec := cfg.Recommender
 	if rec == nil {
-		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now))
+		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now), recommend.WithEventSchema(evSchema))
 	}
 
 	rs := cfg.ReadingState
@@ -372,8 +425,11 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		inbox:          inb,
 		outbox:         out,
 		deliverability: &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		eventSchema:    evSchema,
+		eventRegistry:  evRegistry,
 		activityWriter: cfg.ActivityWriter,
 		activityEraser: cfg.ActivityEraser,
+		activityEvents: actEvents,
 		readingState:   rs,
 		pgProfiles:     profPG,
 		pgBehavior:     behPG,
@@ -406,14 +462,32 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		outreach:       stores.Outreach,
 		merger:         stores.ProfileMerger,
 		eraser:         stores.Eraser,
+		eventSchema:    stores.EventSchema,
+		eventRegistry:  stores.EventRegistry,
 		activityWriter: stores.ActivityWriter,
 		activityEraser: stores.ActivityEraser,
+		activityEvents: stores.ActivityEvents,
 		readingState:   stores.ReadingState,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(e)
 		}
+	}
+	if e.activityEvents == nil {
+		if eq, ok := e.activityEraser.(activity.EventQueryStore); ok {
+			e.activityEvents = eq
+		}
+	}
+	if e.eventSchema == nil {
+		e.eventSchema = behavior.DefaultSchema()
+	}
+	if e.eventRegistry == nil {
+		var schemaStore behavior.SchemaStore
+		if ss, ok := e.behavior.(behavior.SchemaStore); ok {
+			schemaStore = ss
+		}
+		e.eventRegistry = behavior.NewSchemaRegistry(schemaStore, e.eventSchema)
 	}
 	if e.readingState == nil && stores.ReadingStateSink != nil {
 		e.readingState = activity.NewReadingStateExtractor(stores.ReadingStateSink, activity.WithReadingStateLogger(e.log))
@@ -428,7 +502,7 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		if r, ok := e.behavior.(recommend.BehaviorReader); ok {
 			br = r
 		}
-		e.recommend = recommend.NewBaseline(e.catalog, br, recommend.WithNow(e.now))
+		e.recommend = recommend.NewBaseline(e.catalog, br, recommend.WithNow(e.now), recommend.WithEventSchema(e.eventSchema))
 	}
 	if p, ok := e.behavior.(pruner); ok {
 		e.pruners = append(e.pruners, p)
@@ -458,8 +532,11 @@ func (e *Engine) Recommend() recommend.Engine      { return e.recommend }
 func (e *Engine) Inbox() *inbox.Inbox              { return e.inbox }
 func (e *Engine) Outbox() *outbox.Outbox                     { return e.outbox }
 func (e *Engine) Deliverability() DeliverabilityStore        { return e.deliverability }
+func (e *Engine) EventSchema() *behavior.Schema              { return e.eventSchema }
+func (e *Engine) EventRegistry() *behavior.SchemaRegistry    { return e.eventRegistry }
 func (e *Engine) ActivityWriter() activity.Writer            { return e.activityWriter }
 func (e *Engine) ActivityEraser() activity.Eraser            { return e.activityEraser }
+func (e *Engine) ActivityEvents() activity.EventQueryStore   { return e.activityEvents }
 func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
 
 // Start launches the background retention pruner (behavior) and any configured
@@ -649,6 +726,100 @@ func activitySubjects(scope, userID string, visitorHashes [][]byte) []uuid.UUID 
 		}
 	}
 	return subjects
+}
+
+func newActivitySegmentResolver(eq activity.EventQueryStore, lister activity.VisitorLinkLister) profilespg.SegmentEventResolver {
+	return profilespg.SegmentEventResolverFunc(func(ctx context.Context, scope string, filter profiles.SegmentEventFilter, now time.Time) ([]string, error) {
+		var links []activity.Link
+		if lister != nil {
+			var err error
+			links, err = lister.ListVisitorLinks(ctx, scope, time.Time{})
+			if err != nil {
+				return nil, err
+			}
+		}
+		var since time.Time
+		if filter.WithinSeconds > 0 {
+			since = now.Add(-time.Duration(filter.WithinSeconds) * time.Second)
+		}
+		ids, err := eq.SubjectsMatchingEvent(ctx, activity.SubjectsMatchingEventQuery{
+			Scope:    scope,
+			Event:    behavior.Kind(filter.Event),
+			Since:    since,
+			MinCount: filter.MinCount,
+			Links:    links,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(ids))
+		for i, id := range ids {
+			out[i] = id.String()
+		}
+		return out, nil
+	})
+}
+
+func newActivityAbortChecker(eq activity.EventQueryStore, lister activity.VisitorLinkLister) outbox.AbortEventChecker {
+	return outbox.AbortEventCheckerFunc(func(ctx context.Context, scope, userID string, rule outbox.AbortIfEvent) (bool, error) {
+		acct := activity.SubjectUUID(scope, userID, nil)
+		subjects := make([]uuid.UUID, 0, 4)
+		if acct != uuid.Nil {
+			subjects = append(subjects, acct)
+			if lister != nil {
+				if links, err := lister.ListVisitorLinks(ctx, scope, time.Time{}); err == nil {
+					for _, l := range links {
+						if l.Account == acct && l.Anonymous != uuid.Nil {
+							subjects = append(subjects, l.Anonymous)
+						}
+					}
+				}
+			}
+		}
+		return eq.HasMatchingEvent(ctx, activity.HasMatchingEventQuery{
+			Scope:         scope,
+			UserID:        userID,
+			Subjects:      subjects,
+			Events:        rule.Events,
+			SubjectSystem: rule.SubjectSystem,
+			SubjectType:   rule.SubjectType,
+			SubjectID:     rule.SubjectID,
+			Since:         rule.Since,
+		})
+	})
+}
+
+func newActivityAttributionQuery(eq activity.EventQueryStore, lister activity.VisitorLinkLister) outbox.AttributionQuery {
+	return outbox.AttributionQueryFunc(func(ctx context.Context, req outbox.AttributionRequest) ([]outbox.ConversionEvent, error) {
+		var links []activity.Link
+		if lister != nil {
+			var err error
+			links, err = lister.ListVisitorLinks(ctx, req.Scope, time.Time{})
+			if err != nil {
+				return nil, err
+			}
+		}
+		recs, err := eq.Conversions(ctx, activity.ConversionsQuery{
+			Scope:            req.Scope,
+			Since:            req.Since,
+			Before:           req.Before,
+			ConversionEvents: req.ConversionEvents,
+			Links:            links,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]outbox.ConversionEvent, len(recs))
+		for i, r := range recs {
+			out[i] = outbox.ConversionEvent{
+				UserID:        r.UserID,
+				OccurredAt:    r.OccurredAt,
+				Value:         r.Value,
+				ValueCurrency: r.ValueCurrency,
+			}
+		}
+		return out, nil
+	})
 }
 
 type pgFeedbackStore struct {

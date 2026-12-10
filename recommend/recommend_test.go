@@ -684,3 +684,93 @@ func TestBaselineExcludeSeenAndExcludeHiddenAcrossEndpoints(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for short RankingsQuery.AnonymousID, got %v", err)
 	}
 }
+
+func TestBaselineWithEventSchemaWeightsSignFromValueAndExclude(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_loved", Title: "Loved", Tags: []string{"scifi"}, Creators: []string{"alice_c"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_disliked", Title: "Disliked", Tags: []string{"horror"}, Creators: []string{"bob_c"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_cand_scifi", Title: "Cand SciFi", Tags: []string{"scifi"}, Creators: []string{"alice_c"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_cand_horror", Title: "Cand Horror", Tags: []string{"horror"}, Creators: []string{"bob_c"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_muted", Title: "Muted", Tags: []string{"scifi"}, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unmuted", Title: "Unmuted", Tags: []string{"scifi"}, Active: true},
+	)
+
+	sc, err := behavior.NewSchema(behavior.SchemaSpec{
+		Rules: []behavior.EventRule{
+			{Event: "custom_vote", Signal: behavior.SignalPositive, Weight: 4.0, SignFromValue: true, PropertyMap: &behavior.PropertyMap{Value: "score"}},
+			{Event: "custom_mute", Signal: behavior.SignalNegative, Exclude: true, PropertyMap: &behavior.PropertyMap{Value: "muted"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSchema: %v", err)
+	}
+
+	// Positive custom_vote (+1) on scifi, negative custom_vote (-1) on horror.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: "custom_vote", UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_loved"},
+		Properties: map[string]any{"score": 1}, OccurredAt: now.Add(-10 * time.Minute),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: "custom_vote", UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_disliked"},
+		Properties: map[string]any{"score": -1}, OccurredAt: now.Add(-9 * time.Minute),
+	})
+	// Mute g_muted (muted=1), mute then unmute g_unmuted (muted=1 -> muted=0).
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_muted"},
+		Properties: map[string]any{"muted": 1}, OccurredAt: now.Add(-8 * time.Minute),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
+		Properties: map[string]any{"muted": 1}, OccurredAt: now.Add(-7 * time.Minute),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
+		Properties: map[string]any{"muted": 0}, OccurredAt: now.Add(-6 * time.Minute),
+	})
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }), recommend.WithEventSchema(sc))
+	res, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
+		UserID:        testAliceID,
+		ExcludeSeen:   true,
+		ExcludeHidden: true,
+		Limit:         10,
+	})
+	if err != nil {
+		t.Fatalf("Recommend: %v", err)
+	}
+	gotIDs := make([]string, len(res.Items))
+	for i, it := range res.Items {
+		gotIDs[i] = it.ID
+	}
+	if slices.Contains(gotIDs, "g_muted") {
+		t.Fatalf("custom_mute(Exclude=true) should exclude g_muted, got %v", gotIDs)
+	}
+	if !slices.Contains(gotIDs, "g_unmuted") {
+		t.Fatalf("custom_mute(muted=0) should unhide g_unmuted, got %v", gotIDs)
+	}
+	if len(res.Items) < 2 || res.Items[0].ID != "g_cand_scifi" {
+		t.Fatalf("expected g_cand_scifi first, got %+v", res.Items)
+	}
+	// Disliked horror candidate must rank strictly below scifi candidate (negative affinity).
+	var scifiScore, horrorScore float64
+	for _, it := range res.Items {
+		if it.ID == "g_cand_scifi" {
+			scifiScore = it.Score
+		}
+		if it.ID == "g_cand_horror" {
+			horrorScore = it.Score
+		}
+	}
+	if !(horrorScore < 0 && scifiScore > horrorScore) {
+		t.Fatalf("expected negative horrorScore < 0 < scifiScore, got scifi=%v horror=%v", scifiScore, horrorScore)
+	}
+}

@@ -577,3 +577,97 @@ func TestPostgresHoldoutIncrementalLiftSummary(t *testing.T) {
 		t.Fatalf("IncrementalRevenuePerUser[USD] = %v, want 27.50", tot.IncrementalRevenuePerUser["USD"])
 	}
 }
+
+func TestPostgresExternalAbortEventsAndDefaultAttribution(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	must(t, profilespg.Migrate(ctx, pool, schema))
+
+	clk := &clock{now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	profStore, err := profilespg.New(pool, profilespg.Config{Schema: schema, Now: clk.Now})
+	must(t, err)
+
+	userAbort := "11111111-1111-4111-8111-111111111111"
+	userSend := "22222222-2222-4222-8222-222222222222"
+	for _, u := range []string{userAbort, userSend} {
+		_, err = profStore.SetConsent(ctx, "site-ch", u, profiles.Consent{
+			EmailMarketing:    true,
+			ProactiveOutreach: true,
+		})
+		must(t, err)
+	}
+
+	abortCalls := 0
+	attrCalls := 0
+	emailSender := &recordingSender{}
+	o, err := outbox.New(outbox.Config{
+		Pool:     pool,
+		Schema:   schema,
+		Scope:    "site-ch",
+		Email:    emailSender,
+		Profiles: profStore,
+		Now:      clk.Now,
+		AbortEvents: outbox.AbortEventCheckerFunc(func(_ context.Context, scope, uid string, rule outbox.AbortIfEvent) (bool, error) {
+			abortCalls++
+			return scope == "site-ch" && uid == userAbort && len(rule.Events) > 0 && rule.Events[0] == behavior.KindCheckoutPaid, nil
+		}),
+		Attribution: outbox.AttributionQueryFunc(func(_ context.Context, req outbox.AttributionRequest) ([]outbox.ConversionEvent, error) {
+			attrCalls++
+			val := 29.0
+			return []outbox.ConversionEvent{{
+				UserID:        userSend,
+				OccurredAt:    clk.Now().Add(time.Hour),
+				Value:         &val,
+				ValueCurrency: "USD",
+			}}, nil
+		}),
+	})
+	must(t, err)
+
+	// 1. userAbort is aborted via external AbortEvents without touching PG behavior_events.
+	res1, err := o.Dispatch(ctx, "site-ch", outbox.DispatchRequest{
+		ID:             "msg-abort",
+		UserID:         userAbort,
+		Channel:        outbox.ChannelEmail,
+		Category:       "recovery.cart",
+		Classification: outbox.ClassificationOutreach,
+		Destination:    "abort@example.com",
+		Title:          "Come back",
+		Guardrails: &outbox.GuardrailPolicy{
+			AbortIfEvent: &outbox.AbortIfEvent{
+				Events: []behavior.Kind{behavior.KindCheckoutPaid},
+				Since:  clk.Now().Add(-time.Hour),
+			},
+		},
+	})
+	must(t, err)
+	if res1.Decision != outbox.DecisionAborted || abortCalls != 1 {
+		t.Fatalf("expected aborted via external AbortEvents, got res=%+v calls=%d", res1, abortCalls)
+	}
+
+	// 2. userSend is sent and attributed via Config.Attribution (default when SummaryOptions.Attribution == nil).
+	res2, err := o.Dispatch(ctx, "site-ch", outbox.DispatchRequest{
+		ID:             "msg-send",
+		UserID:         userSend,
+		Channel:        outbox.ChannelEmail,
+		Category:       "recovery.cart",
+		Classification: outbox.ClassificationOutreach,
+		Destination:    "send@example.com",
+		Title:          "Come back",
+	})
+	must(t, err)
+	if res2.Decision != outbox.DecisionQueued {
+		t.Fatalf("expected queued, got %+v", res2)
+	}
+	n, err := o.Process(ctx)
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("Process = %d, want 1", n)
+	}
+
+	summary, err := o.Summary(ctx, outbox.SummaryOptions{})
+	must(t, err)
+	if !summary.AttributionEnabled || attrCalls != 1 || summary.Totals.Converted != 1 || math.Abs(summary.Totals.AttributedRevenue["USD"]-29.0) > 1e-9 {
+		t.Fatalf("unexpected external Attribution summary: %+v calls=%d", summary, attrCalls)
+	}
+}

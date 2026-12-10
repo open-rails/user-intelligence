@@ -234,7 +234,25 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 		RecentSubjects: []behavior.RecentSubject{},
 	}
 	recentEvents := []behavior.Event{}
-	if b.engine.behavior != nil {
+	if b.engine.activityEvents != nil {
+		links, lerr := b.listVisitorLinks(ctx)
+		if lerr != nil {
+			return client.OutreachContext{}, lerr
+		}
+		page, perr := b.engine.activityEvents.ListEvents(ctx, b.scope, behavior.ListEventsOptions{
+			UserID: uid,
+			Limit:  behavior.MaxListLimit,
+		}, links)
+		if perr != nil {
+			return client.OutreachContext{}, perr
+		}
+		behSummary = summarizeUserEvents(b.scope, uid, page.Items, 20)
+		if len(page.Items) > eventsLimit {
+			recentEvents = page.Items[:eventsLimit]
+		} else if len(page.Items) > 0 {
+			recentEvents = page.Items
+		}
+	} else if b.engine.behavior != nil {
 		recentSubj, serr := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, "", nil, 20)
 		if serr != nil {
 			return client.OutreachContext{}, serr

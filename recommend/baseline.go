@@ -60,8 +60,23 @@ func WithHalfLife(d time.Duration) BaselineOption {
 // WithSignalWeights merges custom behavioral kind weights on top of the defaults.
 func WithSignalWeights(weights map[behavior.Kind]float64) BaselineOption {
 	return func(b *Baseline) {
+		if b.customWeights == nil {
+			b.customWeights = make(map[behavior.Kind]float64, len(weights))
+		}
 		for k, w := range weights {
 			b.weights[k] = w
+			b.customWeights[k] = w
+		}
+	}
+}
+
+// WithEventSchema configures a declarative *behavior.Schema used by Baseline
+// to derive per-event recommendation weights, SignFromValue polarity, and
+// Exclude (hide/unhide) rules.
+func WithEventSchema(schema *behavior.Schema) BaselineOption {
+	return func(b *Baseline) {
+		if schema != nil {
+			b.schema = schema
 		}
 	}
 }
@@ -69,11 +84,13 @@ func WithSignalWeights(weights map[behavior.Kind]float64) BaselineOption {
 // Baseline is User Intelligence's deterministic default implementation of Engine
 // built directly on top of catalog.Store and BehaviorReader.
 type Baseline struct {
-	catalog  catalog.Store
-	behavior BehaviorReader
-	now      func() time.Time
-	halfLife time.Duration
-	weights  map[behavior.Kind]float64
+	catalog       catalog.Store
+	behavior      BehaviorReader
+	now           func() time.Time
+	halfLife      time.Duration
+	weights       map[behavior.Kind]float64
+	customWeights map[behavior.Kind]float64
+	schema        *behavior.Schema
 }
 
 // Compile-time check that *Baseline implements Engine.
@@ -112,11 +129,58 @@ func defaultSignalWeights() map[behavior.Kind]float64 {
 	}
 }
 
-func isHideEvent(k behavior.Kind) bool {
-	return k == behavior.KindContentHidden || k == behavior.Kind("hide")
+func (b *Baseline) isHideEvent(k behavior.Kind) (bool, string) {
+	if b != nil && b.schema != nil {
+		if rule, ok := b.schema.Resolve(k); ok {
+			if rule.Exclude {
+				valKey := "value"
+				if rule.PropertyMap != nil && rule.PropertyMap.Value != "" {
+					valKey = rule.PropertyMap.Value
+				}
+				return true, valKey
+			}
+		}
+	}
+	return k == behavior.KindContentHidden || k == behavior.Kind("hide"), "value"
 }
 
-func computeExclusions(events []behavior.Event) (seenKeys, hiddenKeys map[itemKey]struct{}) {
+func eventNumericValue(ev behavior.Event, valKey string) (float64, bool) {
+	if ev.Value != nil {
+		return *ev.Value, true
+	}
+	if len(ev.Properties) == 0 {
+		return 0, false
+	}
+	raw, ok := ev.Properties[valKey]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch n := raw.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func (b *Baseline) computeExclusions(events []behavior.Event) (seenKeys, hiddenKeys map[itemKey]struct{}) {
 	seenKeys = make(map[itemKey]struct{})
 	hiddenKeys = make(map[itemKey]struct{})
 	if len(events) == 0 {
@@ -134,8 +198,8 @@ func computeExclusions(events []behavior.Event) (seenKeys, hiddenKeys map[itemKe
 			continue
 		}
 		k := keyForSubject(ev.Subject)
-		if isHideEvent(ev.Event) {
-			if ev.Value != nil && *ev.Value == 0 {
+		if isHide, valKey := b.isHideEvent(ev.Event); isHide {
+			if v, ok := eventNumericValue(ev, valKey); ok && v == 0 {
 				delete(hiddenKeys, k)
 			} else {
 				hiddenKeys[k] = struct{}{}
@@ -181,11 +245,65 @@ func keyForSubject(sub *behavior.Subject) itemKey {
 }
 
 func (b *Baseline) weightForEvent(ev behavior.Event, now time.Time) float64 {
-	w, ok := b.weights[ev.Event]
-	if !ok {
-		w = 0.5
+	var w float64
+	if cw, ok := b.customWeights[ev.Event]; ok {
+		w = cw
+	} else if b.schema != nil {
+		rule, ok := b.schema.Resolve(ev.Event)
+		if !ok || rule.Exclude {
+			return 0
+		}
+		w = rule.Weight
+		if w == 0 {
+			switch rule.Signal {
+			case behavior.SignalView:
+				w = 1.0
+			case behavior.SignalProgress:
+				w = 1.5
+			case behavior.SignalPositive:
+				w = 3.0
+			case behavior.SignalNegative:
+				w = -3.0
+			case behavior.SignalConversion:
+				w = 5.0
+			default:
+				if dw, hasDefault := b.weights[ev.Event]; hasDefault {
+					w = dw
+				} else {
+					w = 0
+				}
+			}
+		}
+		if rule.SignFromValue {
+			valKey := "value"
+			if rule.PropertyMap != nil && rule.PropertyMap.Value != "" {
+				valKey = rule.PropertyMap.Value
+			}
+			mag := math.Abs(w)
+			if v, hasVal := eventNumericValue(ev, valKey); hasVal {
+				switch {
+				case v > 0:
+					w = mag
+				case v < 0:
+					w = -mag
+				default:
+					return 0
+				}
+			} else {
+				w = mag
+			}
+		}
+	} else {
+		var ok bool
+		w, ok = b.weights[ev.Event]
+		if !ok {
+			w = 0.5
+		}
+		if w <= 0 {
+			return 0
+		}
 	}
-	if w <= 0 {
+	if w == 0 {
 		return 0
 	}
 	age := now.Sub(ev.OccurredAt)
@@ -293,8 +411,13 @@ func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind
 		if ev.Subject == nil {
 			continue
 		}
-		if w := b.weightForEvent(ev, now); w > 0 {
+		if w := b.weightForEvent(ev, now); w != 0 {
 			scores[keyForSubject(ev.Subject)] += w
+		}
+	}
+	for k, sc := range scores {
+		if sc < 0 {
+			scores[k] = 0
 		}
 	}
 	return scores, nil
@@ -421,7 +544,7 @@ func (b *Baseline) loadActorExclusions(ctx context.Context, scope, userID, visit
 	if err != nil {
 		return nil, nil, err
 	}
-	seenKeys, hiddenKeys = computeExclusions(events)
+	seenKeys, hiddenKeys = b.computeExclusions(events)
 	return seenKeys, hiddenKeys, nil
 }
 
@@ -460,7 +583,7 @@ func (b *Baseline) buildActorAffinity(
 		return actorAffinity{}, err
 	}
 
-	aff.seenKeys, aff.hiddenKeys = computeExclusions(events)
+	aff.seenKeys, aff.hiddenKeys = b.computeExclusions(events)
 	for k := range aff.seenKeys {
 		aff.seenIDs[k.id] = struct{}{}
 	}
@@ -476,7 +599,7 @@ func (b *Baseline) buildActorAffinity(
 		k := keyForSubject(ev.Subject)
 
 		w := b.weightForEvent(ev, now)
-		if w <= 0 {
+		if w == 0 {
 			continue
 		}
 		item, ok := catalogIndex[k]

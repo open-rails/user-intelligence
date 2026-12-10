@@ -48,6 +48,21 @@ type RecipientAddress struct {
 	Locale        string
 }
 
+// AbortEventChecker evaluates AbortIfEvent guardrails against an external
+// event store (such as ClickHouse activity) instead of PostgreSQL
+// behavior_events.
+type AbortEventChecker interface {
+	HasMatchingEvent(ctx context.Context, scope, userID string, rule AbortIfEvent) (bool, error)
+}
+
+// AbortEventCheckerFunc adapts a function to AbortEventChecker.
+type AbortEventCheckerFunc func(ctx context.Context, scope, userID string, rule AbortIfEvent) (bool, error)
+
+// HasMatchingEvent calls f(ctx, scope, userID, rule).
+func (f AbortEventCheckerFunc) HasMatchingEvent(ctx context.Context, scope, userID string, rule AbortIfEvent) (bool, error) {
+	return f(ctx, scope, userID, rule)
+}
+
 // ContactResolver resolves delivery destinations on demand during Dispatch
 // when DispatchRequest.Destination is empty.
 type ContactResolver interface {
@@ -574,6 +589,13 @@ WHERE scope=$1 AND user_id=$2 AND classification <> 'transactional'
 func (o *Outbox) hasAbortEvent(ctx context.Context, scope, uid string, rule AbortIfEvent) (bool, error) {
 	if len(rule.Events) == 0 || uid == "" {
 		return false, nil
+	}
+	if o.cfg.AbortEvents != nil {
+		matched, err := o.cfg.AbortEvents.HasMatchingEvent(ctx, scope, uid, rule)
+		if err != nil {
+			return false, fmt.Errorf("outbox: evaluate abort_if_event: %w", err)
+		}
+		return matched, nil
 	}
 	if _, err := uuid.Parse(uid); err != nil {
 		return false, nil
