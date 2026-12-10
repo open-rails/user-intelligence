@@ -292,16 +292,17 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 
 	// Route 4 (optional): PGroonga prefix/term search on search_terms.
-	// When pgroonga_condition() and the search_terms index both exist, pass
-	// schema_name + index_name explicitly so PGroonga applies the index's
-	// NormalizerNFKC150("unify_kana", true) even when PostgreSQL chooses a
-	// sequential scan on small tables.
+	// When pgroonga_condition() and the search_terms index both exist, pass the
+	// schema-qualified index_name explicitly (omitting schema_name to avoid an
+	// upstream PGroonga 4.1.0 sequential-search bug where GRN_TEXT_SET overwrites
+	// schemaName before indexName) so PGroonga applies NormalizerNFKC150
+	// ("unify_kana", true) even when PostgreSQL chooses a sequential scan.
 	if caps.pgroongaSchema != "" {
 		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
 			pgQArg := arg(pgQ)
 			pgExpr := pgQArg
 			if caps.pgroongaUseCondition {
-				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, schema_name => ` + arg(s.rawSchema) + `, index_name => 'catalog_items_search_terms_pgroonga_idx')`
+				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, index_name => ` + arg(s.schema+`.catalog_items_search_terms_pgroonga_idx`) + `)`
 			}
 			routes = append(routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
 				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+
