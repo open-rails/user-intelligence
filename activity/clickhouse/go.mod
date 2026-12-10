@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/migratekit v1.13.0
-	github.com/open-rails/user-intelligence v0.9.0
+	github.com/open-rails/user-intelligence v0.10.0
 )
 
 require (
@@ -31,5 +31,3 @@ require (
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 )
-
-replace github.com/open-rails/user-intelligence => ../..
