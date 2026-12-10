@@ -545,7 +545,7 @@ LEFT JOIN rev_agg ra
   ON ra.is_total = d.is_total AND ra.category = d.category AND ra.channel = d.channel
 ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel ASC`
 
-	rows, err := o.cfg.Pool.Query(ctx, aggQuery, args...)
+	rows, err := o.readPool.Query(ctx, aggQuery, args...)
 	if err != nil {
 		return Analytics{}, err
 	}
@@ -713,7 +713,7 @@ GROUP BY category, channel, COALESCE(error, 'failed')
 ORDER BY last_failed_at DESC, count DESC, category ASC
 LIMIT ` + limitArg
 
-	frows, err := o.cfg.Pool.Query(ctx, failQuery, failArgs...)
+	frows, err := o.readPool.Query(ctx, failQuery, failArgs...)
 	if err != nil {
 		return Analytics{}, err
 	}
@@ -892,7 +892,7 @@ SELECT
 		converted int64
 		revRaw    []byte
 	)
-	if err := o.cfg.Pool.QueryRow(ctx, query, args...).Scan(&converted, &revRaw); err != nil {
+	if err := o.readPool.QueryRow(ctx, query, args...).Scan(&converted, &revRaw); err != nil {
 		return 0, nil, fmt.Errorf("outbox: compute holdout attribution: %w", err)
 	}
 	var rev map[string]float64

@@ -29,6 +29,9 @@ const (
 // Config binds a journey analytics store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// Logger records store errors; nil uses slog.Default().
 	Logger *slog.Logger
 	// Now overrides the clock for tests; nil uses time.Now.
@@ -39,6 +42,7 @@ type Config struct {
 // operator-defined named click-funnels in journey_funnels.
 type Store struct {
 	pool         *pgxpool.Pool
+	readPool     *pgxpool.Pool
 	events       string
 	funnels      string
 	legacyEvents string
@@ -64,8 +68,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
 	return &Store{
 		pool:         pool,
+		readPool:     readPool,
 		events:       schema + `.behavior_events`,
 		funnels:      schema + `.journey_funnels`,
 		legacyEvents: schema + `.journey_events`,
@@ -169,7 +178,7 @@ func (s *Store) Funnel(ctx context.Context, p journey.FunnelParams) (journey.Fun
 	var res journey.FunnelResult
 
 	if grain == "" {
-		rows, err := s.pool.Query(ctx,
+		rows, err := s.readPool.Query(ctx,
 			`SELECT kind, count(DISTINCT `+actorExpr+`)::bigint FROM `+s.events+` WHERE `+where+` GROUP BY kind`,
 			args...,
 		)
@@ -194,7 +203,7 @@ func (s *Store) Funnel(ctx context.Context, p journey.FunnelParams) (journey.Fun
 
 	// Single scan computing both overall totals and time-bucketed counts.
 	bucketExpr := `date_trunc('` + grain + `', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT grouping(bucket) AS is_total, bucket, kind, count(DISTINCT actor)::bigint
 FROM (
 	SELECT `+bucketExpr+` AS bucket, kind, `+actorExpr+` AS actor
@@ -407,7 +416,7 @@ LEFT JOIN LATERAL (
 ) ls ON true
 ORDER BY u.intent_count DESC, u.last_seen_at DESC, u.user_id ASC`
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("journey: high-intent non-buyers: %w", err)
 	}
@@ -571,7 +580,7 @@ FROM classified
 GROUP BY reason
 ORDER BY actors DESC, reason ASC`
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.readPool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("journey: dropoff reasons: %w", err)
 	}
@@ -617,7 +626,7 @@ func (s *Store) Timeline(ctx context.Context, p journey.TimelineParams) ([]journ
 		limit = defaultQueryLimit
 	}
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+eventColumns+` FROM `+s.events+` WHERE scope=$1 AND user_id=$2 AND kind IN (`+canonicalFunnelKindsSQL+`) ORDER BY occurred_at DESC, id DESC LIMIT $3`,
 		scope, uid, limit,
 	)

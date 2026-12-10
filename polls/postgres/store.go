@@ -20,6 +20,9 @@ import (
 // Config binds a polls store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// Now overrides the clock for tests; nil uses time.Now.
 	Now func() time.Time
 }
@@ -28,6 +31,7 @@ type Config struct {
 // in one PostgreSQL schema.
 type Store struct {
 	pool      *pgxpool.Pool
+	readPool  *pgxpool.Pool
 	questions string
 	options   string
 	votes     string
@@ -50,8 +54,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
 	return &Store{
 		pool:      pool,
+		readPool:  readPool,
 		questions: schema + `.poll_questions`,
 		options:   schema + `.poll_options`,
 		votes:     schema + `.poll_votes`,
@@ -235,7 +244,7 @@ func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewe
 	}
 
 	var result polls.Question
-	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
+	err = pgx.BeginTxFunc(ctx, s.readPool, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	}, func(tx pgx.Tx) error {
@@ -327,7 +336,7 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 	}
 
 	var out []polls.Question
-	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
+	err = pgx.BeginTxFunc(ctx, s.readPool, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	}, func(tx pgx.Tx) error {

@@ -88,7 +88,7 @@ func (s *Store) GetFunnel(ctx context.Context, scope, slug string) (journey.Funn
 		return journey.FunnelDefinition{}, err
 	}
 
-	def, err := scanFunnel(s.pool.QueryRow(ctx,
+	def, err := scanFunnel(s.readPool.QueryRow(ctx,
 		`SELECT `+funnelColumns+` FROM `+s.funnels+` WHERE scope=$1 AND slug=$2`,
 		scope, slug,
 	))
@@ -109,7 +109,7 @@ func (s *Store) ListFunnels(ctx context.Context, scope string) ([]journey.Funnel
 		return nil, err
 	}
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+funnelColumns+` FROM `+s.funnels+` WHERE scope=$1 ORDER BY created_at ASC, slug ASC`,
 		scope,
 	)
@@ -330,11 +330,11 @@ ORDER BY bucket ASC NULLS FIRST`
 		for i := range overallCounts {
 			dest[i] = &overallCounts[i]
 		}
-		if err := s.pool.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
+		if err := s.readPool.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
 			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel: %w", err)
 		}
 	} else {
-		rows, err := s.pool.Query(ctx, query, args...)
+		rows, err := s.readPool.Query(ctx, query, args...)
 		if err != nil {
 			return journey.EvaluatedFunnel{}, fmt.Errorf("journey: evaluate funnel: %w", err)
 		}

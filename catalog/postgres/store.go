@@ -23,6 +23,9 @@ import (
 // Config binds a catalog store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 	// Now overrides the clock for tests; nil uses time.Now.
 	Now func() time.Time
 }
@@ -30,6 +33,7 @@ type Config struct {
 // Store persists and queries lightweight catalog items across scopes in one PostgreSQL schema.
 type Store struct {
 	pool      *pgxpool.Pool
+	readPool  *pgxpool.Pool
 	schema    string
 	rawSchema string
 	items     string
@@ -64,8 +68,13 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
 	return &Store{
 		pool:      pool,
+		readPool:  readPool,
 		schema:    schema,
 		rawSchema: cfg.Schema,
 		items:     schema + `.catalog_items`,
@@ -406,7 +415,7 @@ func (s *Store) Get(ctx context.Context, scope, system, itemType, id string) (ca
 	if err != nil {
 		return catalog.Item{}, err
 	}
-	it, err := scanItem(s.pool.QueryRow(ctx,
+	it, err := scanItem(s.readPool.QueryRow(ctx,
 		`SELECT `+itemColumns+` FROM `+s.items+` WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`,
 		scope, ref.System, ref.Type, ref.ID,
 	))
@@ -499,7 +508,7 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	}
 
 	limitArg := arg(f.Limit + 1)
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where+` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT `+limitArg,
 		args...,
 	)
@@ -600,7 +609,7 @@ func (s *Store) ListByIDs(ctx context.Context, scope string, ids []string, filte
 		where += ` AND active=true`
 	}
 
-	rows, err := s.pool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args...)
+	rows, err := s.readPool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: list by ids: %w", err)
 	}
@@ -633,12 +642,12 @@ func (s *Store) ListKinds(ctx context.Context, scope, system string) ([]string, 
 		qerr error
 	)
 	if system != "" {
-		rows, qerr = s.pool.Query(ctx,
+		rows, qerr = s.readPool.Query(ctx,
 			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true AND system=$2 ORDER BY kind ASC`,
 			scope, system,
 		)
 	} else {
-		rows, qerr = s.pool.Query(ctx,
+		rows, qerr = s.readPool.Query(ctx,
 			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true ORDER BY kind ASC`,
 			scope,
 		)

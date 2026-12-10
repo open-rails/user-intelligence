@@ -24,13 +24,16 @@ import (
 // Config binds a store to one tenant scope, the inbox's, in a migrated schema.
 type Config struct {
 	Schema, Scope string
+	// ReadPool optionally routes pure read-only queries to a read replica.
+	// Nil falls back to the primary pool passed to New.
+	ReadPool *pgxpool.Pool
 }
 
 // Store records and lists one scope's answers. Scope is a data isolation
 // boundary; authorization remains with the host.
 type Store struct {
-	pool         *pgxpool.Pool
-	scope, table string
+	pool, readPool *pgxpool.Pool
+	scope, table   string
 }
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -42,7 +45,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if pool == nil || strings.TrimSpace(cfg.Scope) == "" || len(cfg.Scope) > 512 || strings.ContainsRune(cfg.Scope, 0) {
 		return nil, fmt.Errorf("%w: pool and scope required", feedback.ErrInvalid)
 	}
-	return &Store{pool: pool, scope: cfg.Scope, table: name + `.feedback`}, nil
+	readPool := cfg.ReadPool
+	if readPool == nil {
+		readPool = pool
+	}
+	return &Store{pool: pool, readPool: readPool, scope: cfg.Scope, table: name + `.feedback`}, nil
 }
 
 const columns = `id,customer_id,prompt,subject_system,subject_type,subject_id,text,producer,created_at,erased_at`
@@ -178,7 +185,7 @@ func (s *Store) List(ctx context.Context, o feedback.ListOptions) (feedback.Page
 	if o.Cursor != "" {
 		where += " AND (created_at,id)<(" + arg(c.At) + "::timestamptz," + arg(c.ID) + "::uuid)"
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(o.Limit+1), args...)
+	rows, err := s.readPool.Query(ctx, `SELECT `+columns+` FROM `+s.table+` WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(o.Limit+1), args...)
 	if err != nil {
 		return out, fmt.Errorf("feedback: list: %w", err)
 	}

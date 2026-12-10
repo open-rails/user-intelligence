@@ -26,7 +26,7 @@ func (s *Store) GetSchema(ctx context.Context, scope string) (behavior.SchemaSpe
 		strict   bool
 		rulesRaw []byte
 	)
-	err = s.pool.QueryRow(ctx,
+	err = s.readPool.QueryRow(ctx,
 		`SELECT strict, rules FROM `+s.eventSchemas+` WHERE scope=$1`,
 		scope,
 	).Scan(&strict, &rulesRaw)

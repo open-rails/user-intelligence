@@ -251,7 +251,7 @@ func (s *Store) ListReadingState(ctx context.Context, scope, userID string, opts
 		}
 	}
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+readingStateColumns+` FROM `+s.readingState+` WHERE `+where+` ORDER BY last_seen DESC NULLS LAST, content_id ASC LIMIT `+arg(norm.Limit+1),
 		args...,
 	)
@@ -368,7 +368,7 @@ func (s *Store) ListReadingStateChanges(ctx context.Context, scope string, opts 
 		where += ` AND updated_at>=` + arg(norm.Since)
 	}
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.readPool.Query(ctx,
 		`SELECT `+readingStateColumns+` FROM `+s.readingState+` WHERE `+where+` ORDER BY change_seq ASC LIMIT `+arg(norm.Limit+1),
 		args...,
 	)
@@ -404,7 +404,7 @@ func (s *Store) ListReadingStateChanges(ctx context.Context, scope string, opts 
 			hwWhere += ` AND user_id=$2::uuid`
 			hwArgs = append(hwArgs, norm.UserID)
 		}
-		if err := s.pool.QueryRow(ctx,
+		if err := s.readPool.QueryRow(ctx,
 			`SELECT coalesce(max(change_seq), 0)::bigint FROM `+s.readingState+` WHERE `+hwWhere,
 			hwArgs...,
 		).Scan(&highWater); err != nil {

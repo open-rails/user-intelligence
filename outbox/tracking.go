@@ -306,7 +306,7 @@ func (o *Outbox) lookupClickDestination(ctx context.Context, signedToken string)
 		return "", ErrInvalidToken
 	}
 	var dest string
-	err := o.cfg.Pool.QueryRow(ctx, `SELECT tracked_url FROM `+o.table+`
+	err := o.readPool.QueryRow(ctx, `SELECT tracked_url FROM `+o.table+`
 WHERE tracking_token = $1 AND NOT sensitive AND channel = 'email' AND tracked_url IS NOT NULL`, raw).Scan(&dest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
