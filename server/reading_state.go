@@ -190,7 +190,17 @@ func (s *Server) resolveReadingStateSubjects(ctx context.Context, scope, userID 
 		return nil, nil
 	}
 	subjects := []uuid.UUID{acct}
-	if lister, ok := s.behavior.(activity.VisitorLinkLister); ok && lister != nil {
+	if byUser, ok := s.behavior.(activity.UserVisitorLinkLister); ok && byUser != nil {
+		links, err := byUser.ListVisitorLinksByUser(ctx, scope, userID)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range links {
+			if l.Account == acct && l.Anonymous != uuid.Nil {
+				subjects = append(subjects, l.Anonymous)
+			}
+		}
+	} else if lister, ok := s.behavior.(activity.VisitorLinkLister); ok && lister != nil {
 		links, err := lister.ListVisitorLinks(ctx, scope, time.Time{})
 		if err != nil {
 			return nil, err

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/activity"
@@ -456,6 +457,43 @@ func (s *Store) ListVisitorLinks(ctx context.Context, scope string, since time.T
 	})
 	if err != nil {
 		return nil, fmt.Errorf("behavior: list visitor links scan: %w", err)
+	}
+	if out == nil {
+		out = []activity.Link{}
+	}
+	return out, nil
+}
+
+// ListVisitorLinksByUser returns anonymous-to-account visitor links for one
+// signed-in user in scope using behavior_visitor_links_user_idx (scope, user_id).
+func (s *Store) ListVisitorLinksByUser(ctx context.Context, scope, userID string) ([]activity.Link, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := uuid.Parse(strings.TrimSpace(userID))
+	if err != nil || uid == uuid.Nil {
+		return []activity.Link{}, nil
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT visitor_hash, user_id::text FROM `+s.links+` WHERE scope=$1 AND user_id=$2::uuid ORDER BY linked_at ASC`,
+		scope, uid)
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list visitor links by user: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (activity.Link, error) {
+		var hash []byte
+		var linkedUserID string
+		if err := row.Scan(&hash, &linkedUserID); err != nil {
+			return activity.Link{}, err
+		}
+		return activity.Link{
+			Anonymous: activity.SubjectUUID(scope, "", hash),
+			Account:   activity.SubjectUUID(scope, linkedUserID, nil),
+		}, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("behavior: list visitor links by user scan: %w", err)
 	}
 	if out == nil {
 		out = []activity.Link{}
