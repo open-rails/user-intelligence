@@ -390,6 +390,7 @@ func (s *Server) buildMux() {
 	mux.Handle("POST /v1/rankings", s.guardDiscovery(querytoken.EndpointRankings, s.handleRankings))
 	mux.Handle("POST /v1/recommend", s.guardDiscovery(querytoken.EndpointRecommend, s.handleRecommend))
 	mux.Handle("POST /v1/search", s.guardDiscovery(querytoken.EndpointSearch, s.handleSearch))
+	mux.Handle("POST /v1/similar", s.guardDiscovery(querytoken.EndpointSimilar, s.handleSimilar))
 
 	// Feedback.
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
@@ -642,6 +643,17 @@ func composeDiscoveryFilter(w http.ResponseWriter, claims *querytoken.Claims, us
 		return nil, false
 	}
 	return composed, true
+}
+
+func enforceTokenSystem(w http.ResponseWriter, claims *querytoken.Claims, bodySystem string) (string, bool) {
+	if claims == nil || claims.System == "" {
+		return bodySystem, true
+	}
+	if raw := strings.TrimSpace(bodySystem); raw != "" && raw != claims.System {
+		replyError(w, http.StatusForbidden, CodeForbidden, "system does not match query token")
+		return "", false
+	}
+	return claims.System, true
 }
 
 func (s *Server) handleNotConfigured(name string) authedHandler {
@@ -2398,6 +2410,11 @@ func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, auth dis
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2436,6 +2453,11 @@ func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, auth di
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2474,6 +2496,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, auth disco
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2487,8 +2514,51 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, auth disco
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
-	if s.activityWriter != nil {
+	if s.activityWriter != nil && strings.TrimSpace(req.Query) != "" {
 		s.activityWriter.Add(auth.scope, buildSearchActivityRow(auth.scope, req, res, s.now().UTC()))
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSimilar(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
+	if s.intelligence == nil {
+		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "intelligence subsystem is not configured")
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.SimilarQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	userID, anonID, ok := s.enforceDiscoveryIdentity(w, r, auth.claims, req.UserID, req.AnonymousID)
+	if !ok {
+		return
+	}
+	req.UserID = userID
+	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
+	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
+	if !ok {
+		return
+	}
+	req.Filter = flt
+	res, err := s.intelligence.Similar(r.Context(), auth.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -2544,6 +2614,8 @@ func (s *Server) failCatalog(w http.ResponseWriter, r *http.Request, err error) 
 
 func (s *Server) failRecommend(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, recommend.ErrNotFound), errors.Is(err, catalog.ErrNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
 	case errors.Is(err, recommend.ErrInvalid), errors.Is(err, catalog.ErrInvalid), errors.Is(err, behavior.ErrInvalid):
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 	default:

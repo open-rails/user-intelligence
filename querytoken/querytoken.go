@@ -40,12 +40,13 @@ const (
 	// MaxClockSkew is the clock drift tolerance applied to IssuedAt and ExpiresAt.
 	MaxClockSkew = 60 * time.Second
 	// MaxTokenBytes bounds the total wire length of a token (accommodating
-	// post-quantum ML-DSA-87 signatures plus compact forced_filters).
-	MaxTokenBytes = 16384
+	// post-quantum ML-DSA-87 signatures plus 512-entry forced_filters).
+	MaxTokenBytes = 65536
 
 	EndpointSearch    = "search"
 	EndpointRecommend = "recommend"
 	EndpointRankings  = "rankings"
+	EndpointSimilar   = "similar"
 )
 
 var (
@@ -75,16 +76,17 @@ type SigningKey struct {
 type Claims struct {
 	Issuer           string          `json:"-"` // populated for asymmetric discovery+jwt tokens
 	Scope            string          `json:"scope"`
+	System           string          `json:"system,omitempty"` // optional system lock (must satisfy catalog.ValidKey)
 	UserID           string          `json:"user_id,omitempty"`
 	AnonymousID      string          `json:"anonymous_id,omitempty"`
 	ForcedFilters    *catalog.Filter `json:"forced_filters,omitempty"`
-	AllowedEndpoints []string        `json:"allowed_endpoints,omitempty"` // empty = all 3 ("search","recommend","rankings")
+	AllowedEndpoints []string        `json:"allowed_endpoints,omitempty"` // empty = all 4 ("search","recommend","rankings","similar")
 	IssuedAt         int64           `json:"iat"`
 	ExpiresAt        int64           `json:"exp"`
 }
 
 // AllowsEndpoint reports whether c authorizes calls to ep ("search",
-// "recommend", or "rankings"). Unknown endpoints always return false.
+// "recommend", "rankings", or "similar"). Unknown endpoints always return false.
 func (c Claims) AllowsEndpoint(ep string) bool {
 	norm := strings.ToLower(strings.TrimSpace(ep))
 	if !isKnownEndpoint(norm) {
@@ -103,7 +105,7 @@ func (c Claims) AllowsEndpoint(ep string) bool {
 
 func isKnownEndpoint(ep string) bool {
 	switch ep {
-	case EndpointSearch, EndpointRecommend, EndpointRankings:
+	case EndpointSearch, EndpointRecommend, EndpointRankings, EndpointSimilar:
 		return true
 	default:
 		return false
@@ -226,6 +228,15 @@ func normalizeClaimsFields(c Claims) (Claims, error) {
 		return Claims{}, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
 	c.Scope = scope
+
+	if sys := strings.TrimSpace(c.System); sys != "" {
+		if !catalog.ValidKey(sys) {
+			return Claims{}, fmt.Errorf("%w: invalid system %q", ErrInvalidToken, c.System)
+		}
+		c.System = sys
+	} else {
+		c.System = ""
+	}
 
 	if u := strings.TrimSpace(c.UserID); u != "" {
 		uid, err := behavior.ValidateUserID(u)

@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -662,5 +663,65 @@ func TestJWKSFetchSSRFGuardAndParseIssuersEnv(t *testing.T) {
 		if _, err := querytoken.ParseIssuersEnv(bad); !errors.Is(err, querytoken.ErrInvalidConfig) {
 			t.Fatalf("ParseIssuersEnv(%q) = %v, want ErrInvalidConfig", bad, err)
 		}
+	}
+}
+
+func TestAsymmetricSystemClaimEndpointSimilarAnd512IDMLDSA(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	mlKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ak, err := querytoken.NewAsymmetricKey("mldsa-512", "ML-DSA-65", mlKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := querytoken.NewStaticAsymmetricSigner("site-main", "https://auth.example.com", ak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.WithNow(func() time.Time { return now })
+
+	jwksJSON := marshalJWKS(t, makeJWK(ak.Public(), ak.KID(), ak.Algorithm()))
+	verifier, err := querytoken.NewVerifierWithConfig(querytoken.VerifierConfig{
+		Issuers: []querytoken.IssuerConfig{{
+			Scope:      "site-main",
+			Issuer:     "https://auth.example.com",
+			InlineJWKS: jwksJSON,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier.WithNow(func() time.Time { return now })
+
+	ids := make([]string, catalog.MaxFilterInValues)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("01JMLDSA%018d", i)
+	}
+	tok, err := signer.Sign(t.Context(), querytoken.Claims{
+		System:           "contentkit",
+		UserID:           testUserID,
+		ForcedFilters:    &catalog.Filter{IDIn: ids},
+		AllowedEndpoints: []string{querytoken.EndpointSearch, querytoken.EndpointSimilar},
+	})
+	if err != nil {
+		t.Fatalf("Sign ML-DSA-65 512-ID token: %v", err)
+	}
+	if len(tok) > querytoken.MaxTokenBytes {
+		t.Fatalf("ML-DSA-65 512-ID token length %d exceeds MaxTokenBytes %d", len(tok), querytoken.MaxTokenBytes)
+	}
+	claims, err := verifier.VerifyContext(t.Context(), tok)
+	if err != nil {
+		t.Fatalf("VerifyContext: %v", err)
+	}
+	if claims.System != "contentkit" {
+		t.Fatalf("System = %q, want contentkit", claims.System)
+	}
+	if !claims.AllowsEndpoint(querytoken.EndpointSimilar) || !claims.AllowsEndpoint(querytoken.EndpointSearch) || claims.AllowsEndpoint(querytoken.EndpointRankings) {
+		t.Fatalf("unexpected AllowsEndpoint: %+v", claims.AllowedEndpoints)
+	}
+	if claims.ForcedFilters == nil || len(claims.ForcedFilters.IDIn) != catalog.MaxFilterInValues {
+		t.Fatalf("expected %d IDIn values, got %+v", catalog.MaxFilterInValues, claims.ForcedFilters)
 	}
 }

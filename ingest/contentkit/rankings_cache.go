@@ -273,6 +273,12 @@ func cloneRankingsResult(in recommend.RankingsResult) recommend.RankingsResult {
 	} else {
 		out.Items = []recommend.RankedItem{}
 	}
+	if in.FacetCounts != nil {
+		out.FacetCounts = make(map[string][]recommend.FacetCount, len(in.FacetCounts))
+		for k, buckets := range in.FacetCounts {
+			out.FacetCounts[k] = slices.Clone(buckets)
+		}
+	}
 	return out
 }
 
@@ -319,12 +325,24 @@ func rankingsQueryFingerprint(q recommend.RankingsQuery) string {
 			normFilter = q.Filter
 		}
 	}
+	var fromStr, toStr string
+	if q.From != nil && !q.From.IsZero() {
+		fromStr = q.From.UTC().Format(time.RFC3339Nano)
+	}
+	if q.To != nil && !q.To.IsZero() {
+		toStr = q.To.UTC().Format(time.RFC3339Nano)
+	}
 	payload := struct {
 		System             string          `json:"system,omitempty"`
 		Type               string          `json:"type,omitempty"`
 		Window             int64           `json:"window,omitempty"`
+		AllTime            bool            `json:"all_time,omitempty"`
+		From               string          `json:"from,omitempty"`
+		To                 string          `json:"to,omitempty"`
 		Language           string          `json:"language,omitempty"`
 		Limit              int             `json:"limit,omitempty"`
+		Offset             int             `json:"offset,omitempty"`
+		FacetsRequested    []string        `json:"facets_requested,omitempty"`
 		Tags               []string        `json:"tags,omitempty"`
 		Creators           []string        `json:"creators,omitempty"`
 		AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
@@ -335,8 +353,13 @@ func rankingsQueryFingerprint(q recommend.RankingsQuery) string {
 		System:             strings.TrimSpace(q.System),
 		Type:               strings.TrimSpace(q.Type),
 		Window:             int64(q.Window),
+		AllTime:            q.AllTime,
+		From:               fromStr,
+		To:                 toStr,
 		Language:           strings.ToLower(strings.TrimSpace(q.Language)),
 		Limit:              q.Limit,
+		Offset:             q.Offset,
+		FacetsRequested:    normalizeLowerSorted(q.FacetsRequested),
 		Tags:               normalizeLowerSorted(q.Tags),
 		Creators:           normalizeLowerSorted(q.Creators),
 		AllowedAccessTiers: normalizeLowerSorted(q.AllowedAccessTiers),

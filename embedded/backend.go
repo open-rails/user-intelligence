@@ -871,8 +871,22 @@ func (b *scopedBackend) Search(ctx context.Context, query recommend.SearchQuery)
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
-	if b.engine.activityWriter != nil {
+	if b.engine.activityWriter != nil && strings.TrimSpace(query.Query) != "" {
 		b.engine.activityWriter.Add(b.scope, buildSearchActivityRow(b.scope, query, res, b.engine.now().UTC()))
+	}
+	return res, nil
+}
+
+func (b *scopedBackend) Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error) {
+	if b.engine.recommend == nil {
+		return recommend.SimilarResult{}, fmt.Errorf("%w: intelligence", ErrNotConfigured)
+	}
+	res, err := b.engine.recommend.Similar(ctx, b.scope, query)
+	if err != nil {
+		return recommend.SimilarResult{}, err
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
 	return res, nil
 }

@@ -98,19 +98,21 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 
 func validateLexicalSearchQuery(q catalog.LexicalSearchQuery) (catalog.LexicalSearchQuery, error) {
 	q.Query = strings.TrimSpace(q.Query)
-	if q.Query == "" || len(q.Query) > catalog.MaxSearchQueryBytes || !utf8.ValidString(q.Query) || strings.ContainsRune(q.Query, 0) {
-		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query must be 1-%d valid UTF-8 bytes without NUL", catalog.ErrInvalid, catalog.MaxSearchQueryBytes)
+	if len(q.Query) > catalog.MaxSearchQueryBytes || !utf8.ValidString(q.Query) || strings.ContainsRune(q.Query, 0) {
+		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query must be <= %d valid UTF-8 bytes without NUL", catalog.ErrInvalid, catalog.MaxSearchQueryBytes)
 	}
-	if utf8.RuneCountInString(q.Query) > catalog.MaxSearchQueryRunes {
-		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query exceeds %d runes", catalog.ErrInvalid, catalog.MaxSearchQueryRunes)
-	}
-	rawTokens := strings.Fields(q.Query)
-	if len(rawTokens) > catalog.MaxSearchTokens {
-		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query exceeds %d tokens", catalog.ErrInvalid, catalog.MaxSearchTokens)
-	}
-	for _, tok := range rawTokens {
-		if utf8.RuneCountInString(tok) > catalog.MaxSearchTokenRunes {
-			return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query token exceeds %d runes", catalog.ErrInvalid, catalog.MaxSearchTokenRunes)
+	if q.Query != "" {
+		if utf8.RuneCountInString(q.Query) > catalog.MaxSearchQueryRunes {
+			return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query exceeds %d runes", catalog.ErrInvalid, catalog.MaxSearchQueryRunes)
+		}
+		rawTokens := strings.Fields(q.Query)
+		if len(rawTokens) > catalog.MaxSearchTokens {
+			return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query exceeds %d tokens", catalog.ErrInvalid, catalog.MaxSearchTokens)
+		}
+		for _, tok := range rawTokens {
+			if utf8.RuneCountInString(tok) > catalog.MaxSearchTokenRunes {
+				return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: query token exceeds %d runes", catalog.ErrInvalid, catalog.MaxSearchTokenRunes)
+			}
 		}
 	}
 
@@ -180,6 +182,33 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 	q, err = validateLexicalSearchQuery(q)
 	if err != nil {
 		return nil, err
+	}
+	if q.Query == "" {
+		res, berr := s.Browse(ctx, scope, catalog.BrowseQuery{
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         q.ExcludeIDs,
+			Filter:             q.Filter,
+			Sort:               "newest",
+			Limit:              q.Limit,
+		})
+		if berr != nil {
+			return nil, berr
+		}
+		hits := make([]catalog.LexicalSearchHit, len(res.Items))
+		for i, it := range res.Items {
+			hits[i] = catalog.LexicalSearchHit{
+				Item:   it,
+				Score:  1.0,
+				Reason: "newest",
+			}
+		}
+		return hits, nil
 	}
 
 	caps, err := s.loadSearchCapabilities(ctx)

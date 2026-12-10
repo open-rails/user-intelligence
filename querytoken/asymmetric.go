@@ -362,6 +362,7 @@ type jwsPayload struct {
 	Iss              string          `json:"iss"`
 	Aud              string          `json:"aud"`
 	Scope            string          `json:"scope"`
+	System           string          `json:"system,omitempty"`
 	Sub              string          `json:"sub,omitempty"`
 	Anon             string          `json:"anon,omitempty"`
 	ForcedFilters    *catalog.Filter `json:"forced_filters,omitempty"`
@@ -433,6 +434,7 @@ func (s *AsymmetricSigner) Sign(ctx context.Context, claims Claims) (string, err
 		Iss:              s.issuer,
 		Aud:              Audience,
 		Scope:            norm.Scope,
+		System:           norm.System,
 		Sub:              norm.UserID,
 		Anon:             norm.AnonymousID,
 		ForcedFilters:    norm.ForcedFilters,
@@ -578,6 +580,7 @@ func (v *Verifier) verifyAsymmetric(ctx context.Context, token string) (Claims, 
 	claims := Claims{
 		Issuer:           payload.Iss,
 		Scope:            scope,
+		System:           payload.System,
 		UserID:           payload.Sub,
 		AnonymousID:      payload.Anon,
 		ForcedFilters:    payload.ForcedFilters,

@@ -54,15 +54,23 @@ func compileFilterSQL(f *catalog.Filter, arg func(any) string) (string, error) {
 		return "(facets @> " + arg(string(raw)) + "::jsonb)", nil
 
 	case f.FacetIn != nil:
-		parts := make([]string, len(f.FacetIn.Values))
-		for i, val := range f.FacetIn.Values {
-			raw, err := json.Marshal(map[string][]string{f.FacetIn.Key: {val}})
-			if err != nil {
-				return "", fmt.Errorf("%w: marshal facet_in: %w", catalog.ErrInvalid, err)
+		if len(f.FacetIn.Values) <= 32 {
+			parts := make([]string, len(f.FacetIn.Values))
+			for i, val := range f.FacetIn.Values {
+				raw, err := json.Marshal(map[string][]string{f.FacetIn.Key: {val}})
+				if err != nil {
+					return "", fmt.Errorf("%w: marshal facet_in: %w", catalog.ErrInvalid, err)
+				}
+				parts[i] = "(facets @> " + arg(string(raw)) + "::jsonb)"
 			}
-			parts[i] = "(facets @> " + arg(string(raw)) + "::jsonb)"
+			return "(" + strings.Join(parts, " OR ") + ")", nil
 		}
-		return "(" + strings.Join(parts, " OR ") + ")", nil
+		keyArg := arg(f.FacetIn.Key)
+		valsArg := arg(f.FacetIn.Values)
+		return "(CASE WHEN facets ? " + keyArg +
+			" AND jsonb_typeof(facets -> " + keyArg + ") = 'array'" +
+			" THEN (facets -> " + keyArg + ") ?| " + valsArg + "::text[]" +
+			" ELSE FALSE END)", nil
 
 	case f.NumRange != nil:
 		keyArg := arg(f.NumRange.Key)
@@ -97,6 +105,9 @@ func compileFilterSQL(f *catalog.Filter, arg func(any) string) (string, error) {
 
 	case len(f.CreatorIn) > 0:
 		return "(creators && " + arg(f.CreatorIn) + "::text[])", nil
+
+	case len(f.IDIn) > 0:
+		return "(id = ANY(" + arg(f.IDIn) + "::text[]))", nil
 
 	default:
 		return "", fmt.Errorf("%w: empty or unsupported filter node", catalog.ErrInvalid)

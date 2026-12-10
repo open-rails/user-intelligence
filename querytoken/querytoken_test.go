@@ -299,3 +299,77 @@ func TestValidationRejectionsAndParseEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemClaimEndpointSimilarAnd512IDToken(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	key := querytoken.SigningKey{Scope: "site-a", Secret: testSecret("sys-512-")}
+	signer, err := querytoken.NewSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.WithNow(func() time.Time { return now })
+	verifier, err := querytoken.NewVerifier(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier.WithNow(func() time.Time { return now })
+
+	// Invalid System rejected.
+	if _, err := signer.Sign(querytoken.Claims{System: "BAD_SYSTEM"}); !errors.Is(err, querytoken.ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for invalid system, got %v", err)
+	}
+
+	// Empty AllowedEndpoints allows all 4 including EndpointSimilar.
+	tokAll, err := signer.Sign(querytoken.Claims{System: "contentkit"})
+	if err != nil {
+		t.Fatalf("Sign with System: %v", err)
+	}
+	claimsAll, err := verifier.Verify(tokAll)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if claimsAll.System != "contentkit" {
+		t.Fatalf("System = %q, want contentkit", claimsAll.System)
+	}
+	for _, ep := range []string{querytoken.EndpointSearch, querytoken.EndpointRecommend, querytoken.EndpointRankings, querytoken.EndpointSimilar} {
+		if !claimsAll.AllowsEndpoint(ep) {
+			t.Fatalf("expected empty AllowedEndpoints to allow %q", ep)
+		}
+	}
+
+	// Explicit AllowedEndpoints=[similar] allows similar and denies search.
+	tokSim, err := signer.Sign(querytoken.Claims{AllowedEndpoints: []string{querytoken.EndpointSimilar}})
+	if err != nil {
+		t.Fatalf("Sign similar-only: %v", err)
+	}
+	claimsSim, err := verifier.Verify(tokSim)
+	if err != nil {
+		t.Fatalf("Verify similar-only: %v", err)
+	}
+	if !claimsSim.AllowsEndpoint(querytoken.EndpointSimilar) || claimsSim.AllowsEndpoint(querytoken.EndpointSearch) {
+		t.Fatalf("unexpected AllowsEndpoint for similar-only: %+v", claimsSim.AllowedEndpoints)
+	}
+
+	// 512-ID ForcedFilters fits cleanly under MaxTokenBytes = 65536.
+	ids := make([]string, catalog.MaxFilterInValues)
+	for i := range ids {
+		ids[i] = "01JABCDEF0000000000000" + string(rune('A'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('0'+(i/676)%10))
+	}
+	tokBig, err := signer.Sign(querytoken.Claims{
+		System:        "contentkit",
+		ForcedFilters: &catalog.Filter{IDIn: ids},
+	})
+	if err != nil {
+		t.Fatalf("Sign 512-ID HMAC token: %v", err)
+	}
+	if len(tokBig) > querytoken.MaxTokenBytes {
+		t.Fatalf("512-ID token length %d exceeds MaxTokenBytes %d", len(tokBig), querytoken.MaxTokenBytes)
+	}
+	verifiedBig, err := verifier.Verify(tokBig)
+	if err != nil {
+		t.Fatalf("Verify 512-ID HMAC token: %v", err)
+	}
+	if verifiedBig.ForcedFilters == nil || len(verifiedBig.ForcedFilters.IDIn) != catalog.MaxFilterInValues {
+		t.Fatalf("expected %d IDIn values, got %+v", catalog.MaxFilterInValues, verifiedBig.ForcedFilters)
+	}
+}

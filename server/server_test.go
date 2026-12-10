@@ -2153,3 +2153,150 @@ func TestServerEventSchemaRoutesRoleIngestAndActivityEventsAutoDetect(t *testing
 		t.Fatalf("POST /v1/funnels/evaluate = %d, funnelCalls=%d", resp.StatusCode, eq.funnelCalls)
 	}
 }
+
+func TestServerDiscoveryCompletenessSystemLockSimilarAndEmptySearchGuard(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalogStore()
+	act := &stubServerActivity{}
+
+	t1 := now.Add(-48 * time.Hour)
+	t2 := now.Add(-24 * time.Hour)
+	_ = cat.Upsert(t.Context(), testScopeA,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_seed", Title: "Aurora Seed",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 40},
+			PublishedAt: &t1, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_match", Title: "Aurora Match",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 80},
+			PublishedAt: &t2, Active: true,
+		},
+		catalog.Item{
+			System: "other_sys", Type: "gallery", ID: "g_other", Title: "Aurora Other System",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 99},
+			PublishedAt: &t2, Active: true,
+		},
+	)
+
+	qtKey := querytoken.SigningKey{
+		Scope:  testScopeA,
+		Secret: []byte("server-system-lock-secret-key-0123456789"),
+	}
+	signer, err := querytoken.NewSigner(qtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.WithNow(func() time.Time { return now })
+
+	srv, err := New(Config{
+		Keys:           []APIKey{{Scope: testScopeA, Role: RoleService, Secret: testSvcKey}},
+		QueryTokenKeys: []querytoken.SigningKey{qtKey},
+		Catalog:        cat,
+		ActivityWriter: act,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. System-locked query token stamps system="contentkit" when omitted and rejects system="other_sys" with 403 across ALL 4 endpoints.
+	sysTok, err := signer.Sign(querytoken.Claims{
+		System: "contentkit",
+		UserID: testUserAlice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/search", map[string]any{"query": "", "system": "other_sys"}},
+		{"/v1/recommend", map[string]any{"system": "other_sys"}},
+		{"/v1/rankings", map[string]any{"system": "other_sys"}},
+		{"/v1/similar", map[string]any{"system": "other_sys", "type": "gallery", "id": "g_seed"}},
+	} {
+		resp := doReq(t, http.MethodPost, ts.URL+tc.path, sysTok, nil, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s with mismatched system = %d, want 403", tc.path, resp.StatusCode)
+		}
+	}
+
+	// Omitted system on /v1/search empty-query browse stamps "contentkit" (excluding g_other) and does NOT log ActionSearch!
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/search", sysTok, nil, map[string]any{
+		"query":            "",
+		"sort":             "numeric:pages:desc",
+		"facets_requested": []string{"tags"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-query browse = %d, want 200", resp.StatusCode)
+	}
+	var browseRes recommend.SearchResult
+	if err := json.NewDecoder(resp.Body).Decode(&browseRes); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if browseRes.Total != 2 || browseRes.HasMore || len(browseRes.Items) != 2 || browseRes.Items[0].ID != "g_match" {
+		t.Fatalf("system-locked browse unexpected: %+v", browseRes)
+	}
+	if len(act.rows) != 0 {
+		t.Fatalf("empty-query browse MUST NOT log ActionSearch, got %d rows: %+v", len(act.rows), act.rows)
+	}
+
+	// Non-empty query DOES log ActionSearch.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/search", sysTok, nil, map[string]any{"query": "Aurora"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(act.rows) != 1 || act.rows[0].Action != activity.ActionSearch {
+		t.Fatalf("non-empty search should log 1 ActionSearch row, status=%d rows=%+v", resp.StatusCode, act.rows)
+	}
+
+	// 2. POST /v1/similar works with system-locked token (stamping system="contentkit"), excludes g_seed and g_other, returns 404 on missing seed.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", sysTok, nil, map[string]any{
+		"type":             "gallery",
+		"id":               "g_seed",
+		"facets_requested": []string{"tags"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/similar = %d, want 200", resp.StatusCode)
+	}
+	var simRes recommend.SimilarResult
+	if err := json.NewDecoder(resp.Body).Decode(&simRes); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if simRes.Total != 1 || len(simRes.Items) != 1 || simRes.Items[0].ID != "g_match" {
+		t.Fatalf("POST /v1/similar unexpected: %+v", simRes)
+	}
+
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", sysTok, nil, map[string]any{
+		"type": "gallery",
+		"id":   "missing-seed",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /v1/similar missing seed = %d, want 404", resp.StatusCode)
+	}
+
+	// 3. AllowedEndpoints without "similar" rejects POST /v1/similar with 403.
+	noSimTok, err := signer.Sign(querytoken.Claims{
+		AllowedEndpoints: []string{querytoken.EndpointSearch},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", noSimTok, nil, map[string]any{
+		"system": "contentkit", "type": "gallery", "id": "g_seed",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /v1/similar with search-only token = %d, want 403", resp.StatusCode)
+	}
+}

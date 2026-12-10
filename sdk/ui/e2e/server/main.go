@@ -210,6 +210,7 @@ func main() {
 	})
 	mux.HandleFunc("POST /__fixture/query-token", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			System           string          `json:"system,omitempty"`
 			UserID           string          `json:"user_id,omitempty"`
 			AnonymousID      string          `json:"anonymous_id,omitempty"`
 			ForcedFilters    *catalog.Filter `json:"forced_filters,omitempty"`
@@ -224,6 +225,7 @@ func main() {
 		}
 		claims := querytoken.Claims{
 			Scope:            scope,
+			System:           req.System,
 			UserID:           req.UserID,
 			AnonymousID:      req.AnonymousID,
 			ForcedFilters:    req.ForcedFilters,

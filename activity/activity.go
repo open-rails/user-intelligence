@@ -207,9 +207,13 @@ type PopularityQuery struct {
 	// Domain and Language are the site; an empty Language spans the domain.
 	Domain, Language string
 	// Windows are the first UTC days of the windows summed; each runs to
-	// Until (exclusive).
+	// Until (exclusive). Ignored when AllTime is true.
 	Windows []time.Time
 	Until   time.Time
+	// AllTime, when true, sums across every available content_daily partition
+	// (no day lower bound, using each day's latest generation) and returns a
+	// single score slot per content item.
+	AllTime bool
 	// Quality is q by content kind and outcome (outcomevalue keys); only
 	// these kinds are summed.
 	Quality map[string]map[string]float64

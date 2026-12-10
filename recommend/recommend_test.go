@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -363,8 +364,16 @@ func TestValidationErrors(t *testing.T) {
 	if _, err := eng.Rankings(t.Context(), "", recommend.RankingsQuery{}); !errors.Is(err, recommend.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for empty scope, got %v", err)
 	}
-	if _, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "   "}); !errors.Is(err, recommend.ErrInvalid) {
-		t.Fatalf("expected ErrInvalid for empty search query, got %v", err)
+	// Empty search query is now valid (browse mode, defaulting sort to newest).
+	if res, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "   "}); err != nil || len(res.Items) != 0 || res.Total != 0 || res.HasMore {
+		t.Fatalf("expected empty browse result for blank query, got res=%+v err=%v", res, err)
+	}
+	// Oversized query or invalid sort still rejected with ErrInvalid.
+	if _, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: strings.Repeat("a", recommend.MaxSearchQueryBytes+1)}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for oversized query, got %v", err)
+	}
+	if _, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Sort: "numeric:bad key:desc"}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for invalid numeric sort, got %v", err)
 	}
 	if _, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{UserID: "not-a-uuid"}); !errors.Is(err, recommend.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for bad user ID, got %v", err)
@@ -772,5 +781,194 @@ func TestBaselineWithEventSchemaWeightsSignFromValueAndExclude(t *testing.T) {
 	}
 	if !(horrorScore < 0 && scifiScore > horrorScore) {
 		t.Fatalf("expected negative horrorScore < 0 < scifiScore, got scifi=%v horror=%v", scifiScore, horrorScore)
+	}
+}
+
+func TestBaselinePaginationSortBrowseAllTimeAndSimilar(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	t1 := now.Add(-300 * 24 * time.Hour)
+	t2 := now.Add(-200 * 24 * time.Hour)
+	t3 := now.Add(-10 * 24 * time.Hour)
+	t4 := now.Add(-1 * 24 * time.Hour)
+
+	_ = cat.Upsert(t.Context(), testScope,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_alpha", Title: "Alpha Mech",
+			Tags: []string{"mecha", "sci-fi"}, Creators: []string{"rin"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}, "series": {"s1"}},
+			NumericFacets: map[string]float64{"pages": 50},
+			PublishedAt:   &t1, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_beta", Title: "Beta Mech",
+			Tags: []string{"mecha", "action"}, Creators: []string{"rin"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}, "series": {"s1"}},
+			NumericFacets: map[string]float64{"pages": 120},
+			PublishedAt:   &t2, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_gamma", Title: "Gamma Stars",
+			Tags: []string{"sci-fi"}, Creators: []string{"kai"}, Language: "ja",
+			Facets:        map[string][]string{"rating": {"all_ages"}},
+			NumericFacets: map[string]float64{"pages": 20},
+			PublishedAt:   &t3, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_delta", Title: "Delta Romance",
+			Tags: []string{"romance"}, Creators: []string{"mika"}, Language: "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t4, Active: true, // missing numeric_facets.pages -> NULLS LAST!
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_inactive_seed", Title: "Archived Mech",
+			Tags: []string{"mecha", "sci-fi"}, Creators: []string{"rin"}, Language: "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}, "series": {"s1"}},
+			PublishedAt: &t1, Active: false,
+		},
+	)
+
+	// Historical event 200 days ago on g_alpha, recent event 2 days ago on g_gamma.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentFavorited, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_alpha"}, OccurredAt: now.Add(-200 * 24 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentFavorited, UserID: testBobID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_alpha"}, OccurredAt: now.Add(-199 * 24 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentViewed, UserID: testBobID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_gamma"}, OccurredAt: now.Add(-2 * 24 * time.Hour),
+	})
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
+
+	// 1. Empty-query browse with numeric:pages:desc (NULLS LAST), pagination, and FacetCounts.
+	p1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System:          "contentkit",
+		Sort:            "numeric:pages:desc",
+		Limit:           2,
+		Offset:          0,
+		FacetsRequested: []string{"tags", "language", "rating", "missing_key"},
+	})
+	if err != nil {
+		t.Fatalf("browse numeric desc page 1: %v", err)
+	}
+	if p1.Total != 4 || !p1.HasMore || len(p1.Items) != 2 || p1.Items[0].ID != "g_beta" || p1.Items[1].ID != "g_alpha" {
+		t.Fatalf("page 1 unexpected: %+v", p1)
+	}
+	if p1.FacetCounts["missing_key"] == nil || len(p1.FacetCounts["missing_key"]) != 0 {
+		t.Fatalf("missing_key facet should be initialized empty slice: %#v", p1.FacetCounts["missing_key"])
+	}
+	if len(p1.FacetCounts["tags"]) == 0 || p1.FacetCounts["tags"][0].Value != "mecha" || p1.FacetCounts["tags"][0].Count != 2 {
+		t.Fatalf("unexpected tags facet counts: %+v", p1.FacetCounts["tags"])
+	}
+
+	p2, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System: "contentkit",
+		Sort:   "numeric:pages:desc",
+		Limit:  2,
+		Offset: 2,
+	})
+	if err != nil {
+		t.Fatalf("browse numeric desc page 2: %v", err)
+	}
+	if p2.Total != 4 || p2.HasMore || len(p2.Items) != 2 || p2.Items[0].ID != "g_gamma" || p2.Items[1].ID != "g_delta" {
+		t.Fatalf("page 2 unexpected (g_delta missing pages must be NULLS LAST): %+v", p2)
+	}
+
+	// Numeric asc also keeps g_delta NULLS LAST.
+	asc, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System: "contentkit",
+		Sort:   "numeric:pages:asc",
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("browse numeric asc: %v", err)
+	}
+	if len(asc.Items) != 4 || asc.Items[0].ID != "g_gamma" || asc.Items[3].ID != "g_delta" {
+		t.Fatalf("numeric asc order unexpected: %+v", asc.Items)
+	}
+
+	// Deterministic seeded random returns identical order across calls.
+	r1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{System: "contentkit", Sort: "random", RandomSeed: "seed-42", Limit: 4})
+	if err != nil {
+		t.Fatalf("random 1: %v", err)
+	}
+	r2, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{System: "contentkit", Sort: "random", RandomSeed: "seed-42", Limit: 4})
+	if err != nil {
+		t.Fatalf("random 2: %v", err)
+	}
+	for i := range r1.Items {
+		if r1.Items[i].ID != r2.Items[i].ID {
+			t.Fatalf("seeded random not deterministic: %+v vs %+v", r1.Items, r2.Items)
+		}
+	}
+
+	// 2. All-time and calendar-range rankings (>90d historical data).
+	allTime, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		System:          "contentkit",
+		AllTime:         true,
+		Limit:           2,
+		FacetsRequested: []string{"language"},
+	})
+	if err != nil {
+		t.Fatalf("Rankings all_time: %v", err)
+	}
+	if allTime.Total != 4 || !allTime.HasMore || allTime.Items[0].ID != "g_alpha" || allTime.Items[0].Reason != "popular_all_time" {
+		t.Fatalf("all_time unexpected: %+v", allTime)
+	}
+
+	from := now.Add(-210 * 24 * time.Hour)
+	to := now.Add(-190 * 24 * time.Hour)
+	ranged, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		System: "contentkit",
+		From:   &from,
+		To:     &to,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Rankings range: %v", err)
+	}
+	if ranged.Items[0].ID != "g_alpha" || ranged.Items[0].Reason != "popular_range" {
+		t.Fatalf("range unexpected: %+v", ranged)
+	}
+	// Mutual exclusion validation.
+	if _, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{AllTime: true, Window: 24 * time.Hour}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for AllTime + Window, got %v", err)
+	}
+	if _, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{To: &to}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for To without From, got %v", err)
+	}
+	if _, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{From: &to, To: &from}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for From >= To, got %v", err)
+	}
+
+	// 3. Similar works on inactive seed, excludes seed itself, ranks overlapping creator+tag+facet first, and returns ErrNotFound for missing seed.
+	sim, err := eng.Similar(t.Context(), testScope, recommend.SimilarQuery{
+		System:          "contentkit",
+		Type:            "gallery",
+		ID:              "g_inactive_seed",
+		FacetsRequested: []string{"tags"},
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("Similar on inactive seed: %v", err)
+	}
+	if sim.Total < 2 || sim.Items[0].ID != "g_alpha" {
+		t.Fatalf("expected g_alpha #1 similar to g_inactive_seed, got %+v", sim)
+	}
+	for _, it := range sim.Items {
+		if it.ID == "g_inactive_seed" {
+			t.Fatal("seed item must be excluded from Similar results")
+		}
+	}
+	if _, err := eng.Similar(t.Context(), testScope, recommend.SimilarQuery{
+		System: "contentkit", Type: "gallery", ID: "does-not-exist",
+	}); !errors.Is(err, recommend.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing seed, got %v", err)
 	}
 }

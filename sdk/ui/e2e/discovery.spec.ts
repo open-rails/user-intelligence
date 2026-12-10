@@ -109,6 +109,21 @@ test("discovery client enforces non-bypassable forced_filters, exclude_hidden, a
       const recRes = await client.recommend<DemoCard>({ exclude_hidden: true })
       const rankRes = await client.rankings<DemoCard>({ exclude_hidden: true })
 
+      // Empty-query browse with facet_counts and pagination.
+      const browseRes = await client.search<DemoCard>({
+        sort: "title",
+        exclude_hidden: true,
+        facets_requested: ["tags", "rating"],
+      })
+
+      // Item-to-item similar from the safe seed (returns empty because hidden is excluded and r18 is blocked by forced_filters).
+      const simRes = await client.similar<DemoCard>({
+        system: "contentkit",
+        type: "gallery",
+        id: `${runPrefix}_safe`,
+        exclude_hidden: true,
+      })
+
       // Verify identity locking rejects spoofing another user_id with 403.
       let spoofStatus = 0
       try {
@@ -120,9 +135,16 @@ test("discovery client enforces non-bypassable forced_filters, exclude_hidden, a
       return {
         tokenCalls,
         searchIds: searchRes.items.map((it) => it.id),
+        searchTotal: searchRes.total,
+        searchHasMore: searchRes.has_more,
         searchBadge: searchRes.items[0]?.card?.badge ?? "",
         recIds: recRes.items.map((it) => it.id),
         rankIds: rankRes.items.map((it) => it.id),
+        browseIds: browseRes.items.map((it) => it.id),
+        browseTotal: browseRes.total,
+        browseTagFacet: browseRes.facet_counts?.tags ?? [],
+        simIds: simRes.items.map((it) => it.id),
+        simTotal: simRes.total,
         spoofStatus,
       }
     },
@@ -132,8 +154,15 @@ test("discovery client enforces non-bypassable forced_filters, exclude_hidden, a
   // First call got expired token -> 401 -> retried once with fresh token -> subsequent calls reused cache!
   expect(outcome.tokenCalls).toBe(2)
   expect(outcome.searchIds).toEqual([`${prefix}_safe`])
+  expect(outcome.searchTotal).toBe(1)
+  expect(outcome.searchHasMore).toBe(false)
   expect(outcome.searchBadge).toBe("safe")
   expect(outcome.recIds).toEqual([`${prefix}_safe`])
   expect(outcome.rankIds).toEqual([`${prefix}_safe`])
+  expect(outcome.browseIds).toEqual([`${prefix}_safe`])
+  expect(outcome.browseTotal).toBe(1)
+  expect(outcome.browseTagFacet).toEqual([{ value: "sci-fi", count: 1 }])
+  expect(outcome.simIds).toEqual([])
+  expect(outcome.simTotal).toBe(0)
   expect(outcome.spoofStatus).toBe(403)
 })

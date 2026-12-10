@@ -2726,3 +2726,220 @@ func TestEventSchemaEmbeddedRemoteParity(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoveryCompletenessEmbeddedRemoteParity(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	runParity := func(t *testing.T, c *client.Client, act *mockActivityRecorder) {
+		ctx := t.Context()
+		t1 := now.Add(-72 * time.Hour)
+		t2 := now.Add(-48 * time.Hour)
+		t3 := now.Add(-24 * time.Hour)
+		if _, err := c.UpsertCatalogItems(ctx,
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: "ULID_ItemA", Title: "Alpha",
+				Tags: []string{"mecha", "sci-fi"}, Creators: []string{"rin"}, Language: "en",
+				Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 30},
+				PublishedAt: &t1, Active: true,
+			},
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: "ULID_ItemB", Title: "Beta",
+				Tags: []string{"mecha"}, Creators: []string{"rin"}, Language: "en",
+				Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 90},
+				PublishedAt: &t2, Active: true,
+			},
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: "ULID_ItemC", Title: "Gamma",
+				Tags: []string{"romance"}, Creators: []string{"mika"}, Language: "ja",
+				Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 15},
+				PublishedAt: &t3, Active: true,
+			},
+		); err != nil {
+			t.Fatalf("UpsertCatalogItems: %v", err)
+		}
+
+		// Empty-query browse with pagination, sort, and facet counts MUST NOT log ActionSearch!
+		p1, err := c.Search(ctx, recommend.SearchQuery{
+			System:          "contentkit",
+			Sort:            "numeric:pages:desc",
+			Limit:           2,
+			Offset:          0,
+			FacetsRequested: []string{"tags", "language"},
+		})
+		if err != nil {
+			t.Fatalf("Search browse p1: %v", err)
+		}
+		if p1.Total != 3 || !p1.HasMore || len(p1.Items) != 2 || p1.Items[0].ID != "ULID_ItemB" || p1.Items[1].ID != "ULID_ItemA" {
+			t.Fatalf("browse p1 unexpected: %+v", p1)
+		}
+		if len(p1.FacetCounts["tags"]) == 0 || p1.FacetCounts["tags"][0] != (recommend.FacetCount{Value: "mecha", Count: 2}) {
+			t.Fatalf("browse p1 facet_counts unexpected: %+v", p1.FacetCounts)
+		}
+		act.mu.Lock()
+		browseRows := len(act.rows[parityScope])
+		act.mu.Unlock()
+		if browseRows != 0 {
+			t.Fatalf("empty-query browse logged %d activity rows, want 0", browseRows)
+		}
+
+		p2, err := c.Search(ctx, recommend.SearchQuery{
+			System: "contentkit",
+			Sort:   "numeric:pages:desc",
+			Limit:  2,
+			Offset: 2,
+		})
+		if err != nil {
+			t.Fatalf("Search browse p2: %v", err)
+		}
+		if p2.Total != 3 || p2.HasMore || len(p2.Items) != 1 || p2.Items[0].ID != "ULID_ItemC" {
+			t.Fatalf("browse p2 unexpected: %+v", p2)
+		}
+
+		// Non-empty search DOES log ActionSearch.
+		if _, err := c.Search(ctx, recommend.SearchQuery{System: "contentkit", Query: "Alpha"}); err != nil {
+			t.Fatalf("Search(Alpha): %v", err)
+		}
+		act.mu.Lock()
+		searchRows := len(act.rows[parityScope])
+		act.mu.Unlock()
+		if searchRows != 1 {
+			t.Fatalf("non-empty search logged %d rows, want 1", searchRows)
+		}
+
+		// Similar parity (including missing seed error and IDIn case sensitivity).
+		sim, err := c.Similar(ctx, recommend.SimilarQuery{
+			System:          "contentkit",
+			Type:            "gallery",
+			ID:              "ULID_ItemA",
+			FacetsRequested: []string{"tags"},
+			Limit:           5,
+		})
+		if err != nil {
+			t.Fatalf("Similar: %v", err)
+		}
+		if sim.Total != 2 || sim.HasMore || len(sim.Items) != 2 || sim.Items[0].ID != "ULID_ItemB" || sim.Items[0].Reason != "creator_similar" || sim.Items[1].ID != "ULID_ItemC" || sim.Items[1].Reason != "facet_similar" {
+			t.Fatalf("Similar unexpected: %+v", sim)
+		}
+		if _, err := c.Similar(ctx, recommend.SimilarQuery{
+			System: "contentkit", Type: "gallery", ID: "missing-id",
+		}); err == nil {
+			t.Fatal("expected error for missing seed in Similar")
+		}
+
+		// Filter.IDIn case sensitivity.
+		idRes, err := c.Rankings(ctx, recommend.RankingsQuery{
+			System:  "contentkit",
+			AllTime: true,
+			Filter:  &catalog.Filter{IDIn: []string{"ULID_ItemB", "ulid_itema"}},
+		})
+		if err != nil {
+			t.Fatalf("Rankings AllTime + IDIn: %v", err)
+		}
+		if idRes.Total != 1 || len(idRes.Items) != 1 || idRes.Items[0].ID != "ULID_ItemB" {
+			t.Fatalf("Rankings IDIn unexpected: %+v", idRes)
+		}
+	}
+
+	t.Run("embedded", func(t *testing.T) {
+		mem := newParityMemoryStore(nowFn)
+		act := &mockActivityRecorder{rows: map[string][]activity.Row{}}
+		eng, err := embedded.NewWithStores(embedded.Stores{
+			Catalog:        parityCatalog{m: mem},
+			Behavior:       mem,
+			ActivityWriter: act,
+		}, embedded.WithNow(nowFn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runParity(t, eng.Scope(parityScope), act)
+
+		// Also verify embedded DiscoveryHandler enforces Claims.System lock on /similar and empty-query browse guard!
+		qtKey := querytoken.SigningKey{Scope: parityScope, Secret: []byte("embedded-sys-lock-secret-key-0123456789")}
+		signer, _ := querytoken.NewSigner(qtKey)
+		signer.WithNow(nowFn)
+		verifier, _ := querytoken.NewVerifier(qtKey)
+		verifier.WithNow(nowFn)
+		dh := httptest.NewServer(eng.DiscoveryHandler(verifier))
+		defer dh.Close()
+
+		sysTok, err := signer.Sign(querytoken.Claims{System: "contentkit", UserID: parityAliceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		postDH := func(path string, body map[string]any) *http.Response {
+			raw, _ := json.Marshal(body)
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, dh.URL+path, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+sysTok)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+		for _, tc := range []struct {
+			path string
+			body map[string]any
+		}{
+			{"/search", map[string]any{"system": "other_sys"}},
+			{"/recommend", map[string]any{"system": "other_sys"}},
+			{"/rankings", map[string]any{"system": "other_sys"}},
+			{"/similar", map[string]any{"system": "other_sys", "type": "gallery", "id": "ULID_ItemA"}},
+		} {
+			resp := postDH(tc.path, tc.body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("DiscoveryHandler %s mismatched system = %d, want 403", tc.path, resp.StatusCode)
+			}
+		}
+		// Empty-query browse via DiscoveryHandler does NOT add an activity row.
+		act.mu.Lock()
+		beforeBrowse := len(act.rows[parityScope])
+		act.mu.Unlock()
+		resp := postDH("/v1/search", map[string]any{"sort": "title"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("DiscoveryHandler browse = %d, want 200", resp.StatusCode)
+		}
+		act.mu.Lock()
+		afterBrowse := len(act.rows[parityScope])
+		act.mu.Unlock()
+		if afterBrowse != beforeBrowse {
+			t.Fatalf("DiscoveryHandler empty-query browse logged %d rows, want 0", afterBrowse-beforeBrowse)
+		}
+		// POST /v1/similar via DiscoveryHandler returns 200 for existing seed and 404 for missing seed.
+		resp = postDH("/v1/similar", map[string]any{"type": "gallery", "id": "ULID_ItemA"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("DiscoveryHandler /v1/similar = %d, want 200", resp.StatusCode)
+		}
+		resp = postDH("/v1/similar", map[string]any{"type": "gallery", "id": "nope"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("DiscoveryHandler /v1/similar missing = %d, want 404", resp.StatusCode)
+		}
+	})
+
+	t.Run("remote", func(t *testing.T) {
+		mem := newParityMemoryStore(nowFn)
+		act := &mockActivityRecorder{rows: map[string][]activity.Row{}}
+		srv, err := server.New(server.Config{
+			Keys:           []server.APIKey{{Scope: parityScope, Role: server.RoleService, Secret: paritySvcKey}},
+			Catalog:        parityCatalog{m: mem},
+			Behavior:       mem,
+			ActivityWriter: act,
+			Now:            nowFn,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		c, err := client.New(client.Config{BaseURL: ts.URL, APIKey: paritySvcKey, ExpectedScope: parityScope})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runParity(t, c, act)
+	})
+}
