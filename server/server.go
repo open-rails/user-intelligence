@@ -331,6 +331,10 @@ func (s *Server) buildMux() {
 	// media URLs in a single browser round-trip.
 	mux.Handle("POST /v1/catalog/items", s.guard(s.handleUpsertCatalogItems, RoleService, RoleAdmin))
 	mux.Handle("DELETE /v1/catalog/items", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/delete", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("DELETE /v1/catalog/items/{system}/{type}/{id}", s.guard(s.handleDeleteCatalogItem, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/unpublish", s.guard(s.handleUnpublishCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/{system}/{type}/{id}/unpublish", s.guard(s.handleUnpublishCatalogItem, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/rankings", s.guard(s.handleRankings, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/recommend", s.guard(s.handleRecommend, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/search", s.guard(s.handleSearch, RoleService, RoleAdmin))
@@ -1765,6 +1769,110 @@ func (s *Server) handleDeleteCatalogItems(w http.ResponseWriter, r *http.Request
 		Accepted: len(validRefs),
 		Rejected: rejected,
 	})
+}
+
+func (s *Server) handleDeleteCatalogItem(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{
+		System: r.PathValue("system"),
+		Type:   r.PathValue("type"),
+		ID:     r.PathValue("id"),
+	})
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	if err := s.catalog.Delete(r.Context(), key.scope, ref); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUnpublishCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req deleteCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Refs) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs must be non-empty")
+		return
+	}
+	if len(req.Refs) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs exceeds maximum batch size")
+		return
+	}
+	validRefs := make([]catalog.DeleteRef, 0, len(req.Refs))
+	rejected := []client.BatchRejection{}
+	for i, ref := range req.Refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    CodeInvalidRequest,
+				Message: err.Error(),
+			})
+			continue
+		}
+		validRefs = append(validRefs, v)
+	}
+	if len(validRefs) == 0 {
+		replyBatchAllRejected(w, CodeInvalidRequest, "all refs in batch were rejected", rejected)
+		return
+	}
+	if lc, ok := s.catalog.(catalog.LifecycleStore); ok {
+		if err := lc.SetActive(r.Context(), key.scope, false, validRefs...); err != nil {
+			s.failCatalog(w, r, err)
+			return
+		}
+	} else if err := s.catalog.Delete(r.Context(), key.scope, validRefs...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.BatchResult{
+		Accepted: len(validRefs),
+		Rejected: rejected,
+	})
+}
+
+func (s *Server) handleUnpublishCatalogItem(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{
+		System: r.PathValue("system"),
+		Type:   r.PathValue("type"),
+		ID:     r.PathValue("id"),
+	})
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	if lc, ok := s.catalog.(catalog.LifecycleStore); ok {
+		if err := lc.SetActive(r.Context(), key.scope, false, ref); err != nil {
+			s.failCatalog(w, r, err)
+			return
+		}
+	} else if err := s.catalog.Delete(r.Context(), key.scope, ref); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key compiledKey) {

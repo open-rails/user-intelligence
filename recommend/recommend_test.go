@@ -449,3 +449,121 @@ func TestBaselineAlgoliaFacets(t *testing.T) {
 		t.Fatalf("Search filtered = %+v, want [g_vip]", s1.Items)
 	}
 }
+
+type lexicalStubCatalog struct {
+	*memCatalog
+	hits   []catalog.LexicalSearchHit
+	called bool
+	lastQ  catalog.LexicalSearchQuery
+}
+
+func (l *lexicalStubCatalog) SearchLexical(_ context.Context, _ string, q catalog.LexicalSearchQuery) ([]catalog.LexicalSearchHit, error) {
+	l.called = true
+	l.lastQ = q
+	return l.hits, nil
+}
+
+func TestBaselineFilterCardAndLexicalSearcherDelegation(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	minPages := 50.0
+	item1 := catalog.Item{
+		System:        "contentkit",
+		Type:          "gallery",
+		ID:            "g_long",
+		Title:         "Long Anthology",
+		Aliases:       []string{"長いアンソロジー"},
+		Tags:          []string{"sci-fi"},
+		Creators:      []string{"nova"},
+		Language:      "en",
+		Facets:        map[string][]string{"rating": {"all_ages"}},
+		NumericFacets: map[string]float64{"pages": 80},
+		Card:          map[string]any{"title": "Long Anthology", "pages": 80},
+		Active:        true,
+	}
+	item2 := catalog.Item{
+		System:        "contentkit",
+		Type:          "gallery",
+		ID:            "g_short",
+		Title:         "Short Anthology",
+		Tags:          []string{"sci-fi"},
+		Creators:      []string{"rin"},
+		Language:      "en",
+		Facets:        map[string][]string{"rating": {"mature"}},
+		NumericFacets: map[string]float64{"pages": 12},
+		Card:          map[string]any{"title": "Short Anthology", "pages": 12},
+		Active:        true,
+	}
+	_ = cat.Upsert(t.Context(), testScope, item1, item2)
+
+	eng := recommend.NewBaseline(cat, nil, recommend.WithNow(func() time.Time { return now }))
+
+	// Invalid Filter rejected cleanly as recommend.ErrInvalid.
+	if _, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		Filter: &catalog.Filter{},
+	}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected recommend.ErrInvalid for empty filter, got %v", err)
+	}
+
+	flt := &catalog.Filter{
+		And: []*catalog.Filter{
+			{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+			{NumRange: &catalog.NumRange{Key: "pages", Min: &minPages}},
+		},
+	}
+
+	rRes, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{Filter: flt})
+	if err != nil || len(rRes.Items) != 1 || rRes.Items[0].ID != "g_long" || rRes.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("Rankings with filter+card: %+v err=%v", rRes, err)
+	}
+	// Mutating returned Card must not corrupt catalog store.
+	rRes.Items[0].Card["title"] = "mutated"
+	rRes2, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{Filter: flt})
+	if err != nil || rRes2.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("Card was not cloned: %+v", rRes2)
+	}
+
+	recRes, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{Filter: flt})
+	if err != nil || len(recRes.Items) != 1 || recRes.Items[0].ID != "g_long" || recRes.Items[0].Card["pages"] != 80 {
+		t.Fatalf("Recommend with filter+card: %+v err=%v", recRes, err)
+	}
+
+	// Alias match in fallback in-memory Search.
+	sRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "長いアンソロジー", Filter: flt})
+	if err != nil || len(sRes.Items) != 1 || sRes.Items[0].ID != "g_long" {
+		t.Fatalf("Search alias fallback: %+v err=%v", sRes, err)
+	}
+
+	// Store implementing catalog.LexicalSearcher is invoked directly and fused with affinity.
+	lexCat := &lexicalStubCatalog{
+		memCatalog: cat,
+		hits: []catalog.LexicalSearchHit{
+			{Item: item2, Score: 0.70, Reason: "lexical_match"},
+			{Item: item1, Score: 0.70, Reason: "lexical_match"},
+		},
+	}
+	beh := &memBehavior{}
+	beh.add(behavior.EventInput{
+		Scope:      testScope,
+		Event:      behavior.KindContentFavorited,
+		UserID:     testAliceID,
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_long"},
+		OccurredAt: now.Add(-time.Hour),
+	})
+	lexEng := recommend.NewBaseline(lexCat, beh, recommend.WithNow(func() time.Time { return now }))
+	lexRes, err := lexEng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query:  "anthology",
+		UserID: testAliceID,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("LexicalSearcher Search: %v", err)
+	}
+	if !lexCat.called || lexCat.lastQ.Query != "anthology" {
+		t.Fatalf("expected SearchLexical to be called")
+	}
+	// Tied lexical score (0.70) must be broken by Alice's affinity for nova/g_long.
+	if len(lexRes.Items) != 2 || lexRes.Items[0].ID != "g_long" || lexRes.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("expected affinity-boosted lexical order [g_long g_short], got %+v", lexRes.Items)
+	}
+}

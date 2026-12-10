@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,13 +28,23 @@ type Config struct {
 
 // Store persists and queries lightweight catalog items across scopes in one PostgreSQL schema.
 type Store struct {
-	pool  *pgxpool.Pool
-	items string
-	now   func() time.Time
+	pool   *pgxpool.Pool
+	schema string
+	items  string
+	now    func() time.Time
+
+	capsMu      sync.RWMutex
+	capsChecked bool
+	caps        searchCapabilities
 }
 
-// Compile-time check that *Store satisfies catalog.Store.
-var _ catalog.Store = (*Store)(nil)
+// Compile-time checks that *Store satisfies catalog.Store,
+// catalog.LifecycleStore, and catalog.LexicalSearcher.
+var (
+	_ catalog.Store           = (*Store)(nil)
+	_ catalog.LifecycleStore  = (*Store)(nil)
+	_ catalog.LexicalSearcher = (*Store)(nil)
+)
 
 // New binds an existing pool; it neither migrates nor opens connections.
 func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
@@ -48,42 +60,64 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:  pool,
-		items: schema + `.catalog_items`,
-		now:   now,
+		pool:   pool,
+		schema: schema,
+		items:  schema + `.catalog_items`,
+		now:    now,
 	}, nil
 }
 
-const itemColumns = `scope,system,kind,id,title,description,tags,creators,language,access_tiers,blocked_countries,published_at,active,metadata,updated_at`
+const itemColumns = `scope,system,kind,id,title,description,aliases,tags,creators,language,access_tiers,blocked_countries,facets,numeric_facets,card,published_at,active,metadata,updated_at`
+
+func prefixedItemColumns(alias string) string {
+	cols := strings.Split(itemColumns, ",")
+	for i, c := range cols {
+		cols[i] = alias + "." + c
+	}
+	return strings.Join(cols, ",")
+}
 
 func scanItem(row pgx.Row) (catalog.Item, error) {
+	return scanItemWithExtra(row)
+}
+
+func scanItemWithExtra(row pgx.Row, extra ...any) (catalog.Item, error) {
 	var it catalog.Item
-	var tags, creators, accessTiers, blockedCountries []string
-	var metaRaw []byte
-	err := row.Scan(
+	var aliases, tags, creators, accessTiers, blockedCountries []string
+	var facetsRaw, numFacetsRaw, cardRaw, metaRaw []byte
+	dest := make([]any, 0, 19+len(extra))
+	dest = append(dest,
 		&it.Scope,
 		&it.System,
 		&it.Type,
 		&it.ID,
 		&it.Title,
 		&it.Description,
+		&aliases,
 		&tags,
 		&creators,
 		&it.Language,
 		&accessTiers,
 		&blockedCountries,
+		&facetsRaw,
+		&numFacetsRaw,
+		&cardRaw,
 		&it.PublishedAt,
 		&it.Active,
 		&metaRaw,
 		&it.UpdatedAt,
 	)
-	if err != nil {
+	dest = append(dest, extra...)
+	if err := row.Scan(dest...); err != nil {
 		return catalog.Item{}, err
 	}
 	it.UpdatedAt = it.UpdatedAt.UTC()
 	if it.PublishedAt != nil {
 		ts := it.PublishedAt.UTC()
 		it.PublishedAt = &ts
+	}
+	if len(aliases) > 0 {
+		it.Aliases = aliases
 	}
 	if len(tags) > 0 {
 		it.Tags = tags
@@ -96,6 +130,33 @@ func scanItem(row pgx.Row) (catalog.Item, error) {
 	}
 	if len(blockedCountries) > 0 {
 		it.BlockedCountries = blockedCountries
+	}
+	if len(facetsRaw) > 0 {
+		var f map[string][]string
+		if err := json.Unmarshal(facetsRaw, &f); err != nil {
+			return catalog.Item{}, err
+		}
+		if len(f) > 0 {
+			it.Facets = f
+		}
+	}
+	if len(numFacetsRaw) > 0 {
+		var nf map[string]float64
+		if err := json.Unmarshal(numFacetsRaw, &nf); err != nil {
+			return catalog.Item{}, err
+		}
+		if len(nf) > 0 {
+			it.NumericFacets = nf
+		}
+	}
+	if len(cardRaw) > 0 {
+		var c map[string]any
+		if err := json.Unmarshal(cardRaw, &c); err != nil {
+			return catalog.Item{}, err
+		}
+		if len(c) > 0 {
+			it.Card = c
+		}
 	}
 	if len(metaRaw) > 0 {
 		var m map[string]any
@@ -126,10 +187,14 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 
 	type prepared struct {
 		item             catalog.Item
+		aliases          []string
 		tags             []string
 		creators         []string
 		accessTiers      []string
 		blockedCountries []string
+		facetsJSON       []byte
+		numFacetsJSON    []byte
+		cardJSON         []byte
 		metaJSON         []byte
 	}
 	batchItems := make([]prepared, len(items))
@@ -139,6 +204,10 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 			return fmt.Errorf("item %d: %w", i, err)
 		}
 		valid.Scope = scope
+		aliases := valid.Aliases
+		if aliases == nil {
+			aliases = []string{}
+		}
 		tags := valid.Tags
 		if tags == nil {
 			tags = []string{}
@@ -155,6 +224,27 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 		if blockedCountries == nil {
 			blockedCountries = []string{}
 		}
+		facetsJSON := []byte("{}")
+		if len(valid.Facets) > 0 {
+			facetsJSON, err = json.Marshal(valid.Facets)
+			if err != nil {
+				return fmt.Errorf("item %d: %w: marshal facets: %w", i, catalog.ErrInvalid, err)
+			}
+		}
+		numFacetsJSON := []byte("{}")
+		if len(valid.NumericFacets) > 0 {
+			numFacetsJSON, err = json.Marshal(valid.NumericFacets)
+			if err != nil {
+				return fmt.Errorf("item %d: %w: marshal numeric_facets: %w", i, catalog.ErrInvalid, err)
+			}
+		}
+		cardJSON := []byte("{}")
+		if len(valid.Card) > 0 {
+			cardJSON, err = json.Marshal(valid.Card)
+			if err != nil {
+				return fmt.Errorf("item %d: %w: marshal card: %w", i, catalog.ErrInvalid, err)
+			}
+		}
 		metaJSON := []byte("{}")
 		if len(valid.Metadata) > 0 {
 			metaJSON, err = json.Marshal(valid.Metadata)
@@ -164,25 +254,33 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 		}
 		batchItems[i] = prepared{
 			item:             valid,
+			aliases:          aliases,
 			tags:             tags,
 			creators:         creators,
 			accessTiers:      accessTiers,
 			blockedCountries: blockedCountries,
+			facetsJSON:       facetsJSON,
+			numFacetsJSON:    numFacetsJSON,
+			cardJSON:         cardJSON,
 			metaJSON:         metaJSON,
 		}
 	}
 
 	query := `INSERT INTO ` + s.items + ` (
-	scope,system,kind,id,title,description,tags,creators,language,access_tiers,blocked_countries,published_at,active,metadata,updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7::text[],$8::text[],$9,$10::text[],$11::text[],$12,$13,$14::jsonb,$15)
+	scope,system,kind,id,title,description,aliases,tags,creators,language,access_tiers,blocked_countries,facets,numeric_facets,card,published_at,active,metadata,updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7::text[],$8::text[],$9::text[],$10,$11::text[],$12::text[],$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18::jsonb,$19)
 ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 	title = EXCLUDED.title,
 	description = EXCLUDED.description,
+	aliases = EXCLUDED.aliases,
 	tags = EXCLUDED.tags,
 	creators = EXCLUDED.creators,
 	language = EXCLUDED.language,
 	access_tiers = EXCLUDED.access_tiers,
 	blocked_countries = EXCLUDED.blocked_countries,
+	facets = EXCLUDED.facets,
+	numeric_facets = EXCLUDED.numeric_facets,
+	card = EXCLUDED.card,
 	published_at = EXCLUDED.published_at,
 	active = EXCLUDED.active,
 	metadata = EXCLUDED.metadata,
@@ -194,8 +292,9 @@ ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 			batch.Queue(query,
 				scope, p.item.System, p.item.Type, p.item.ID,
 				p.item.Title, p.item.Description,
-				p.tags, p.creators, p.item.Language,
+				p.aliases, p.tags, p.creators, p.item.Language,
 				p.accessTiers, p.blockedCountries,
+				p.facetsJSON, p.numFacetsJSON, p.cardJSON,
 				p.item.PublishedAt, p.item.Active, p.metaJSON, now,
 			)
 		}
@@ -243,6 +342,47 @@ func (s *Store) Delete(ctx context.Context, scope string, refs ...catalog.Delete
 		for i := range validRefs {
 			if _, err := br.Exec(); err != nil {
 				return fmt.Errorf("catalog: delete ref %d: %w", i, err)
+			}
+		}
+		return br.Close()
+	})
+}
+
+// SetActive validates every reference upfront and updates the active flag for
+// up to catalog.MaxBatchSize catalog items atomically in one transaction.
+// Missing items are silently ignored (idempotent).
+func (s *Store) SetActive(ctx context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	if len(refs) > catalog.MaxBatchSize {
+		return fmt.Errorf("%w: batch exceeds %d refs", catalog.ErrInvalid, catalog.MaxBatchSize)
+	}
+	validRefs := make([]catalog.DeleteRef, len(refs))
+	for i, ref := range refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			return fmt.Errorf("ref %d: %w", i, err)
+		}
+		validRefs[i] = v
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	query := `UPDATE ` + s.items + ` SET active=$5, updated_at=$6 WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		for _, ref := range validRefs {
+			batch.Queue(query, scope, ref.System, ref.Type, ref.ID, active, now)
+		}
+		br := tx.SendBatch(ctx, batch)
+		defer br.Close()
+		for i := range validRefs {
+			if _, err := br.Exec(); err != nil {
+				return fmt.Errorf("catalog: set active ref %d: %w", i, err)
 			}
 		}
 		return br.Close()
@@ -323,6 +463,13 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	}
 	if f.Country != "" {
 		where += ` AND NOT (` + arg(f.Country) + ` = ANY(blocked_countries))`
+	}
+	if f.Filter != nil {
+		filterSQL, ferr := compileFilterSQL(f.Filter, arg)
+		if ferr != nil {
+			return page, ferr
+		}
+		where += ` AND ` + filterSQL
 	}
 	if f.ActiveOnly {
 		where += ` AND active=true`

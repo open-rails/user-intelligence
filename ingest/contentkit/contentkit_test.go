@@ -353,13 +353,15 @@ func TestCatalogSyncerRunDrainsHasMore(t *testing.T) {
 
 func TestHTTPEventSource(t *testing.T) {
 	t.Run("query params, bearer token, and page decoding", func(t *testing.T) {
-		var gotAuth, gotAfter, gotLimit, gotTypes, gotPath string
+		var gotAuth, gotAfter, gotLimit, gotLegacyTypes, gotPath string
+		var gotTypes []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotAuth = r.Header.Get("Authorization")
 			gotPath = r.URL.Path
 			gotAfter = r.URL.Query().Get("after")
 			gotLimit = r.URL.Query().Get("limit")
-			gotTypes = r.URL.Query().Get("types")
+			gotLegacyTypes = r.URL.Query().Get("types")
+			gotTypes = append([]string(nil), r.URL.Query()["type"]...)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(EventPage{
 				Events: []EventRecord{
@@ -384,8 +386,9 @@ func TestHTTPEventSource(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListEvents: %v", err)
 		}
-		if gotPath != "/v1/events" || gotAuth != "Bearer ck_secret_tok" || gotAfter != "cur_8" || gotLimit != "50" || gotTypes != "content.published,content.deleted" {
-			t.Fatalf("unexpected request: path=%q auth=%q after=%q limit=%q types=%q", gotPath, gotAuth, gotAfter, gotLimit, gotTypes)
+		if gotPath != "/v1/events" || gotAuth != "Bearer ck_secret_tok" || gotAfter != "cur_8" || gotLimit != "50" ||
+			gotLegacyTypes != "" || !slices.Equal(gotTypes, []string{EventContentPublished, EventContentDeleted}) {
+			t.Fatalf("unexpected request: path=%q auth=%q after=%q limit=%q legacyTypes=%q type=%v", gotPath, gotAuth, gotAfter, gotLimit, gotLegacyTypes, gotTypes)
 		}
 		if len(page.Events) != 1 || page.NextCursor != "cur_9" || !page.HasMore || page.RetentionSeconds != 604800 {
 			t.Fatalf("unexpected page: %+v", page)
@@ -700,5 +703,223 @@ func TestLazyRankingsCacheStaleFallback(t *testing.T) {
 	advance(10 * time.Minute)
 	if _, err := cache.Get(context.Background(), "home", q); !errors.Is(err, failErr) {
 		t.Fatalf("expected failErr after MaxStale expired, got %v", err)
+	}
+}
+
+type stubUnpublishSink struct {
+	stubCatalogSink
+	unpublished []catalog.DeleteRef
+}
+
+func (s *stubUnpublishSink) UnpublishCatalogItems(_ context.Context, refs ...catalog.DeleteRef) (client.BatchResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unpublished = append(s.unpublished, refs...)
+	return client.BatchResult{Accepted: len(refs), Rejected: []client.BatchRejection{}}, nil
+}
+
+func TestCatalogSyncerVersionEventsAndUnpublishDistinction(t *testing.T) {
+	src := &stubEventSource{
+		pages: []EventPage{
+			{
+				Events: []EventRecord{
+					// Version events re-hydrate parent ContentID.
+					{ID: "e1", Type: EventVersionPublished, Kind: "gallery", ContentID: "g_live", VersionID: "v1"},
+					{ID: "e2", Type: EventVersionDeleted, Kind: "gallery", ContentID: "g_gone", VersionID: "v2"},
+					{ID: "e3", Type: EventVersionAudienceReleased, Kind: "gallery", ContentID: "g_inactive", VersionID: "v3"},
+					{ID: "e4", Type: EventVersionPublicationCompleted, Kind: "gallery", ContentID: "g_live", VersionID: "v4"},
+					// content.unpublished -> UnpublishCatalogItems; content.deleted/purged -> DeleteCatalogItems.
+					{ID: "e5", Type: EventContentUnpublished, Kind: "gallery", ContentID: "g_unpub"},
+					{ID: "e6", Type: EventContentDeleted, Kind: "gallery", ContentID: "g_del"},
+					{ID: "e7", Type: EventContentPurged, Kind: "gallery", ContentID: "g_purge"},
+				},
+				NextCursor: "cur_v1",
+			},
+		},
+	}
+
+	hydrator := ItemHydratorFunc(func(_ context.Context, refs []ContentRef) ([]catalog.Item, error) {
+		// Return active item for g_live, inactive item for g_inactive, omit g_gone (no live version).
+		return []catalog.Item{
+			{Type: "gallery", ID: "g_live", Title: "Live Gallery", Active: true},
+			{Type: "gallery", ID: "g_inactive", Title: "Now Inactive", Active: false},
+		}, nil
+	})
+	sink := &stubUnpublishSink{}
+	syncer, err := NewCatalogSyncer(CatalogSyncerConfig{
+		Source:   src,
+		Hydrator: hydrator,
+		Sink:     sink,
+	})
+	if err != nil {
+		t.Fatalf("NewCatalogSyncer: %v", err)
+	}
+
+	stats, err := syncer.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if stats.Upserted != 1 || stats.Unpublished != 3 || stats.Deleted != 2 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if len(sink.upserted) != 1 || sink.upserted[0].ID != "g_live" {
+		t.Fatalf("upserted = %+v", sink.upserted)
+	}
+	wantUnpub := []catalog.DeleteRef{
+		{System: DefaultSystem, Type: "gallery", ID: "g_unpub"},
+		{System: DefaultSystem, Type: "gallery", ID: "g_inactive"},
+		{System: DefaultSystem, Type: "gallery", ID: "g_gone"},
+	}
+	if !slices.Equal(sink.unpublished, wantUnpub) {
+		t.Fatalf("unpublished = %+v, want %+v", sink.unpublished, wantUnpub)
+	}
+	wantDel := []catalog.DeleteRef{
+		{System: DefaultSystem, Type: "gallery", ID: "g_del"},
+		{System: DefaultSystem, Type: "gallery", ID: "g_purge"},
+	}
+	if !slices.Equal(sink.deleted, wantDel) {
+		t.Fatalf("deleted = %+v, want %+v", sink.deleted, wantDel)
+	}
+}
+
+func TestProjectCardHTTPContentSourceAndBackfiller(t *testing.T) {
+	pages := 48
+	likes := 99
+	pub := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+
+	card := ContentCard{
+		ID:       "gal_proj",
+		Kind:     "gallery",
+		Code:     "g123",
+		Path:     "/en/g/g123/starlight",
+		Title:    "Starlight",
+		Aliases:  []string{"スターライト"},
+		Excerpt:  "Sci-fi artbook",
+		Language: "en",
+		Cover:    []map[string]any{{"url": "https://cdn.example/c.webp", "w": 400}},
+		Version: ContentCardVersion{
+			Languages: []string{"en", "ja"},
+			Traits:    []string{"full_color"},
+			Pages:     &pages,
+		},
+		Entities: map[string][]EntityChip{
+			"tags":    {{ID: "t1", Slug: "sci-fi", Name: "Sci-Fi"}},
+			"artists": {{ID: "a1", Slug: "studio-nova", Name: "Studio Nova"}},
+		},
+		Counts:     ContentCardCounts{Likes: &likes},
+		Access:     ContentCardAccess{Level: "tier", Tiers: []string{"supporter"}},
+		Attributes: map[string]any{"rating": "all_ages", "volume": 2},
+		PublishedAt: &pub,
+	}
+	projected := ProjectCard(card)
+	if projected.System != DefaultSystem || projected.Type != "gallery" || projected.ID != "gal_proj" || !projected.Active {
+		t.Fatalf("unexpected projected core fields: %+v", projected)
+	}
+	if !slices.Equal(projected.Aliases, []string{"スターライト"}) ||
+		!slices.Equal(projected.Tags, []string{"sci-fi"}) ||
+		!slices.Equal(projected.Creators, []string{"studio-nova"}) ||
+		!slices.Equal(projected.Facets["rating"], []string{"all_ages"}) ||
+		!slices.Equal(projected.Facets["trait"], []string{"full_color"}) ||
+		projected.NumericFacets["pages"] != 48 ||
+		projected.NumericFacets["likes"] != 99 ||
+		projected.NumericFacets["volume"] != 2 ||
+		projected.Card["code"] != "g123" {
+		t.Fatalf("unexpected projected facets/card: %+v", projected)
+	}
+
+	// Test HTTPContentSource (ListContents + FetchCatalogItems) and CatalogBackfiller.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/contents" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if ids := r.URL.Query().Get("ids"); ids != "" {
+			_ = json.NewEncoder(w).Encode(ContentPage{Contents: []ContentCard{card}})
+			return
+		}
+		switch r.URL.Query().Get("cursor") {
+		case "":
+			_ = json.NewEncoder(w).Encode(ContentPage{
+				Contents:   []ContentCard{card},
+				NextCursor: "page_2",
+			})
+		case "page_2":
+			_ = json.NewEncoder(w).Encode(ContentPage{
+				Contents: []ContentCard{{ID: "gal_deleted", Kind: "gallery", Title: "Deleted", Deleted: true}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	contentSrc, err := NewHTTPContentSource(HTTPContentSourceConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPContentSource: %v", err)
+	}
+	hydrated, err := contentSrc.FetchCatalogItems(context.Background(), []ContentRef{{Kind: "gallery", ContentID: "gal_proj"}})
+	if err != nil || len(hydrated) != 1 || hydrated[0].ID != "gal_proj" {
+		t.Fatalf("FetchCatalogItems = %+v err=%v", hydrated, err)
+	}
+
+	sink := &stubUnpublishSink{}
+	backfiller, err := NewCatalogBackfiller(CatalogBackfillerConfig{
+		Lister: contentSrc,
+		Sink:   sink,
+		Kinds:  []string{"gallery"},
+	})
+	if err != nil {
+		t.Fatalf("NewCatalogBackfiller: %v", err)
+	}
+
+	// Wire backfiller.OnCursorExpired directly into CatalogSyncerConfig.OnCursorExpired.
+	expSrc := &stubEventSource{
+		errs: []error{&HTTPError{StatusCode: http.StatusGone, Code: "event_cursor_expired"}},
+	}
+	syncer, err := NewCatalogSyncer(CatalogSyncerConfig{
+		Source:          expSrc,
+		Hydrator:        contentSrc,
+		Sink:            sink,
+		OnCursorExpired: backfiller.OnCursorExpired,
+	})
+	if err != nil {
+		t.Fatalf("NewCatalogSyncer: %v", err)
+	}
+	stats, err := syncer.PollOnce(context.Background())
+	if err != nil || !stats.CursorReset {
+		t.Fatalf("PollOnce expired cursor with CatalogBackfiller: stats=%+v err=%v", stats, err)
+	}
+	if len(sink.upserted) != 1 || sink.upserted[0].ID != "gal_proj" || len(sink.unpublished) != 1 || sink.unpublished[0].ID != "gal_deleted" {
+		t.Fatalf("unexpected backfill sink state: upserted=%+v unpublished=%+v", sink.upserted, sink.unpublished)
+	}
+}
+
+func TestRankingsQueryFingerprintCoversFilterAndAllFacets(t *testing.T) {
+	base := recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 20}
+	fpBase := rankingsQueryFingerprint(base)
+
+	variants := []recommend.RankingsQuery{
+		{System: "contentkit", Type: "gallery", Limit: 20, Creators: []string{"nova"}},
+		{System: "contentkit", Type: "gallery", Limit: 20, AllowedAccessTiers: []string{"vip"}},
+		{System: "contentkit", Type: "gallery", Limit: 20, Country: "JP"},
+		{System: "contentkit", Type: "gallery", Limit: 20, ExcludeIDs: []string{"g1"}},
+		{System: "contentkit", Type: "gallery", Limit: 20, Filter: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}}},
+	}
+	for i, v := range variants {
+		if fp := rankingsQueryFingerprint(v); fp == fpBase {
+			t.Fatalf("variant %d produced same fingerprint as base", i)
+		}
+	}
+
+	// Canonical equivalence: different slice order in Filter/Creators produces identical fingerprint.
+	qA := recommend.RankingsQuery{
+		Creators: []string{"B", "a"},
+		Filter:   &catalog.Filter{TagIn: []string{"Sci-Fi", "action"}},
+	}
+	qB := recommend.RankingsQuery{
+		Creators: []string{"a", "b"},
+		Filter:   &catalog.Filter{TagIn: []string{"action", "sci-fi"}},
+	}
+	if rankingsQueryFingerprint(qA) != rankingsQueryFingerprint(qB) {
+		t.Fatalf("expected identical fingerprint for canonically equivalent queries")
 	}
 }

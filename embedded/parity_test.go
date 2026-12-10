@@ -672,6 +672,29 @@ func (c parityCatalog) Delete(_ context.Context, scope string, refs ...catalog.D
 	return nil
 }
 
+func (c parityCatalog) SetActive(_ context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	c.m.mu.Lock()
+	defer c.m.mu.Unlock()
+	now := c.m.now().UTC()
+	for _, raw := range refs {
+		r, err := catalog.ValidateDeleteRef(raw)
+		if err != nil {
+			return err
+		}
+		k := c.key(scope, r.System, r.Type, r.ID)
+		if it, ok := c.m.catalog[k]; ok {
+			it.Active = active
+			it.UpdatedAt = now
+			c.m.catalog[k] = it
+		}
+	}
+	return nil
+}
+
 func (c parityCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
@@ -765,6 +788,9 @@ func (c parityCatalog) List(_ context.Context, scope string, filter catalog.List
 			continue
 		}
 		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if f.Filter != nil && !f.Filter.Matches(it) {
 			continue
 		}
 		if len(f.Tags) > 0 {
@@ -1465,17 +1491,26 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_1",
 			Title: "Mecha Dawn", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"},
-			Language: "en", PublishedAt: &tOld, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"all_ages"}},
+			Card:     map[string]any{"code": "mecha1"},
+			PublishedAt: &tOld, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_2",
 			Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"studio-x"},
-			Language: "en", PublishedAt: &tNew, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"all_ages"}},
+			Card:     map[string]any{"code": "mecha2"},
+			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_fantasy_1",
 			Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"studio-f"},
-			Language: "en", PublishedAt: &tNew, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"mature"}},
+			Card:     map[string]any{"code": "fantasy1"},
+			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_temp",
@@ -1640,6 +1675,45 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	rankingsAfterDel, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10})
 	if err != nil || len(rankingsAfterDel.Items) != 3 {
 		t.Fatalf("Rankings after delete: %+v, err=%v", rankingsAfterDel, err)
+	}
+	if rankingsAfterDel.Items[0].Card["code"] != "fantasy1" {
+		t.Fatalf("expected Card payload on RankedItem: %+v", rankingsAfterDel.Items[0])
+	}
+
+	// Filter parity on Rankings + immediate single-item DeleteCatalogItem & UnpublishCatalogItems/UnpublishCatalogItem.
+	filteredRankings, err := c.Rankings(ctx, recommend.RankingsQuery{
+		System: "contentkit",
+		Type:   "gallery",
+		Filter: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		Limit:  10,
+	})
+	if err != nil || len(filteredRankings.Items) != 2 {
+		t.Fatalf("Rankings with Filter: %+v, err=%v", filteredRankings, err)
+	}
+
+	if _, err := c.UpsertCatalogItems(ctx,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unpub_batch", Title: "Unpub Batch", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unpub_single", Title: "Unpub Single", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_del_single", Title: "Del Single", Active: true},
+	); err != nil {
+		t.Fatalf("UpsertCatalogItems lifecycle items: %v", err)
+	}
+	unpubRes, err := c.UnpublishCatalogItems(ctx,
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_unpub_batch"},
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: ""},
+	)
+	if err != nil || unpubRes.Accepted != 1 || len(unpubRes.Rejected) != 1 || unpubRes.Rejected[0].Index != 1 {
+		t.Fatalf("UnpublishCatalogItems partial: %+v, err=%v", unpubRes, err)
+	}
+	if err := c.UnpublishCatalogItem(ctx, catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_unpub_single"}); err != nil {
+		t.Fatalf("UnpublishCatalogItem: %v", err)
+	}
+	if err := c.DeleteCatalogItem(ctx, catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_del_single"}); err != nil {
+		t.Fatalf("DeleteCatalogItem: %v", err)
+	}
+	rankingsAfterLifecycle, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10})
+	if err != nil || len(rankingsAfterLifecycle.Items) != 3 {
+		t.Fatalf("Rankings after unpublish/delete lifecycle = %+v, err=%v", rankingsAfterLifecycle, err)
 	}
 
 	// 5. Recommend for Alice (tag+creator affinity boosts g_mecha_2, ExcludeSeen drops g_mecha_1).

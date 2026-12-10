@@ -701,6 +701,63 @@ func TestRecommenderOutageFallbackAndAffinityMath(t *testing.T) {
 	}
 }
 
+func TestRecommenderFilterAndCardParity(t *testing.T) {
+	ctx := context.Background()
+	cat := &memCatalog{}
+	pub := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	minPages := 40.0
+	if err := cat.Upsert(ctx, "site-main",
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g-match",
+			Title: "Starlight Deluxe", Aliases: []string{"スターライト"},
+			Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}},
+			NumericFacets: map[string]float64{"pages": 64},
+			Card:          map[string]any{"code": "deluxe", "pages": 64},
+			PublishedAt:   &pub, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g-skip",
+			Title: "Starlight Mini",
+			Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}},
+			NumericFacets: map[string]float64{"pages": 8},
+			Card:          map[string]any{"code": "mini", "pages": 8},
+			PublishedAt:   &pub, Active: true,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	flt := &catalog.Filter{
+		And: []*catalog.Filter{
+			{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+			{NumRange: &catalog.NumRange{Key: "pages", Min: &minPages}},
+		},
+	}
+
+	// Verify filterItems honors catalog.Filter and toRankedItems clones Card.
+	filtered := filterItems(cat.items, facetSpec{filter: flt})
+	if len(filtered) != 1 || filtered[0].ID != "g-match" {
+		t.Fatalf("filterItems with catalog.Filter = %+v", filtered)
+	}
+	ranked := toRankedItems([]scoredCandidate{{item: filtered[0], score: 1.0, reason: "test"}}, 10)
+	if len(ranked) != 1 || ranked[0].Card["code"] != "deluxe" {
+		t.Fatalf("toRankedItems Card = %+v", ranked)
+	}
+
+	// Verify fallback through Recommender preserves Filter and Card across all 3 methods.
+	rec := NewRecommender(func() *Store { return nil }, cat, nil, WithRecommenderLogger(quietLogger()))
+	rRes, err := rec.Rankings(ctx, "site-main", recommend.RankingsQuery{Filter: flt})
+	if err != nil || len(rRes.Items) != 1 || rRes.Items[0].ID != "g-match" || rRes.Items[0].Card["code"] != "deluxe" {
+		t.Fatalf("Rankings with filter+card: %+v err=%v", rRes, err)
+	}
+	sRes, err := rec.Search(ctx, "site-main", recommend.SearchQuery{Query: "スターライト", Filter: flt})
+	if err != nil || len(sRes.Items) != 1 || sRes.Items[0].ID != "g-match" || sRes.Items[0].Card["code"] != "deluxe" {
+		t.Fatalf("Search alias+filter+card: %+v err=%v", sRes, err)
+	}
+}
+
 func TestJobScheduleAndCallbacks(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 0, 20, 0, 0, time.UTC) // past 00:15 UTC CloseDelay

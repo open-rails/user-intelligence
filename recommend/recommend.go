@@ -38,60 +38,64 @@ var ErrInvalid = errors.New("recommend: invalid input")
 // RankedItem is one scored catalog identifier returned to the host application
 // server, which caches, applies paywall/geo/NSFW filters, and hydrates media URLs.
 type RankedItem struct {
-	System string  `json:"system"`
-	Type   string  `json:"type"`
-	ID     string  `json:"id"`
-	Score  float64 `json:"score"`
-	Reason string  `json:"reason,omitempty"`
+	System string         `json:"system"`
+	Type   string         `json:"type"`
+	ID     string         `json:"id"`
+	Score  float64        `json:"score"`
+	Reason string         `json:"reason,omitempty"`
+	Card   map[string]any `json:"card,omitempty"`
 }
 
 // RankingsQuery requests popular/trending active catalog items within Window.
 type RankingsQuery struct {
-	System             string        `json:"system,omitempty"`
-	Type               string        `json:"type,omitempty"`
-	Window             time.Duration `json:"window,omitempty"`
-	Tags               []string      `json:"tags,omitempty"`
-	Creators           []string      `json:"creators,omitempty"`
-	Language           string        `json:"language,omitempty"`
-	AllowedAccessTiers []string      `json:"allowed_access_tiers,omitempty"`
-	Country            string        `json:"country,omitempty"`
-	ExcludeIDs         []string      `json:"exclude_ids,omitempty"`
-	Limit              int           `json:"limit,omitempty"`
+	System             string          `json:"system,omitempty"`
+	Type               string          `json:"type,omitempty"`
+	Window             time.Duration   `json:"window,omitempty"`
+	Tags               []string        `json:"tags,omitempty"`
+	Creators           []string        `json:"creators,omitempty"`
+	Language           string          `json:"language,omitempty"`
+	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
+	Country            string          `json:"country,omitempty"`
+	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	Filter             *catalog.Filter `json:"filter,omitempty"`
+	Limit              int             `json:"limit,omitempty"`
 }
 
 // RecommendQuery requests personalized active catalog items for UserID or
 // AnonymousID, falling back cleanly to popularity on cold start.
 type RecommendQuery struct {
-	UserID             string   `json:"user_id,omitempty"`
-	AnonymousID        string   `json:"anonymous_id,omitempty"`
-	System             string   `json:"system,omitempty"`
-	Type               string   `json:"type,omitempty"`
-	ExcludeIDs         []string `json:"exclude_ids,omitempty"`
-	ExcludeSeen        bool     `json:"exclude_seen,omitempty"`
-	Tags               []string `json:"tags,omitempty"`
-	Creators           []string `json:"creators,omitempty"`
-	Language           string   `json:"language,omitempty"`
-	AllowedAccessTiers []string `json:"allowed_access_tiers,omitempty"`
-	Country            string   `json:"country,omitempty"`
-	Limit              int      `json:"limit,omitempty"`
+	UserID             string          `json:"user_id,omitempty"`
+	AnonymousID        string          `json:"anonymous_id,omitempty"`
+	System             string          `json:"system,omitempty"`
+	Type               string          `json:"type,omitempty"`
+	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	ExcludeSeen        bool            `json:"exclude_seen,omitempty"`
+	Tags               []string        `json:"tags,omitempty"`
+	Creators           []string        `json:"creators,omitempty"`
+	Language           string          `json:"language,omitempty"`
+	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
+	Country            string          `json:"country,omitempty"`
+	Filter             *catalog.Filter `json:"filter,omitempty"`
+	Limit              int             `json:"limit,omitempty"`
 }
 
 // SearchQuery requests keyword/semantic search over active catalog items,
 // optionally boosted by UserID or AnonymousID personal affinity.
 type SearchQuery struct {
-	Query              string   `json:"query"`
-	UserID             string   `json:"user_id,omitempty"`
-	AnonymousID        string   `json:"anonymous_id,omitempty"`
-	System             string   `json:"system,omitempty"`
-	Type               string   `json:"type,omitempty"`
-	Surface            string   `json:"surface,omitempty"`
-	Tags               []string `json:"tags,omitempty"`
-	Creators           []string `json:"creators,omitempty"`
-	Language           string   `json:"language,omitempty"`
-	AllowedAccessTiers []string `json:"allowed_access_tiers,omitempty"`
-	Country            string   `json:"country,omitempty"`
-	ExcludeIDs         []string `json:"exclude_ids,omitempty"`
-	Limit              int      `json:"limit,omitempty"`
+	Query              string          `json:"query"`
+	UserID             string          `json:"user_id,omitempty"`
+	AnonymousID        string          `json:"anonymous_id,omitempty"`
+	System             string          `json:"system,omitempty"`
+	Type               string          `json:"type,omitempty"`
+	Surface            string          `json:"surface,omitempty"`
+	Tags               []string        `json:"tags,omitempty"`
+	Creators           []string        `json:"creators,omitempty"`
+	Language           string          `json:"language,omitempty"`
+	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
+	Country            string          `json:"country,omitempty"`
+	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	Filter             *catalog.Filter `json:"filter,omitempty"`
+	Limit              int             `json:"limit,omitempty"`
 }
 
 // RankingsResult is the ranked response from Ranker.Rankings.
@@ -152,6 +156,7 @@ type facetFilters struct {
 	allowedAccessTiers []string
 	country            string
 	excludeIDs         []string
+	filter             *catalog.Filter
 }
 
 func normalizeLowerList(field string, values []string, maxCount, maxBytes int) ([]string, error) {
@@ -239,6 +244,13 @@ func normalizeFacets(in facetFilters) (facetFilters, error) {
 	if out.excludeIDs, err = normalizeExcludeIDs(in.excludeIDs); err != nil {
 		return facetFilters{}, err
 	}
+	if in.filter != nil {
+		norm, ferr := in.filter.Normalize()
+		if ferr != nil {
+			return facetFilters{}, fmt.Errorf("%w: %v", ErrInvalid, ferr)
+		}
+		out.filter = norm
+	}
 	return out, nil
 }
 
@@ -275,12 +287,13 @@ func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         q.ExcludeIDs,
+		filter:             q.Filter,
 	})
 	if err != nil {
 		return RankingsQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs
+	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
+		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
 	if q.Window < 0 {
 		return RankingsQuery{}, fmt.Errorf("%w: window must be >= 0", ErrInvalid)
 	}
@@ -309,12 +322,13 @@ func ValidateRecommendQuery(q RecommendQuery) (RecommendQuery, error) {
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         q.ExcludeIDs,
+		filter:             q.Filter,
 	})
 	if err != nil {
 		return RecommendQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs
+	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
+		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
 	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
 	if err != nil {
 		return RecommendQuery{}, err
@@ -343,12 +357,13 @@ func ValidateSearchQuery(q SearchQuery) (SearchQuery, error) {
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         q.ExcludeIDs,
+		filter:             q.Filter,
 	})
 	if err != nil {
 		return SearchQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs
+	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
+		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
 	if q.Surface, err = behavior.ValidateSurface(q.Surface); err != nil {
 		return SearchQuery{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
