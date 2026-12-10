@@ -23,20 +23,23 @@ func TestPGroongaSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
 
 	var hasPGroonga bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pgroonga')`).Scan(&hasPGroonga); err != nil {
+		pool.Close()
 		t.Fatalf("check pg_available_extensions: %v", err)
 	}
 	if !hasPGroonga {
+		pool.Close()
 		t.Skip("pgroonga extension is not available on this PostgreSQL server")
 	}
 
 	if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pgroonga`); err != nil {
+		pool.Close()
 		t.Fatalf("CREATE EXTENSION pgroonga: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
+		pool.Close()
 		t.Fatalf("CREATE EXTENSION pg_trgm: %v", err)
 	}
 
@@ -44,7 +47,9 @@ func TestPGroongaSearch(t *testing.T) {
 	t.Cleanup(func() {
 		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if _, err := pool.Exec(dropCtx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`); err != nil {
+		_, err := pool.Exec(dropCtx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+		if err != nil {
 			t.Error(err)
 		}
 	})
@@ -74,6 +79,18 @@ func TestPGroongaSearch(t *testing.T) {
 		if !exists {
 			t.Fatalf("expected index %s to exist in schema %s", idxName, schema)
 		}
+	}
+
+	// Verify the search_terms PGroonga index kept NormalizerNFKC150 with unify_kana.
+	var searchTermsIdxDef string
+	if err := pool.QueryRow(ctx, `
+		SELECT indexdef FROM pg_indexes
+		WHERE schemaname = $1 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
+	`, schema).Scan(&searchTermsIdxDef); err != nil {
+		t.Fatalf("read search_terms pgroonga indexdef: %v", err)
+	}
+	if !strings.Contains(searchTermsIdxDef, "NormalizerNFKC150") || !strings.Contains(searchTermsIdxDef, "unify_kana") {
+		t.Fatalf("expected NormalizerNFKC150(unify_kana) on search_terms pgroonga index, got: %s", searchTermsIdxDef)
 	}
 
 	st, err := New(pool, Config{Schema: schema})

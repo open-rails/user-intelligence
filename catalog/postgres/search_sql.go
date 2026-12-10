@@ -623,27 +623,49 @@ func escapeLikePattern(s string) string {
 	return b.String()
 }
 
+// buildPGroongaPrefixQuery builds a safe PGroonga &@~ query expression:
+//   - Pure ASCII alphanumeric tokens use Groonga prefix syntax ("star*") because
+//     TokenBigram indexes contiguous ASCII runs as single lexicon terms.
+//   - CJK and punctuated tokens use quoted phrase syntax ("なると", "(foo)") with
+//     \ and " escaped so TokenBigram matches 3+ char CJK sequences (including
+//     unify_kana) and Groonga operators (OR, -, +, (, ), ", *, :, ~) never cause
+//     syntax errors or operator injection.
 func buildPGroongaPrefixQuery(tokens []string) string {
 	if len(tokens) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
-		escaped := escapePGroongaToken(tok)
-		if escaped == "" {
+		if tok == "" {
 			continue
 		}
-		parts = append(parts, escaped+"*")
+		if isASCIIAlphaNum(tok) {
+			parts = append(parts, tok+"*")
+		} else {
+			parts = append(parts, `"`+escapePGroongaQuoted(tok)+`"`)
+		}
 	}
 	return strings.Join(parts, " ")
 }
 
-func escapePGroongaToken(tok string) string {
+func isASCIIAlphaNum(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func escapePGroongaQuoted(tok string) string {
 	var b strings.Builder
 	b.Grow(len(tok))
 	for _, r := range tok {
-		switch r {
-		case '\\', '"', '\'', '(', ')', '+', '-', '*', ':', '<', '>', '~', ' ':
+		if r == '\\' || r == '"' {
 			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
