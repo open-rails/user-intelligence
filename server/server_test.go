@@ -26,6 +26,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 const (
@@ -1671,7 +1672,7 @@ func TestServerActivityRoutingAndFailClosedErasure(t *testing.T) {
 		t.Fatalf("expected 1 ActionOpen row, got %+v", act.rows)
 	}
 
-	// Single cta_clicked writes to behavior_events as before.
+	// Unified ClickHouse routing (#42): cta_clicked ALSO routes to ActivityWriter with ZERO behavior_events writes.
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
 		"event":   "cta_clicked",
 		"user_id": testUserAlice,
@@ -1680,8 +1681,11 @@ func TestServerActivityRoutingAndFailClosedErasure(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("single cta_clicked = %d, want 202", resp.StatusCode)
 	}
-	if len(beh.events) != 1 || beh.events[0].Event != behavior.KindCTAClicked {
-		t.Fatalf("expected 1 cta_clicked in behavior_events, got %+v", beh.events)
+	if len(beh.events) != 0 {
+		t.Fatalf("expected 0 behavior_events writes when ActivityWriter attached, got %+v", beh.events)
+	}
+	if len(act.rows) != 2 || act.rows[1].Action != activity.ActionStep || act.rows[1].Event != string(behavior.KindCTAClicked) {
+		t.Fatalf("expected 2nd row ActionStep cta_clicked, got %+v", act.rows)
 	}
 
 	// Fail-closed ActivityEraser error returns 500 on DELETE /v1/profiles/{user_id}.
@@ -1917,5 +1921,653 @@ func TestServerQueryTokenAuthNonBypassableForcedFiltersAndIdentityLocking(t *tes
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("ingest key on /v1/search = %d, want 403", resp.StatusCode)
+	}
+}
+
+type stubEventQueryStore struct {
+	stubServerActivity
+	listCalls   int
+	funnelCalls int
+	searchCalls int
+}
+
+func (s *stubEventQueryStore) ListEvents(_ context.Context, scope string, opts behavior.ListEventsOptions, _ []activity.Link) (behavior.EventPage, error) {
+	s.listCalls++
+	return behavior.EventPage{
+		Items: []behavior.Event{
+			{
+				ID:         "0194b4a0-0000-7000-8000-000000000001",
+				Scope:      scope,
+				Event:      behavior.KindCTAClicked,
+				UserID:     opts.UserID,
+				OccurredAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			},
+		},
+	}, nil
+}
+
+func (s *stubEventQueryStore) HasMatchingEvent(context.Context, activity.HasMatchingEventQuery) (bool, error) {
+	return false, nil
+}
+
+func (s *stubEventQueryStore) SubjectsMatchingEvent(context.Context, activity.SubjectsMatchingEventQuery) ([]uuid.UUID, error) {
+	return []uuid.UUID{}, nil
+}
+
+func (s *stubEventQueryStore) Conversions(context.Context, activity.ConversionsQuery) ([]activity.ConversionRecord, error) {
+	return []activity.ConversionRecord{}, nil
+}
+
+func (s *stubEventQueryStore) EvaluateFunnel(_ context.Context, p journey.EvaluateFunnelParams, _ []activity.Link) (journey.EvaluatedFunnel, error) {
+	s.funnelCalls++
+	counts := make([]int64, len(p.Steps))
+	for i := range counts {
+		counts[i] = int64(len(p.Steps) - i)
+	}
+	return journey.EvaluatedFunnel{
+		WindowSeconds: p.WindowSeconds,
+		Steps:         journey.ComputeEvaluatedSteps(p.Steps, counts),
+	}, nil
+}
+
+func (s *stubEventQueryStore) SearchAnalytics(_ context.Context, scope string, _ behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	s.searchCalls++
+	return behavior.SearchAnalyticsSummary{
+		Scope:              scope,
+		TotalSearches:      4,
+		ZeroResultSearches: 1,
+		ZeroResultRate:     0.25,
+		TopNoResultQueries: []behavior.NoResultQuery{{Query: "missing", Count: 1}},
+	}, nil
+}
+
+func TestServerEventSchemaRoutesRoleIngestAndActivityEventsAutoDetect(t *testing.T) {
+	beh := newMemBehaviorStore()
+	prof := newMemProfileStore()
+	eq := &stubEventQueryStore{}
+
+	srv, err := New(Config{
+		Keys: []APIKey{
+			{Scope: testScopeA, Secret: testSvcKey, Role: RoleService},
+			{Scope: testScopeA, Secret: testIngestKey, Role: RoleIngest},
+			{Scope: testScopeA, Secret: testAdminKey, Role: RoleAdmin},
+		},
+		Profiles:       prof,
+		Behavior:       beh,
+		ActivityWriter: eq,
+		ActivityEraser: eq, // implements activity.EventQueryStore -> auto-detected!
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	vtok := "vis_0123456789abcdef0123456789abcdef"
+
+	// 1. RoleIngest rejected with 403 forbidden on ServerOnly single event (checkout_paid).
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"event":        "checkout_paid",
+		"anonymous_id": vtok,
+	})
+	code := decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || code != CodeForbidden {
+		t.Fatalf("RoleIngest checkout_paid = %d (%s), want 403 forbidden", resp.StatusCode, code)
+	}
+
+	// RoleIngest all-forbidden batch returns 403 forbidden.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"event": "checkout_paid", "anonymous_id": vtok},
+			{"event": "commerce.purchase", "anonymous_id": vtok},
+		},
+	})
+	code = decodeErrorCode(t, resp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || code != CodeForbidden {
+		t.Fatalf("RoleIngest all-forbidden batch = %d (%s), want 403 forbidden", resp.StatusCode, code)
+	}
+
+	// RoleIngest mixed batch accepts browser event and rejects ServerOnly event with code="forbidden".
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"events": []map[string]any{
+			{"event": "checkout_started", "anonymous_id": vtok},
+			{"event": "checkout_paid", "anonymous_id": vtok},
+		},
+	})
+	var batchOut struct {
+		Accepted int `json:"accepted"`
+		Rejected []struct {
+			Index int    `json:"index"`
+			Code  string `json:"code"`
+		} `json:"rejected"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&batchOut)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || batchOut.Accepted != 1 || len(batchOut.Rejected) != 1 || batchOut.Rejected[0].Code != CodeForbidden {
+		t.Fatalf("RoleIngest mixed batch = %d %+v", resp.StatusCode, batchOut)
+	}
+
+	// RoleService allowed to record ServerOnly checkout_paid.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":          "checkout_paid",
+		"user_id":        testUserAlice,
+		"value":          49.0,
+		"value_currency": "USD",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("RoleService checkout_paid = %d, want 202", resp.StatusCode)
+	}
+
+	// 2. Role enforcement on /v1/events/schema:
+	// GET: RoleService & RoleAdmin allowed, RoleIngest 403.
+	// POST / PUT: RoleAdmin only, RoleService & RoleIngest 403.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/events/schema", testIngestKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET /v1/events/schema as RoleIngest = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/events/schema", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/events/schema as RoleService = %d, want 200", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events/schema", testSvcKey, nil, map[string]any{
+		"rules": []map[string]any{{"event": "custom_a", "signal": "step"}},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /v1/events/schema as RoleService = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPut, ts.URL+"/v1/events/schema", testSvcKey, nil, map[string]any{
+		"strict": true, "rules": []map[string]any{},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PUT /v1/events/schema as RoleService = %d, want 403", resp.StatusCode)
+	}
+
+	// Admin registers custom rules + enables strict mode.
+	resp = doReq(t, http.MethodPut, ts.URL+"/v1/events/schema", testAdminKey, nil, map[string]any{
+		"strict": true,
+		"rules": []map[string]any{
+			{"event": "custom_vip", "signal": "conversion", "weight": 5.0, "server_only": true},
+		},
+	})
+	var spec behavior.SchemaSpec
+	_ = json.NewDecoder(resp.Body).Decode(&spec)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !spec.Strict || len(spec.Rules) != 1 || spec.Rules[0].Event != "custom_vip" {
+		t.Fatalf("PUT /v1/events/schema = %d %+v", resp.StatusCode, spec)
+	}
+
+	// Strict mode rejects unregistered event with 400, rejects custom_vip for RoleIngest with 403.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "unregistered_typo",
+		"user_id": testUserAlice,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("strict unregistered event = %d, want 400", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testIngestKey, nil, map[string]any{
+		"event":        "custom_vip",
+		"anonymous_id": vtok,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("RoleIngest custom_vip = %d, want 403", resp.StatusCode)
+	}
+
+	// 3. Verify auto-detected ActivityEvents handles ListEvents, ProfileSummary, SearchAnalytics, SearchNoResults, EvaluateFunnel.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/events?user_id="+testUserAlice, testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.listCalls != 1 {
+		t.Fatalf("GET /v1/events = %d, listCalls=%d", resp.StatusCode, eq.listCalls)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/profiles/"+testUserAlice+"/summary", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.listCalls != 2 {
+		t.Fatalf("GET /v1/profiles/summary = %d, listCalls=%d", resp.StatusCode, eq.listCalls)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/analytics/search/summary", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.searchCalls != 1 {
+		t.Fatalf("GET /v1/analytics/search/summary = %d, searchCalls=%d", resp.StatusCode, eq.searchCalls)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/analytics/search/no-results", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.searchCalls != 2 {
+		t.Fatalf("GET /v1/analytics/search/no-results = %d, searchCalls=%d", resp.StatusCode, eq.searchCalls)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/funnels/evaluate", testSvcKey, nil, map[string]any{
+		"window_seconds": 3600,
+		"steps": []map[string]any{
+			{"name": "View", "event": "page_viewed"},
+			{"name": "Buy", "event": "checkout_paid"},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.funnelCalls != 1 {
+		t.Fatalf("POST /v1/funnels/evaluate = %d, funnelCalls=%d", resp.StatusCode, eq.funnelCalls)
+	}
+}
+
+func TestServerDiscoveryCompletenessSystemLockSimilarAndEmptySearchGuard(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalogStore()
+	act := &stubServerActivity{}
+
+	t1 := now.Add(-48 * time.Hour)
+	t2 := now.Add(-24 * time.Hour)
+	_ = cat.Upsert(t.Context(), testScopeA,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_seed", Title: "Aurora Seed",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 40},
+			PublishedAt: &t1, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_match", Title: "Aurora Match",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 80},
+			PublishedAt: &t2, Active: true,
+		},
+		catalog.Item{
+			System: "other_sys", Type: "gallery", ID: "g_other", Title: "Aurora Other System",
+			Tags: []string{"sci-fi", "mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 99},
+			PublishedAt: &t2, Active: true,
+		},
+	)
+
+	qtKey := querytoken.SigningKey{
+		Scope:  testScopeA,
+		Secret: []byte("server-system-lock-secret-key-0123456789"),
+	}
+	signer, err := querytoken.NewSigner(qtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.WithNow(func() time.Time { return now })
+
+	srv, err := New(Config{
+		Keys:           []APIKey{{Scope: testScopeA, Role: RoleService, Secret: testSvcKey}},
+		QueryTokenKeys: []querytoken.SigningKey{qtKey},
+		Catalog:        cat,
+		ActivityWriter: act,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. System-locked query token stamps system="contentkit" when omitted and rejects system="other_sys" with 403 across ALL 4 endpoints.
+	sysTok, err := signer.Sign(querytoken.Claims{
+		System: "contentkit",
+		UserID: testUserAlice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/search", map[string]any{"query": "", "system": "other_sys"}},
+		{"/v1/recommend", map[string]any{"system": "other_sys"}},
+		{"/v1/rankings", map[string]any{"system": "other_sys"}},
+		{"/v1/similar", map[string]any{"system": "other_sys", "type": "gallery", "id": "g_seed"}},
+	} {
+		resp := doReq(t, http.MethodPost, ts.URL+tc.path, sysTok, nil, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s with mismatched system = %d, want 403", tc.path, resp.StatusCode)
+		}
+	}
+
+	// Omitted system on /v1/search empty-query browse stamps "contentkit" (excluding g_other) and does NOT log ActionSearch!
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/search", sysTok, nil, map[string]any{
+		"query":            "",
+		"sort":             "numeric:pages:desc",
+		"facets_requested": []string{"tags"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty-query browse = %d, want 200", resp.StatusCode)
+	}
+	var browseRes recommend.SearchResult
+	if err := json.NewDecoder(resp.Body).Decode(&browseRes); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if browseRes.Total != 2 || browseRes.HasMore || len(browseRes.Items) != 2 || browseRes.Items[0].ID != "g_match" {
+		t.Fatalf("system-locked browse unexpected: %+v", browseRes)
+	}
+	if len(act.rows) != 0 {
+		t.Fatalf("empty-query browse MUST NOT log ActionSearch, got %d rows: %+v", len(act.rows), act.rows)
+	}
+
+	// Non-empty query DOES log ActionSearch.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/search", sysTok, nil, map[string]any{"query": "Aurora"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(act.rows) != 1 || act.rows[0].Action != activity.ActionSearch {
+		t.Fatalf("non-empty search should log 1 ActionSearch row, status=%d rows=%+v", resp.StatusCode, act.rows)
+	}
+
+	// 2. POST /v1/similar works with system-locked token (stamping system="contentkit"), excludes g_seed and g_other, returns 404 on missing seed.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", sysTok, nil, map[string]any{
+		"type":             "gallery",
+		"id":               "g_seed",
+		"facets_requested": []string{"tags"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/similar = %d, want 200", resp.StatusCode)
+	}
+	var simRes recommend.SimilarResult
+	if err := json.NewDecoder(resp.Body).Decode(&simRes); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if simRes.Total != 1 || len(simRes.Items) != 1 || simRes.Items[0].ID != "g_match" {
+		t.Fatalf("POST /v1/similar unexpected: %+v", simRes)
+	}
+
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", sysTok, nil, map[string]any{
+		"type": "gallery",
+		"id":   "missing-seed",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /v1/similar missing seed = %d, want 404", resp.StatusCode)
+	}
+
+	// 3. AllowedEndpoints without "similar" rejects POST /v1/similar with 403.
+	noSimTok, err := signer.Sign(querytoken.Claims{
+		AllowedEndpoints: []string{querytoken.EndpointSearch},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/similar", noSimTok, nil, map[string]any{
+		"system": "contentkit", "type": "gallery", "id": "g_seed",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /v1/similar with search-only token = %d, want 403", resp.StatusCode)
+	}
+}
+
+type stubReadingStateStore struct {
+	mu          sync.Mutex
+	items       map[string]activity.ReadingState
+	seq         int64
+	lastUser    string
+	lastKind    string
+	lastDeleted string
+}
+
+func (s *stubReadingStateStore) ApplyReadingStates(_ context.Context, scope string, deltas []activity.ReadingStateDelta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = map[string]activity.ReadingState{}
+	}
+	now := time.Now().UTC()
+	for _, d := range deltas {
+		s.seq++
+		var ls *time.Time
+		if !d.LastSeen.IsZero() {
+			t := d.LastSeen.UTC()
+			ls = &t
+		}
+		s.items[scope+":"+d.UserID.String()+":"+d.ContentID.String()] = activity.ReadingState{
+			Scope:       scope,
+			UserID:      d.UserID.String(),
+			ContentID:   d.ContentID.String(),
+			ContentKind: d.ContentKind,
+			VersionID:   d.VersionID,
+			LastSeen:    ls,
+			Outcome:     d.Outcome,
+			Furthest:    d.Furthest,
+			Position:    d.Position,
+			UpdatedAt:   now,
+			ChangeSeq:   s.seq,
+		}
+	}
+	return nil
+}
+
+func (s *stubReadingStateStore) ListReadingState(_ context.Context, scope, userID string, opts activity.ListReadingStateOptions) (activity.ReadingStatePage, error) {
+	if _, err := activity.ValidateListReadingStateOptions(scope, userID, opts); err != nil {
+		return activity.ReadingStatePage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastKind = opts.ContentKind
+	out := []activity.ReadingState{}
+	for _, it := range s.items {
+		if it.Scope == scope && it.UserID == userID && it.DeletedAt == nil {
+			out = append(out, it)
+		}
+	}
+	return activity.ReadingStatePage{Items: out}, nil
+}
+
+func (s *stubReadingStateStore) DeleteReadingState(_ context.Context, scope, userID, contentID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastDeleted = contentID
+	k := scope + ":" + userID + ":" + contentID
+	if it, ok := s.items[k]; ok && it.DeletedAt == nil {
+		now := time.Now().UTC()
+		s.seq++
+		it.DeletedAt = &now
+		it.UpdatedAt = now
+		it.ChangeSeq = s.seq
+		s.items[k] = it
+	}
+	return nil
+}
+
+func (s *stubReadingStateStore) ClearReadingState(_ context.Context, scope, userID, contentKind string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastKind = contentKind
+	var n int64
+	now := time.Now().UTC()
+	for k, it := range s.items {
+		if it.Scope == scope && it.UserID == userID && it.DeletedAt == nil && (contentKind == "" || it.ContentKind == contentKind) {
+			s.seq++
+			t := now
+			it.DeletedAt = &t
+			it.UpdatedAt = t
+			it.ChangeSeq = s.seq
+			s.items[k] = it
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *stubReadingStateStore) ListReadingStateChanges(_ context.Context, scope string, opts activity.ListReadingStateChangesOptions) (activity.ReadingStateChangesPage, error) {
+	norm, err := activity.ValidateListReadingStateChangesOptions(scope, opts)
+	if err != nil {
+		return activity.ReadingStateChangesPage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []activity.ReadingState{}
+	for _, it := range s.items {
+		if it.Scope != scope {
+			continue
+		}
+		if norm.UserID != "" && it.UserID != norm.UserID {
+			continue
+		}
+		if norm.Cursor != nil && it.ChangeSeq <= norm.Cursor.Seq {
+			continue
+		}
+		out = append(out, it)
+	}
+	return activity.ReadingStateChangesPage{
+		Changes:    out,
+		NextCursor: activity.EncodeReadingStateChangeCursor(scope, norm.UserID, s.seq),
+	}, nil
+}
+
+func TestReadingStateRoutesAuthQueryParamsAndWebhooks(t *testing.T) {
+	const whSecret = "whsec_server_reading_state_test_secret"
+	var whMu sync.Mutex
+	var whEvents []string
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		if err := webhook.Verify(whSecret, r.Header, buf.Bytes(), webhook.DefaultMaxSkew); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		whMu.Lock()
+		whEvents = append(whEvents, r.Header.Get(webhook.HeaderEvent))
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	rsStore := &stubReadingStateStore{}
+	srv, err := New(Config{
+		Keys: []APIKey{
+			{Scope: testScopeA, Role: RoleService, Secret: testSvcKey},
+			{Scope: testScopeA, Role: RoleAdmin, Secret: testAdminKey},
+			{Scope: testScopeA, Role: RoleIngest, Secret: testIngestKey},
+		},
+		Behavior:          newMemBehaviorStore(),
+		ReadingStateStore: rsStore,
+		WebhookDispatcher: webhook.NewDispatcher(webhook.DispatcherConfig{AllowLoopback: true}),
+		ReadingStateWebhooks: []ReadingStateWebhookConfig{
+			{Scope: testScopeA, Endpoint: webhook.Endpoint{URL: whSrv.URL, Secret: whSecret}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	contentID := "11111111-2222-4333-8444-555555555555"
+
+	// 1. RoleIngest is forbidden on /v1/reading-state and /v1/reading-state/changes.
+	for _, path := range []string{"/v1/reading-state?user_id=" + testUserAlice, "/v1/reading-state/changes"} {
+		resp := doReq(t, http.MethodGet, ts.URL+path, testIngestKey, nil, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("ingest key GET %s = %d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// 2. Missing user_id or conflicting header vs query returns 400.
+	resp := doReq(t, http.MethodGet, ts.URL+"/v1/reading-state", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing user_id = %d, want 400", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state?user_id=7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conflicting header vs query user_id = %d, want 400", resp.StatusCode)
+	}
+
+	// 3. Record signed-in event -> Flush -> query with ?user_id=... and RoleAdmin.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "content_progress",
+		"user_id": testUserAlice,
+		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": contentID},
+		"properties": map[string]any{
+			"version_id": "v9",
+			"furthest":   4,
+			"current":    4,
+			"length":     10,
+			"unit":       "page",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/events = %d, want 202", resp.StatusCode)
+	}
+	if err := srv.ReadingState().Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state?user_id="+testUserAlice, testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state?user_id = %d, want 200", resp.StatusCode)
+	}
+	var listPage activity.ReadingStatePage
+	if err := json.NewDecoder(resp.Body).Decode(&listPage); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(listPage.Items) != 1 || listPage.Items[0].ContentID != contentID || listPage.Items[0].VersionID != "v9" {
+		t.Fatalf("GET /v1/reading-state items = %+v", listPage.Items)
+	}
+
+	// 4. DELETE /v1/reading-state/{content_id} -> 204, DELETE /v1/reading-state -> 200 {"deleted": 0}.
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/reading-state/"+contentID, testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/reading-state/{content_id} = %d, want 204", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/reading-state?content_kind=gallery", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/reading-state = %d, want 200", resp.StatusCode)
+	}
+	var clr struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&clr); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if clr.Deleted != 0 {
+		t.Fatalf("DELETE /v1/reading-state deleted = %d, want 0", clr.Deleted)
+	}
+
+	// 5. GET /v1/reading-state/changes returns tombstone + NextCursor.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state/changes", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state/changes = %d, want 200", resp.StatusCode)
+	}
+	var chgPage activity.ReadingStateChangesPage
+	if err := json.NewDecoder(resp.Body).Decode(&chgPage); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(chgPage.Changes) != 1 || chgPage.Changes[0].DeletedAt == nil || chgPage.NextCursor == "" {
+		t.Fatalf("GET /v1/reading-state/changes = %+v", chgPage)
+	}
+
+	// 6. Close drains async webhook deliveries cleanly -> both updated & deleted verified!
+	if err := srv.Close(context.Background()); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	whMu.Lock()
+	gotEvents := slices.Clone(whEvents)
+	whMu.Unlock()
+	if !slices.Contains(gotEvents, activity.WebhookEventReadingStateUpdated) ||
+		!slices.Contains(gotEvents, activity.WebhookEventReadingStateDeleted) {
+		t.Fatalf("expected both reading_state.updated & deleted webhooks, got %v", gotEvents)
 	}
 }

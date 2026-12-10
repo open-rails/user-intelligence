@@ -29,19 +29,20 @@ const (
 )
 
 // BookmarkOutcome maps a progress report's unit, furthest point, and total
-// length into a reading_state outcome ordinal matching contentkit's exact
-// gallery/page vs video/second completion rules:
-//   - page (or default): furthest >= length -> Complete, >= 50% -> Good, else Neutral
-//   - second: >= 90% -> Complete, >= 50% -> Good, else Neutral
+// length into a reading_state outcome ordinal aligned with ClickHouse
+// outcomeSQL using DefaultThresholds.GoodFraction (0.30) and
+// DefaultThresholds.CompleteFraction (0.90):
+//   - page (or default): furthest >= length -> Complete, >= 30% -> Good, else Neutral
+//   - second: >= 90% -> Complete, >= 30% -> Good, else Neutral
 func BookmarkOutcome(unit string, furthest, length uint32) int16 {
 	if length == 0 {
 		return OutcomeNeutral
 	}
 	if strings.EqualFold(strings.TrimSpace(unit), UnitSecond) {
-		if float64(furthest) >= float64(length)*0.9 {
+		if float64(furthest) >= float64(length)*DefaultThresholds.CompleteFraction {
 			return OutcomeComplete
 		}
-		if float64(furthest) >= float64(length)*0.5 {
+		if float64(furthest) >= float64(length)*DefaultThresholds.GoodFraction {
 			return OutcomeGood
 		}
 		return OutcomeNeutral
@@ -49,26 +50,27 @@ func BookmarkOutcome(unit string, furthest, length uint32) int16 {
 	if furthest >= length {
 		return OutcomeComplete
 	}
-	if float64(furthest) >= float64(length)*0.5 {
+	if float64(furthest) >= float64(length)*DefaultThresholds.GoodFraction {
 		return OutcomeGood
 	}
 	return OutcomeNeutral
 }
 
 // ReadingStateDelta is one collapsed signed-in reading_state update pushed by
-// User Intelligence's ETL extractor into a host application's reading_state
-// table (e.g. ContentKit Postgres).
+// User Intelligence's ETL extractor into User Intelligence's compact
+// reading_state table and any optional host sink (e.g. ContentKit Postgres).
 type ReadingStateDelta struct {
-	Scope       string
-	UserID      uuid.UUID
-	ContentID   uuid.UUID
-	ContentKind string
-	Day         time.Time
-	LastSeen    time.Time
-	Outcome     int16
-	Furthest    uint32
-	Position    *uint32
-	Hidden      *bool
+	Scope       string    `json:"scope,omitempty"`
+	UserID      uuid.UUID `json:"user_id"`
+	ContentID   uuid.UUID `json:"content_id"`
+	ContentKind string    `json:"content_kind,omitempty"`
+	VersionID   string    `json:"version_id,omitempty"`
+	Day         time.Time `json:"day,omitempty"`
+	LastSeen    time.Time `json:"last_seen,omitempty"`
+	Outcome     int16     `json:"outcome"`
+	Furthest    uint32    `json:"furthest"`
+	Position    *uint32   `json:"position,omitempty"`
+	Hidden      *bool     `json:"hidden,omitempty"`
 }
 
 // ReadingStateSink persists collapsed reading_state deltas for one scope.
@@ -126,10 +128,11 @@ type readingStateKey struct {
 }
 
 type bufferedDelta struct {
-	delta    ReadingStateDelta
-	posAt    time.Time
-	hiddenAt time.Time
-	seq      uint64
+	delta     ReadingStateDelta
+	posAt     time.Time
+	hiddenAt  time.Time
+	versionAt time.Time
+	seq       uint64
 }
 
 // ReadingStateExtractor is a non-blocking in-memory debouncer/collapser that
@@ -227,6 +230,7 @@ func (e *ReadingStateExtractor) RecordSignedInBatch(rows []SignedInRow) {
 		}
 
 		var incoming bufferedDelta
+		versionID := strings.TrimSpace(item.Row.VersionID)
 		switch item.Row.Action {
 		case ActionOpen:
 			incoming = bufferedDelta{
@@ -235,10 +239,14 @@ func (e *ReadingStateExtractor) RecordSignedInBatch(rows []SignedInRow) {
 					UserID:      item.UserID,
 					ContentID:   item.Row.ContentID,
 					ContentKind: item.Row.ContentKind,
+					VersionID:   versionID,
 					Day:         utcDay(at),
 					LastSeen:    at,
 					Outcome:     OutcomeNone,
 				},
+			}
+			if versionID != "" {
+				incoming.versionAt = at
 			}
 			urgent = true
 		case ActionProgress:
@@ -253,6 +261,7 @@ func (e *ReadingStateExtractor) RecordSignedInBatch(rows []SignedInRow) {
 					UserID:      item.UserID,
 					ContentID:   item.Row.ContentID,
 					ContentKind: item.Row.ContentKind,
+					VersionID:   versionID,
 					Day:         utcDay(at),
 					LastSeen:    at,
 					Outcome:     BookmarkOutcome(item.Row.Unit, item.Row.Furthest, item.Row.Length),
@@ -260,6 +269,9 @@ func (e *ReadingStateExtractor) RecordSignedInBatch(rows []SignedInRow) {
 					Position:    pos,
 				},
 				posAt: at,
+			}
+			if versionID != "" {
+				incoming.versionAt = at
 			}
 		case ActionHide:
 			hidden := item.Row.Value > 0
@@ -345,6 +357,44 @@ func mergeBufferedDelta(dst *bufferedDelta, src bufferedDelta) {
 		h := *src.delta.Hidden
 		dst.delta.Hidden = &h
 		dst.hiddenAt = src.hiddenAt
+	}
+	if src.delta.VersionID != "" && (dst.delta.VersionID == "" || !src.versionAt.Before(dst.versionAt)) {
+		dst.delta.VersionID = src.delta.VersionID
+		dst.versionAt = src.versionAt
+	}
+}
+
+// Drop removes any buffered deltas for (scope, userID) matching contentIDs
+// (or all buffered deltas for (scope, userID) when contentIDs is empty).
+// Acquiring flushMu ensures any in-flight flush completes before Drop returns
+// so subsequent DELETE /v1/reading-state calls never resurrect from buffered
+// ticks.
+func (e *ReadingStateExtractor) Drop(scope string, userID uuid.UUID, contentIDs ...uuid.UUID) {
+	if e == nil || userID == uuid.Nil {
+		return
+	}
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return
+	}
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(contentIDs) == 0 {
+		for k := range e.pending {
+			if k.scope == scope && k.userID == userID {
+				delete(e.pending, k)
+			}
+		}
+		return
+	}
+	for _, cid := range contentIDs {
+		if cid == uuid.Nil {
+			continue
+		}
+		delete(e.pending, readingStateKey{scope: scope, userID: userID, contentID: cid})
 	}
 }
 

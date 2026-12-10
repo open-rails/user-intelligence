@@ -32,7 +32,27 @@ export interface Filter {
   kind_in?: string[]
   tag_in?: string[]
   creator_in?: string[]
+  id_in?: string[]
 }
+
+export interface FacetCount {
+  value: string
+  count: number
+}
+
+export type Sort =
+  | "relevance"
+  | "newest"
+  | "oldest"
+  | "popular"
+  | "popular_day"
+  | "popular_week"
+  | "popular_month"
+  | "popular_all"
+  | "title"
+  | "random"
+  | `numeric:${string}:asc`
+  | `numeric:${string}:desc`
 
 export interface RankedItem<TCard = Record<string, unknown>> {
   system: string
@@ -44,12 +64,14 @@ export interface RankedItem<TCard = Record<string, unknown>> {
 }
 
 export interface SearchQuery {
-  query: string
+  query?: string
   user_id?: string
   anonymous_id?: string
   system?: string
   type?: string
   surface?: string
+  sort?: Sort
+  random_seed?: string
   tags?: string[]
   creators?: string[]
   language?: string
@@ -60,6 +82,8 @@ export interface SearchQuery {
   exclude_hidden?: boolean
   filter?: Filter
   limit?: number
+  offset?: number
+  facets_requested?: string[]
 }
 
 export interface RecommendQuery {
@@ -77,6 +101,8 @@ export interface RecommendQuery {
   country?: string
   filter?: Filter
   limit?: number
+  offset?: number
+  facets_requested?: string[]
 }
 
 export interface RankingsQuery {
@@ -86,6 +112,11 @@ export interface RankingsQuery {
   type?: string
   /** Window duration in Go time.Duration nanoseconds (optional; defaults to 7d on server). */
   window?: number
+  all_time?: boolean
+  /** Inclusive UTC start timestamp (RFC3339). Mutually exclusive with window and all_time. */
+  from?: string
+  /** Exclusive UTC end timestamp (RFC3339). Requires from. */
+  to?: string
   tags?: string[]
   creators?: string[]
   language?: string
@@ -96,11 +127,36 @@ export interface RankingsQuery {
   exclude_hidden?: boolean
   filter?: Filter
   limit?: number
+  offset?: number
+  facets_requested?: string[]
+}
+
+export interface SimilarQuery {
+  system?: string
+  type?: string
+  id: string
+  user_id?: string
+  anonymous_id?: string
+  tags?: string[]
+  creators?: string[]
+  language?: string
+  allowed_access_tiers?: string[]
+  country?: string
+  exclude_ids?: string[]
+  exclude_seen?: boolean
+  exclude_hidden?: boolean
+  filter?: Filter
+  limit?: number
+  offset?: number
+  facets_requested?: string[]
 }
 
 export interface DiscoveryResult<TCard = Record<string, unknown>> {
   request_id?: string
   items: RankedItem<TCard>[]
+  total: number
+  has_more: boolean
+  facet_counts?: Record<string, FacetCount[]>
   model: string
   generated_at: string
 }
@@ -108,6 +164,7 @@ export interface DiscoveryResult<TCard = Record<string, unknown>> {
 export type SearchResult<TCard = Record<string, unknown>> = DiscoveryResult<TCard>
 export type RecommendResult<TCard = Record<string, unknown>> = DiscoveryResult<TCard>
 export type RankingsResult<TCard = Record<string, unknown>> = DiscoveryResult<TCard>
+export type SimilarResult<TCard = Record<string, unknown>> = DiscoveryResult<TCard>
 
 export interface DiscoveryRequestOptions {
   signal?: AbortSignal
@@ -116,7 +173,7 @@ export interface DiscoveryRequestOptions {
 export interface DiscoveryClientOptions {
   /** Base URL where User Intelligence or the host's mounted DiscoveryHandler is served. */
   baseUrl: string
-  /** Returns a short-lived signed query token ("uiqt_...") from the host backend. */
+  /** Returns a short-lived signed query token (asymmetric JWS "discovery+jwt" or legacy HMAC "uiqt_...") from the host backend. */
   getToken: () => string | Promise<string>
   /** Seconds before token `exp` to proactively refresh. Default: 30. */
   refreshBufferSeconds?: number
@@ -126,7 +183,7 @@ export interface DiscoveryClientOptions {
   headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>)
   /** Optional tenant scope sent via X-UI-Expected-Scope and checked against X-UI-Bound-Scope. */
   expectedScope?: string
-  /** Path prefix before /search, /recommend, /rankings. Default: "/v1". Pass "" for embedded mounts. */
+  /** Path prefix before /search, /recommend, /rankings, /similar. Default: "/v1". Pass "" for embedded mounts. */
   pathPrefix?: string
   /** Optional clock override returning Unix milliseconds (primarily for tests). */
   now?: () => number
@@ -134,7 +191,7 @@ export interface DiscoveryClientOptions {
 
 export interface DiscoveryClient {
   search<TCard = Record<string, unknown>>(
-    query: SearchQuery,
+    query?: SearchQuery,
     options?: DiscoveryRequestOptions
   ): Promise<SearchResult<TCard>>
   recommend<TCard = Record<string, unknown>>(
@@ -145,6 +202,10 @@ export interface DiscoveryClient {
     query?: RankingsQuery,
     options?: DiscoveryRequestOptions
   ): Promise<RankingsResult<TCard>>
+  similar<TCard = Record<string, unknown>>(
+    query: SimilarQuery,
+    options?: DiscoveryRequestOptions
+  ): Promise<SimilarResult<TCard>>
   invalidateToken(): void
 }
 
@@ -173,13 +234,26 @@ function decodeBase64UrlToString(b64url: string): string | undefined {
   return undefined
 }
 
-/** Extracts the non-secret `exp` claim (Unix seconds) from a `uiqt_<payload>.<sig>` token. */
-function parseQueryTokenExp(token: string): number | undefined {
-  if (!token.startsWith(QUERY_TOKEN_PREFIX)) return undefined
-  const rest = token.slice(QUERY_TOKEN_PREFIX.length)
-  const dot = rest.indexOf(".")
-  if (dot <= 0) return undefined
-  const decoded = decodeBase64UrlToString(rest.slice(0, dot))
+/**
+ * Extracts the non-secret `exp` claim (Unix seconds) from either:
+ * - a 3-part asymmetric JWS (`<header>.<payload>.<sig>`), or
+ * - a 2-part HMAC query token (`uiqt_<payload>.<sig>`).
+ */
+function decodeQueryTokenExp(token: string): number | undefined {
+  let payloadSegment: string
+  if (token.startsWith(QUERY_TOKEN_PREFIX)) {
+    const rest = token.slice(QUERY_TOKEN_PREFIX.length)
+    const dot = rest.indexOf(".")
+    if (dot <= 0) return undefined
+    payloadSegment = rest.slice(0, dot)
+  } else {
+    const parts = token.split(".")
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+      return undefined
+    }
+    payloadSegment = parts[1]
+  }
+  const decoded = decodeBase64UrlToString(payloadSegment)
   if (!decoded) return undefined
   try {
     const parsed = JSON.parse(decoded) as { exp?: unknown }
@@ -246,7 +320,7 @@ export function createDiscoveryClient(options: DiscoveryClientOptions): Discover
         throw new InboxError(0, "unauthenticated", "getToken returned an empty query token")
       }
       if (gen === generation) {
-        cached = { token, exp: parseQueryTokenExp(token) }
+        cached = { token, exp: decodeQueryTokenExp(token) }
       }
       return token
     })()
@@ -279,7 +353,7 @@ export function createDiscoveryClient(options: DiscoveryClientOptions): Discover
   }
 
   async function post<TRes>(
-    endpoint: "search" | "recommend" | "rankings",
+    endpoint: "search" | "recommend" | "rankings" | "similar",
     body: unknown,
     reqOpts?: DiscoveryRequestOptions
   ): Promise<TRes> {
@@ -329,10 +403,10 @@ export function createDiscoveryClient(options: DiscoveryClientOptions): Discover
 
   return {
     search<TCard = Record<string, unknown>>(
-      query: SearchQuery,
+      query?: SearchQuery,
       reqOpts?: DiscoveryRequestOptions
     ): Promise<SearchResult<TCard>> {
-      return post<SearchResult<TCard>>("search", query, reqOpts)
+      return post<SearchResult<TCard>>("search", query ?? {}, reqOpts)
     },
     recommend<TCard = Record<string, unknown>>(
       query?: RecommendQuery,
@@ -345,6 +419,12 @@ export function createDiscoveryClient(options: DiscoveryClientOptions): Discover
       reqOpts?: DiscoveryRequestOptions
     ): Promise<RankingsResult<TCard>> {
       return post<RankingsResult<TCard>>("rankings", query ?? {}, reqOpts)
+    },
+    similar<TCard = Record<string, unknown>>(
+      query: SimilarQuery,
+      reqOpts?: DiscoveryRequestOptions
+    ): Promise<SimilarResult<TCard>> {
+      return post<SimilarResult<TCard>>("similar", query, reqOpts)
     },
     invalidateToken,
   }

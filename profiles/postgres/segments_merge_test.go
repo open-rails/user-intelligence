@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -253,5 +254,57 @@ func TestPostgresMergeProfilesSemanticsAndConcurrency(t *testing.T) {
 	}
 	if okCount != 1 || erasedCount != 1 {
 		t.Fatalf("expected 1 success + 1 ErrErased from opposing concurrent merges, got ok=%d erased=%d errs=%v", okCount, erasedCount, errs)
+	}
+}
+
+func TestQuerySegmentsExternalEventResolver(t *testing.T) {
+	pool, schema := database(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	u1 := "11111111-1111-4111-8111-111111111111"
+	u2 := "22222222-2222-4222-8222-222222222222"
+	u3 := "33333333-3333-4333-8333-333333333333"
+
+	var resolvedEvents []string
+	resolver := SegmentEventResolverFunc(func(_ context.Context, scope string, filter profiles.SegmentEventFilter, _ time.Time) ([]string, error) {
+		resolvedEvents = append(resolvedEvents, scope+":"+filter.Event)
+		switch filter.Event {
+		case "content_viewed":
+			return []string{u1, u2}, nil
+		case "checkout_paid":
+			return []string{u2}, nil
+		default:
+			return nil, nil
+		}
+	})
+
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }, EventResolver: resolver})
+	check(t, err)
+	for _, u := range []string{u1, u2, u3} {
+		_, err = s.UpsertTraits(ctx, "seg-ext", u, map[string]any{"active": true})
+		check(t, err)
+	}
+
+	// Zero rows in Postgres behavior_events — cohort comes strictly from EventResolver!
+	page, err := s.QuerySegments(ctx, "seg-ext", profiles.SegmentQuery{
+		HasEvent: &profiles.SegmentEventFilter{Event: "content_viewed", WithinSeconds: 3600},
+		NotEvent: &profiles.SegmentEventFilter{Event: "checkout_paid", WithinSeconds: 3600},
+	})
+	check(t, err)
+	if len(page.Items) != 1 || page.Items[0].UserID != u1 {
+		t.Fatalf("external EventResolver QuerySegments = %+v, want only u1", page.Items)
+	}
+	if len(resolvedEvents) != 2 {
+		t.Fatalf("expected 2 EventResolver calls, got %v", resolvedEvents)
+	}
+
+	// Empty HasEvent match short-circuits cleanly to 0 profiles.
+	emptyPage, err := s.QuerySegments(ctx, "seg-ext", profiles.SegmentQuery{
+		HasEvent: &profiles.SegmentEventFilter{Event: "unmatched_event", WithinSeconds: 3600},
+	})
+	check(t, err)
+	if len(emptyPage.Items) != 0 {
+		t.Fatalf("expected empty page when HasEvent resolver returns none, got %+v", emptyPage.Items)
 	}
 }

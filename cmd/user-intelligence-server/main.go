@@ -53,6 +53,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	queryTokenIssuers, err := querytoken.ParseIssuersEnv(os.Getenv("UI_QUERY_TOKEN_ISSUERS"))
+	if err != nil {
+		return err
+	}
 	queryTokenKeys, err := querytoken.ParseSigningKeysEnv(os.Getenv("UI_QUERY_TOKEN_KEYS"))
 	if err != nil {
 		return err
@@ -79,15 +83,17 @@ func run(logger *slog.Logger) error {
 	}
 
 	srvHandler, err := server.NewPostgres(server.PostgresConfig{
-		Pool:           pool,
-		Schema:         schema,
-		Keys:           keys,
-		QueryTokenKeys: queryTokenKeys,
-		Logger:         logger,
+		Pool:              pool,
+		Schema:            schema,
+		Keys:              keys,
+		QueryTokenIssuers: queryTokenIssuers,
+		QueryTokenKeys:    queryTokenKeys,
+		Logger:            logger,
 	})
 	if err != nil {
 		return err
 	}
+	srvHandler.Start()
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -110,14 +116,19 @@ func run(logger *slog.Logger) error {
 
 	select {
 	case err := <-errCh:
+		drainCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srvHandler.Close(drainCtx)
 		return err
 	case <-ctx.Done():
 		logger.Info("shutting down user-intelligence-server")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = srvHandler.Close(shutdownCtx)
 			return err
 		}
+		_ = srvHandler.Close(shutdownCtx)
 		return <-errCh
 	}
 }

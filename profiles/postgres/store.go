@@ -19,6 +19,21 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 )
 
+// SegmentEventResolver resolves matching canonical user UUIDs for SegmentQuery
+// HasEvent / NotEvent filters from an external event store (such as ClickHouse
+// activity) instead of querying PostgreSQL behavior_events directly.
+type SegmentEventResolver interface {
+	SubjectsMatchingEvent(ctx context.Context, scope string, filter profiles.SegmentEventFilter, now time.Time) ([]string, error)
+}
+
+// SegmentEventResolverFunc adapts a function to SegmentEventResolver.
+type SegmentEventResolverFunc func(ctx context.Context, scope string, filter profiles.SegmentEventFilter, now time.Time) ([]string, error)
+
+// SubjectsMatchingEvent calls f(ctx, scope, filter, now).
+func (f SegmentEventResolverFunc) SubjectsMatchingEvent(ctx context.Context, scope string, filter profiles.SegmentEventFilter, now time.Time) ([]string, error) {
+	return f(ctx, scope, filter, now)
+}
+
 // Config binds a profiles store to a migrated PostgreSQL schema.
 type Config struct {
 	Schema string
@@ -29,14 +44,19 @@ type Config struct {
 	// Hosts use it to keep notification_recipients.marketing and outbox
 	// suppressions atomically synchronized with profile consent.
 	OnConsentTx func(ctx context.Context, tx pgx.Tx, scope, userID string, c profiles.Consent) error
+	// EventResolver optionally resolves SegmentQuery HasEvent / NotEvent
+	// cohorts from an external event store (e.g. ClickHouse activity). When
+	// nil, QuerySegments falls back to PostgreSQL behavior_events.
+	EventResolver SegmentEventResolver
 }
 
 // Store persists and queries customer profiles across scopes in one PostgreSQL schema.
 type Store struct {
-	pool        *pgxpool.Pool
-	profiles    string
-	now         func() time.Time
-	onConsentTx func(context.Context, pgx.Tx, string, string, profiles.Consent) error
+	pool          *pgxpool.Pool
+	profiles      string
+	now           func() time.Time
+	onConsentTx   func(context.Context, pgx.Tx, string, string, profiles.Consent) error
+	eventResolver SegmentEventResolver
 }
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -53,10 +73,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:        pool,
-		profiles:    schema + `.profiles`,
-		now:         now,
-		onConsentTx: cfg.OnConsentTx,
+		pool:          pool,
+		profiles:      schema + `.profiles`,
+		now:           now,
+		onConsentTx:   cfg.OnConsentTx,
+		eventResolver: cfg.EventResolver,
 	}, nil
 }
 

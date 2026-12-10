@@ -109,6 +109,8 @@ func TestMigrateAndValidateAllChains(t *testing.T) {
 		"profiles",
 		"behavior_events",
 		"behavior_visitor_links",
+		"behavior_event_schemas",
+		"reading_state",
 		"catalog_items",
 	}
 	for _, tbl := range expectedTables {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,10 +29,11 @@ type Config struct {
 
 // Store persists and queries lightweight catalog items across scopes in one PostgreSQL schema.
 type Store struct {
-	pool   *pgxpool.Pool
-	schema string
-	items  string
-	now    func() time.Time
+	pool      *pgxpool.Pool
+	schema    string
+	rawSchema string
+	items     string
+	now       func() time.Time
 
 	capsMu      sync.RWMutex
 	capsChecked bool
@@ -39,11 +41,14 @@ type Store struct {
 }
 
 // Compile-time checks that *Store satisfies catalog.Store,
-// catalog.LifecycleStore, and catalog.LexicalSearcher.
+// catalog.LifecycleStore, catalog.LexicalSearcher, catalog.IDLookupStore, and
+// catalog.DiscoveryStore.
 var (
 	_ catalog.Store           = (*Store)(nil)
 	_ catalog.LifecycleStore  = (*Store)(nil)
 	_ catalog.LexicalSearcher = (*Store)(nil)
+	_ catalog.IDLookupStore   = (*Store)(nil)
+	_ catalog.DiscoveryStore  = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -60,10 +65,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:   pool,
-		schema: schema,
-		items:  schema + `.catalog_items`,
-		now:    now,
+		pool:      pool,
+		schema:    schema,
+		rawSchema: cfg.Schema,
+		items:     schema + `.catalog_items`,
+		now:       now,
 	}, nil
 }
 
@@ -516,4 +522,136 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	}
 	page.Items = items
 	return page, nil
+}
+
+// ListByIDs hydrates up to catalog.MaxListByIDs items in scope matching ids
+// AND all constraints in filter (compiled in SQL), preserving exact case on IDs.
+func (s *Store) ListByIDs(ctx context.Context, scope string, ids []string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []catalog.Item{}, nil
+	}
+	if len(ids) > catalog.MaxListByIDs {
+		return nil, fmt.Errorf("%w: ids exceeds %d entries", catalog.ErrInvalid, catalog.MaxListByIDs)
+	}
+	cleanIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if len(id) > catalog.MaxIDBytes || !utf8.ValidString(id) || strings.ContainsRune(id, 0) {
+			return nil, fmt.Errorf("%w: invalid id", catalog.ErrInvalid)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
+		return []catalog.Item{}, nil
+	}
+
+	f, err := catalog.ValidateListFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+
+	args := []any{scope, cleanIDs}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1 AND id = ANY($2::text[])`
+	if f.System != "" {
+		where += ` AND system=` + arg(f.System)
+	}
+	if f.Type != "" {
+		where += ` AND kind=` + arg(f.Type)
+	}
+	if len(f.Tags) > 0 {
+		where += ` AND tags @> ` + arg(f.Tags) + `::text[]`
+	}
+	if len(f.Creators) > 0 {
+		where += ` AND creators && ` + arg(f.Creators) + `::text[]`
+	}
+	if f.Language != "" {
+		where += ` AND language=` + arg(f.Language)
+	}
+	if len(f.AllowedAccessTiers) > 0 {
+		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(f.AllowedAccessTiers) + `::text[])`
+	}
+	if f.Country != "" {
+		where += ` AND NOT (` + arg(f.Country) + ` = ANY(blocked_countries))`
+	}
+	if f.Filter != nil {
+		filterSQL, ferr := compileFilterSQL(f.Filter, arg)
+		if ferr != nil {
+			return nil, ferr
+		}
+		where += ` AND ` + filterSQL
+	}
+	if f.ActiveOnly {
+		where += ` AND active=true`
+	}
+
+	rows, err := s.pool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: list by ids: %w", err)
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
+		return scanItem(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("catalog: list by ids scan: %w", err)
+	}
+	if items == nil {
+		items = []catalog.Item{}
+	}
+	return items, nil
+}
+
+// ListKinds returns sorted distinct active item kinds in scope (optionally
+// filtered to system) using an index-only scan on catalog_items.
+func (s *Store) ListKinds(ctx context.Context, scope, system string) ([]string, error) {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	system = strings.TrimSpace(system)
+	if system != "" && !catalog.ValidKey(system) {
+		return nil, fmt.Errorf("%w: invalid system %q", catalog.ErrInvalid, system)
+	}
+
+	var (
+		rows pgx.Rows
+		qerr error
+	)
+	if system != "" {
+		rows, qerr = s.pool.Query(ctx,
+			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true AND system=$2 ORDER BY kind ASC`,
+			scope, system,
+		)
+	} else {
+		rows, qerr = s.pool.Query(ctx,
+			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true ORDER BY kind ASC`,
+			scope,
+		)
+	}
+	if qerr != nil {
+		return nil, fmt.Errorf("catalog: list kinds: %w", qerr)
+	}
+	kinds, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("catalog: list kinds scan: %w", err)
+	}
+	if kinds == nil {
+		kinds = []string{}
+	}
+	return kinds, nil
 }

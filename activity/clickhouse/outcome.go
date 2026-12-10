@@ -3,6 +3,8 @@ package clickhouse
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
@@ -14,36 +16,100 @@ import (
 const zeroUUID = "toUUID('00000000-0000-0000-0000-000000000000')"
 
 // outcomeSQL is the parameterized query giving each person × content × day
-// (× site when bySite) its outcome (ported verbatim from contentkit v0.158.0).
-// where filters activity rows aliased a; its binds follow the thresholds and
-// the tenant scope.
+// (× site when bySite) its outcome.
+//
+// Pace guard: tracks the day's starting position (day_start) when multiple
+// progress ticks with current > 0 exist so Day-2 resume (e.g. page 80->100) and
+// intro-skipping only require active time for actual advancement
+// (greatest(toInt64(furthest) - toInt64(day_start), 1)), while single-beacon
+// fast-flips/fast-seeks and legacy current=0 rows remain guarded against
+// furthest.
+//
+// Reaction independence: tracks reaction (like/dislike), favorite, and hide
+// independently via separate argMaxIf states and resolves priority cleanly:
+// hidden > favorite > dislike > like.
 func (st *Store) outcomeSQL(bySite bool, where string) string {
+	return st.outcomeSQLWithExprs(bySite, where, "?", "?", "?", "?", "?")
+}
+
+func (st *Store) outcomeSQLWithExprs(bySite bool, where, secondTimeExpr, pageTimeExpr, completeFracExpr, bounceActiveExpr, goodFracExpr string) string {
 	site, siteCols := "", ""
 	if bySite {
 		site, siteCols = ", a.domain AS domain, a.language AS language", ", domain, language"
 	}
 	return `SELECT person, day, content_id, content_kind` + siteCols + `, first_at, last_at, opened, has_progress, active_ms, furthest, position, length, unit,
- multiIf(last_reaction.1 = 'reaction' AND last_reaction.2 = 1, 'like', last_reaction.1 = 'reaction' AND last_reaction.2 = -1, 'dislike',
-  last_reaction.1 = 'favorite' AND last_reaction.2 = 1, 'favorite', last_reaction.1 = 'hide' AND last_reaction.2 = 1, 'hidden', '') AS reaction,
- if(reaction = '', '', last_reaction.3) AS reason,
- toBool(toFloat64(active_ms) >= toFloat64(furthest) * if(unit = 'second', ?, ?)) AS paced,
+ multiIf(last_hide.1 = 1, 'hidden', last_fav = 1, 'favorite', last_react.1 = -1, 'dislike', last_react.1 = 1, 'like', '') AS reaction,
+ multiIf(last_hide.1 = 1, last_hide.2, last_fav = 1, '', last_react.1 = -1, last_react.2, last_react.1 = 1, last_react.2, '') AS reason,
+ toBool(toFloat64(active_ms) >= toFloat64(greatest(toInt64(furthest) - toInt64(day_start), 1)) * if(unit = 'second', ` + secondTimeExpr + `, ` + pageTimeExpr + `)) AS paced,
  multiIf(NOT opened AND NOT has_progress, '',
-  paced AND length > 0 AND if(unit = 'second', furthest >= length * ?, furthest >= length), 'complete',
-  reaction = '' AND active_ms < ? AND (unit = 'second' OR furthest <= 1), 'bounce',
-  paced AND length > 0 AND furthest >= length * ?, 'good',
+  paced AND length > 0 AND if(unit = 'second', furthest >= length * ` + completeFracExpr + `, furthest >= length), 'complete',
+  reaction = '' AND active_ms < ` + bounceActiveExpr + ` AND (unit = 'second' OR furthest <= 1), 'bounce',
+  paced AND length > 0 AND furthest >= length * ` + goodFracExpr + `, 'good',
   'neutral') AS class
 FROM (SELECT if(l.account = ` + zeroUUID + `, a.subject, l.account) AS person, toDate(a.ts) AS day, a.content_id AS content_id,
   any(a.content_kind) AS content_kind` + site + `,
   minIf(a.ts, a.action IN ('open', 'progress')) AS first_at, maxIf(a.ts, a.action IN ('open', 'progress')) AS last_at,
   toBool(countIf(a.action = 'open') > 0) AS opened, toBool(countIf(a.action = 'progress') > 0) AS has_progress,
   sumIf(toUInt64(a.active_ms), a.action = 'progress') AS active_ms, maxIf(a.furthest, a.action = 'progress') AS furthest,
+  if(countIf(a.action = 'progress' AND a.current > 0) > 1, minIf(a.current, a.action = 'progress' AND a.current > 0), toUInt32(0)) AS day_start,
   argMaxIf(a.current, a.ts, a.action = 'progress' AND a.current > 0) AS position, maxIf(a.length, a.action = 'progress') AS length,
   anyIf(a.unit, a.action = 'progress') AS unit,
-  argMaxIf(tuple(toString(a.action), a.value, toString(a.reason)), a.ts, a.action IN ('reaction', 'favorite', 'hide')) AS last_reaction
+  argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'reaction') AS last_react,
+  argMaxIf(a.value, a.ts, a.action = 'favorite') AS last_fav,
+  argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'hide') AS last_hide
  FROM ` + st.db + `.activity AS a LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
  WHERE a.tenant = ? AND a.action IN ('open', 'progress', 'reaction', 'favorite', 'hide') AND a.content_id != ` + zeroUUID + `
   AND ` + st.notErased("a.subject") + ` AND ` + where + `
  GROUP BY person, day, content_id` + siteCols + `)`
+}
+
+func kindThresholdExpr(kinds []string, byKind map[string]activity.Thresholds, base activity.Thresholds, pick func(activity.Thresholds) any) (string, []any) {
+	if len(kinds) == 0 {
+		return "?", []any{pick(base)}
+	}
+	var b strings.Builder
+	args := make([]any, 0, len(kinds)*2+1)
+	b.WriteString("multiIf(")
+	for _, k := range kinds {
+		b.WriteString("content_kind = ?, ?, ")
+		args = append(args, k, pick(byKind[k].WithDefaults()))
+	}
+	b.WriteString("?)")
+	args = append(args, pick(base))
+	return b.String(), args
+}
+
+func (st *Store) outcomeSQLWithKinds(bySite bool, where, scope string, base activity.Thresholds, byKind map[string]activity.Thresholds) (string, []any) {
+	base = base.WithDefaults()
+	if len(byKind) == 0 {
+		return st.outcomeSQL(bySite, where), outcomeArgs(base, scope)
+	}
+	kinds := make([]string, 0, len(byKind))
+	for k := range byKind {
+		if strings.TrimSpace(k) != "" {
+			kinds = append(kinds, k)
+		}
+	}
+	if len(kinds) == 0 {
+		return st.outcomeSQL(bySite, where), outcomeArgs(base, scope)
+	}
+	slices.Sort(kinds)
+
+	secExpr, secArgs := kindThresholdExpr(kinds, byKind, base, func(t activity.Thresholds) any { return t.SecondTime.Seconds() * 1000 })
+	pageExpr, pageArgs := kindThresholdExpr(kinds, byKind, base, func(t activity.Thresholds) any { return t.PageTime.Seconds() * 1000 })
+	compExpr, compArgs := kindThresholdExpr(kinds, byKind, base, func(t activity.Thresholds) any { return t.CompleteFraction })
+	bounceExpr, bounceArgs := kindThresholdExpr(kinds, byKind, base, func(t activity.Thresholds) any { return t.BounceActive.Milliseconds() })
+	goodExpr, goodArgs := kindThresholdExpr(kinds, byKind, base, func(t activity.Thresholds) any { return t.GoodFraction })
+
+	args := make([]any, 0, len(secArgs)+len(pageArgs)+len(compArgs)+len(bounceArgs)+len(goodArgs)+2)
+	args = append(args, secArgs...)
+	args = append(args, pageArgs...)
+	args = append(args, compArgs...)
+	args = append(args, bounceArgs...)
+	args = append(args, goodArgs...)
+	args = append(args, scope, scope)
+
+	return st.outcomeSQLWithExprs(bySite, where, secExpr, pageExpr, compExpr, bounceExpr, goodExpr), args
 }
 
 // outcomeArgs are outcomeSQL's leading binds: the thresholds, then the tenant
@@ -112,15 +178,28 @@ func withLinks(ctx context.Context, links []activity.Link, subjects []uuid.UUID,
 // Outcomes computes the outcomes of subjects' contents on the UTC days in
 // [from, to); links fold anonymous subjects into their accounts.
 func (st *Store) Outcomes(ctx context.Context, scope string, t activity.Thresholds, subjects []uuid.UUID, links []activity.Link, from, to time.Time) ([]activity.Outcome, error) {
-	if len(subjects) == 0 {
+	return st.OutcomesWithQuery(ctx, activity.OutcomesQuery{
+		Scope:      scope,
+		Thresholds: t,
+		Subjects:   subjects,
+		Links:      links,
+		From:       from,
+		To:         to,
+	})
+}
+
+// OutcomesWithQuery computes person × content × day outcomes with optional
+// per-kind Thresholds overrides.
+func (st *Store) OutcomesWithQuery(ctx context.Context, q activity.OutcomesQuery) ([]activity.Outcome, error) {
+	if len(q.Subjects) == 0 {
 		return nil, nil
 	}
-	ctx, err := withLinks(ctx, links, subjects)
+	ctx, err := withLinks(ctx, q.Links, q.Subjects)
 	if err != nil {
 		return nil, err
 	}
-	q := st.outcomeSQL(false, "a.ts >= ? AND a.ts < ? AND a.subject IN (SELECT subject FROM ui_subjects)")
-	rows, err := st.conn.Query(ctx, q, append(outcomeArgs(t, scope), from.UTC(), to.UTC())...)
+	sqlQuery, args := st.outcomeSQLWithKinds(false, "a.ts >= ? AND a.ts < ? AND a.subject IN (SELECT subject FROM ui_subjects)", q.Scope, q.Thresholds, q.KindThresholds)
+	rows, err := st.conn.Query(ctx, sqlQuery, append(args, q.From.UTC(), q.To.UTC())...)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: outcomes: %w", err)
 	}

@@ -51,6 +51,11 @@ const (
 	MaxBatchSize          = 500
 	DefaultListLimit      = 100
 	MaxListLimit          = 1000
+	MaxListByIDs          = 1000
+	MaxOffset             = 10_000
+	MaxFacetsRequested    = 16
+	MaxFacetCountBuckets  = 50
+	MaxBrowseExcludeIDs   = 10_500
 
 	// Pre-DB bounds enforced on lexical/fuzzy search queries.
 	MaxSearchQueryBytes = 1024
@@ -183,6 +188,87 @@ type LexicalSearchHit struct {
 // *catalog/postgres.Store).
 type LexicalSearcher interface {
 	SearchLexical(ctx context.Context, scope string, q LexicalSearchQuery) ([]LexicalSearchHit, error)
+}
+
+// FacetCount is one facet value count bucket returned when facets_requested is
+// specified on discovery queries.
+type FacetCount struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+// IDLookupStore is an optional extension of Store supporting bounded batch
+// hydration by item ID and distinct kind discovery without full-catalog scans.
+// *catalog/postgres.Store implements IDLookupStore directly.
+type IDLookupStore interface {
+	ListByIDs(ctx context.Context, scope string, ids []string, filter ListFilter) ([]Item, error)
+	ListKinds(ctx context.Context, scope, system string) ([]string, error)
+}
+
+// BrowseQuery configures a store-native catalog browse with exact total count,
+// optional facet value counts, offset pagination, and explicit sort order.
+type BrowseQuery struct {
+	System             string
+	Type               string
+	Tags               []string
+	Creators           []string
+	Language           string
+	AllowedAccessTiers []string
+	Country            string
+	ExcludeIDs         []string
+	Filter             *Filter
+	Sort               string // "newest" (default), "oldest", "title", "random", "numeric:<key>:desc|asc"
+	RandomSeed         string
+	Limit              int
+	Offset             int
+	FacetsRequested    []string
+}
+
+// BrowseResult is the response from DiscoveryStore.Browse.
+type BrowseResult struct {
+	Items       []Item
+	Total       int
+	FacetCounts map[string][]FacetCount
+}
+
+// DiscoveryStore is an optional extension of Store implemented by backends
+// (such as *catalog/postgres.Store) that support SQL-native browse, exact
+// filtered counts, and single-transaction facet count aggregation without
+// scanning the catalog into Go RAM.
+type DiscoveryStore interface {
+	Browse(ctx context.Context, scope string, q BrowseQuery) (BrowseResult, error)
+	CountAndFacets(ctx context.Context, scope string, q BrowseQuery) (total int, facetCounts map[string][]FacetCount, err error)
+}
+
+// ValidateFacetsRequested validates and deduplicates a facets_requested list
+// against MaxFacetsRequested and ValidKey.
+func ValidateFacetsRequested(keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keys) > MaxFacetsRequested {
+		return nil, fmt.Errorf("%w: facets_requested exceeds %d entries", ErrInvalid, MaxFacetsRequested)
+	}
+	out := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		if !ValidKey(k) {
+			return nil, fmt.Errorf("%w: invalid facets_requested key %q", ErrInvalid, raw)
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 var keyRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)

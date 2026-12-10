@@ -1,6 +1,6 @@
 module github.com/open-rails/user-intelligence/activity/clickhouse
 
-go 1.26.6
+go 1.27.4
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.40.3
@@ -9,6 +9,8 @@ require (
 	github.com/open-rails/migratekit v1.13.0
 	github.com/open-rails/user-intelligence v0.11.0
 )
+
+replace github.com/open-rails/user-intelligence => ../..
 
 require (
 	github.com/ClickHouse/ch-go v0.68.0 // indirect

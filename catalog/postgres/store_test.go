@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -643,4 +644,231 @@ func TestStoreSearchLexicalMultiLanguageAndTiers(t *testing.T) {
 			t.Fatalf("fuzzy score out of tier bounds [0.20, 0.495]: %v", typoHits[0].Score)
 		}
 	})
+}
+
+func TestStoreDiscoveryBrowseListByIDsFacetInLargeAndCounts(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := testStore(t)
+
+	t1 := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 2, 10, 0, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
+	t4 := time.Date(2026, 4, 10, 0, 0, 0, 0, time.UTC)
+
+	items := []catalog.Item{
+		{
+			System: "contentkit", Type: "gallery", ID: "ULID_MixedCase_1", Title: "Charlie Mecha",
+			Tags: []string{"mecha", "sci-fi"}, Creators: []string{"rin"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}, "tag_big": {"v01", "v45"}},
+			NumericFacets: map[string]float64{"pages": 50},
+			PublishedAt:   &t1, Active: true,
+		},
+		{
+			System: "contentkit", Type: "gallery", ID: "ULID_MixedCase_2", Title: "Alpha Stars",
+			Tags: []string{"sci-fi"}, Creators: []string{"kai"}, Language: "ja",
+			Facets:        map[string][]string{"rating": {"all_ages"}, "tag_big": {"v49"}},
+			NumericFacets: map[string]float64{"pages": 200},
+			PublishedAt:   &t2, Active: true,
+		},
+		{
+			System: "contentkit", Type: "video", ID: "ULID_MixedCase_3", Title: "Bravo Odyssey",
+			Tags: []string{"mecha", "action"}, Creators: []string{"rin"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"r18"}, "tag_big": {"v99"}},
+			NumericFacets: map[string]float64{"pages": 10},
+			PublishedAt:   &t3, Active: true,
+		},
+		{
+			System: "contentkit", Type: "gallery", ID: "ULID_MixedCase_4", Title: "Delta NoPages",
+			Tags: []string{"romance"}, Creators: []string{"mika"}, Language: "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t4, Active: true, // missing numeric_facets.pages
+		},
+		{
+			System: "contentkit", Type: "gallery", ID: "ULID_Inactive_5", Title: "Inactive Item",
+			Tags: []string{"mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t4, Active: false,
+		},
+		{
+			System: "other_sys", Type: "post", ID: "post_1", Title: "Other System Post",
+			Tags: []string{"news"}, Language: "en",
+			PublishedAt: &t4, Active: true,
+		},
+	}
+	if err := st.Upsert(ctx, "disc-site", items...); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// 1. ListKinds (system-scoped and scope-wide).
+	ckKinds, err := st.ListKinds(ctx, "disc-site", "contentkit")
+	if err != nil {
+		t.Fatalf("ListKinds(contentkit): %v", err)
+	}
+	if len(ckKinds) != 2 || ckKinds[0] != "gallery" || ckKinds[1] != "video" {
+		t.Fatalf("ListKinds(contentkit) = %v, want [gallery video]", ckKinds)
+	}
+	allKinds, err := st.ListKinds(ctx, "disc-site", "")
+	if err != nil {
+		t.Fatalf("ListKinds(all): %v", err)
+	}
+	if len(allKinds) != 3 || allKinds[0] != "gallery" || allKinds[1] != "post" || allKinds[2] != "video" {
+		t.Fatalf("ListKinds(all) = %v, want [gallery post video]", allKinds)
+	}
+
+	// 2. ListByIDs preserves case sensitivity and compiles full ListFilter in SQL.
+	byIDs, err := st.ListByIDs(ctx, "disc-site",
+		[]string{"ULID_MixedCase_1", "ulid_mixedcase_2", "ULID_MixedCase_3", "ULID_Inactive_5"},
+		catalog.ListFilter{
+			System:     "contentkit",
+			ActiveOnly: true,
+			Filter:     &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		},
+	)
+	if err != nil {
+		t.Fatalf("ListByIDs: %v", err)
+	}
+	if len(byIDs) != 1 || byIDs[0].ID != "ULID_MixedCase_1" {
+		t.Fatalf("ListByIDs = %+v, want only ULID_MixedCase_1 (exact case, active, all_ages)", byIDs)
+	}
+
+	// 3. Filter.IDIn case sensitivity + FacetIn with >32 values (?| SQL path) parity with Filter.Matches.
+	vals50 := make([]string, 50)
+	for i := range vals50 {
+		vals50[i] = fmt.Sprintf("v%02d", i)
+	}
+	largeFacetFilter := &catalog.Filter{FacetIn: &catalog.FacetIn{Key: "tag_big", Values: vals50}}
+	brLarge, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{
+		System: "contentkit",
+		Filter: largeFacetFilter,
+		Sort:   "title",
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Browse large FacetIn (>32): %v", err)
+	}
+	if brLarge.Total != 2 || len(brLarge.Items) != 2 || brLarge.Items[0].ID != "ULID_MixedCase_2" || brLarge.Items[1].ID != "ULID_MixedCase_1" {
+		t.Fatalf("Browse large FacetIn = %+v, want [ULID_MixedCase_2, ULID_MixedCase_1]", brLarge)
+	}
+	// NOT(large FacetIn) must match items missing tag_big (strict 2-valued parity with Matches).
+	notLarge := &catalog.Filter{Not: largeFacetFilter}
+	brNotLarge, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{
+		System: "contentkit",
+		Filter: notLarge,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Browse NOT(large FacetIn): %v", err)
+	}
+	if brNotLarge.Total != 2 {
+		t.Fatalf("NOT(large FacetIn) total = %d, want 2 (ULID_MixedCase_3 & ULID_MixedCase_4)", brNotLarge.Total)
+	}
+	for _, it := range items {
+		if it.System != "contentkit" || !it.Active {
+			continue
+		}
+		gotIn := false
+		for _, bi := range brLarge.Items {
+			if bi.ID == it.ID {
+				gotIn = true
+			}
+		}
+		if gotIn != largeFacetFilter.Matches(it) {
+			t.Fatalf("SQL/Matches mismatch on %s: sql=%v mem=%v", it.ID, gotIn, largeFacetFilter.Matches(it))
+		}
+	}
+
+	// IDIn filter SQL parity (mixed case).
+	brIDIn, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{
+		System: "contentkit",
+		Filter: &catalog.Filter{IDIn: []string{"ULID_MixedCase_2", "ulid_mixedcase_1"}},
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Browse IDIn: %v", err)
+	}
+	if brIDIn.Total != 1 || len(brIDIn.Items) != 1 || brIDIn.Items[0].ID != "ULID_MixedCase_2" {
+		t.Fatalf("Browse IDIn = %+v, want only ULID_MixedCase_2", brIDIn)
+	}
+
+	// 4. Browse Sort modes: newest, oldest, title, random (seeded), numeric:pages:desc & asc (NULLS LAST).
+	checkOrder := func(sortMode, seed string, want []string) {
+		t.Helper()
+		br, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{
+			System:     "contentkit",
+			Sort:       sortMode,
+			RandomSeed: seed,
+			Limit:      10,
+		})
+		if err != nil {
+			t.Fatalf("Browse(sort=%s): %v", sortMode, err)
+		}
+		if br.Total != len(want) || len(br.Items) != len(want) {
+			t.Fatalf("Browse(sort=%s) len=%d total=%d, want %d", sortMode, len(br.Items), br.Total, len(want))
+		}
+		for i, w := range want {
+			if br.Items[i].ID != w {
+				t.Fatalf("Browse(sort=%s)[%d] = %s, want %s (full=%v)", sortMode, i, br.Items[i].ID, w, br.Items)
+			}
+		}
+	}
+	checkOrder("newest", "", []string{"ULID_MixedCase_4", "ULID_MixedCase_3", "ULID_MixedCase_2", "ULID_MixedCase_1"})
+	checkOrder("oldest", "", []string{"ULID_MixedCase_1", "ULID_MixedCase_2", "ULID_MixedCase_3", "ULID_MixedCase_4"})
+	checkOrder("title", "", []string{"ULID_MixedCase_2", "ULID_MixedCase_3", "ULID_MixedCase_1", "ULID_MixedCase_4"})
+	checkOrder("numeric:pages:desc", "", []string{"ULID_MixedCase_2", "ULID_MixedCase_1", "ULID_MixedCase_3", "ULID_MixedCase_4"})
+	checkOrder("numeric:pages:asc", "", []string{"ULID_MixedCase_3", "ULID_MixedCase_1", "ULID_MixedCase_2", "ULID_MixedCase_4"})
+
+	// Deterministic seeded random.
+	rand1, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{System: "contentkit", Sort: "random", RandomSeed: "det-seed-1", Limit: 10})
+	if err != nil {
+		t.Fatalf("Browse random 1: %v", err)
+	}
+	rand2, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{System: "contentkit", Sort: "random", RandomSeed: "det-seed-1", Limit: 10})
+	if err != nil {
+		t.Fatalf("Browse random 2: %v", err)
+	}
+	for i := range rand1.Items {
+		if rand1.Items[i].ID != rand2.Items[i].ID {
+			t.Fatalf("seeded random not deterministic: %v vs %v", rand1.Items, rand2.Items)
+		}
+	}
+
+	// 5. Offset >= Total still returns exact Total (separate COUNT(*)) AND initialized FacetCounts!
+	beyond, err := st.Browse(ctx, "disc-site", catalog.BrowseQuery{
+		System:          "contentkit",
+		Sort:            "newest",
+		Limit:           2,
+		Offset:          10,
+		FacetsRequested: []string{"tags", "creators", "language", "kind", "rating", "empty_facet"},
+	})
+	if err != nil {
+		t.Fatalf("Browse offset beyond total: %v", err)
+	}
+	if beyond.Total != 4 || len(beyond.Items) != 0 {
+		t.Fatalf("offset>=total: total=%d len=%d, want total=4 len=0", beyond.Total, len(beyond.Items))
+	}
+	if beyond.FacetCounts["empty_facet"] == nil || len(beyond.FacetCounts["empty_facet"]) != 0 {
+		t.Fatalf("empty_facet must be initialized non-nil empty slice: %#v", beyond.FacetCounts["empty_facet"])
+	}
+	if len(beyond.FacetCounts["kind"]) != 2 || beyond.FacetCounts["kind"][0] != (catalog.FacetCount{Value: "gallery", Count: 3}) {
+		t.Fatalf("unexpected kind facet counts: %+v", beyond.FacetCounts["kind"])
+	}
+	if len(beyond.FacetCounts["rating"]) != 2 || beyond.FacetCounts["rating"][0] != (catalog.FacetCount{Value: "all_ages", Count: 3}) {
+		t.Fatalf("unexpected rating facet counts: %+v", beyond.FacetCounts["rating"])
+	}
+	if len(beyond.FacetCounts["language"]) != 2 || beyond.FacetCounts["language"][0] != (catalog.FacetCount{Value: "en", Count: 3}) {
+		t.Fatalf("unexpected language facet counts: %+v", beyond.FacetCounts["language"])
+	}
+
+	// 6. Empty-query SearchLexical succeeds in browse mode.
+	emptyHits, err := st.SearchLexical(ctx, "disc-site", catalog.LexicalSearchQuery{
+		System: "contentkit",
+		Query:  "",
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatalf("SearchLexical empty query: %v", err)
+	}
+	if len(emptyHits) != 2 || emptyHits[0].Item.ID != "ULID_MixedCase_4" {
+		t.Fatalf("empty-query SearchLexical = %+v, want newest first", emptyHits)
+	}
 }

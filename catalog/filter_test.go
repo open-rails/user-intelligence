@@ -154,11 +154,15 @@ func TestFilterBoundsAndValidationErrors(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for >MaxFilterPredicates, got %v", err)
 	}
 
-	// MaxFilterInValues = 64 accepted, 65 rejected.
-	vals65 := make([]string, MaxFilterInValues+1)
-	for i := range vals65 {
-		vals65[i] = "v"
+	// MaxFilterInValues = 512 accepted, 513 rejected.
+	vals512 := make([]string, MaxFilterInValues)
+	for i := range vals512 {
+		vals512[i] = fmt.Sprintf("v_%03d", i)
 	}
+	if _, err := (&Filter{FacetIn: &FacetIn{Key: "k", Values: vals512}}).Normalize(); err != nil {
+		t.Fatalf("MaxFilterInValues (%d) should succeed: %v", MaxFilterInValues, err)
+	}
+	vals513 := append(vals512, "v_extra")
 
 	cases := []struct {
 		name string
@@ -171,7 +175,10 @@ func TestFilterBoundsAndValidationErrors(t *testing.T) {
 		{name: "nil child in and", f: &Filter{And: []*Filter{nil}}},
 		{name: "invalid facet key", f: &Filter{FacetEq: &FacetEq{Key: "BadKey", Value: "v"}}},
 		{name: "empty facet value", f: &Filter{FacetEq: &FacetEq{Key: "k", Value: "   "}}},
-		{name: "too many in values", f: &Filter{FacetIn: &FacetIn{Key: "k", Values: vals65}}},
+		{name: "too many in values", f: &Filter{FacetIn: &FacetIn{Key: "k", Values: vals513}}},
+		{name: "too many id_in values", f: &Filter{IDIn: vals513}},
+		{name: "empty id_in", f: &Filter{IDIn: []string{}}},
+		{name: "blank id_in", f: &Filter{IDIn: []string{"   "}}},
 		{name: "num_range missing bounds", f: &Filter{NumRange: &NumRange{Key: "pages"}}},
 		{name: "num_range NaN", f: &Filter{NumRange: &NumRange{Key: "pages", Min: f64(math.NaN())}}},
 		{name: "num_range Inf", f: &Filter{NumRange: &NumRange{Key: "pages", Max: f64(math.Inf(1))}}},
@@ -179,9 +186,9 @@ func TestFilterBoundsAndValidationErrors(t *testing.T) {
 		{name: "num_range empty equal exclusive", f: &Filter{NumRange: &NumRange{Key: "pages", Min: f64(10), Max: f64(10), MinExclusive: true}}},
 		{name: "invalid kind_in", f: &Filter{KindIn: []string{"123bad"}}},
 		{name: "oversized filter json", f: &Filter{TagIn: func() []string {
-			out := make([]string, 40)
+			out := make([]string, 300)
 			for i := range out {
-				out[i] = fmt.Sprintf("tag_%02d_%s", i, strings.Repeat("a", 110))
+				out[i] = fmt.Sprintf("tag_%03d_%s", i, strings.Repeat("a", 115))
 			}
 			return out
 		}()}},
@@ -207,5 +214,49 @@ func TestAndFilters(t *testing.T) {
 	got := AndFilters(f1, nil, f2)
 	if got == nil || len(got.And) != 2 || got.And[0] != f1 || got.And[1] != f2 {
 		t.Fatalf("unexpected AndFilters result: %+v", got)
+	}
+}
+
+func TestFilterIDInCaseSensitivityAnd512Cap(t *testing.T) {
+	// Mixed-case ULID/nanoid values MUST NOT be lowercased.
+	raw := &Filter{IDIn: []string{"  01JAbCdEfGh  ", "01JabcdefgH", "01JAbCdEfGh", "NanoID_Zz9"}}
+	norm, err := raw.Normalize()
+	if err != nil {
+		t.Fatalf("Normalize IDIn: %v", err)
+	}
+	want := []string{"01JAbCdEfGh", "01JabcdefgH", "NanoID_Zz9"}
+	if len(norm.IDIn) != len(want) {
+		t.Fatalf("IDIn = %v, want %v", norm.IDIn, want)
+	}
+	for i := range want {
+		if norm.IDIn[i] != want[i] {
+			t.Fatalf("IDIn[%d] = %q, want %q", i, norm.IDIn[i], want[i])
+		}
+	}
+
+	if !norm.Matches(Item{ID: "01JAbCdEfGh"}) {
+		t.Fatal("expected exact mixed-case ID match")
+	}
+	if norm.Matches(Item{ID: "01jabcdefgh"}) {
+		t.Fatal("IDIn must be case-sensitive and not match lowercased ID")
+	}
+	if !(&Filter{Not: norm}).Matches(Item{ID: "01jabcdefgh"}) {
+		t.Fatal("NOT(IDIn) should match non-matching case")
+	}
+
+	// 512 UUIDs (~20 KB JSON) must normalize under MaxFilterJSONBytes = 32768.
+	ids512 := make([]string, MaxFilterInValues)
+	for i := range ids512 {
+		ids512[i] = fmt.Sprintf("01JXYZ%020d", i)
+	}
+	big, err := (&Filter{IDIn: ids512}).Normalize()
+	if err != nil {
+		t.Fatalf("512-entry IDIn should succeed: %v", err)
+	}
+	if len(big.IDIn) != MaxFilterInValues {
+		t.Fatalf("got %d IDs, want %d", len(big.IDIn), MaxFilterInValues)
+	}
+	if !big.Matches(Item{ID: ids512[511]}) || big.Matches(Item{ID: "other"}) {
+		t.Fatal("512-entry IDIn Matches failed")
 	}
 }

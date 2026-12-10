@@ -13,8 +13,8 @@ import (
 const (
 	MaxFilterDepth      = 4
 	MaxFilterPredicates = 32
-	MaxFilterInValues   = 64
-	MaxFilterJSONBytes  = 4096
+	MaxFilterInValues   = 512
+	MaxFilterJSONBytes  = 32768
 )
 
 // FacetEq matches catalog items whose Facets[Key] contains Value.
@@ -43,7 +43,7 @@ type NumRange struct {
 }
 
 // Filter is a bounded boolean AST over catalog facets, numeric facets, kinds,
-// tags, and creators. Exactly one operator field must be set per node.
+// tags, creators, and item IDs. Exactly one operator field must be set per node.
 type Filter struct {
 	And       []*Filter `json:"and,omitempty"`
 	Or        []*Filter `json:"or,omitempty"`
@@ -54,6 +54,7 @@ type Filter struct {
 	KindIn    []string  `json:"kind_in,omitempty"`
 	TagIn     []string  `json:"tag_in,omitempty"`
 	CreatorIn []string  `json:"creator_in,omitempty"`
+	IDIn      []string  `json:"id_in,omitempty"`
 	composed  bool
 }
 
@@ -190,6 +191,9 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		ops++
 	}
 	if f.CreatorIn != nil {
+		ops++
+	}
+	if f.IDIn != nil {
 		ops++
 	}
 	if ops != 1 {
@@ -337,6 +341,16 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		}
 		return &Filter{CreatorIn: vals}, nil
 
+	case f.IDIn != nil:
+		if err := bumpPredicates(predicates, maxPredicates); err != nil {
+			return nil, err
+		}
+		vals, err := normalizeFilterIDValues("id_in", f.IDIn, MaxFilterInValues, MaxIDBytes)
+		if err != nil {
+			return nil, err
+		}
+		return &Filter{IDIn: vals}, nil
+
 	default:
 		return nil, fmt.Errorf("%w: unsupported filter node", ErrInvalid)
 	}
@@ -372,6 +386,39 @@ func normalizeFilterValues(field string, values []string, maxCount, maxBytes int
 				return nil, fmt.Errorf("%w: invalid %s entry %q", ErrInvalid, field, raw)
 			}
 		} else if len(v) > maxBytes || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return nil, fmt.Errorf("%w: %s entry must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, field, maxBytes)
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: %s must be non-empty", ErrInvalid, field)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// normalizeFilterIDValues trims, validates, deduplicates, and sorts item IDs
+// WITHOUT lowercasing them so case-sensitive IDs (ULIDs, nanoids, base62) are
+// preserved verbatim.
+func normalizeFilterIDValues(field string, values []string, maxCount, maxBytes int) ([]string, error) {
+	if len(values) == 0 {
+		return nil, fmt.Errorf("%w: %s must be non-empty", ErrInvalid, field)
+	}
+	if len(values) > maxCount {
+		return nil, fmt.Errorf("%w: %s exceeds %d entries", ErrInvalid, field, maxCount)
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if len(v) > maxBytes || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
 			return nil, fmt.Errorf("%w: %s entry must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, field, maxBytes)
 		}
 		if _, dup := seen[v]; dup {
@@ -488,6 +535,15 @@ func (f *Filter) Matches(it Item) bool {
 				if nc == strings.ToLower(strings.TrimSpace(want)) {
 					return true
 				}
+			}
+		}
+		return false
+
+	case len(f.IDIn) > 0:
+		target := strings.TrimSpace(it.ID)
+		for _, want := range f.IDIn {
+			if target == strings.TrimSpace(want) {
+				return true
 			}
 		}
 		return false

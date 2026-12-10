@@ -3,6 +3,7 @@ package embedded
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -95,6 +96,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 	if err != nil {
 		return err
 	}
+	b.engine.dropReadingStateUser(b.scope, uid)
 	if b.engine.pool != nil {
 		return pgx.BeginFunc(ctx, b.engine.pool, func(tx pgx.Tx) error {
 			return b.engine.eraseUserTx(ctx, tx, b.scope, uid, params)
@@ -157,6 +159,23 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 	return nil
 }
 
+func (b *scopedBackend) eventSchema(ctx context.Context) (*behavior.Schema, error) {
+	if b.engine.eventRegistry != nil {
+		return b.engine.eventRegistry.ForScope(ctx, b.scope)
+	}
+	if b.engine.eventSchema != nil {
+		return b.engine.eventSchema, nil
+	}
+	return behavior.DefaultSchema(), nil
+}
+
+func (b *scopedBackend) listVisitorLinks(ctx context.Context) ([]activity.Link, error) {
+	if lister, ok := b.engine.behavior.(activity.VisitorLinkLister); ok && lister != nil {
+		return lister.ListVisitorLinks(ctx, b.scope, time.Time{})
+	}
+	return nil, nil
+}
+
 func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (client.EventBatchResult, error) {
 	empty := client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}
 	if b.engine.behavior == nil && b.engine.activityWriter == nil {
@@ -168,10 +187,15 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	if len(events) > behavior.MaxBatchSize {
 		return empty, fmt.Errorf("%w: events exceeds maximum batch size", behavior.ErrInvalid)
 	}
+	sc, err := b.eventSchema(ctx)
+	if err != nil {
+		return empty, err
+	}
 	now := b.engine.now().UTC().Truncate(time.Microsecond)
 	type validEntry struct {
-		in  behavior.EventInput
-		val behavior.Event
+		in   behavior.EventInput
+		val  behavior.Event
+		rule behavior.EventRule
 	}
 	validEntries := make([]validEntry, 0, len(events))
 	rejected := []client.BatchRejection{}
@@ -186,10 +210,19 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 			})
 			continue
 		}
+		rule, err := sc.CheckIngest(val.Event, false)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    "invalid_request",
+				Message: err.Error(),
+			})
+			continue
+		}
 		if val.OccurredAt.IsZero() {
 			val.OccurredAt = now
 		}
-		validEntries = append(validEntries, validEntry{in: ev, val: val})
+		validEntries = append(validEntries, validEntry{in: ev, val: val, rule: rule})
 	}
 	if len(validEntries) == 0 {
 		return client.EventBatchResult{
@@ -206,22 +239,16 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	var rsRows []activity.SignedInRow
 
 	for i, entry := range validEntries {
-		if b.engine.activityWriter != nil && activity.IsContentActivity(entry.val.Event) {
-			in := entry.in
-			in.Scope = entry.val.Scope
-			in.UserID = entry.val.UserID
-			in.VisitorHash = entry.val.VisitorHash
-			in.Properties = entry.val.Properties
-			in.OccurredAt = entry.val.OccurredAt
-			if row, ok := activity.FromBehaviorEvent(in, entry.val.OccurredAt); ok {
+		if b.engine.activityWriter != nil {
+			ev := entry.val
+			ev.ID = newEventUUID()
+			if row, rule, ok := activity.FromValidatedEventWithSchema(sc, ev, ev.OccurredAt); ok {
 				actRows = append(actRows, row)
-				if b.engine.readingState != nil && entry.val.UserID != "" {
-					if uid, err := uuid.Parse(entry.val.UserID); err == nil && uid != uuid.Nil {
+				if b.engine.readingState != nil && rule.ExtractReadingState && ev.UserID != "" {
+					if uid, err := uuid.Parse(ev.UserID); err == nil && uid != uuid.Nil {
 						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
 					}
 				}
-				ev := entry.val
-				ev.ID = newEventUUID()
 				stored[i] = ev
 				continue
 			}
@@ -258,16 +285,10 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 				stored[idx] = pgStored[k]
 			}
 			// If ActivityWriter is nil but ReadingStateExtractor is wired, still
-			// feed signed-in content activity into reading_state.
-			if b.engine.activityWriter == nil && b.engine.readingState != nil && activity.IsContentActivity(validEntries[idx].val.Event) && validEntries[idx].val.UserID != "" {
+			// feed signed-in events with ExtractReadingState into reading_state.
+			if b.engine.activityWriter == nil && b.engine.readingState != nil && validEntries[idx].rule.ExtractReadingState && validEntries[idx].val.UserID != "" {
 				if uid, uerr := uuid.Parse(validEntries[idx].val.UserID); uerr == nil && uid != uuid.Nil {
-					in := validEntries[idx].in
-					in.Scope = validEntries[idx].val.Scope
-					in.UserID = validEntries[idx].val.UserID
-					in.VisitorHash = validEntries[idx].val.VisitorHash
-					in.Properties = validEntries[idx].val.Properties
-					in.OccurredAt = validEntries[idx].val.OccurredAt
-					if row, ok := activity.FromBehaviorEvent(in, validEntries[idx].val.OccurredAt); ok {
+					if row, _, ok := activity.FromValidatedEventWithSchema(sc, validEntries[idx].val, validEntries[idx].val.OccurredAt); ok {
 						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
 					}
 				}
@@ -300,6 +321,20 @@ func (b *scopedBackend) Identify(ctx context.Context, anonymousID, userID string
 }
 
 func (b *scopedBackend) ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
+	if b.engine.activityEvents != nil {
+		links, err := b.listVisitorLinks(ctx)
+		if err != nil {
+			return behavior.EventPage{Items: []behavior.Event{}}, err
+		}
+		page, err := b.engine.activityEvents.ListEvents(ctx, b.scope, opts, links)
+		if err != nil {
+			return behavior.EventPage{Items: []behavior.Event{}}, err
+		}
+		if page.Items == nil {
+			page.Items = []behavior.Event{}
+		}
+		return page, nil
+	}
 	if b.engine.behavior == nil {
 		return behavior.EventPage{Items: []behavior.Event{}}, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
@@ -313,8 +348,29 @@ func (b *scopedBackend) ListEvents(ctx context.Context, opts behavior.ListEvents
 	return page, nil
 }
 
+func (b *scopedBackend) GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error) {
+	if b.engine.eventRegistry == nil {
+		return behavior.SchemaSpec{Rules: []behavior.EventRule{}}, fmt.Errorf("%w: event_schema", ErrNotConfigured)
+	}
+	return b.engine.eventRegistry.GetSpec(ctx, b.scope)
+}
+
+func (b *scopedBackend) RegisterEventSchema(ctx context.Context, rules []behavior.EventRule) (behavior.SchemaSpec, error) {
+	if b.engine.eventRegistry == nil {
+		return behavior.SchemaSpec{Rules: []behavior.EventRule{}}, fmt.Errorf("%w: event_schema", ErrNotConfigured)
+	}
+	return b.engine.eventRegistry.UpsertRules(ctx, b.scope, rules...)
+}
+
+func (b *scopedBackend) PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error) {
+	if b.engine.eventRegistry == nil {
+		return behavior.SchemaSpec{Rules: []behavior.EventRule{}}, fmt.Errorf("%w: event_schema", ErrNotConfigured)
+	}
+	return b.engine.eventRegistry.PutSpec(ctx, b.scope, spec)
+}
+
 func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts client.ProfileSummaryOptions) (behavior.UserSummary, error) {
-	if b.engine.behavior == nil {
+	if b.engine.behavior == nil && b.engine.activityEvents == nil {
 		return behavior.UserSummary{}, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
 	uid, err := behavior.ValidateUserID(userID)
@@ -329,6 +385,23 @@ func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts 
 		limit = 20
 	}
 	system := strings.TrimSpace(opts.SubjectSystem)
+
+	if b.engine.activityEvents != nil {
+		links, err := b.listVisitorLinks(ctx)
+		if err != nil {
+			return behavior.UserSummary{}, err
+		}
+		page, err := b.engine.activityEvents.ListEvents(ctx, b.scope, behavior.ListEventsOptions{
+			UserID:        uid,
+			SubjectSystem: system,
+			Events:        opts.Events,
+			Limit:         behavior.MaxListLimit,
+		}, links)
+		if err != nil {
+			return behavior.UserSummary{}, err
+		}
+		return summarizeUserEvents(b.scope, uid, page.Items, limit), nil
+	}
 
 	recent, err := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, system, opts.Events, limit)
 	if err != nil {
@@ -366,7 +439,91 @@ func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts 
 	}, nil
 }
 
+func summarizeUserEvents(scope, userID string, events []behavior.Event, recentLimit int) behavior.UserSummary {
+	eventCounts := make(map[behavior.Kind]int64)
+	var lastAt *time.Time
+	type subjKey struct {
+		sys, typ, id string
+	}
+	bySubj := make(map[subjKey]*behavior.RecentSubject)
+	for _, ev := range events {
+		eventCounts[ev.Event]++
+		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
+			t := ev.OccurredAt.UTC()
+			lastAt = &t
+		}
+		if ev.Subject == nil {
+			continue
+		}
+		sk := subjKey{sys: ev.Subject.System, typ: ev.Subject.Type, id: ev.Subject.ID}
+		rs, ok := bySubj[sk]
+		if !ok {
+			var lv *float64
+			if ev.Value != nil {
+				v := *ev.Value
+				lv = &v
+			}
+			bySubj[sk] = &behavior.RecentSubject{
+				Subject:        *ev.Subject,
+				LastEvent:      ev.Event,
+				LastValue:      lv,
+				EventCount:     1,
+				LastOccurredAt: ev.OccurredAt.UTC(),
+			}
+			continue
+		}
+		rs.EventCount++
+		if ev.OccurredAt.After(rs.LastOccurredAt) {
+			rs.LastOccurredAt = ev.OccurredAt.UTC()
+			rs.LastEvent = ev.Event
+			if ev.Value != nil {
+				v := *ev.Value
+				rs.LastValue = &v
+			} else {
+				rs.LastValue = nil
+			}
+		}
+	}
+	recent := make([]behavior.RecentSubject, 0, len(bySubj))
+	for _, rs := range bySubj {
+		recent = append(recent, *rs)
+	}
+	sort.Slice(recent, func(i, j int) bool {
+		if !recent[i].LastOccurredAt.Equal(recent[j].LastOccurredAt) {
+			return recent[i].LastOccurredAt.After(recent[j].LastOccurredAt)
+		}
+		if recent[i].Subject.System != recent[j].Subject.System {
+			return recent[i].Subject.System < recent[j].Subject.System
+		}
+		if recent[i].Subject.Type != recent[j].Subject.Type {
+			return recent[i].Subject.Type < recent[j].Subject.Type
+		}
+		return recent[i].Subject.ID < recent[j].Subject.ID
+	})
+	if recentLimit > 0 && len(recent) > recentLimit {
+		recent = recent[:recentLimit]
+	}
+	return behavior.UserSummary{
+		Scope:          scope,
+		UserID:         userID,
+		TotalEvents:    int64(len(events)),
+		EventCounts:    eventCounts,
+		RecentSubjects: recent,
+		LastOccurredAt: lastAt,
+	}
+}
+
 func (b *scopedBackend) SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error) {
+	if b.engine.activityEvents != nil {
+		summary, err := b.engine.activityEvents.SearchAnalytics(ctx, b.scope, opts)
+		if err != nil {
+			return nil, err
+		}
+		if summary.TopNoResultQueries == nil {
+			return []behavior.NoResultQuery{}, nil
+		}
+		return summary.TopNoResultQueries, nil
+	}
 	sa, ok := b.engine.behavior.(SearchAnalyticsStore)
 	if !ok || sa == nil {
 		return nil, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
@@ -375,6 +532,9 @@ func (b *scopedBackend) SearchNoResults(ctx context.Context, opts behavior.Searc
 }
 
 func (b *scopedBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	if b.engine.activityEvents != nil {
+		return b.engine.activityEvents.SearchAnalytics(ctx, b.scope, opts)
+	}
 	sa, ok := b.engine.behavior.(SearchAnalyticsStore)
 	if !ok || sa == nil {
 		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
@@ -406,11 +566,51 @@ func (b *scopedBackend) ListFeedback(ctx context.Context, opts feedback.ListOpti
 	return page, nil
 }
 
+type savedFunnelGetter interface {
+	GetFunnel(ctx context.Context, scope, slug string) (journey.FunnelDefinition, error)
+}
+
 func (b *scopedBackend) EvaluateFunnel(ctx context.Context, params journey.EvaluateFunnelParams) (journey.EvaluatedFunnel, error) {
+	params.Scope = b.scope
+	if b.engine.activityEvents != nil {
+		var savedSlug, savedName string
+		if params.Slug != "" {
+			if len(params.Steps) > 0 {
+				return journey.EvaluatedFunnel{}, fmt.Errorf("%w: specify either slug or inline steps, not both", journey.ErrInvalid)
+			}
+			getter, ok := b.engine.journeyFun.(savedFunnelGetter)
+			if !ok || getter == nil {
+				return journey.EvaluatedFunnel{}, fmt.Errorf("%w: journey_funnels", ErrNotConfigured)
+			}
+			def, err := getter.GetFunnel(ctx, b.scope, params.Slug)
+			if err != nil {
+				return journey.EvaluatedFunnel{}, err
+			}
+			savedSlug = def.Slug
+			savedName = def.Name
+			params.Slug = ""
+			params.Steps = def.Steps
+			if params.WindowSeconds == 0 {
+				params.WindowSeconds = def.WindowSeconds
+			}
+		}
+		links, err := b.listVisitorLinks(ctx)
+		if err != nil {
+			return journey.EvaluatedFunnel{}, err
+		}
+		res, err := b.engine.activityEvents.EvaluateFunnel(ctx, params, links)
+		if err != nil {
+			return journey.EvaluatedFunnel{}, err
+		}
+		if savedSlug != "" {
+			res.Slug = savedSlug
+			res.Name = savedName
+		}
+		return res, nil
+	}
 	if b.engine.journeyFun == nil {
 		return journey.EvaluatedFunnel{}, fmt.Errorf("%w: journey_funnels", ErrNotConfigured)
 	}
-	params.Scope = b.scope
 	return b.engine.journeyFun.EvaluateFunnel(ctx, params)
 }
 
@@ -672,8 +872,22 @@ func (b *scopedBackend) Search(ctx context.Context, query recommend.SearchQuery)
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
-	if b.engine.activityWriter != nil {
+	if b.engine.activityWriter != nil && strings.TrimSpace(query.Query) != "" {
 		b.engine.activityWriter.Add(b.scope, buildSearchActivityRow(b.scope, query, res, b.engine.now().UTC()))
+	}
+	return res, nil
+}
+
+func (b *scopedBackend) Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error) {
+	if b.engine.recommend == nil {
+		return recommend.SimilarResult{}, fmt.Errorf("%w: intelligence", ErrNotConfigured)
+	}
+	res, err := b.engine.recommend.Similar(ctx, b.scope, query)
+	if err != nil {
+		return recommend.SimilarResult{}, err
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
 	return res, nil
 }
@@ -698,16 +912,21 @@ func buildSearchActivityRow(scope string, q recommend.SearchQuery, res recommend
 			results = append(results, id)
 		}
 	}
+	rc := len(res.Items)
 	return activity.Row{
-		Subject:   subject,
-		At:        at,
-		Action:    activity.ActionSearch,
-		Language:  strings.ToLower(strings.TrimSpace(q.Language)),
-		Access:    access,
-		RequestID: activity.RequestUUID(res.RequestID),
-		Surface:   strings.TrimSpace(q.Surface),
-		Query:     strings.TrimSpace(q.Query),
-		Results:   results,
+		Subject:    subject,
+		At:         at,
+		Action:     activity.ActionSearch,
+		Language:   strings.ToLower(strings.TrimSpace(q.Language)),
+		Access:     access,
+		RequestID:  activity.RequestUUID(res.RequestID),
+		Surface:    strings.TrimSpace(q.Surface),
+		Query:      strings.TrimSpace(q.Query),
+		Results:    results,
+		EventID:    newEventUUID(),
+		Event:      string(behavior.KindSearchPerformed),
+		Signal:     string(behavior.SignalSearch),
+		Properties: activity.EncodeEventProperties(nil, activity.EventMeta{ResultCount: &rc}),
 	}
 }
 

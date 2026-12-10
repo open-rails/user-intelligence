@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -154,6 +155,9 @@ type Backend interface {
 	RecordEvents(ctx context.Context, events []behavior.EventInput) (EventBatchResult, error)
 	Identify(ctx context.Context, anonymousID, userID string) (int64, error)
 	ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error)
+	GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error)
+	RegisterEventSchema(ctx context.Context, rules []behavior.EventRule) (behavior.SchemaSpec, error)
+	PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error)
 	ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error)
 	SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
 	SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
@@ -177,6 +181,7 @@ type Backend interface {
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
+	Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error)
 
 	RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error)
 	ListSuppressions(ctx context.Context, opts ListSuppressionsOptions) ([]Suppression, error)
@@ -186,6 +191,11 @@ type Backend interface {
 	GetOutreachContext(ctx context.Context, userID string, opts OutreachContextOptions) (OutreachContext, error)
 	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
 	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
+
+	ListReadingState(ctx context.Context, userID string, opts activity.ListReadingStateOptions) (activity.ReadingStatePage, error)
+	DeleteReadingState(ctx context.Context, userID, contentID string) error
+	ClearReadingState(ctx context.Context, userID, contentKind string) (int64, error)
+	ListReadingStateChanges(ctx context.Context, opts activity.ListReadingStateChangesOptions) (activity.ReadingStateChangesPage, error)
 }
 
 // Client is a safe-for-concurrent-use unified handle for User Intelligence,
@@ -336,6 +346,36 @@ func (c *Client) ListEvents(ctx context.Context, opts behavior.ListEventsOptions
 		page.Items = []behavior.Event{}
 	}
 	return page, err
+}
+
+// GetEventSchema loads the scope's declarative event schema via
+// GET /v1/events/schema.
+func (c *Client) GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error) {
+	spec, err := c.backend.GetEventSchema(ctx)
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	return spec, err
+}
+
+// RegisterEventSchema validates and upserts one or more custom EventRules into
+// the scope's declarative event schema via POST /v1/events/schema.
+func (c *Client) RegisterEventSchema(ctx context.Context, rules ...behavior.EventRule) (behavior.SchemaSpec, error) {
+	spec, err := c.backend.RegisterEventSchema(ctx, rules)
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	return spec, err
+}
+
+// PutEventSchema replaces the scope's declarative event schema specification
+// (Strict flag and custom rules) via PUT /v1/events/schema.
+func (c *Client) PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error) {
+	out, err := c.backend.PutEventSchema(ctx, spec)
+	if out.Rules == nil {
+		out.Rules = []behavior.EventRule{}
+	}
+	return out, err
 }
 
 // ProfileSummaryOptions filters ProfileSummary.
@@ -616,6 +656,19 @@ func (c *Client) Search(ctx context.Context, query recommend.SearchQuery) (recom
 	res, err := c.backend.Search(ctx, query)
 	if err != nil {
 		return recommend.SearchResult{}, err
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	return res, nil
+}
+
+// Similar returns active catalog items similar to the seed item identified by
+// (query.System, query.Type, query.ID) via POST /v1/similar.
+func (c *Client) Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error) {
+	res, err := c.backend.Similar(ctx, query)
+	if err != nil {
+		return recommend.SimilarResult{}, err
 	}
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}

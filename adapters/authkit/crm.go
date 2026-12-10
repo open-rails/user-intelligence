@@ -149,14 +149,20 @@ type Config struct {
 	// TrustedProxies.
 	DirectPeerIP bool
 	// Engine optionally supplies an embedded User Intelligence engine whose
-	// ActivityWriter and ReadingStateExtractor are wired into BehaviorHandler
-	// when not overridden explicitly below.
+	// EventSchema, EventRegistry, ActivityWriter, and ReadingStateExtractor are
+	// wired into BehaviorHandler when not overridden explicitly below.
 	Engine *embedded.Engine
-	// ActivityWriter optionally routes high-volume content activity events on
-	// BehaviorHandler directly to ClickHouse (skipping Postgres writes).
+	// EventSchema optionally supplies a default declarative *behavior.Schema
+	// enforced on BehaviorHandler (rejecting ServerOnly events with 403).
+	EventSchema *behavior.Schema
+	// EventRegistry optionally supplies a per-scope *behavior.SchemaRegistry
+	// enforced on BehaviorHandler. Auto-created backed by Postgres when nil.
+	EventRegistry *behavior.SchemaRegistry
+	// ActivityWriter optionally routes 100% of events on BehaviorHandler
+	// directly to ClickHouse (eliminating Postgres behavior_events writes).
 	ActivityWriter activity.Writer
 	// ReadingState optionally extracts signed-in reading_state deltas from
-	// content activity events on BehaviorHandler.
+	// events with ExtractReadingState == true on BehaviorHandler.
 	ReadingState *activity.ReadingStateExtractor
 	// Logger records server failures; nil defaults to slog.Default().
 	Logger *slog.Logger
@@ -170,6 +176,8 @@ type CRM struct {
 	behavior       *behaviorpg.Store
 	journey        *journeypg.Store
 	polls          *pollspg.Store
+	eventSchema    *behavior.Schema
+	eventRegistry  *behavior.SchemaRegistry
 	activityWriter activity.Writer
 	readingState   *activity.ReadingStateExtractor
 	scope          string
@@ -259,9 +267,17 @@ func New(cfg Config) (*CRM, error) {
 		return nil, fmt.Errorf("user-intelligence/authkit: %w", err)
 	}
 
+	eventSchema := cfg.EventSchema
+	eventRegistry := cfg.EventRegistry
 	activityWriter := cfg.ActivityWriter
 	readingState := cfg.ReadingState
 	if cfg.Engine != nil {
+		if eventSchema == nil {
+			eventSchema = cfg.Engine.EventSchema()
+		}
+		if eventRegistry == nil {
+			eventRegistry = cfg.Engine.EventRegistry()
+		}
 		if activityWriter == nil {
 			activityWriter = cfg.Engine.ActivityWriter()
 		}
@@ -269,12 +285,17 @@ func New(cfg Config) (*CRM, error) {
 			readingState = cfg.Engine.ReadingState()
 		}
 	}
+	if eventRegistry == nil {
+		eventRegistry = behavior.NewSchemaRegistry(behaviorStore, eventSchema)
+	}
 
 	return &CRM{
 		in:             in,
 		behavior:       behaviorStore,
 		journey:        journeyStore,
 		polls:          pollsStore,
+		eventSchema:    eventSchema,
+		eventRegistry:  eventRegistry,
 		activityWriter: activityWriter,
 		readingState:   readingState,
 		scope:          scope,
@@ -327,11 +348,24 @@ func (c *CRM) Handler() http.Handler {
 // strings are never persisted.
 func (c *CRM) BehaviorHandler() http.Handler {
 	opts := []behavior.HandlerOption{behavior.WithLogger(c.log)}
+	if c.eventRegistry != nil {
+		opts = append(opts, behavior.WithEventSchemaRegistry(c.eventRegistry))
+	} else if c.eventSchema != nil {
+		opts = append(opts, behavior.WithEventSchema(c.eventSchema))
+	}
 	if c.activityWriter != nil {
-		opts = append(opts, activity.WithActivityWriter(c.activityWriter))
+		if c.eventRegistry != nil {
+			opts = append(opts, activity.WithActivityWriterRegistry(c.activityWriter, c.eventRegistry))
+		} else {
+			opts = append(opts, activity.WithActivityWriterSchema(c.activityWriter, c.eventSchema))
+		}
 	}
 	if c.readingState != nil {
-		opts = append(opts, activity.WithReadingStateExtractor(c.readingState))
+		if c.eventRegistry != nil {
+			opts = append(opts, activity.WithReadingStateExtractorRegistry(c.readingState, c.eventRegistry))
+		} else {
+			opts = append(opts, activity.WithReadingStateExtractorSchema(c.readingState, c.eventSchema))
+		}
 	}
 	return behavior.Handler(c.behavior, BehaviorIdentify(c.scope, c.trustedProxies), opts...)
 }

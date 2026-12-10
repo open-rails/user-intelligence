@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -705,5 +706,261 @@ func TestListVisitorLinks(t *testing.T) {
 	check(t, err)
 	if len(recent) != 1 || recent[0].Account != activity.SubjectUUID("site-a", bob, nil) {
 		t.Fatalf("ListVisitorLinks(since) = %+v, want only bob", recent)
+	}
+}
+
+func TestEventSchemaPersistence(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	// Empty scope returns non-strict empty rules without error.
+	got, err := s.GetSchema(t.Context(), "site-a")
+	check(t, err)
+	if got.Strict || len(got.Rules) != 0 {
+		t.Fatalf("initial GetSchema = %+v, want strict=false rules=[]", got)
+	}
+
+	// PutSchema upserts custom rules + PropertyMap + Strict flag.
+	saved, err := s.PutSchema(t.Context(), "site-a", behavior.SchemaSpec{
+		Strict: true,
+		Rules: []behavior.EventRule{
+			{
+				Event:               "episode_progress",
+				Signal:              behavior.SignalProgress,
+				Weight:              1.5,
+				ExtractReadingState: true,
+				PropertyMap:         &behavior.PropertyMap{Current: "pos_sec", Furthest: "max_sec", Length: "duration_sec"},
+			},
+			{
+				Event:      "vip_upgrade",
+				Signal:     behavior.SignalConversion,
+				Weight:     5.0,
+				ServerOnly: true,
+			},
+		},
+	})
+	check(t, err)
+	if !saved.Strict || len(saved.Rules) != 2 || saved.Rules[0].Event != "episode_progress" {
+		t.Fatalf("PutSchema returned %+v", saved)
+	}
+
+	// Reload verifies round-trip and scope isolation.
+	reloaded, err := s.GetSchema(t.Context(), "site-a")
+	check(t, err)
+	if !reloaded.Strict || len(reloaded.Rules) != 2 || reloaded.Rules[0].PropertyMap == nil || reloaded.Rules[0].PropertyMap.Length != "duration_sec" {
+		t.Fatalf("reloaded GetSchema = %+v", reloaded)
+	}
+	other, err := s.GetSchema(t.Context(), "site-b")
+	check(t, err)
+	if other.Strict || len(other.Rules) != 0 {
+		t.Fatalf("scope isolation violated: site-b got %+v", other)
+	}
+
+	// Registry backed by Postgres store survives cache invalidation.
+	reg := behavior.NewSchemaRegistry(s, nil)
+	spec, err := reg.UpsertRules(t.Context(), "site-a", behavior.EventRule{
+		Event:   "bookmark_removed",
+		Signal:  behavior.SignalNegative,
+		Exclude: true,
+	})
+	check(t, err)
+	if len(spec.Rules) != 3 {
+		t.Fatalf("UpsertRules len = %d, want 3", len(spec.Rules))
+	}
+	reg.Invalidate("site-a")
+	reloadedSpec, err := reg.GetSpec(t.Context(), "site-a")
+	check(t, err)
+	if !reloadedSpec.Strict || len(reloadedSpec.Rules) != 3 {
+		t.Fatalf("registry reload = %+v", reloadedSpec)
+	}
+}
+
+func TestReadingStateUpsertResurrectionPaginationChangesMergeAndErasure(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	aliceUUID := uuid.MustParse(alice)
+	bobUUID := uuid.MustParse(bob)
+	c1 := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	c2 := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	c3 := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	c4 := uuid.MustParse("44444444-4444-4444-8444-444444444444")
+
+	u32 := func(v uint32) *uint32 { return &v }
+	bptr := func(v bool) *bool { return &v }
+	i16 := func(v int16) *int16 { return &v }
+
+	day1 := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	t1 := day1.Add(10 * time.Hour)
+	t2 := day2.Add(15 * time.Hour)
+
+	// 1. Batched ApplyReadingStates upsert: c1 (complete gallery), c2 (good video), c3 (hide-only NULL last_seen).
+	check(t, s.ApplyReadingStates(t.Context(), "site-a", []activity.ReadingStateDelta{
+		{
+			Scope: "site-a", UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v1",
+			Day: day2, LastSeen: t2, Outcome: activity.OutcomeGood, Furthest: 6, Position: u32(6),
+		},
+		{
+			Scope: "site-a", UserID: aliceUUID, ContentID: c2, ContentKind: "video", VersionID: "enc-1",
+			Day: day1, LastSeen: t1, Outcome: activity.OutcomeGood, Furthest: 40, Position: u32(40),
+		},
+		{
+			Scope: "site-a", UserID: aliceUUID, ContentID: c3, ContentKind: "gallery",
+			Hidden: bptr(true),
+		},
+	}))
+
+	// Second ApplyReadingStates on c1 merges earliest day (day1), max outcome (Complete), max furthest (10),
+	// latest position (8), latest version_id (v2), and leaves hidden=false!
+	now = now.Add(time.Minute)
+	check(t, s.ApplyReadingStates(t.Context(), "site-a", []activity.ReadingStateDelta{
+		{
+			Scope: "site-a", UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v2",
+			Day: day1, LastSeen: t2.Add(time.Minute), Outcome: activity.OutcomeComplete, Furthest: 10, Position: u32(8),
+		},
+	}))
+
+	// 2. ListReadingState keyset pagination across non-NULL and NULLS LAST rows!
+	p1, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{Limit: 2})
+	check(t, err)
+	if len(p1.Items) != 2 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	if p1.Items[0].ContentID != c1.String() || p1.Items[0].Day != "2026-12-08" || p1.Items[0].VersionID != "v2" ||
+		p1.Items[0].Outcome != activity.OutcomeComplete || p1.Items[0].Furthest != 10 || p1.Items[0].Position == nil || *p1.Items[0].Position != 8 {
+		t.Fatalf("merged c1 mismatch: %+v", p1.Items[0])
+	}
+	if p1.Items[1].ContentID != c2.String() {
+		t.Fatalf("page 1[1] = %+v, want c2", p1.Items[1])
+	}
+	p2, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{Limit: 2, Cursor: p1.NextCursor})
+	check(t, err)
+	if len(p2.Items) != 1 || p2.HasMore || p2.Items[0].ContentID != c3.String() || !p2.Items[0].Hidden || p2.Items[0].LastSeen != nil {
+		t.Fatalf("page 2 (NULLS LAST tail) = %+v", p2)
+	}
+
+	// Filters: content_kind, content_id list, hidden, min_outcome.
+	filtered, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{
+		ContentKind: "gallery",
+		ContentIDs:  []string{c1.String(), c3.String()},
+		Hidden:      bptr(false),
+		MinOutcome:  i16(activity.OutcomeComplete),
+	})
+	check(t, err)
+	if len(filtered.Items) != 1 || filtered.Items[0].ContentID != c1.String() {
+		t.Fatalf("filtered ListReadingState = %+v", filtered)
+	}
+
+	// 3. Initial ListReadingStateChanges captures all 3 active rows and returns high-water NextCursor.
+	chg1, err := s.ListReadingStateChanges(t.Context(), "site-a", activity.ListReadingStateChangesOptions{Limit: 2})
+	check(t, err)
+	if len(chg1.Changes) != 2 || !chg1.HasMore || chg1.NextCursor == "" {
+		t.Fatalf("chg1 = %+v", chg1)
+	}
+	chg2, err := s.ListReadingStateChanges(t.Context(), "site-a", activity.ListReadingStateChangesOptions{Cursor: chg1.NextCursor, Limit: 2})
+	check(t, err)
+	if len(chg2.Changes) != 1 || chg2.HasMore || chg2.NextCursor == "" {
+		t.Fatalf("chg2 = %+v", chg2)
+	}
+	// Caught-up poll echoes NextCursor at high-water mark!
+	caughtUp, err := s.ListReadingStateChanges(t.Context(), "site-a", activity.ListReadingStateChangesOptions{Cursor: chg2.NextCursor})
+	check(t, err)
+	if len(caughtUp.Changes) != 0 || caughtUp.HasMore || caughtUp.NextCursor != chg2.NextCursor {
+		t.Fatalf("caughtUp = %+v, want empty with echoed NextCursor=%q", caughtUp, chg2.NextCursor)
+	}
+
+	// 4. DeleteReadingState soft-deletes c1 -> hidden from ListReadingState, visible as tombstone in ListReadingStateChanges!
+	now = now.Add(time.Minute)
+	check(t, s.DeleteReadingState(t.Context(), "site-a", alice, c1.String()))
+	afterDel, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{ContentIDs: []string{c1.String()}})
+	check(t, err)
+	if len(afterDel.Items) != 0 {
+		t.Fatalf("soft-deleted c1 still visible in ListReadingState: %+v", afterDel.Items)
+	}
+	chgDel, err := s.ListReadingStateChanges(t.Context(), "site-a", activity.ListReadingStateChangesOptions{Cursor: caughtUp.NextCursor})
+	check(t, err)
+	if len(chgDel.Changes) != 1 || chgDel.Changes[0].ContentID != c1.String() || chgDel.Changes[0].DeletedAt == nil {
+		t.Fatalf("expected tombstone for c1 in changes, got %+v", chgDel)
+	}
+
+	// 5. Resurrection after soft-delete resets outcome/furthest/position/hidden/day/version_id!
+	now = now.Add(time.Minute)
+	day3 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	check(t, s.ApplyReadingStates(t.Context(), "site-a", []activity.ReadingStateDelta{
+		{
+			Scope: "site-a", UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v3",
+			Day: day3, LastSeen: now, Outcome: activity.OutcomeNeutral, Furthest: 2, Position: u32(2),
+		},
+	}))
+	resurrected, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{ContentIDs: []string{c1.String()}})
+	check(t, err)
+	if len(resurrected.Items) != 1 || resurrected.Items[0].Outcome != activity.OutcomeNeutral ||
+		resurrected.Items[0].Furthest != 2 || resurrected.Items[0].Day != "2026-12-10" ||
+		resurrected.Items[0].VersionID != "v3" || resurrected.Items[0].DeletedAt != nil {
+		t.Fatalf("resurrected c1 did not reset cleanly: %+v", resurrected.Items)
+	}
+
+	// 6. ClearReadingState with content_kind="video" clears only c2; returns count=1.
+	now = now.Add(time.Minute)
+	cleared, err := s.ClearReadingState(t.Context(), "site-a", alice, "video")
+	check(t, err)
+	if cleared != 1 {
+		t.Fatalf("ClearReadingState(video) = %d, want 1", cleared)
+	}
+
+	// 7. Prune removes tombstones older than 30 days while keeping active rows and recent tombstones.
+	pruneNow := now.Add(31 * 24 * time.Hour)
+	_, err = s.Prune(t.Context(), behavior.PruneOptions{Now: pruneNow})
+	check(t, err)
+	var c2Exists bool
+	check(t, pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM `+schema+`.reading_state WHERE scope='site-a' AND user_id=$1 AND content_id=$2)`, alice, c2.String()).Scan(&c2Exists))
+	if c2Exists {
+		t.Fatal("expected 31-day-old tombstone c2 to be physically pruned")
+	}
+
+	// 8. MergeUserTx merges source (bob) into target (alice), resolving conflict on c1 and moving c4!
+	check(t, s.ApplyReadingStates(t.Context(), "site-a", []activity.ReadingStateDelta{
+		{
+			Scope: "site-a", UserID: bobUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v4-bob",
+			Day: day1, LastSeen: now.Add(5 * time.Minute), Outcome: activity.OutcomeComplete, Furthest: 10, Position: u32(10),
+		},
+		{
+			Scope: "site-a", UserID: bobUUID, ContentID: c4, ContentKind: "gallery", VersionID: "v1-c4",
+			Day: day2, LastSeen: now, Outcome: activity.OutcomeGood, Furthest: 4, Position: u32(4),
+		},
+	}))
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.MergeUserTx(t.Context(), tx, "site-a", bob, alice)
+	}))
+	bobAfterMerge, err := s.ListReadingState(t.Context(), "site-a", bob, activity.ListReadingStateOptions{})
+	check(t, err)
+	if len(bobAfterMerge.Items) != 0 {
+		t.Fatalf("expected 0 reading_state rows for bob after MergeUserTx, got %+v", bobAfterMerge.Items)
+	}
+	aliceAfterMerge, err := s.ListReadingState(t.Context(), "site-a", alice, activity.ListReadingStateOptions{ContentIDs: []string{c1.String(), c4.String()}})
+	check(t, err)
+	if len(aliceAfterMerge.Items) != 2 {
+		t.Fatalf("expected c1 + c4 for alice after MergeUserTx, got %+v", aliceAfterMerge.Items)
+	}
+	for _, it := range aliceAfterMerge.Items {
+		if it.ContentID == c1.String() && (it.Outcome != activity.OutcomeComplete || it.VersionID != "v4-bob" || it.Day != "2026-12-08") {
+			t.Fatalf("merged c1 conflict resolution mismatch: %+v", it)
+		}
+	}
+
+	// 9. GDPR EraseUserReturningHashesTx hard-deletes all reading_state rows for alice!
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		_, eerr := s.EraseUserReturningHashesTx(t.Context(), tx, "site-a", alice)
+		return eerr
+	}))
+	var remaining int
+	check(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM `+schema+`.reading_state WHERE scope='site-a' AND user_id=$1`, alice).Scan(&remaining))
+	if remaining != 0 {
+		t.Fatalf("expected 0 reading_state rows after GDPR erasure, got %d", remaining)
 	}
 }

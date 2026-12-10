@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // DefaultMaxBodyBytes is the default HTTP request body bound (1 MiB).
@@ -107,9 +109,13 @@ type Config struct {
 	Schema string
 	// Keys lists the scope-bound API keys authorized to call the server.
 	Keys []APIKey
+	// QueryTokenIssuers optionally lists scope-bound asymmetric JWS/JWKS issuers
+	// (ML-DSA-65 / EdDSA / ES256 / RS256, typ "discovery+jwt") permitted on
+	// /v1/search, /v1/recommend, and /v1/rankings only.
+	QueryTokenIssuers []querytoken.IssuerConfig
 	// QueryTokenKeys optionally lists scope-bound HMAC-SHA256 signing keys for
-	// frontend query tokens (uiqt_...) permitted on /v1/search, /v1/recommend,
-	// and /v1/rankings only.
+	// legacy frontend query tokens (uiqt_...) permitted on /v1/search,
+	// /v1/recommend, and /v1/rankings only.
 	QueryTokenKeys []querytoken.SigningKey
 
 	// Optional explicit store wiring (for custom implementations or unit tests).
@@ -127,11 +133,18 @@ type Config struct {
 	Outreach       OutreachDispatcher
 	ProfileMerger  ProfileMerger
 
-	// Optional ClickHouse activity log + reading_state ETL hooks.
-	ActivityWriter   activity.Writer
-	ActivityEraser   activity.Eraser
-	ReadingStateSink activity.ReadingStateSink
-	ReadingState     *activity.ReadingStateExtractor
+	// Optional declarative event schema & ClickHouse activity log + reading_state ETL hooks.
+	EventSchema          *behavior.Schema
+	EventRegistry        *behavior.SchemaRegistry
+	ActivityWriter       activity.Writer
+	ActivityEraser       activity.Eraser
+	ActivityEvents       activity.EventQueryStore
+	ActivityForget       activity.ForgetStore
+	ReadingStateStore    activity.ReadingStateStore
+	ReadingStateSink     activity.ReadingStateSink
+	ReadingState         *activity.ReadingStateExtractor
+	WebhookDispatcher    *webhook.Dispatcher
+	ReadingStateWebhooks []ReadingStateWebhookConfig
 
 	// Optional Standard Webhooks receivers. Each signing secret binds
 	// cryptographically to a fixed tenant scope; payload scope fields are
@@ -169,9 +182,15 @@ type Server struct {
 	deliverability    DeliverabilityStore
 	outreach          OutreachDispatcher
 	merger            ProfileMerger
+	eventSchema       *behavior.Schema
+	eventRegistry     *behavior.SchemaRegistry
 	activityWriter    activity.Writer
 	activityEraser    activity.Eraser
+	activityEvents    activity.EventQueryStore
+	activityForget    activity.ForgetStore
+	readingStateStore activity.ReadingStateStore
 	readingState      *activity.ReadingStateExtractor
+	rsWebhooks        *readingStateWebhookEmitter
 	pgEraser          *pgAtomicEraser
 	pgMerger          *pgAtomicMerger
 	openrailsWebhooks []compiledWebhookScope
@@ -192,8 +211,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	var queryVerifier *querytoken.Verifier
-	if len(cfg.QueryTokenKeys) > 0 {
-		queryVerifier, err = querytoken.NewVerifier(cfg.QueryTokenKeys...)
+	if len(cfg.QueryTokenIssuers) > 0 || len(cfg.QueryTokenKeys) > 0 {
+		queryVerifier, err = querytoken.NewVerifierWithConfig(querytoken.VerifierConfig{
+			Issuers:  cfg.QueryTokenIssuers,
+			HMACKeys: cfg.QueryTokenKeys,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -225,6 +247,10 @@ func New(cfg Config) (*Server, error) {
 	if queryVerifier != nil {
 		queryVerifier.WithNow(now)
 	}
+	rsEmitter, err := newReadingStateWebhookEmitter(cfg.ReadingStateWebhooks, cfg.WebhookDispatcher, log, now)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		pool:              cfg.Pool,
@@ -244,9 +270,15 @@ func New(cfg Config) (*Server, error) {
 		deliverability:    cfg.Deliverability,
 		outreach:          cfg.Outreach,
 		merger:            cfg.ProfileMerger,
+		eventSchema:       cfg.EventSchema,
+		eventRegistry:     cfg.EventRegistry,
 		activityWriter:    cfg.ActivityWriter,
 		activityEraser:    cfg.ActivityEraser,
+		activityEvents:    cfg.ActivityEvents,
+		activityForget:    cfg.ActivityForget,
+		readingStateStore: cfg.ReadingStateStore,
 		readingState:      cfg.ReadingState,
+		rsWebhooks:        rsEmitter,
 		openrailsWebhooks: orWebhooks,
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -255,13 +287,45 @@ func New(cfg Config) (*Server, error) {
 		now:               now,
 	}
 
-	if s.readingState == nil && cfg.ReadingStateSink != nil {
-		s.readingState = activity.NewReadingStateExtractor(cfg.ReadingStateSink, activity.WithReadingStateLogger(log))
+	if s.activityEvents == nil {
+		if eq, ok := s.activityEraser.(activity.EventQueryStore); ok {
+			s.activityEvents = eq
+		}
+	}
+	if s.activityForget == nil {
+		if fs, ok := s.activityEraser.(activity.ForgetStore); ok {
+			s.activityForget = fs
+		} else if fs, ok := s.activityEvents.(activity.ForgetStore); ok {
+			s.activityForget = fs
+		}
+	}
+	if s.eventSchema == nil {
+		s.eventSchema = behavior.DefaultSchema()
 	}
 	if s.pool != nil {
 		if err := s.initPostgresStores(); err != nil {
 			return nil, err
 		}
+	}
+	if s.readingStateStore == nil {
+		if rsStore, ok := s.behavior.(activity.ReadingStateStore); ok {
+			s.readingStateStore = rsStore
+		}
+	}
+	if s.readingState == nil && (s.readingStateStore != nil || cfg.ReadingStateSink != nil || s.rsWebhooks != nil) {
+		fanout := &readingStateFanoutSink{
+			local:   s.readingStateStore,
+			host:    cfg.ReadingStateSink,
+			emitter: s.rsWebhooks,
+		}
+		s.readingState = activity.NewReadingStateExtractor(fanout, activity.WithReadingStateLogger(log))
+	}
+	if s.eventRegistry == nil {
+		var schemaStore behavior.SchemaStore
+		if ss, ok := s.behavior.(behavior.SchemaStore); ok {
+			schemaStore = ss
+		}
+		s.eventRegistry = behavior.NewSchemaRegistry(schemaStore, s.eventSchema)
 	}
 	if s.pollsAdmin == nil {
 		if admin, ok := s.polls.(polls.AdminStore); ok {
@@ -273,7 +337,7 @@ func New(cfg Config) (*Server, error) {
 		if r, ok := s.behavior.(recommend.BehaviorReader); ok {
 			br = r
 		}
-		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now), recommend.WithEventSchema(s.eventSchema))
 	}
 
 	s.buildMux()
@@ -310,12 +374,22 @@ func (s *Server) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if s.rsWebhooks != nil {
+		if err := s.rsWebhooks.wait(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
 // ReadingState returns the server's configured ReadingStateExtractor, if any.
 func (s *Server) ReadingState() *activity.ReadingStateExtractor {
 	return s.readingState
+}
+
+// ReadingStateStore returns the server's configured ReadingStateStore, if any.
+func (s *Server) ReadingStateStore() activity.ReadingStateStore {
+	return s.readingStateStore
 }
 
 func (s *Server) buildMux() {
@@ -335,9 +409,12 @@ func (s *Server) buildMux() {
 	mux.Handle("DELETE /v1/profiles/{user_id}", s.guard(s.handleDeleteProfile, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/profiles/{user_id}/summary", s.guard(s.handleProfileSummary, RoleService, RoleAdmin))
 
-	// Unified event stream, anonymous identity stitching, and search analytics.
+	// Unified event stream, declarative event schema, anonymous identity stitching, and search analytics.
 	mux.Handle("POST /v1/events", s.guard(s.handleRecordEvents, RoleService, RoleIngest))
 	mux.Handle("GET /v1/events", s.guard(s.handleListEvents, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/events/schema", s.guard(s.handleGetEventSchema, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/events/schema", s.guard(s.handleRegisterEventSchema, RoleAdmin))
+	mux.Handle("PUT /v1/events/schema", s.guard(s.handlePutEventSchema, RoleAdmin))
 	mux.Handle("POST /v1/identify", s.guard(s.handleIdentify, RoleService, RoleIngest))
 	mux.Handle("GET /v1/analytics/search/no-results", s.guard(s.handleSearchNoResults, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/analytics/search/summary", s.guard(s.handleSearchAnalytics, RoleService, RoleAdmin))
@@ -355,6 +432,7 @@ func (s *Server) buildMux() {
 	mux.Handle("POST /v1/rankings", s.guardDiscovery(querytoken.EndpointRankings, s.handleRankings))
 	mux.Handle("POST /v1/recommend", s.guardDiscovery(querytoken.EndpointRecommend, s.handleRecommend))
 	mux.Handle("POST /v1/search", s.guardDiscovery(querytoken.EndpointSearch, s.handleSearch))
+	mux.Handle("POST /v1/similar", s.guardDiscovery(querytoken.EndpointSimilar, s.handleSimilar))
 
 	// Feedback.
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
@@ -407,9 +485,10 @@ func (s *Server) buildMux() {
 	// Deliverability events and suppression ledger.
 	s.registerDeliverabilityRoutes(mux)
 
-	// Outreach dispatch, zero-PII AI outreach context, profile merge & segments.
+	// Outreach dispatch, zero-PII AI outreach context, profile merge, segments & reading_state sync-back.
 	s.registerOutreachRoutes(mux)
 	s.registerSegmentRoutes(mux)
+	s.registerReadingStateRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyError(w, http.StatusNotFound, CodeNotFound, "no such route")
@@ -492,18 +571,20 @@ type discoveryAuth struct {
 type discoveryHandler func(w http.ResponseWriter, r *http.Request, auth discoveryAuth)
 
 // guardDiscovery protects POST /v1/rankings, POST /v1/recommend, and
-// POST /v1/search ONLY. Signed frontend query tokens ("uiqt_...") are verified
-// with per-scope HMAC-SHA256 keys and endpoint allowlists; all other bearer
-// credentials fall back to RoleService / RoleAdmin API keys.
+// POST /v1/search ONLY. Signed frontend query tokens (asymmetric JWS
+// "discovery+jwt" or legacy HMAC "uiqt_...") are verified with scope-bound
+// keys/issuers and endpoint allowlists; all other bearer credentials fall back
+// to RoleService / RoleAdmin API keys (so AuthKit access tokens are rejected
+// with 401).
 func (s *Server) guardDiscovery(endpoint string, next discoveryHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok, hasTok := bearerToken(r)
-		if hasTok && strings.HasPrefix(tok, querytoken.Prefix) {
+		if hasTok && querytoken.IsQueryToken(tok) {
 			if s.queryVerifier == nil {
 				replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "query tokens are not configured")
 				return
 			}
-			claims, err := s.queryVerifier.Verify(tok)
+			claims, err := s.queryVerifier.VerifyContext(r.Context(), tok)
 			if err != nil {
 				msg := "invalid query token"
 				if errors.Is(err, querytoken.ErrExpired) {
@@ -605,6 +686,17 @@ func composeDiscoveryFilter(w http.ResponseWriter, claims *querytoken.Claims, us
 		return nil, false
 	}
 	return composed, true
+}
+
+func enforceTokenSystem(w http.ResponseWriter, claims *querytoken.Claims, bodySystem string) (string, bool) {
+	if claims == nil || claims.System == "" {
+		return bodySystem, true
+	}
+	if raw := strings.TrimSpace(bodySystem); raw != "" && raw != claims.System {
+		replyError(w, http.StatusForbidden, CodeForbidden, "system does not match query token")
+		return "", false
+	}
+	return claims.System, true
 }
 
 func (s *Server) handleNotConfigured(name string) authedHandler {
@@ -769,6 +861,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 }
 
 func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
+	s.dropReadingStateUser(scope, userID)
 	if s.pgEraser != nil {
 		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone, discordUserID)
 	}
@@ -897,16 +990,22 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		return
 	}
 
-	toInput := func(p behaviorEventPayload) (behavior.EventInput, string, error) {
+	sc, err := s.eventSchemaForScope(r.Context(), key.scope)
+	if err != nil {
+		s.internal(w, r, "event_schema", err)
+		return
+	}
+
+	toInput := func(p behaviorEventPayload) (behavior.EventInput, behavior.Event, behavior.EventRule, string, error) {
 		userID := strings.TrimSpace(p.UserID)
 		signedIn := p.SignedIn
 		skipLinkResolve := false
 		if key.role == RoleIngest {
 			if userID != "" && userID != headerUserID {
-				return behavior.EventInput{}, CodeForbidden, errors.New("ingest key may not specify arbitrary user_id in body")
+				return behavior.EventInput{}, behavior.Event{}, behavior.EventRule{}, CodeForbidden, errors.New("ingest key may not specify arbitrary user_id in body")
 			}
 			if strings.TrimSpace(p.CheckoutSessionID) != "" {
-				return behavior.EventInput{}, CodeInvalidRequest, errors.New("checkout_session_id is server-only")
+				return behavior.EventInput{}, behavior.Event{}, behavior.EventRule{}, CodeInvalidRequest, errors.New("checkout_session_id is server-only")
 			}
 			userID = headerUserID
 			signedIn = userID != ""
@@ -947,44 +1046,50 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 			OccurredAt:             p.OccurredAt,
 			SkipVisitorLinkResolve: skipLinkResolve,
 		}
-		if _, err := behavior.Validate(in); err != nil {
-			return behavior.EventInput{}, CodeInvalidRequest, err
+		val, err := behavior.Validate(in)
+		if err != nil {
+			return behavior.EventInput{}, behavior.Event{}, behavior.EventRule{}, CodeInvalidRequest, err
 		}
-		return in, "", nil
+		rule, err := sc.CheckIngest(val.Event, key.role == RoleIngest)
+		if err != nil {
+			if errors.Is(err, behavior.ErrForbidden) {
+				return behavior.EventInput{}, behavior.Event{}, behavior.EventRule{}, CodeForbidden, err
+			}
+			return behavior.EventInput{}, behavior.Event{}, behavior.EventRule{}, CodeInvalidRequest, err
+		}
+		return in, val, rule, "", nil
 	}
 
 	now := s.now().UTC().Truncate(time.Microsecond)
 	var pendingAct []activity.Row
 	var pendingRS []activity.SignedInRow
-	routeActivity := func(in behavior.EventInput) (behavior.Event, bool) {
-		if (s.activityWriter == nil && s.readingState == nil) || !activity.IsContentActivity(in.Event) {
-			return behavior.Event{}, false
-		}
-		val, err := behavior.Validate(in)
-		if err != nil {
+	routeActivity := func(val behavior.Event, rule behavior.EventRule) (behavior.Event, bool) {
+		if s.activityWriter == nil && s.readingState == nil {
 			return behavior.Event{}, false
 		}
 		if val.OccurredAt.IsZero() {
 			val.OccurredAt = now
 		}
-		in.Scope = val.Scope
-		in.UserID = val.UserID
-		in.VisitorHash = val.VisitorHash
-		in.Properties = val.Properties
-		in.OccurredAt = val.OccurredAt
-		row, ok := activity.FromBehaviorEvent(in, val.OccurredAt)
-		if !ok {
-			return behavior.Event{}, false
-		}
-		if s.readingState != nil && val.UserID != "" {
-			if uid, uerr := uuid.Parse(val.UserID); uerr == nil && uid != uuid.Nil {
-				pendingRS = append(pendingRS, activity.SignedInRow{Scope: val.Scope, UserID: uid, Row: row})
-			}
-		}
 		if s.activityWriter != nil {
-			pendingAct = append(pendingAct, row)
 			val.ID = newServerUUID()
+			row, resolved, ok := activity.FromValidatedEventWithSchema(sc, val, val.OccurredAt)
+			if !ok {
+				return behavior.Event{}, false
+			}
+			pendingAct = append(pendingAct, row)
+			if s.readingState != nil && resolved.ExtractReadingState && val.UserID != "" {
+				if uid, uerr := uuid.Parse(val.UserID); uerr == nil && uid != uuid.Nil {
+					pendingRS = append(pendingRS, activity.SignedInRow{Scope: val.Scope, UserID: uid, Row: row})
+				}
+			}
 			return val, true
+		}
+		if s.readingState != nil && rule.ExtractReadingState && val.UserID != "" {
+			if uid, uerr := uuid.Parse(val.UserID); uerr == nil && uid != uuid.Nil {
+				if row, _, ok := activity.FromValidatedEventWithSchema(sc, val, val.OccurredAt); ok {
+					pendingRS = append(pendingRS, activity.SignedInRow{Scope: val.Scope, UserID: uid, Row: row})
+				}
+			}
 		}
 		return behavior.Event{}, false
 	}
@@ -1012,10 +1117,15 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "events exceeds maximum batch size")
 			return
 		}
-		validInputs := make([]behavior.EventInput, 0, len(batchReq.Events))
+		type validItem struct {
+			in   behavior.EventInput
+			val  behavior.Event
+			rule behavior.EventRule
+		}
+		validItems := make([]validItem, 0, len(batchReq.Events))
 		rejected := []client.BatchRejection{}
 		for i, item := range batchReq.Events {
-			in, code, err := toInput(item)
+			in, val, rule, code, err := toInput(item)
 			if err != nil {
 				rejected = append(rejected, client.BatchRejection{
 					Index:   i,
@@ -1024,23 +1134,34 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 				})
 				continue
 			}
-			validInputs = append(validInputs, in)
+			validItems = append(validItems, validItem{in: in, val: val, rule: rule})
 		}
-		if len(validInputs) == 0 {
-			replyBatchAllRejected(w, CodeInvalidRequest, "all events in batch were rejected", rejected)
+		if len(validItems) == 0 {
+			allForbidden := len(rejected) > 0
+			for _, rej := range rejected {
+				if rej.Code != CodeForbidden {
+					allForbidden = false
+					break
+				}
+			}
+			if allForbidden {
+				replyBatchAllRejectedStatus(w, http.StatusForbidden, CodeForbidden, "all events in batch were forbidden", rejected)
+			} else {
+				replyBatchAllRejected(w, CodeInvalidRequest, "all events in batch were rejected", rejected)
+			}
 			return
 		}
 
-		stored := make([]behavior.Event, len(validInputs))
+		stored := make([]behavior.Event, len(validItems))
 		var pgIndices []int
 		var pgInputs []behavior.EventInput
-		for i, in := range validInputs {
-			if ev, routed := routeActivity(in); routed {
+		for i, it := range validItems {
+			if ev, routed := routeActivity(it.val, it.rule); routed {
 				stored[i] = ev
 				continue
 			}
 			pgIndices = append(pgIndices, i)
-			pgInputs = append(pgInputs, in)
+			pgInputs = append(pgInputs, it.in)
 		}
 		if len(pgInputs) > 0 {
 			if s.behavior == nil {
@@ -1071,9 +1192,13 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 	if !decodeStrictJSON(w, raw, &singleReq) {
 		return
 	}
-	in, code, err := toInput(singleReq)
+	in, val, rule, code, err := toInput(singleReq)
 	if err != nil {
-		replyBatchAllRejected(w, code, err.Error(), []client.BatchRejection{{
+		status := http.StatusBadRequest
+		if code == CodeForbidden {
+			status = http.StatusForbidden
+		}
+		replyBatchAllRejectedStatus(w, status, code, err.Error(), []client.BatchRejection{{
 			Index:   0,
 			Code:    code,
 			Message: err.Error(),
@@ -1081,7 +1206,7 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		return
 	}
 	var stored behavior.Event
-	if ev, routed := routeActivity(in); routed {
+	if ev, routed := routeActivity(val, rule); routed {
 		stored = ev
 	} else {
 		if s.behavior == nil {
@@ -1169,8 +1294,99 @@ func (s *Server) handleIdentify(w http.ResponseWriter, r *http.Request, key comp
 	writeJSON(w, http.StatusOK, map[string]int64{"backfilled": backfilled})
 }
 
+func (s *Server) eventSchemaForScope(ctx context.Context, scope string) (*behavior.Schema, error) {
+	if s.eventRegistry != nil {
+		return s.eventRegistry.ForScope(ctx, scope)
+	}
+	if s.eventSchema != nil {
+		return s.eventSchema, nil
+	}
+	return behavior.DefaultSchema(), nil
+}
+
+func (s *Server) listVisitorLinks(ctx context.Context, scope string) ([]activity.Link, error) {
+	if lister, ok := s.behavior.(activity.VisitorLinkLister); ok && lister != nil {
+		return lister.ListVisitorLinks(ctx, scope, time.Time{})
+	}
+	return nil, nil
+}
+
+func (s *Server) handleGetEventSchema(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.eventRegistry == nil {
+		s.handleNotConfigured("event_schema")(w, r, key)
+		return
+	}
+	spec, err := s.eventRegistry.GetSpec(r.Context(), key.scope)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	writeJSON(w, http.StatusOK, spec)
+}
+
+type registerEventSchemaPayload struct {
+	Rules []behavior.EventRule `json:"rules"`
+}
+
+func (s *Server) handleRegisterEventSchema(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.eventRegistry == nil {
+		s.handleNotConfigured("event_schema")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req registerEventSchemaPayload
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	spec, err := s.eventRegistry.UpsertRules(r.Context(), key.scope, req.Rules...)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	writeJSON(w, http.StatusOK, spec)
+}
+
+func (s *Server) handlePutEventSchema(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.eventRegistry == nil {
+		s.handleNotConfigured("event_schema")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var spec behavior.SchemaSpec
+	if !decodeStrictJSON(w, raw, &spec) {
+		return
+	}
+	saved, err := s.eventRegistry.PutSpec(r.Context(), key.scope, spec)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	if saved.Rules == nil {
+		saved.Rules = []behavior.EventRule{}
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, key compiledKey) {
-	if s.behavior == nil {
+	if s.behavior == nil && s.activityEvents == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
 	}
@@ -1216,7 +1432,21 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, key co
 		opts.Limit = n
 	}
 
-	page, err := s.behavior.ListEventsPage(r.Context(), key.scope, opts)
+	var (
+		page behavior.EventPage
+		err  error
+	)
+	if s.activityEvents != nil {
+		var links []activity.Link
+		links, err = s.listVisitorLinks(r.Context(), key.scope)
+		if err != nil {
+			s.failBehavior(w, r, err)
+			return
+		}
+		page, err = s.activityEvents.ListEvents(r.Context(), key.scope, opts, links)
+	} else {
+		page, err = s.behavior.ListEventsPage(r.Context(), key.scope, opts)
+	}
 	if err != nil {
 		s.failBehavior(w, r, err)
 		return
@@ -1228,7 +1458,7 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, key co
 }
 
 func (s *Server) handleProfileSummary(w http.ResponseWriter, r *http.Request, key compiledKey) {
-	if s.behavior == nil {
+	if s.behavior == nil && s.activityEvents == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
 	}
@@ -1258,6 +1488,26 @@ func (s *Server) handleProfileSummary(w http.ResponseWriter, r *http.Request, ke
 			return
 		}
 		limit = n
+	}
+
+	if s.activityEvents != nil {
+		links, lerr := s.listVisitorLinks(r.Context(), key.scope)
+		if lerr != nil {
+			s.failBehavior(w, r, lerr)
+			return
+		}
+		page, perr := s.activityEvents.ListEvents(r.Context(), key.scope, behavior.ListEventsOptions{
+			UserID:        userID,
+			SubjectSystem: system,
+			Events:        kinds,
+			Limit:         behavior.MaxListLimit,
+		}, links)
+		if perr != nil {
+			s.failBehavior(w, r, perr)
+			return
+		}
+		writeJSON(w, http.StatusOK, summarizeUserEvents(key.scope, userID, page.Items, limit))
+		return
 	}
 
 	recent, err := s.behavior.RecentSubjects(r.Context(), key.scope, userID, system, kinds, limit)
@@ -1298,6 +1548,80 @@ func (s *Server) handleProfileSummary(w http.ResponseWriter, r *http.Request, ke
 	})
 }
 
+func summarizeUserEvents(scope, userID string, events []behavior.Event, recentLimit int) behavior.UserSummary {
+	eventCounts := make(map[behavior.Kind]int64)
+	var lastAt *time.Time
+	type subjKey struct {
+		sys, typ, id string
+	}
+	bySubj := make(map[subjKey]*behavior.RecentSubject)
+	for _, ev := range events {
+		eventCounts[ev.Event]++
+		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
+			t := ev.OccurredAt.UTC()
+			lastAt = &t
+		}
+		if ev.Subject == nil {
+			continue
+		}
+		sk := subjKey{sys: ev.Subject.System, typ: ev.Subject.Type, id: ev.Subject.ID}
+		rs, ok := bySubj[sk]
+		if !ok {
+			var lv *float64
+			if ev.Value != nil {
+				v := *ev.Value
+				lv = &v
+			}
+			bySubj[sk] = &behavior.RecentSubject{
+				Subject:        *ev.Subject,
+				LastEvent:      ev.Event,
+				LastValue:      lv,
+				EventCount:     1,
+				LastOccurredAt: ev.OccurredAt.UTC(),
+			}
+			continue
+		}
+		rs.EventCount++
+		if ev.OccurredAt.After(rs.LastOccurredAt) {
+			rs.LastOccurredAt = ev.OccurredAt.UTC()
+			rs.LastEvent = ev.Event
+			if ev.Value != nil {
+				v := *ev.Value
+				rs.LastValue = &v
+			} else {
+				rs.LastValue = nil
+			}
+		}
+	}
+	recent := make([]behavior.RecentSubject, 0, len(bySubj))
+	for _, rs := range bySubj {
+		recent = append(recent, *rs)
+	}
+	sort.Slice(recent, func(i, j int) bool {
+		if !recent[i].LastOccurredAt.Equal(recent[j].LastOccurredAt) {
+			return recent[i].LastOccurredAt.After(recent[j].LastOccurredAt)
+		}
+		if recent[i].Subject.System != recent[j].Subject.System {
+			return recent[i].Subject.System < recent[j].Subject.System
+		}
+		if recent[i].Subject.Type != recent[j].Subject.Type {
+			return recent[i].Subject.Type < recent[j].Subject.Type
+		}
+		return recent[i].Subject.ID < recent[j].Subject.ID
+	})
+	if recentLimit > 0 && len(recent) > recentLimit {
+		recent = recent[:recentLimit]
+	}
+	return behavior.UserSummary{
+		Scope:          scope,
+		UserID:         userID,
+		TotalEvents:    int64(len(events)),
+		EventCounts:    eventCounts,
+		RecentSubjects: recent,
+		LastOccurredAt: lastAt,
+	}
+}
+
 func parseSearchAnalyticsOptions(w http.ResponseWriter, r *http.Request) (behavior.SearchAnalyticsOptions, bool) {
 	q := r.URL.Query()
 	var opts behavior.SearchAnalyticsOptions
@@ -1329,6 +1653,23 @@ func parseSearchAnalyticsOptions(w http.ResponseWriter, r *http.Request) (behavi
 }
 
 func (s *Server) handleSearchNoResults(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.activityEvents != nil {
+		opts, ok := parseSearchAnalyticsOptions(w, r)
+		if !ok {
+			return
+		}
+		summary, err := s.activityEvents.SearchAnalytics(r.Context(), key.scope, opts)
+		if err != nil {
+			s.failBehavior(w, r, err)
+			return
+		}
+		items := summary.TopNoResultQueries
+		if items == nil {
+			items = []behavior.NoResultQuery{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
 	sa, ok := s.behavior.(SearchAnalyticsStore)
 	if !ok || sa == nil {
 		s.handleNotConfigured("search_analytics")(w, r, key)
@@ -1350,6 +1691,22 @@ func (s *Server) handleSearchNoResults(w http.ResponseWriter, r *http.Request, k
 }
 
 func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.activityEvents != nil {
+		opts, ok := parseSearchAnalyticsOptions(w, r)
+		if !ok {
+			return
+		}
+		summary, err := s.activityEvents.SearchAnalytics(r.Context(), key.scope, opts)
+		if err != nil {
+			s.failBehavior(w, r, err)
+			return
+		}
+		if summary.TopNoResultQueries == nil {
+			summary.TopNoResultQueries = []behavior.NoResultQuery{}
+		}
+		writeJSON(w, http.StatusOK, summary)
+		return
+	}
 	sa, ok := s.behavior.(SearchAnalyticsStore)
 	if !ok || sa == nil {
 		s.handleNotConfigured("search_analytics")(w, r, key)
@@ -1371,6 +1728,10 @@ func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, k
 }
 
 func (s *Server) failBehavior(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, behavior.ErrForbidden) {
+		replyError(w, http.StatusForbidden, CodeForbidden, err.Error())
+		return
+	}
 	if errors.Is(err, behavior.ErrInvalid) {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 		return
@@ -1502,8 +1863,12 @@ func (s *Server) failFeedback(w http.ResponseWriter, r *http.Request, err error)
 
 // --- Funnels ---
 
+type savedFunnelGetter interface {
+	GetFunnel(ctx context.Context, scope, slug string) (journey.FunnelDefinition, error)
+}
+
 func (s *Server) handleEvaluateFunnel(w http.ResponseWriter, r *http.Request, key compiledKey) {
-	if s.journeyFun == nil {
+	if s.journeyFun == nil && s.activityEvents == nil {
 		s.handleNotConfigured("journey_funnels")(w, r, key)
 		return
 	}
@@ -1521,7 +1886,55 @@ func (s *Server) handleEvaluateFunnel(w http.ResponseWriter, r *http.Request, ke
 	// Always force authenticated key's bound scope.
 	params.Scope = key.scope
 
-	res, err := s.journeyFun.EvaluateFunnel(r.Context(), params)
+	var (
+		res journey.EvaluatedFunnel
+		err error
+	)
+	if s.activityEvents != nil {
+		var savedSlug, savedName string
+		if params.Slug != "" {
+			if len(params.Steps) > 0 {
+				replyError(w, http.StatusBadRequest, CodeInvalidRequest, "specify either slug or inline steps, not both")
+				return
+			}
+			getter, ok := s.journeyFun.(savedFunnelGetter)
+			if !ok || getter == nil {
+				s.handleNotConfigured("journey_funnels")(w, r, key)
+				return
+			}
+			def, gerr := getter.GetFunnel(r.Context(), key.scope, params.Slug)
+			if gerr != nil {
+				switch {
+				case errors.Is(gerr, journey.ErrNotFound):
+					replyError(w, http.StatusNotFound, CodeNotFound, gerr.Error())
+				case errors.Is(gerr, journey.ErrInvalid):
+					replyError(w, http.StatusBadRequest, CodeInvalidRequest, gerr.Error())
+				default:
+					s.internal(w, r, "journey_funnels", gerr)
+				}
+				return
+			}
+			savedSlug = def.Slug
+			savedName = def.Name
+			params.Slug = ""
+			params.Steps = def.Steps
+			if params.WindowSeconds == 0 {
+				params.WindowSeconds = def.WindowSeconds
+			}
+		}
+		links, lerr := s.listVisitorLinks(r.Context(), key.scope)
+		if lerr != nil {
+			s.internal(w, r, "journey_funnels", lerr)
+			return
+		}
+		res, err = s.activityEvents.EvaluateFunnel(r.Context(), params, links)
+		if err == nil && savedSlug != "" {
+			res.Slug = savedSlug
+			res.Name = savedName
+		}
+	} else {
+		res, err = s.journeyFun.EvaluateFunnel(r.Context(), params)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, journey.ErrNotFound):
@@ -2041,6 +2454,11 @@ func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, auth dis
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2079,6 +2497,11 @@ func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, auth di
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2117,6 +2540,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, auth disco
 	}
 	req.UserID = userID
 	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
 	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
 	if !ok {
 		return
@@ -2130,8 +2558,51 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, auth disco
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
-	if s.activityWriter != nil {
+	if s.activityWriter != nil && strings.TrimSpace(req.Query) != "" {
 		s.activityWriter.Add(auth.scope, buildSearchActivityRow(auth.scope, req, res, s.now().UTC()))
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSimilar(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
+	if s.intelligence == nil {
+		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "intelligence subsystem is not configured")
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req recommend.SimilarQuery
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	userID, anonID, ok := s.enforceDiscoveryIdentity(w, r, auth.claims, req.UserID, req.AnonymousID)
+	if !ok {
+		return
+	}
+	req.UserID = userID
+	req.AnonymousID = anonID
+	sys, ok := enforceTokenSystem(w, auth.claims, req.System)
+	if !ok {
+		return
+	}
+	req.System = sys
+	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
+	if !ok {
+		return
+	}
+	req.Filter = flt
+	res, err := s.intelligence.Similar(r.Context(), auth.scope, req)
+	if err != nil {
+		s.failRecommend(w, r, err)
+		return
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -2156,16 +2627,21 @@ func buildSearchActivityRow(scope string, q recommend.SearchQuery, res recommend
 			results = append(results, id)
 		}
 	}
+	rc := len(res.Items)
 	return activity.Row{
-		Subject:   subject,
-		At:        at,
-		Action:    activity.ActionSearch,
-		Language:  strings.ToLower(strings.TrimSpace(q.Language)),
-		Access:    access,
-		RequestID: activity.RequestUUID(res.RequestID),
-		Surface:   strings.TrimSpace(q.Surface),
-		Query:     strings.TrimSpace(q.Query),
-		Results:   results,
+		Subject:    subject,
+		At:         at,
+		Action:     activity.ActionSearch,
+		Language:   strings.ToLower(strings.TrimSpace(q.Language)),
+		Access:     access,
+		RequestID:  activity.RequestUUID(res.RequestID),
+		Surface:    strings.TrimSpace(q.Surface),
+		Query:      strings.TrimSpace(q.Query),
+		Results:    results,
+		EventID:    newServerUUID(),
+		Event:      string(behavior.KindSearchPerformed),
+		Signal:     string(behavior.SignalSearch),
+		Properties: activity.EncodeEventProperties(nil, activity.EventMeta{ResultCount: &rc}),
 	}
 }
 
@@ -2182,6 +2658,8 @@ func (s *Server) failCatalog(w http.ResponseWriter, r *http.Request, err error) 
 
 func (s *Server) failRecommend(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, recommend.ErrNotFound), errors.Is(err, catalog.ErrNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
 	case errors.Is(err, recommend.ErrInvalid), errors.Is(err, catalog.ErrInvalid), errors.Is(err, behavior.ErrInvalid):
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 	default:
@@ -2250,6 +2728,10 @@ func replyError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func replyBatchAllRejected(w http.ResponseWriter, code, message string, rejected []client.BatchRejection) {
+	replyBatchAllRejectedStatus(w, http.StatusBadRequest, code, message, rejected)
+}
+
+func replyBatchAllRejectedStatus(w http.ResponseWriter, status int, code, message string, rejected []client.BatchRejection) {
 	if rejected == nil {
 		rejected = []client.BatchRejection{}
 	}
@@ -2257,7 +2739,7 @@ func replyBatchAllRejected(w http.ResponseWriter, code, message string, rejected
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
-	writeJSON(w, http.StatusBadRequest, struct {
+	writeJSON(w, status, struct {
 		Error    errBody                 `json:"error"`
 		Accepted int                     `json:"accepted"`
 		Rejected []client.BatchRejection `json:"rejected"`

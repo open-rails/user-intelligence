@@ -8,9 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/activity"
+	"github.com/open-rails/user-intelligence/behavior"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -25,6 +27,7 @@ import (
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // PostgresConfig configures a standalone Server backed automatically by all
@@ -32,17 +35,24 @@ import (
 type PostgresConfig struct {
 	Pool         *pgxpool.Pool
 	Schema         string // default "crm"
-	Keys           []APIKey
-	QueryTokenKeys []querytoken.SigningKey
+	Keys              []APIKey
+	QueryTokenIssuers []querytoken.IssuerConfig
+	QueryTokenKeys    []querytoken.SigningKey
 	AppID          string
 	Intelligence recommend.Engine
 	Outbox            *outbox.Outbox
 	Inbox             *inbox.Inbox
-	ActivityWriter    activity.Writer
-	ActivityEraser    activity.Eraser
-	ReadingStateSink  activity.ReadingStateSink
-	ReadingState      *activity.ReadingStateExtractor
-	OpenRailsWebhooks []OpenRailsWebhookConfig
+	EventSchema       *behavior.Schema
+	EventRegistry     *behavior.SchemaRegistry
+	ActivityWriter       activity.Writer
+	ActivityEraser       activity.Eraser
+	ActivityEvents       activity.EventQueryStore
+	ActivityForget       activity.ForgetStore
+	ReadingStateSink     activity.ReadingStateSink
+	ReadingState         *activity.ReadingStateExtractor
+	WebhookDispatcher    *webhook.Dispatcher
+	ReadingStateWebhooks []ReadingStateWebhookConfig
+	OpenRailsWebhooks    []OpenRailsWebhookConfig
 	AuthKitWebhooks   []AuthKitWebhookConfig
 	WebhookMaxSkew    time.Duration
 	Logger            *slog.Logger
@@ -59,16 +69,23 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 	return New(Config{
 		Pool:           cfg.Pool,
 		Schema:         cfg.Schema,
-		Keys:           cfg.Keys,
-		QueryTokenKeys: cfg.QueryTokenKeys,
+		Keys:              cfg.Keys,
+		QueryTokenIssuers: cfg.QueryTokenIssuers,
+		QueryTokenKeys:    cfg.QueryTokenKeys,
 		Intelligence:   cfg.Intelligence,
 		Outbox:            cfg.Outbox,
 		Inbox:             cfg.Inbox,
-		ActivityWriter:    cfg.ActivityWriter,
-		ActivityEraser:    cfg.ActivityEraser,
-		ReadingStateSink:  cfg.ReadingStateSink,
-		ReadingState:      cfg.ReadingState,
-		OpenRailsWebhooks: cfg.OpenRailsWebhooks,
+		EventSchema:       cfg.EventSchema,
+		EventRegistry:     cfg.EventRegistry,
+		ActivityWriter:       cfg.ActivityWriter,
+		ActivityEraser:       cfg.ActivityEraser,
+		ActivityEvents:       cfg.ActivityEvents,
+		ActivityForget:       cfg.ActivityForget,
+		ReadingStateSink:     cfg.ReadingStateSink,
+		ReadingState:         cfg.ReadingState,
+		WebhookDispatcher:    cfg.WebhookDispatcher,
+		ReadingStateWebhooks: cfg.ReadingStateWebhooks,
+		OpenRailsWebhooks:    cfg.OpenRailsWebhooks,
 		AuthKitWebhooks:   cfg.AuthKitWebhooks,
 		WebhookMaxSkew:    cfg.WebhookMaxSkew,
 		Logger:            cfg.Logger,
@@ -110,16 +127,6 @@ func (s *Server) initPostgresStores() error {
 		return nil
 	}
 
-	if s.profiles == nil {
-		profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now, OnConsentTx: onConsentTx})
-		if err != nil {
-			return fmt.Errorf("server: init profiles store: %w", err)
-		}
-		s.profiles = profPG
-	} else if st, ok := s.profiles.(*profilespg.Store); ok {
-		profPG = st
-	}
-
 	if s.behavior == nil {
 		behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now})
 		if err != nil {
@@ -128,6 +135,36 @@ func (s *Server) initPostgresStores() error {
 		s.behavior = behPG
 	} else if st, ok := s.behavior.(*behaviorpg.Store); ok {
 		behPG = st
+	}
+
+	var segResolver profilespg.SegmentEventResolver
+	var abortEvents outbox.AbortEventChecker
+	var attrQuery outbox.AttributionQuery
+	if s.activityEvents != nil {
+		var lister activity.VisitorLinkLister
+		if l, ok := s.behavior.(activity.VisitorLinkLister); ok && l != nil {
+			lister = l
+		} else if behPG != nil {
+			lister = behPG
+		}
+		segResolver = newActivitySegmentResolver(s.activityEvents, lister)
+		abortEvents = newActivityAbortChecker(s.activityEvents, lister)
+		attrQuery = newActivityAttributionQuery(s.activityEvents, lister)
+	}
+
+	if s.profiles == nil {
+		profPG, err = profilespg.New(s.pool, profilespg.Config{
+			Schema:        s.schema,
+			Now:           s.now,
+			OnConsentTx:   onConsentTx,
+			EventResolver: segResolver,
+		})
+		if err != nil {
+			return fmt.Errorf("server: init profiles store: %w", err)
+		}
+		s.profiles = profPG
+	} else if st, ok := s.profiles.(*profilespg.Store); ok {
+		profPG = st
 	}
 
 	if s.catalog == nil {
@@ -145,7 +182,7 @@ func (s *Server) initPostgresStores() error {
 		} else {
 			br = behPG
 		}
-		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now))
+		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now), recommend.WithEventSchema(s.eventSchema))
 	}
 
 	if s.feedback == nil {
@@ -176,7 +213,12 @@ func (s *Server) initPostgresStores() error {
 	}
 
 	if profPG == nil {
-		if profPG, err = profilespg.New(s.pool, profilespg.Config{Schema: s.schema, Now: s.now, OnConsentTx: onConsentTx}); err != nil {
+		if profPG, err = profilespg.New(s.pool, profilespg.Config{
+			Schema:        s.schema,
+			Now:           s.now,
+			OnConsentTx:   onConsentTx,
+			EventResolver: segResolver,
+		}); err != nil {
 			return err
 		}
 	}
@@ -187,6 +229,8 @@ func (s *Server) initPostgresStores() error {
 			Schema:        s.schema,
 			JourneySchema: s.schema,
 			Profiles:      profPG,
+			AbortEvents:   abortEvents,
+			Attribution:   attrQuery,
 			Logger:        s.log,
 			Now:           s.now,
 		})
@@ -224,6 +268,9 @@ func (s *Server) initPostgresStores() error {
 		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
 			return err
 		}
+	}
+	if s.readingStateStore == nil {
+		s.readingStateStore = behPG
 	}
 	if jrnPG == nil {
 		if jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
@@ -394,5 +441,99 @@ func (e *pgAtomicEraser) eraseUser(ctx context.Context, scope, userID, email, ph
 		}
 
 		return nil
+	})
+}
+
+func newActivitySegmentResolver(eq activity.EventQueryStore, lister activity.VisitorLinkLister) profilespg.SegmentEventResolver {
+	return profilespg.SegmentEventResolverFunc(func(ctx context.Context, scope string, filter profiles.SegmentEventFilter, now time.Time) ([]string, error) {
+		var links []activity.Link
+		if lister != nil {
+			var err error
+			links, err = lister.ListVisitorLinks(ctx, scope, time.Time{})
+			if err != nil {
+				return nil, err
+			}
+		}
+		var since time.Time
+		if filter.WithinSeconds > 0 {
+			since = now.Add(-time.Duration(filter.WithinSeconds) * time.Second)
+		}
+		ids, err := eq.SubjectsMatchingEvent(ctx, activity.SubjectsMatchingEventQuery{
+			Scope:    scope,
+			Event:    behavior.Kind(filter.Event),
+			Since:    since,
+			MinCount: filter.MinCount,
+			Links:    links,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(ids))
+		for i, id := range ids {
+			out[i] = id.String()
+		}
+		return out, nil
+	})
+}
+
+func newActivityAbortChecker(eq activity.EventQueryStore, lister activity.VisitorLinkLister) outbox.AbortEventChecker {
+	return outbox.AbortEventCheckerFunc(func(ctx context.Context, scope, userID string, rule outbox.AbortIfEvent) (bool, error) {
+		acct := activity.SubjectUUID(scope, userID, nil)
+		subjects := make([]uuid.UUID, 0, 4)
+		if acct != uuid.Nil {
+			subjects = append(subjects, acct)
+			if lister != nil {
+				if links, err := lister.ListVisitorLinks(ctx, scope, time.Time{}); err == nil {
+					for _, l := range links {
+						if l.Account == acct && l.Anonymous != uuid.Nil {
+							subjects = append(subjects, l.Anonymous)
+						}
+					}
+				}
+			}
+		}
+		return eq.HasMatchingEvent(ctx, activity.HasMatchingEventQuery{
+			Scope:         scope,
+			UserID:        userID,
+			Subjects:      subjects,
+			Events:        rule.Events,
+			SubjectSystem: rule.SubjectSystem,
+			SubjectType:   rule.SubjectType,
+			SubjectID:     rule.SubjectID,
+			Since:         rule.Since,
+		})
+	})
+}
+
+func newActivityAttributionQuery(eq activity.EventQueryStore, lister activity.VisitorLinkLister) outbox.AttributionQuery {
+	return outbox.AttributionQueryFunc(func(ctx context.Context, req outbox.AttributionRequest) ([]outbox.ConversionEvent, error) {
+		var links []activity.Link
+		if lister != nil {
+			var err error
+			links, err = lister.ListVisitorLinks(ctx, req.Scope, time.Time{})
+			if err != nil {
+				return nil, err
+			}
+		}
+		recs, err := eq.Conversions(ctx, activity.ConversionsQuery{
+			Scope:            req.Scope,
+			Since:            req.Since,
+			Before:           req.Before,
+			ConversionEvents: req.ConversionEvents,
+			Links:            links,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]outbox.ConversionEvent, len(recs))
+		for i, r := range recs {
+			out[i] = outbox.ConversionEvent{
+				UserID:        r.UserID,
+				OccurredAt:    r.OccurredAt,
+				Value:         r.Value,
+				ValueCurrency: r.ValueCurrency,
+			}
+		}
+		return out, nil
 	})
 }
