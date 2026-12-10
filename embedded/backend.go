@@ -564,6 +564,75 @@ func (b *scopedBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.D
 	}, nil
 }
 
+func (b *scopedBackend) UnpublishCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (client.BatchResult, error) {
+	empty := client.BatchResult{Rejected: []client.BatchRejection{}}
+	if b.engine.catalog == nil {
+		return empty, fmt.Errorf("%w: catalog", ErrNotConfigured)
+	}
+	if len(refs) == 0 {
+		return empty, nil
+	}
+	if len(refs) > catalog.MaxBatchSize {
+		return empty, fmt.Errorf("%w: refs exceeds maximum batch size", catalog.ErrInvalid)
+	}
+	validRefs := make([]catalog.DeleteRef, 0, len(refs))
+	rejected := []client.BatchRejection{}
+	for i, ref := range refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    "invalid_request",
+				Message: err.Error(),
+			})
+			continue
+		}
+		validRefs = append(validRefs, v)
+	}
+	if len(validRefs) == 0 {
+		return client.BatchResult{
+			Accepted: 0,
+			Rejected: rejected,
+		}, fmt.Errorf("%w: all refs in batch were rejected", catalog.ErrInvalid)
+	}
+	if lc, ok := b.engine.catalog.(catalog.LifecycleStore); ok {
+		if err := lc.SetActive(ctx, b.scope, false, validRefs...); err != nil {
+			return empty, err
+		}
+	} else if err := b.engine.catalog.Delete(ctx, b.scope, validRefs...); err != nil {
+		return empty, err
+	}
+	return client.BatchResult{
+		Accepted: len(validRefs),
+		Rejected: rejected,
+	}, nil
+}
+
+func (b *scopedBackend) DeleteCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	if b.engine.catalog == nil {
+		return fmt.Errorf("%w: catalog", ErrNotConfigured)
+	}
+	v, err := catalog.ValidateDeleteRef(ref)
+	if err != nil {
+		return err
+	}
+	return b.engine.catalog.Delete(ctx, b.scope, v)
+}
+
+func (b *scopedBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	if b.engine.catalog == nil {
+		return fmt.Errorf("%w: catalog", ErrNotConfigured)
+	}
+	v, err := catalog.ValidateDeleteRef(ref)
+	if err != nil {
+		return err
+	}
+	if lc, ok := b.engine.catalog.(catalog.LifecycleStore); ok {
+		return lc.SetActive(ctx, b.scope, false, v)
+	}
+	return b.engine.catalog.Delete(ctx, b.scope, v)
+}
+
 func (b *scopedBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {
 	if b.engine.recommend == nil {
 		return recommend.RankingsResult{}, fmt.Errorf("%w: intelligence", ErrNotConfigured)

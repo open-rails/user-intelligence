@@ -1566,6 +1566,45 @@ func TestBatchPartialFailureAndCompositeEventCursor(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("all-rejected catalog delete = %d, want 400", resp.StatusCode)
 	}
+
+	// 6. New immediate delete/unpublish routes: RoleIngest forbidden, RoleService allowed.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/catalog/items/delete", map[string]any{"refs": []map[string]any{{"id": "sku_2"}}}},
+		{http.MethodPost, "/v1/catalog/items/unpublish", map[string]any{"refs": []map[string]any{{"id": "sku_2"}}}},
+		{http.MethodDelete, "/v1/catalog/items/contentkit/gallery/sku_2", nil},
+		{http.MethodPost, "/v1/catalog/items/contentkit/gallery/sku_2/unpublish", nil},
+	} {
+		r := doReq(t, tc.method, env.srv.URL+tc.path, testIngestKey, nil, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("ingest %s %s = %d, want 403", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"items": []map[string]any{
+			{"system": "contentkit", "type": "gallery", "id": "sku_2", "title": "Item Two", "active": true},
+			{"system": "contentkit", "type": "gallery", "id": "sku_3", "title": "Item Three", "active": true},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed sku_2/sku_3 = %d", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items/contentkit/gallery/sku_2/unpublish", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("single unpublish = %d, want 204", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items/contentkit/gallery/sku_3", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("single delete = %d, want 204", resp.StatusCode)
+	}
 }
 
 type stubServerActivity struct {

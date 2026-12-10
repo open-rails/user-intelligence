@@ -171,6 +171,9 @@ type Backend interface {
 
 	UpsertCatalogItems(ctx context.Context, items []catalog.Item) (BatchResult, error)
 	DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error)
+	UnpublishCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error)
+	DeleteCatalogItem(ctx context.Context, ref catalog.DeleteRef) error
+	UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
@@ -538,7 +541,7 @@ func (c *Client) UpsertCatalogItems(ctx context.Context, items ...catalog.Item) 
 }
 
 // DeleteCatalogItems deletes one or more catalog items by composite reference
-// via DELETE /v1/catalog/items with per-item partial-failure reporting.
+// via POST /v1/catalog/items/delete with per-item partial-failure reporting.
 func (c *Client) DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (BatchResult, error) {
 	if len(refs) == 0 {
 		return BatchResult{Rejected: []BatchRejection{}}, nil
@@ -548,6 +551,40 @@ func (c *Client) DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteR
 		res.Rejected = []BatchRejection{}
 	}
 	return res, err
+}
+
+// UnpublishCatalogItems marks one or more catalog items inactive (active=false)
+// via POST /v1/catalog/items/unpublish with per-item partial-failure reporting.
+// Backends without LifecycleStore fall back to deleting the referenced items.
+func (c *Client) UnpublishCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (BatchResult, error) {
+	if len(refs) == 0 {
+		return BatchResult{Rejected: []BatchRejection{}}, nil
+	}
+	res, err := c.backend.UnpublishCatalogItems(ctx, refs)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
+}
+
+// DeleteCatalogItem immediately deletes one catalog item by composite reference
+// via DELETE /v1/catalog/items/{system}/{type}/{id}. Idempotent.
+func (c *Client) DeleteCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	v, err := catalog.ValidateDeleteRef(ref)
+	if err != nil {
+		return err
+	}
+	return c.backend.DeleteCatalogItem(ctx, v)
+}
+
+// UnpublishCatalogItem immediately marks one catalog item inactive via
+// POST /v1/catalog/items/{system}/{type}/{id}/unpublish. Idempotent.
+func (c *Client) UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	v, err := catalog.ValidateDeleteRef(ref)
+	if err != nil {
+		return err
+	}
+	return c.backend.UnpublishCatalogItem(ctx, v)
 }
 
 // Rankings returns popular active catalog IDs ranked over query.Window.

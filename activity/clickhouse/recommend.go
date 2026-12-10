@@ -206,6 +206,7 @@ func (r *Recommender) Rankings(ctx context.Context, scope string, q recommend.Ra
 		Language:           q.Language,
 		AllowedAccessTiers: q.AllowedAccessTiers,
 		Country:            q.Country,
+		Filter:             q.Filter,
 		ActiveOnly:         true,
 		Limit:              catalog.MaxListLimit,
 	})
@@ -222,6 +223,7 @@ func (r *Recommender) Rankings(ctx context.Context, scope string, q recommend.Ra
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         toSet(q.ExcludeIDs),
+		filter:             q.Filter,
 	})
 	if len(filtered) == 0 {
 		return recommend.RankingsResult{
@@ -385,6 +387,7 @@ func (r *Recommender) Recommend(ctx context.Context, scope string, q recommend.R
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         toSet(q.ExcludeIDs),
+		filter:             q.Filter,
 	})
 	if len(candidates) == 0 {
 		return recommend.RecommendResult{
@@ -475,6 +478,180 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 	}
 
 	now := r.now().UTC().Truncate(time.Microsecond)
+
+	// Prefer store-native indexed multi-language lexical/fuzzy search when
+	// available (e.g. *catalog/postgres.Store) and fuse with ClickHouse
+	// personal affinity and popularity via RRF.
+	if ls, ok := r.catalog.(catalog.LexicalSearcher); ok && q.Query != "" {
+		candLimit := q.Limit * 4
+		if candLimit < 100 {
+			candLimit = 100
+		}
+		if candLimit > catalog.MaxListLimit {
+			candLimit = catalog.MaxListLimit
+		}
+		hits, err := ls.SearchLexical(ctx, scope, catalog.LexicalSearchQuery{
+			Query:              q.Query,
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         q.ExcludeIDs,
+			Filter:             q.Filter,
+			Limit:              candLimit,
+		})
+		if err != nil {
+			return recommend.SearchResult{}, err
+		}
+
+		fSpec := facetSpec{
+			system:             q.System,
+			itemType:           q.Type,
+			language:           q.Language,
+			tags:               q.Tags,
+			creators:           q.Creators,
+			allowedAccessTiers: q.AllowedAccessTiers,
+			country:            q.Country,
+			excludeIDs:         toSet(q.ExcludeIDs),
+			filter:             q.Filter,
+		}
+		filteredHits := make([]catalog.LexicalSearchHit, 0, len(hits))
+		hitItems := make([]catalog.Item, 0, len(hits))
+		for _, h := range hits {
+			if len(filterItems([]catalog.Item{h.Item}, fSpec)) == 0 {
+				continue
+			}
+			filteredHits = append(filteredHits, h)
+			hitItems = append(hitItems, h.Item)
+		}
+		if len(filteredHits) == 0 {
+			return recommend.SearchResult{
+				RequestID:   newRequestID(),
+				Items:       []recommend.RankedItem{},
+				Model:       ModelSearch,
+				GeneratedAt: now,
+			}, nil
+		}
+
+		valTable, verr := r.loadValues(ctx, scope)
+		if verr != nil {
+			r.log.Warn("user-intelligence: load outcome values for search failed; falling back", "scope", scope, "err", verr)
+			return r.fallbackSearch(ctx, scope, q)
+		}
+
+		var aff chAffinity
+		if q.UserID != "" || q.AnonymousID != "" {
+			subjects, links, lerr := r.resolveActorSubjects(ctx, scope, q.UserID, q.AnonymousID)
+			if lerr != nil {
+				r.log.Warn("user-intelligence: search actor link lookup failed; falling back", "scope", scope, "err", lerr)
+				return r.fallbackSearch(ctx, scope, q)
+			}
+			if len(subjects) > 0 {
+				from := utcDay(now.Add(-r.affinityWindow))
+				to := utcDay(now).AddDate(0, 0, 1)
+				outcomes, oerr := ch.Outcomes(ctx, scope, r.thresholds, subjects, links, from, to)
+				if oerr != nil {
+					r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
+					return r.fallbackSearch(ctx, scope, q)
+				}
+				if len(outcomes) > 0 {
+					allActive, aerr := listAllCatalog(ctx, r.catalog, scope, catalog.ListFilter{
+						System:     q.System,
+						Type:       q.Type,
+						ActiveOnly: true,
+						Limit:      catalog.MaxListLimit,
+					})
+					if aerr != nil {
+						return recommend.SearchResult{}, aerr
+					}
+					byUUID := make(map[uuid.UUID]catalog.Item, len(allActive))
+					for _, it := range allActive {
+						byUUID[activity.ContentUUID(scope, it.Type, it.ID)] = it
+					}
+					aff = buildClickHouseAffinity(outcomes, byUUID, valTable, r.segment)
+				}
+			}
+		}
+
+		popByContent := r.loadPopularityPrior(ctx, ch, scope, q.Language, hitItems, valTable, now)
+
+		type hitSig struct {
+			aff   float64
+			pop   float64
+			opens uint64
+		}
+		sigs := make([]hitSig, len(filteredHits))
+		var affOrder, popOrder []int
+		for i, h := range filteredHits {
+			ts, cs := scoreAffinity(h.Item, aff)
+			sigs[i].aff = ts + cs
+			cid := activity.ContentUUID(scope, h.Item.Type, h.Item.ID).String()
+			if row, ok := popByContent[contentKey{kind: h.Item.Type, id: cid}]; ok && len(row.Score) > 0 {
+				sigs[i].pop = row.Score[0]
+				if len(row.Opens) > 0 {
+					sigs[i].opens = row.Opens[0]
+				}
+			}
+			if sigs[i].aff > 0 {
+				affOrder = append(affOrder, i)
+			}
+			if sigs[i].pop > 0 {
+				popOrder = append(popOrder, i)
+			}
+		}
+		sort.SliceStable(affOrder, func(a, b int) bool { return sigs[affOrder[a]].aff > sigs[affOrder[b]].aff })
+		sort.SliceStable(popOrder, func(a, b int) bool { return sigs[popOrder[a]].pop > sigs[popOrder[b]].pop })
+
+		affRank := make(map[int]int, len(affOrder))
+		for rank, idx := range affOrder {
+			affRank[idx] = rank + 1
+		}
+		popRank := make(map[int]int, len(popOrder))
+		for rank, idx := range popOrder {
+			popRank[idx] = rank + 1
+		}
+
+		const rrfK = 60.0
+		cands := make([]scoredCandidate, 0, len(filteredHits))
+		for i, h := range filteredHits {
+			score := h.Score
+			reason := h.Reason
+			if reason == "" {
+				reason = "keyword_match"
+			}
+			if rank, ok := affRank[i]; ok {
+				score += 0.05 * (rrfK / (rrfK + float64(rank)))
+				if reason == "keyword_match" || reason == "lexical_match" {
+					reason = "keyword_affinity"
+				}
+			} else if sigs[i].aff < 0 {
+				score -= 0.04 * math.Min(1.0, math.Log1p(-sigs[i].aff))
+			}
+			if rank, ok := popRank[i]; ok {
+				score += 0.02 * (rrfK / (rrfK + float64(rank)))
+			}
+			if score < 0.01 {
+				score = 0.01
+			}
+			cands = append(cands, scoredCandidate{
+				item:   h.Item,
+				score:  score,
+				opens:  sigs[i].opens,
+				reason: reason,
+			})
+		}
+		sortCandidates(cands)
+		return recommend.SearchResult{
+			RequestID:   newRequestID(),
+			Items:       toRankedItems(cands, q.Limit),
+			Model:       ModelSearch,
+			GeneratedAt: now,
+		}, nil
+	}
+
 	allActive, err := listAllCatalog(ctx, r.catalog, scope, catalog.ListFilter{
 		System:     q.System,
 		Type:       q.Type,
@@ -524,6 +701,7 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 		allowedAccessTiers: q.AllowedAccessTiers,
 		country:            q.Country,
 		excludeIDs:         toSet(q.ExcludeIDs),
+		filter:             q.Filter,
 	})
 
 	queryLower := strings.ToLower(q.Query)
@@ -650,6 +828,7 @@ func (r *Recommender) coldStartRecommend(ctx context.Context, scope string, q re
 		AllowedAccessTiers: q.AllowedAccessTiers,
 		Country:            q.Country,
 		ExcludeIDs:         q.ExcludeIDs,
+		Filter:             q.Filter,
 		Limit:              q.Limit,
 	})
 	if err == nil && popRes.Model == ModelPopularity && len(popRes.Items) > 0 {
@@ -824,6 +1003,7 @@ type facetSpec struct {
 	allowedAccessTiers []string
 	country            string
 	excludeIDs         map[string]struct{}
+	filter             *catalog.Filter
 }
 
 func filterItems(items []catalog.Item, f facetSpec) []catalog.Item {
@@ -854,6 +1034,9 @@ func filterItems(items []catalog.Item, f facetSpec) []catalog.Item {
 			continue
 		}
 		if f.country != "" && slices.Contains(it.BlockedCountries, f.country) {
+			continue
+		}
+		if f.filter != nil && !f.filter.Matches(it) {
 			continue
 		}
 		out = append(out, it)
@@ -934,12 +1117,17 @@ func toRankedItems(cands []scoredCandidate, limit int) []recommend.RankedItem {
 	}
 	out := make([]recommend.RankedItem, len(cands))
 	for i, c := range cands {
+		var card map[string]any
+		if len(c.item.Card) > 0 {
+			card = catalog.CloneMap(c.item.Card)
+		}
 		out[i] = recommend.RankedItem{
 			System: c.item.System,
 			Type:   c.item.Type,
 			ID:     c.item.ID,
 			Score:  math.Round(c.score*1e6) / 1e6,
 			Reason: c.reason,
+			Card:   card,
 		}
 	}
 	return out
@@ -953,9 +1141,21 @@ func keywordScore(it catalog.Item, queryLower string, tokens []string) float64 {
 	if strings.Contains(titleLower, queryLower) {
 		kwScore += 6.0
 	}
+	for _, alias := range it.Aliases {
+		if strings.Contains(strings.ToLower(alias), queryLower) {
+			kwScore += 5.0
+			break
+		}
+	}
 	for _, tok := range tokens {
 		if strings.Contains(titleLower, tok) {
 			kwScore += 3.0
+		}
+		for _, alias := range it.Aliases {
+			if strings.Contains(strings.ToLower(alias), tok) {
+				kwScore += 2.5
+				break
+			}
 		}
 		if strings.Contains(descLower, tok) {
 			kwScore += 1.0
