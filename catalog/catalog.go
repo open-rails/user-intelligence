@@ -32,7 +32,10 @@ const (
 	MaxTags             = 128
 	MaxCreatorBytes     = 128
 	MaxCreators         = 64
-	MaxLanguageBytes    = 32
+	MaxLanguageBytes    = 16
+	MaxAccessTierBytes  = 64
+	MaxAccessTiers      = 32
+	MaxBlockedCountries = 64
 	MaxMetadataBytes    = 8192
 	MaxBatchSize        = 500
 	DefaultListLimit    = 100
@@ -56,10 +59,12 @@ type Item struct {
 	ID          string         `json:"id"`
 	Title       string         `json:"title"`
 	Description string         `json:"description,omitempty"`
-	Tags        []string       `json:"tags,omitempty"`
-	Creators    []string       `json:"creators,omitempty"`
-	Language    string         `json:"language,omitempty"`
-	PublishedAt *time.Time     `json:"published_at,omitempty"`
+	Tags             []string       `json:"tags,omitempty"`
+	Creators         []string       `json:"creators,omitempty"`
+	Language         string         `json:"language,omitempty"`
+	AccessTiers      []string       `json:"access_tiers,omitempty"`
+	BlockedCountries []string       `json:"blocked_countries,omitempty"`
+	PublishedAt      *time.Time     `json:"published_at,omitempty"`
 	Active      bool           `json:"active"`
 	Metadata    map[string]any `json:"metadata,omitempty"`
 	UpdatedAt   time.Time      `json:"updated_at,omitempty"`
@@ -75,15 +80,20 @@ type DeleteRef struct {
 // ListFilter filters Store.List results within a scope.
 // Tags uses AND semantics (an item must carry all requested tags).
 // Creators uses OR semantics (an item must match at least one requested creator).
+// AllowedAccessTiers, when non-empty, matches items with no access tiers
+// (free/public) OR at least one tier overlapping AllowedAccessTiers.
+// Country, when non-empty, excludes items listing Country in BlockedCountries.
 type ListFilter struct {
-	System     string   `json:"system,omitempty"`
-	Type       string   `json:"type,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	Creators   []string `json:"creators,omitempty"`
-	Language   string   `json:"language,omitempty"`
-	ActiveOnly bool     `json:"active_only,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	Cursor     string   `json:"cursor,omitempty"`
+	System             string   `json:"system,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	Tags               []string `json:"tags,omitempty"`
+	Creators           []string `json:"creators,omitempty"`
+	Language           string   `json:"language,omitempty"`
+	AllowedAccessTiers []string `json:"allowed_access_tiers,omitempty"`
+	Country            string   `json:"country,omitempty"`
+	ActiveOnly         bool     `json:"active_only,omitempty"`
+	Limit              int      `json:"limit,omitempty"`
+	Cursor             string   `json:"cursor,omitempty"`
 }
 
 // ItemPage is one keyset-paginated page of catalog items.
@@ -144,6 +154,49 @@ func validateText(field, v string, required bool, maxBytes int) (string, error) 
 		return "", fmt.Errorf("%w: %s must be <= %d valid UTF-8 bytes without NUL", ErrInvalid, field, maxBytes)
 	}
 	return v, nil
+}
+
+// NormalizeCountry validates an optional ISO-3166-1 alpha-2 country code and
+// returns its uppercase canonical form.
+func NormalizeCountry(country string) (string, error) {
+	country = strings.ToUpper(strings.TrimSpace(country))
+	if country == "" {
+		return "", nil
+	}
+	if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z' {
+		return "", fmt.Errorf("%w: country must be a 2-letter ISO-3166 alpha-2 code", ErrInvalid)
+	}
+	return country, nil
+}
+
+func normalizeCountryList(field string, values []string, maxCount int) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) > maxCount {
+		return nil, fmt.Errorf("%w: %s exceeds %d entries", ErrInvalid, field, maxCount)
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		cc, err := NormalizeCountry(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid %s entry %q", ErrInvalid, field, raw)
+		}
+		if _, dup := seen[cc]; dup {
+			continue
+		}
+		seen[cc] = struct{}{}
+		out = append(out, cc)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func normalizeStringList(field string, values []string, maxCount, maxBytes int) ([]string, error) {
@@ -299,6 +352,12 @@ func ValidateItem(item Item) (Item, error) {
 		return Item{}, err
 	}
 	item.Language = strings.ToLower(lang)
+	if item.AccessTiers, err = normalizeStringList("access_tiers", item.AccessTiers, MaxAccessTiers, MaxAccessTierBytes); err != nil {
+		return Item{}, err
+	}
+	if item.BlockedCountries, err = normalizeCountryList("blocked_countries", item.BlockedCountries, MaxBlockedCountries); err != nil {
+		return Item{}, err
+	}
 	if item.PublishedAt != nil {
 		if item.PublishedAt.IsZero() {
 			return Item{}, fmt.Errorf("%w: published_at must be nonzero when set", ErrInvalid)
@@ -361,6 +420,12 @@ func ValidateListFilter(f ListFilter) (ListFilter, error) {
 		return ListFilter{}, err
 	}
 	f.Language = strings.ToLower(lang)
+	if f.AllowedAccessTiers, err = normalizeStringList("allowed_access_tiers", f.AllowedAccessTiers, MaxAccessTiers, MaxAccessTierBytes); err != nil {
+		return ListFilter{}, err
+	}
+	if f.Country, err = NormalizeCountry(f.Country); err != nil {
+		return ListFilter{}, err
+	}
 	if f.Limit < 0 || f.Limit > MaxListLimit {
 		return ListFilter{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxListLimit)
 	}
@@ -377,7 +442,7 @@ func ValidateListFilter(f ListFilter) (ListFilter, error) {
 // ListFilterFingerprint computes a deterministic SHA-256 fingerprint for a
 // normalized ListFilter so cursors cannot cross filter shapes.
 func ListFilterFingerprint(f ListFilter) string {
-	b, _ := json.Marshal([]any{f.System, f.Type, f.Tags, f.Creators, f.Language, f.ActiveOnly})
+	b, _ := json.Marshal([]any{f.System, f.Type, f.Tags, f.Creators, f.Language, f.AllowedAccessTiers, f.Country, f.ActiveOnly})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 

@@ -36,6 +36,7 @@ const (
 	KindContentCompleted  Kind = "content_completed"
 	KindContentFavorited  Kind = "content_favorited"
 	KindContentReacted    Kind = "content_reacted"
+	KindContentHidden     Kind = "content_hidden"
 	KindSearchPerformed   Kind = "search_performed"
 	KindContentReported   Kind = "content_reported"
 	KindPageViewed        Kind = "page_viewed"

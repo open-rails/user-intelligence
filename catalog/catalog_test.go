@@ -18,9 +18,11 @@ func TestValidateItem(t *testing.T) {
 		Title:       "  Starlight Anthology  ",
 		Description: "  Collection of sci-fi shorts  ",
 		Tags:        []string{" Sci-Fi ", "anime", "SCI-FI", ""},
-		Creators:    []string{"Studio Nova", " studio nova ", "Rin"},
-		Language:    " EN ",
-		PublishedAt: &pub,
+		Creators:         []string{"Studio Nova", " studio nova ", "Rin"},
+		Language:         " EN ",
+		AccessTiers:      []string{" Supporter ", "vip", "VIP"},
+		BlockedCountries: []string{" jp ", "de", "JP"},
+		PublishedAt:      &pub,
 		Active:      true,
 		Metadata:    map[string]any{"pages": 42},
 	}
@@ -40,6 +42,12 @@ func TestValidateItem(t *testing.T) {
 	}
 	if got.Language != "en" {
 		t.Fatalf("Language = %q, want en", got.Language)
+	}
+	if !slices.Equal(got.AccessTiers, []string{"supporter", "vip"}) {
+		t.Fatalf("AccessTiers = %v, want [supporter vip]", got.AccessTiers)
+	}
+	if !slices.Equal(got.BlockedCountries, []string{"JP", "DE"}) {
+		t.Fatalf("BlockedCountries = %v, want [JP DE]", got.BlockedCountries)
 	}
 	if got.PublishedAt == nil || got.PublishedAt.Location() != time.UTC {
 		t.Fatalf("PublishedAt not normalized to UTC: %v", got.PublishedAt)
@@ -73,6 +81,9 @@ func TestValidateItemErrors(t *testing.T) {
 		{name: "empty title", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "  "}},
 		{name: "nul in title", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "bad\x00title"}},
 		{name: "zero published_at", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", PublishedAt: &zero}},
+		{name: "bad language too long", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", Language: strings.Repeat("a", MaxLanguageBytes+1)}},
+		{name: "bad blocked country", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", BlockedCountries: []string{"USA"}}},
+		{name: "too many access tiers", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", AccessTiers: make([]string, MaxAccessTiers+1)}},
 		{name: "oversized metadata", item: Item{System: "contentkit", Type: "gallery", ID: "1", Title: "T", Metadata: map[string]any{"blob": strings.Repeat("x", MaxMetadataBytes+10)}}},
 	}
 	for _, tc := range cases {
@@ -98,12 +109,27 @@ func TestValidateDeleteRefAndListFilter(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for bad system, got %v", err)
 	}
 
-	f, err := ValidateListFilter(ListFilter{Tags: []string{" Action ", "action"}, Language: " JA "})
+	f, err := ValidateListFilter(ListFilter{
+		Tags:               []string{" Action ", "action"},
+		Language:           " JA ",
+		AllowedAccessTiers: []string{" VIP ", "vip"},
+		Country:            " us ",
+	})
 	if err != nil {
 		t.Fatalf("ValidateListFilter: %v", err)
 	}
-	if f.Limit != DefaultListLimit || f.Language != "ja" || !slices.Equal(f.Tags, []string{"action"}) {
+	if f.Limit != DefaultListLimit || f.Language != "ja" || !slices.Equal(f.Tags, []string{"action"}) ||
+		!slices.Equal(f.AllowedAccessTiers, []string{"vip"}) || f.Country != "US" {
 		t.Fatalf("unexpected normalized filter: %+v", f)
+	}
+	if _, err := ValidateListFilter(ListFilter{Country: "USA"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bad country, got %v", err)
+	}
+	if ListFilterFingerprint(ListFilter{Country: "US"}) == ListFilterFingerprint(ListFilter{Country: "JP"}) {
+		t.Fatalf("expected different filter fingerprints for different countries")
+	}
+	if ListFilterFingerprint(ListFilter{AllowedAccessTiers: []string{"vip"}}) == ListFilterFingerprint(ListFilter{}) {
+		t.Fatalf("expected different filter fingerprints for access tiers")
 	}
 	if _, err := ValidateListFilter(ListFilter{Limit: MaxListLimit + 1}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for excessive limit, got %v", err)

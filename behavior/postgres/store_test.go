@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/open-rails/migratekit"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 )
@@ -674,5 +675,35 @@ func TestListEventsPageCompositeCursor(t *testing.T) {
 	}
 	if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
 		t.Fatalf("duplicate event IDs returned across pages: %v", seen)
+	}
+}
+
+func TestListVisitorLinks(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	_, err = s.Identify(t.Context(), "site-a", alice, vtokA)
+	check(t, err)
+	now = now.Add(2 * time.Hour)
+	_, err = s.Identify(t.Context(), "site-a", bob, vtokB)
+	check(t, err)
+
+	links, err := s.ListVisitorLinks(t.Context(), "site-a", time.Time{})
+	check(t, err)
+	if len(links) != 2 {
+		t.Fatalf("ListVisitorLinks(all) = %d, want 2", len(links))
+	}
+	wantAnonA := activity.SubjectUUID("site-a", "", behavior.HashVisitor("site-a", vtokA))
+	wantAcctA := activity.SubjectUUID("site-a", alice, nil)
+	if links[0].Anonymous != wantAnonA || links[0].Account != wantAcctA {
+		t.Fatalf("link[0] = %+v, want anon=%s acct=%s", links[0], wantAnonA, wantAcctA)
+	}
+
+	recent, err := s.ListVisitorLinks(t.Context(), "site-a", now.Add(-time.Hour))
+	check(t, err)
+	if len(recent) != 1 || recent[0].Account != activity.SubjectUUID("site-a", bob, nil) {
+		t.Fatalf("ListVisitorLinks(since) = %+v, want only bob", recent)
 	}
 }

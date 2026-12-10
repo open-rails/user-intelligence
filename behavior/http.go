@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Viewer is who a behavior HTTP request belongs to, as determined by the host.
@@ -53,6 +55,16 @@ const (
 	CodeInternal        = "internal_error"
 )
 
+// EventRouter intercepts validated browser events on POST /events before
+// persistence in the Recorder. All registered routers run in order; if any
+// returns an error the request fails, and if any returns handled=true the
+// event is not written to the Recorder (202 Accepted is still returned).
+//
+// High-volume content activity routers (such as activity.WithActivityWriter
+// and activity.WithReadingStateExtractor) use this hook to divert content
+// activity to ClickHouse while leaving CRM/funnel events in PostgreSQL.
+type EventRouter func(ctx context.Context, in EventInput, validated Event) (handled bool, err error)
+
 // HandlerOption configures Handler.
 type HandlerOption func(*httpHandler)
 
@@ -61,6 +73,25 @@ func WithLogger(log *slog.Logger) HandlerOption {
 	return func(h *httpHandler) {
 		if log != nil {
 			h.log = log
+		}
+	}
+}
+
+// WithNow overrides the clock used for routed events; nil uses time.Now.
+func WithNow(now func() time.Time) HandlerOption {
+	return func(h *httpHandler) {
+		if now != nil {
+			h.now = now
+		}
+	}
+}
+
+// WithEventRouter registers an optional event router invoked on POST /events
+// before writing to the Recorder.
+func WithEventRouter(router EventRouter) HandlerOption {
+	return func(h *httpHandler) {
+		if router != nil {
+			h.routers = append(h.routers, router)
 		}
 	}
 }
@@ -77,7 +108,7 @@ func Handler(store Recorder, identify Identify, opts ...HandlerOption) http.Hand
 	if identify == nil {
 		panic("behavior: Handler needs an Identify function")
 	}
-	h := &httpHandler{store: store, identify: identify, log: slog.Default()}
+	h := &httpHandler{store: store, identify: identify, log: slog.Default(), now: time.Now}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(h)
@@ -96,6 +127,8 @@ type httpHandler struct {
 	store    Recorder
 	identify Identify
 	log      *slog.Logger
+	now      func() time.Time
+	routers  []EventRouter
 }
 
 type eventRequest struct {
@@ -195,7 +228,7 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 		deviceClass = req.DeviceClass
 	}
 	signedIn := v.UserID != ""
-	ev, err := h.store.Record(r.Context(), EventInput{
+	in := EventInput{
 		Scope:                  v.Scope,
 		Event:                  req.Event,
 		UserID:                 v.UserID,
@@ -221,12 +254,48 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 		Affiliate:              req.Affiliate,
 		Properties:             req.Properties,
 		SkipVisitorLinkResolve: !signedIn,
-	})
+	}
+	if len(h.routers) > 0 {
+		validated, err := Validate(in)
+		if err != nil {
+			h.fail(w, r, err)
+			return
+		}
+		if validated.OccurredAt.IsZero() {
+			validated.OccurredAt = h.now().UTC().Truncate(time.Microsecond)
+		}
+		handled := false
+		for _, router := range h.routers {
+			ok, err := router(r.Context(), in, validated)
+			if err != nil {
+				h.fail(w, r, err)
+				return
+			}
+			if ok {
+				handled = true
+			}
+		}
+		if handled {
+			writeJSON(w, http.StatusAccepted, acceptedResponse{
+				ID:         newEventID(),
+				OccurredAt: validated.OccurredAt,
+			})
+			return
+		}
+	}
+	ev, err := h.store.Record(r.Context(), in)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, acceptedResponse{ID: ev.ID, OccurredAt: ev.OccurredAt})
+}
+
+func newEventID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
 }
 
 func (h *httpHandler) identifyVisitor(w http.ResponseWriter, r *http.Request) {
