@@ -109,45 +109,50 @@ func parseBrowseSort(sortMode string) (numericKey string, numericDesc bool, err 
 	return "", false, fmt.Errorf("%w: unsupported browse sort %q", catalog.ErrInvalid, sortMode)
 }
 
-func buildBrowseWhere(scope string, q catalog.BrowseQuery) (string, []any, func(any) string, error) {
-	args := []any{scope}
-	arg := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
-	}
+type sqlArgs struct {
+	values []any
+}
+
+func (a *sqlArgs) add(v any) string {
+	a.values = append(a.values, v)
+	return "$" + strconv.Itoa(len(a.values))
+}
+
+func buildBrowseWhere(scope string, q catalog.BrowseQuery) (string, *sqlArgs, error) {
+	a := &sqlArgs{values: []any{scope}}
 	where := `scope = $1 AND active = true`
 	if q.System != "" {
-		where += ` AND system = ` + arg(q.System)
+		where += ` AND system = ` + a.add(q.System)
 	}
 	if q.Type != "" {
-		where += ` AND kind = ` + arg(q.Type)
+		where += ` AND kind = ` + a.add(q.Type)
 	}
 	if len(q.Tags) > 0 {
-		where += ` AND tags @> ` + arg(q.Tags) + `::text[]`
+		where += ` AND tags @> ` + a.add(q.Tags) + `::text[]`
 	}
 	if len(q.Creators) > 0 {
-		where += ` AND creators && ` + arg(q.Creators) + `::text[]`
+		where += ` AND creators && ` + a.add(q.Creators) + `::text[]`
 	}
 	if q.Language != "" {
-		where += ` AND language = ` + arg(q.Language)
+		where += ` AND language = ` + a.add(q.Language)
 	}
 	if len(q.AllowedAccessTiers) > 0 {
-		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(q.AllowedAccessTiers) + `::text[])`
+		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + a.add(q.AllowedAccessTiers) + `::text[])`
 	}
 	if q.Country != "" {
-		where += ` AND NOT (` + arg(q.Country) + ` = ANY(blocked_countries))`
+		where += ` AND NOT (` + a.add(q.Country) + ` = ANY(blocked_countries))`
 	}
 	if len(q.ExcludeIDs) > 0 {
-		where += ` AND NOT (id = ANY(` + arg(q.ExcludeIDs) + `::text[]))`
+		where += ` AND NOT (id = ANY(` + a.add(q.ExcludeIDs) + `::text[]))`
 	}
 	if q.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(q.Filter, arg)
+		filterSQL, ferr := compileFilterSQL(q.Filter, a.add)
 		if ferr != nil {
-			return "", nil, nil, ferr
+			return "", nil, ferr
 		}
 		where += ` AND ` + filterSQL
 	}
-	return where, args, arg, nil
+	return where, a, nil
 }
 
 func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (string, error) {
@@ -213,7 +218,7 @@ func (s *Store) queryFacetCountsTx(ctx context.Context, tx pgx.Tx, scope string,
 		out[k] = []catalog.FacetCount{}
 	}
 
-	where, args, arg, err := buildBrowseWhere(scope, q)
+	where, args, err := buildBrowseWhere(scope, q)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +235,7 @@ func (s *Store) queryFacetCountsTx(ctx context.Context, tx pgx.Tx, scope string,
 		case "kind":
 			branches = append(branches, `SELECT 'kind'::text AS facet_key, base.kind AS val, COUNT(*)::int AS cnt FROM base WHERE base.kind <> '' GROUP BY base.kind`)
 		default:
-			keyArg := arg(k)
+			keyArg := args.add(k)
 			branches = append(branches,
 				`SELECT `+keyArg+`::text AS facet_key, val, COUNT(*)::int AS cnt FROM base, `+
 					`LATERAL jsonb_array_elements_text(CASE WHEN base.facets ? `+keyArg+` AND jsonb_typeof(base.facets -> `+keyArg+`) = 'array' THEN base.facets -> `+keyArg+` ELSE '[]'::jsonb END) AS val `+
@@ -238,7 +243,7 @@ func (s *Store) queryFacetCountsTx(ctx context.Context, tx pgx.Tx, scope string,
 			)
 		}
 	}
-	maxBucketsArg := arg(catalog.MaxFacetCountBuckets)
+	maxBucketsArg := args.add(catalog.MaxFacetCountBuckets)
 
 	matHint := ""
 	if len(branches) > 1 {
@@ -256,7 +261,7 @@ FROM ranked
 WHERE rn <= ` + maxBucketsArg + `
 ORDER BY facet_key ASC, cnt DESC, val ASC`
 
-	rows, err := tx.Query(ctx, sql, args...)
+	rows, err := tx.Query(ctx, sql, args.values...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: facet counts: %w", err)
 	}
@@ -296,12 +301,12 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	countWhere, countArgs, _, err := buildBrowseWhere(scope, q)
+	countWhere, countArgs, err := buildBrowseWhere(scope, q)
 	if err != nil {
 		return res, err
 	}
 	var total int
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs...).Scan(&total); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
 		return res, fmt.Errorf("catalog: browse count: %w", err)
 	}
 	res.Total = total
@@ -317,19 +322,19 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 	}
 
 	if q.Offset < total {
-		itemWhere, itemArgs, itemArg, err := buildBrowseWhere(scope, q)
+		itemWhere, itemArgs, err := buildBrowseWhere(scope, q)
 		if err != nil {
 			return res, err
 		}
-		orderSQL, err := buildBrowseOrderSQL(q.Sort, q.RandomSeed, itemArg)
+		orderSQL, err := buildBrowseOrderSQL(q.Sort, q.RandomSeed, itemArgs.add)
 		if err != nil {
 			return res, err
 		}
-		limArg := itemArg(q.Limit)
-		offArg := itemArg(q.Offset)
+		limArg := itemArgs.add(q.Limit)
+		offArg := itemArgs.add(q.Offset)
 		rows, err := tx.Query(ctx,
 			`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+itemWhere+` ORDER BY `+orderSQL+` LIMIT `+limArg+` OFFSET `+offArg,
-			itemArgs...,
+			itemArgs.values...,
 		)
 		if err != nil {
 			return res, fmt.Errorf("catalog: browse items: %w", err)
@@ -375,12 +380,12 @@ func (s *Store) CountAndFacets(ctx context.Context, scope string, q catalog.Brow
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	countWhere, countArgs, _, err := buildBrowseWhere(scope, q)
+	countWhere, countArgs, err := buildBrowseWhere(scope, q)
 	if err != nil {
 		return 0, nil, err
 	}
 	var total int
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs...).Scan(&total); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
 		return 0, nil, fmt.Errorf("catalog: count: %w", err)
 	}
 
