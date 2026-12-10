@@ -42,7 +42,7 @@ SELECT ?, domain, language, day, access, toUInt32(count()), ?
 FROM (SELECT if(l.account = ` + zeroUUID + `, a.subject, l.account) AS person, a.domain AS domain, a.language AS language, toDate(a.ts) AS day,
   argMax(a.access, a.ts) AS access
  FROM ` + st.db + `.activity AS a LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
- WHERE a.tenant = ? AND a.ts >= ? AND a.ts < ? AND ` + st.notErased("a.subject") + `
+ WHERE a.tenant = ? AND a.ts >= ? AND a.ts < ? AND a.action IN ('open', 'progress', 'reaction', 'favorite', 'hide', 'search') AND ` + st.notErased("a.subject") + `
  GROUP BY person, domain, language, day)
 GROUP BY domain, language, day, access`
 	if err := st.conn.Exec(ctx, active, scope, gen, scope, from, to, scope); err != nil {

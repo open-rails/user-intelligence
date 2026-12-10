@@ -154,6 +154,9 @@ type Backend interface {
 	RecordEvents(ctx context.Context, events []behavior.EventInput) (EventBatchResult, error)
 	Identify(ctx context.Context, anonymousID, userID string) (int64, error)
 	ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error)
+	GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error)
+	RegisterEventSchema(ctx context.Context, rules []behavior.EventRule) (behavior.SchemaSpec, error)
+	PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error)
 	ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error)
 	SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
 	SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
@@ -336,6 +339,36 @@ func (c *Client) ListEvents(ctx context.Context, opts behavior.ListEventsOptions
 		page.Items = []behavior.Event{}
 	}
 	return page, err
+}
+
+// GetEventSchema loads the scope's declarative event schema via
+// GET /v1/events/schema.
+func (c *Client) GetEventSchema(ctx context.Context) (behavior.SchemaSpec, error) {
+	spec, err := c.backend.GetEventSchema(ctx)
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	return spec, err
+}
+
+// RegisterEventSchema validates and upserts one or more custom EventRules into
+// the scope's declarative event schema via POST /v1/events/schema.
+func (c *Client) RegisterEventSchema(ctx context.Context, rules ...behavior.EventRule) (behavior.SchemaSpec, error) {
+	spec, err := c.backend.RegisterEventSchema(ctx, rules)
+	if spec.Rules == nil {
+		spec.Rules = []behavior.EventRule{}
+	}
+	return spec, err
+}
+
+// PutEventSchema replaces the scope's declarative event schema specification
+// (Strict flag and custom rules) via PUT /v1/events/schema.
+func (c *Client) PutEventSchema(ctx context.Context, spec behavior.SchemaSpec) (behavior.SchemaSpec, error) {
+	out, err := c.backend.PutEventSchema(ctx, spec)
+	if out.Rules == nil {
+		out.Rules = []behavior.EventRule{}
+	}
+	return out, err
 }
 
 // ProfileSummaryOptions filters ProfileSummary.

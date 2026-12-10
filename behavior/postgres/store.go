@@ -42,6 +42,7 @@ type Store struct {
 	pool           *pgxpool.Pool
 	events         string
 	links          string
+	eventSchemas   string
 	unlinkedRetain time.Duration
 	linkedRetain   time.Duration
 	log            *slog.Logger
@@ -83,6 +84,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		pool:           pool,
 		events:         schema + `.behavior_events`,
 		links:          schema + `.behavior_visitor_links`,
+		eventSchemas:   schema + `.behavior_event_schemas`,
 		unlinkedRetain: unlinked,
 		linkedRetain:   linked,
 		log:            log,

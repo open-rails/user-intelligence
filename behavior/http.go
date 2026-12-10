@@ -48,6 +48,7 @@ const (
 // Error codes on the wire: {"error":{"code":…,"message":…}}.
 const (
 	CodeUnauthenticated = "unauthenticated"
+	CodeForbidden       = "forbidden"
 	CodeNotFound        = "not_found"
 	CodeInvalidRequest  = "invalid_request"
 	CodeTooLarge        = "payload_too_large"
@@ -96,6 +97,27 @@ func WithEventRouter(router EventRouter) HandlerOption {
 	}
 }
 
+// WithEventSchema configures the declarative event schema enforced on browser
+// POST /events (rejecting ServerOnly events with 403 forbidden and, when Strict
+// is true, unregistered events with 400 invalid_request). Nil uses DefaultSchema().
+func WithEventSchema(schema *Schema) HandlerOption {
+	return func(h *httpHandler) {
+		if schema != nil {
+			h.schema = schema
+		}
+	}
+}
+
+// WithEventSchemaRegistry configures a per-scope SchemaRegistry enforced on
+// browser POST /events. Takes precedence over WithEventSchema when non-nil.
+func WithEventSchemaRegistry(reg *SchemaRegistry) HandlerOption {
+	return func(h *httpHandler) {
+		if reg != nil {
+			h.schemaReg = reg
+		}
+	}
+}
+
 // Handler serves the customer behavioral event routes relative to where the
 // host mounts it (http.StripPrefix):
 //
@@ -124,11 +146,13 @@ func Handler(store Recorder, identify Identify, opts ...HandlerOption) http.Hand
 }
 
 type httpHandler struct {
-	store    Recorder
-	identify Identify
-	log      *slog.Logger
-	now      func() time.Time
-	routers  []EventRouter
+	store     Recorder
+	identify  Identify
+	log       *slog.Logger
+	now       func() time.Time
+	routers   []EventRouter
+	schema    *Schema
+	schemaReg *SchemaRegistry
 }
 
 type eventRequest struct {
@@ -209,6 +233,15 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "checkout_session_id is server-only")
 		return
 	}
+	sc, err := h.eventSchemaForScope(r.Context(), v.Scope)
+	if err != nil {
+		h.internal(w, r, "event_schema", err)
+		return
+	}
+	if _, err := sc.CheckIngest(req.Event, true); err != nil {
+		h.fail(w, r, err)
+		return
+	}
 	if req.AnonymousID != "" {
 		if _, err := ValidateVisitorToken(req.AnonymousID); err != nil {
 			replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
@@ -261,6 +294,9 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, r, err)
 			return
 		}
+		if validated.ID == "" {
+			validated.ID = newEventID()
+		}
 		if validated.OccurredAt.IsZero() {
 			validated.OccurredAt = h.now().UTC().Truncate(time.Microsecond)
 		}
@@ -277,7 +313,7 @@ func (h *httpHandler) recordEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		if handled {
 			writeJSON(w, http.StatusAccepted, acceptedResponse{
-				ID:         newEventID(),
+				ID:         validated.ID,
 				OccurredAt: validated.OccurredAt,
 			})
 			return
@@ -361,7 +397,21 @@ func decodeStrictJSON(w http.ResponseWriter, raw []byte, dst any) bool {
 	return true
 }
 
+func (h *httpHandler) eventSchemaForScope(ctx context.Context, scope string) (*Schema, error) {
+	if h.schemaReg != nil {
+		return h.schemaReg.ForScope(ctx, scope)
+	}
+	if h.schema != nil {
+		return h.schema, nil
+	}
+	return DefaultSchema(), nil
+}
+
 func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, ErrForbidden) {
+		replyError(w, http.StatusForbidden, CodeForbidden, err.Error())
+		return
+	}
 	if errors.Is(err, ErrInvalid) {
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 		return

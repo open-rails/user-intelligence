@@ -119,27 +119,48 @@ func (s *Store) QuerySegments(ctx context.Context, scope string, q profiles.Segm
 		where += ` AND coalesce((SELECT count(*)::int FROM unnest(p.proactive_send_times) AS ts WHERE ts >= $2::timestamptz), 0) <= ` + arg(*q.MaxProactive30d)
 	}
 	if q.HasEvent != nil {
-		evCond := `e.scope = p.scope AND e.user_id = p.user_id AND e.kind = ` + arg(q.HasEvent.Event)
-		if q.HasEvent.WithinSeconds > 0 {
-			since := now.Add(-time.Duration(q.HasEvent.WithinSeconds) * time.Second)
-			evCond += ` AND e.occurred_at >= ` + arg(since) + `::timestamptz`
-		}
-		if q.HasEvent.MinCount <= 1 {
-			where += ` AND EXISTS (SELECT 1 FROM ` + behaviorTable + ` e WHERE ` + evCond + `)`
+		if s.eventResolver != nil {
+			matchedIDs, rerr := s.eventResolver.SubjectsMatchingEvent(ctx, scope, *q.HasEvent, now)
+			if rerr != nil {
+				return profiles.SegmentPage{}, fmt.Errorf("profiles: resolve segment has_event: %w", rerr)
+			}
+			if len(matchedIDs) == 0 {
+				return profiles.SegmentPage{Items: []profiles.Profile{}}, nil
+			}
+			where += ` AND p.user_id = ANY(` + arg(matchedIDs) + `::uuid[])`
 		} else {
-			where += ` AND (SELECT count(*) FROM ` + behaviorTable + ` e WHERE ` + evCond + `) >= ` + arg(q.HasEvent.MinCount)
+			evCond := `e.scope = p.scope AND e.user_id = p.user_id AND e.kind = ` + arg(q.HasEvent.Event)
+			if q.HasEvent.WithinSeconds > 0 {
+				since := now.Add(-time.Duration(q.HasEvent.WithinSeconds) * time.Second)
+				evCond += ` AND e.occurred_at >= ` + arg(since) + `::timestamptz`
+			}
+			if q.HasEvent.MinCount <= 1 {
+				where += ` AND EXISTS (SELECT 1 FROM ` + behaviorTable + ` e WHERE ` + evCond + `)`
+			} else {
+				where += ` AND (SELECT count(*) FROM ` + behaviorTable + ` e WHERE ` + evCond + `) >= ` + arg(q.HasEvent.MinCount)
+			}
 		}
 	}
 	if q.NotEvent != nil {
-		evCond := `e.scope = p.scope AND e.user_id = p.user_id AND e.kind = ` + arg(q.NotEvent.Event)
-		if q.NotEvent.WithinSeconds > 0 {
-			since := now.Add(-time.Duration(q.NotEvent.WithinSeconds) * time.Second)
-			evCond += ` AND e.occurred_at >= ` + arg(since) + `::timestamptz`
-		}
-		if q.NotEvent.MinCount <= 1 {
-			where += ` AND NOT EXISTS (SELECT 1 FROM ` + behaviorTable + ` e WHERE ` + evCond + `)`
+		if s.eventResolver != nil {
+			matchedIDs, rerr := s.eventResolver.SubjectsMatchingEvent(ctx, scope, *q.NotEvent, now)
+			if rerr != nil {
+				return profiles.SegmentPage{}, fmt.Errorf("profiles: resolve segment not_event: %w", rerr)
+			}
+			if len(matchedIDs) > 0 {
+				where += ` AND NOT (p.user_id = ANY(` + arg(matchedIDs) + `::uuid[]))`
+			}
 		} else {
-			where += ` AND (SELECT count(*) FROM ` + behaviorTable + ` e WHERE ` + evCond + `) < ` + arg(q.NotEvent.MinCount)
+			evCond := `e.scope = p.scope AND e.user_id = p.user_id AND e.kind = ` + arg(q.NotEvent.Event)
+			if q.NotEvent.WithinSeconds > 0 {
+				since := now.Add(-time.Duration(q.NotEvent.WithinSeconds) * time.Second)
+				evCond += ` AND e.occurred_at >= ` + arg(since) + `::timestamptz`
+			}
+			if q.NotEvent.MinCount <= 1 {
+				where += ` AND NOT EXISTS (SELECT 1 FROM ` + behaviorTable + ` e WHERE ` + evCond + `)`
+			} else {
+				where += ` AND (SELECT count(*) FROM ` + behaviorTable + ` e WHERE ` + evCond + `) < ` + arg(q.NotEvent.MinCount)
+			}
 		}
 	}
 	if afterUserID != "" {

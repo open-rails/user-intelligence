@@ -11,10 +11,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/open-rails/migratekit/chmigrate"
 	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
+	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/embedded"
+	"github.com/open-rails/user-intelligence/journey"
+	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/recommend"
 )
 
@@ -834,5 +840,604 @@ func TestIntegration_SubjectExclusionsAndDiscoveryFlags(t *testing.T) {
 	}
 	if len(seenAfter) != 0 || len(hiddenAfter) != 0 {
 		t.Fatalf("expected empty exclusions after erasure, got seen=%v hidden=%v", seenAfter, hiddenAfter)
+	}
+}
+
+func TestIntegration_MigrationUpgrade0001To0002(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+
+	admin, err := Open(Config{
+		Addr:     env.addr,
+		Database: "default",
+		Username: env.user,
+		Password: env.password,
+	})
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	defer admin.Close()
+
+	// 1. Standalone 0001 -> seed v1 row -> MigrateStandalone (applies 0002) -> CheckSchema + v1 row preserved.
+	standaloneDB := uniqueDBName("ui_upg_solo")
+	t.Cleanup(func() {
+		_ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+standaloneDB+" SYNC")
+	})
+	if err := CreateDatabase(ctx, admin, standaloneDB, ""); err != nil {
+		t.Fatalf("CreateDatabase standalone: %v", err)
+	}
+	singleSteps, err := loadMigrations(false)
+	if err != nil {
+		t.Fatalf("loadMigrations(false): %v", err)
+	}
+	for _, stmt := range splitSQL(renderStandaloneSQL(singleSteps[0].Content, standaloneDB, "")) {
+		if err := admin.Exec(ctx, stmt); err != nil {
+			t.Fatalf("apply 0001 standalone: %v", err)
+		}
+	}
+	v1Subj := uuid.New()
+	v1Content := uuid.New()
+	now := utcDay(time.Now()).Add(-12 * time.Hour)
+	if err := admin.Exec(ctx,
+		`INSERT INTO `+standaloneDB+`.activity (tenant, subject, ts, action, content_kind, content_id, domain, language, access, utc_offset, request_id, surface, position, active_ms, furthest, current, length, unit, value, reason, query, results)
+VALUES (?, ?, ?, 'open', 'gallery', ?, 'v1.test', 'en', 'account', 0, '00000000-0000-0000-0000-000000000000', 'home', 0, 0, 0, 0, 0, '', 0, '', '', [])`,
+		"site-v1", v1Subj.String(), now.UTC().Format(tsLayout), v1Content.String(),
+	); err != nil {
+		t.Fatalf("insert v1 row: %v", err)
+	}
+	if err := MigrateStandalone(ctx, admin, standaloneDB, "", false); err != nil {
+		t.Fatalf("MigrateStandalone 0001->0002: %v", err)
+	}
+	if err := CheckSchema(ctx, admin, standaloneDB); err != nil {
+		t.Fatalf("CheckSchema after standalone upgrade: %v", err)
+	}
+	soloConn, err := Open(Config{Addr: env.addr, Database: standaloneDB, Username: env.user, Password: env.password})
+	if err != nil {
+		t.Fatalf("Open soloConn: %v", err)
+	}
+	defer soloConn.Close()
+	soloStore, err := NewStore(soloConn, standaloneDB)
+	if err != nil {
+		t.Fatalf("NewStore solo: %v", err)
+	}
+	v1Page, err := soloStore.ListEvents(ctx, "site-v1", behavior.ListEventsOptions{UserID: v1Subj.String()}, nil)
+	if err != nil || len(v1Page.Items) != 1 || v1Page.Items[0].Event != "open" {
+		t.Fatalf("v1 row after 0002 upgrade = %+v, err=%v", v1Page, err)
+	}
+
+	// 2. Replicated Migrate 0001 -> 0002 via chmigrate Postgres ledger.
+	if env.pgURL != "" {
+		pgPool, err := pgxpool.New(ctx, env.pgURL)
+		if err != nil {
+			t.Fatalf("pgxpool.New: %v", err)
+		}
+		defer pgPool.Close()
+
+		repDB := uniqueDBName("ui_upg_rep")
+		t.Cleanup(func() {
+			dropSQL := "DROP DATABASE IF EXISTS " + repDB
+			if env.cluster != "" {
+				dropSQL += " ON CLUSTER " + env.cluster
+			}
+			dropSQL += " SYNC"
+			_ = admin.Exec(context.Background(), dropSQL)
+		})
+		if err := CreateDatabase(ctx, admin, repDB, env.cluster); err != nil {
+			t.Fatalf("CreateDatabase rep: %v", err)
+		}
+		cfg := Config{
+			Addr:      env.addr,
+			Database:  repDB,
+			Username:  env.user,
+			Password:  env.password,
+			Cluster:   env.cluster,
+			LedgerApp: "ui_upg_" + repDB,
+		}
+		repSteps, err := loadMigrations(cfg.isReplicated())
+		if err != nil {
+			t.Fatalf("loadMigrations(rep): %v", err)
+		}
+		sqlDB := stdlib.OpenDBFromPool(pgPool)
+		defer sqlDB.Close()
+		m := chmigrate.New(&chmigrate.Config{
+			ClientAddr: env.addr,
+			Database:   repDB,
+			Username:   env.user,
+			Password:   env.password,
+			Cluster:    env.cluster,
+			App:        cfg.LedgerApp,
+			PostgresDB: sqlDB,
+		})
+		if err := m.ApplyMigrations(ctx, repSteps[:1]); err != nil {
+			m.Close()
+			t.Fatalf("apply 0001 replicated: %v", err)
+		}
+		m.Close()
+
+		// Now run full Migrate (applies 0002) and verify CheckSchema passes!
+		if err := Migrate(ctx, pgPool, cfg); err != nil {
+			t.Fatalf("Migrate 0001->0002 replicated: %v", err)
+		}
+		if err := CheckSchema(ctx, admin, repDB); err != nil {
+			t.Fatalf("CheckSchema after replicated upgrade: %v", err)
+		}
+	}
+}
+
+func TestIntegration_UnifiedEventsFunnelsSearchConversionsAndAudienceDaily(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+	st, _ := openTestStore(t, env, env.cluster != "")
+
+	scope := "site-unified"
+	day1 := utcDay(time.Now()).AddDate(0, 0, -2)
+	day2 := day1.AddDate(0, 0, 1)
+	t1 := day1.Add(10 * time.Hour)
+	t2 := day2.Add(11 * time.Hour)
+
+	alice := uuid.New()
+	bob := uuid.New()
+	charlie := uuid.New()
+	erasedUser := uuid.New()
+	anonAliceTok := "vis_alice_0123456789abcdef01234567"
+	anonAliceHash := behavior.HashVisitor(scope, anonAliceTok)
+	anonAliceUUID := activity.SubjectUUID(scope, "", anonAliceHash)
+	links := []activity.Link{{Anonymous: anonAliceUUID, Account: alice}}
+
+	contentA := uuid.New()
+	contentB := uuid.New()
+
+	sc, err := behavior.NewSchema(behavior.SchemaSpec{
+		Rules: []behavior.EventRule{
+			{
+				Event:               "lesson_watched",
+				Signal:              behavior.SignalProgress,
+				Completed:           true,
+				ExtractReadingState: true,
+				PropertyMap:         &behavior.PropertyMap{Length: "total_secs", Unit: "unit_kind"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSchema: %v", err)
+	}
+
+	mustRow := func(in behavior.EventInput) activity.Row {
+		t.Helper()
+		in.Scope = scope
+		val, err := behavior.Validate(in)
+		if err != nil {
+			t.Fatalf("Validate(%s): %v", in.Event, err)
+		}
+		row, _, ok := activity.FromValidatedEventWithSchema(sc, val, val.OccurredAt)
+		if !ok {
+			t.Fatalf("FromValidatedEventWithSchema(%s) = false", in.Event)
+		}
+		return row
+	}
+
+	pos1 := 1
+	pos2 := 2
+	rc0 := 0
+	rc3 := 3
+
+	rows := []activity.Row{
+		// Alice: anonymous pricing page -> CTA -> signed-in checkout_paid (with duplicate idempotency_key!)
+		mustRow(behavior.EventInput{
+			Event: behavior.KindPageViewed, AnonymousID: anonAliceTok,
+			Path: "/pricing/pro", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			DeviceClass: behavior.DeviceDesktop, OccurredAt: t1,
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCTAClicked, AnonymousID: anonAliceTok,
+			Path: "/pricing/pro", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			Properties: map[string]any{"cta": "start_pro"}, OccurredAt: t1.Add(5 * time.Minute),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCheckoutPaid, UserID: alice.String(), SignedIn: true,
+			Country: "US", UTMSource: "google", UTMCampaign: "q4", ProductKey: "pro",
+			IdempotencyKey: "ord_alice_1", Value: behavior.Float64(49.50), ValueCurrency: "USD",
+			Properties: map[string]any{"event_type": "subscription_started"}, OccurredAt: t1.Add(15 * time.Minute),
+		}),
+		// Duplicate delivery of same idempotency_key must dedup in Conversions!
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCheckoutPaid, UserID: alice.String(), SignedIn: true,
+			Country: "US", UTMSource: "google", UTMCampaign: "q4", ProductKey: "pro",
+			IdempotencyKey: "ord_alice_1", Value: behavior.Float64(49.50), ValueCurrency: "USD",
+			OccurredAt: t1.Add(15*time.Minute + 2*time.Second),
+		}),
+		// Custom event with PropertyMap + ZSTD properties.
+		mustRow(behavior.EventInput{
+			Event: "lesson_watched", UserID: alice.String(), SignedIn: true,
+			Subject:    &behavior.Subject{System: "lms", Type: "video", ID: contentA.String()},
+			Properties: map[string]any{"domain": "learn.test", "language": "en", "total_secs": 120, "unit_kind": "second", "chapter": "intro"},
+			OccurredAt: t1.Add(20 * time.Minute),
+		}),
+
+		// Bob: enters funnel on day2, clicks CTA, does NOT convert within 1h window (converts 3h later!).
+		mustRow(behavior.EventInput{
+			Event: behavior.KindPageViewed, UserID: bob.String(), SignedIn: true,
+			Path: "/pricing/basic", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			OccurredAt: t2,
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCTAClicked, UserID: bob.String(), SignedIn: true,
+			Path: "/pricing/basic", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			Properties: map[string]any{"cta": "start_pro"}, OccurredAt: t2.Add(10 * time.Minute),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCheckoutPaid, UserID: bob.String(), SignedIn: true,
+			Country: "US", UTMSource: "google", UTMCampaign: "q4", ProductKey: "basic",
+			IdempotencyKey: "ord_bob_1", Value: behavior.Float64(19.00), ValueCurrency: "USD",
+			OccurredAt: t2.Add(3 * time.Hour),
+		}),
+
+		// Charlie: background server-only billing conversion on day1 (NO content activity!) -> must NOT skew audience_daily!
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCommerceSubscriptionRenew, UserID: charlie.String(),
+			Value: behavior.Float64(25.00), ValueCurrency: "USD",
+			Properties: map[string]any{"domain": "learn.test", "language": "en"},
+			OccurredAt: t1.Add(30 * time.Minute),
+		}),
+
+		// Erased user: enters funnel + converts + searches -> must be completely excluded after Erase!
+		mustRow(behavior.EventInput{
+			Event: behavior.KindPageViewed, UserID: erasedUser.String(), SignedIn: true,
+			Path: "/pricing/pro", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			OccurredAt: t1,
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCTAClicked, UserID: erasedUser.String(), SignedIn: true,
+			Path: "/pricing/pro", Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			Properties: map[string]any{"cta": "start_pro"}, OccurredAt: t1.Add(time.Minute),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindCheckoutPaid, UserID: erasedUser.String(), SignedIn: true,
+			Country: "US", UTMSource: "google", UTMCampaign: "q4",
+			Value: behavior.Float64(99.00), ValueCurrency: "USD", OccurredAt: t1.Add(2 * time.Minute),
+		}),
+
+		// Search analytics: 3 searches (1 zero-result, 2 with results; 1 clicked at pos 2, 1 clicked at pos 1).
+		mustRow(behavior.EventInput{
+			Event: behavior.KindSearchPerformed, UserID: alice.String(),
+			RequestID: "req_s_1", ResultCount: &rc3, Surface: "search",
+			Properties: map[string]any{"query": "golang"}, OccurredAt: t1.Add(40 * time.Minute),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindSearchResultClicked, UserID: alice.String(),
+			ItemID: contentB.String(), RequestID: "req_s_1", Position: &pos2, Surface: "search",
+			OccurredAt: t1.Add(40*time.Minute + 5*time.Second),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindSearchPerformed, UserID: bob.String(),
+			RequestID: "req_s_2", ResultCount: &rc3, Surface: "search",
+			Properties: map[string]any{"query": "clickhouse"}, OccurredAt: t1.Add(41 * time.Minute),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindSearchResultClicked, UserID: bob.String(),
+			ItemID: contentA.String(), RequestID: "req_s_2", Position: &pos1, Surface: "search",
+			OccurredAt: t1.Add(41*time.Minute + 3*time.Second),
+		}),
+		mustRow(behavior.EventInput{
+			Event: behavior.KindSearchPerformed, UserID: bob.String(),
+			RequestID: "req_s_3", ResultCount: &rc0, Surface: "search",
+			Properties: map[string]any{"query": "  NoMatchQuery  "}, OccurredAt: t1.Add(42 * time.Minute),
+		}),
+	}
+
+	if n, err := st.Insert(ctx, scope, rows); err != nil || n != len(rows) {
+		t.Fatalf("Insert = (%d, %v), want (%d, nil)", n, err, len(rows))
+	}
+	// Erase erasedUser immediately.
+	if err := st.Erase(ctx, scope, []uuid.UUID{erasedUser}, t2.Add(time.Hour)); err != nil {
+		t.Fatalf("Erase: %v", err)
+	}
+
+	// 1. audience_daily must count ONLY Alice (lesson_watched=progress + search), NOT Charlie (billing conversion)!
+	if err := st.RebuildDay(ctx, scope, activity.DefaultThresholds, day1, links, activity.Audience{}, time.Now().UTC()); err != nil {
+		t.Fatalf("RebuildDay(day1): %v", err)
+	}
+	activeDays, err := st.ActiveDays(ctx, scope, day1, day2)
+	if err != nil {
+		t.Fatalf("ActiveDays: %v", err)
+	}
+	// Alice is active on learn.test (lesson_watched) and '' (search); Bob is active on '' (search).
+	// Charlie only had ActionConversion on learn.test and MUST NOT appear in audience_daily!
+	var totalLearnTest uint64
+	for _, cnt := range activeDays[day1] {
+		totalLearnTest += cnt
+	}
+	// Alice (learn.test + '' = 2 site buckets) + Bob ('' = 1 site bucket) = 3; Charlie would have made it 4!
+	if totalLearnTest != 3 {
+		t.Fatalf("ActiveDays[day1] = %+v (sum=%d), want 3 (billing conversion must not skew audience_daily)", activeDays[day1], totalLearnTest)
+	}
+
+	// 2. ListEvents: keyset pagination, ui_links stitching, _meta stripped back into top-level fields.
+	page1, err := st.ListEvents(ctx, scope, behavior.ListEventsOptions{
+		UserID: alice.String(),
+		Limit:  2,
+	}, links)
+	if err != nil || len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == "" {
+		t.Fatalf("ListEvents page1 = %+v, err=%v", page1, err)
+	}
+	var allAlice []behavior.Event
+	allAlice = append(allAlice, page1.Items...)
+	cur := page1.NextCursor
+	for cur != "" {
+		next, err := st.ListEvents(ctx, scope, behavior.ListEventsOptions{
+			UserID: alice.String(),
+			Limit:  2,
+			Cursor: cur,
+		}, links)
+		if err != nil {
+			t.Fatalf("ListEvents next: %v", err)
+		}
+		allAlice = append(allAlice, next.Items...)
+		cur = next.NextCursor
+	}
+	// Alice has 7 events total (2 anon stitched + 2 checkout_paid + 1 lesson_watched + 1 search + 1 search_result_clicked).
+	if len(allAlice) != 7 {
+		t.Fatalf("stitched ListEvents(alice) = %d items, want 7", len(allAlice))
+	}
+	var foundLesson, foundAnonPage bool
+	for _, ev := range allAlice {
+		if _, leaked := ev.Properties["_meta"]; leaked {
+			t.Fatalf("_meta leaked in ListEvents: %+v", ev.Properties)
+		}
+		if ev.Event == "lesson_watched" && ev.Subject != nil && ev.Subject.System == "lms" && ev.Properties["chapter"] == "intro" {
+			foundLesson = true
+		}
+		if ev.Event == behavior.KindPageViewed && ev.UserID == alice.String() && ev.Path == "/pricing/pro" && ev.Country == "US" && ev.UTMSource == "google" {
+			foundAnonPage = true
+		}
+	}
+	if !foundLesson || !foundAnonPage {
+		t.Fatalf("ListEvents round-trip failed: foundLesson=%v foundAnonPage=%v", foundLesson, foundAnonPage)
+	}
+
+	// 3. EvaluateFunnel: windowFunnel('strict_once') + ui_links + global/step filters + day & hour grain + erasure!
+	funnelRes, err := st.EvaluateFunnel(ctx, journey.EvaluateFunnelParams{
+		Scope:         scope,
+		WindowSeconds: 3600, // 1h window: Alice converts in 15m, Bob converts in 3h (out of window!)
+		From:          day1,
+		To:            day2.AddDate(0, 0, 1),
+		Grain:         "day",
+		Country:       "US",
+		Source:        "google",
+		Campaign:      "q4",
+		Steps: []journey.FunnelStepDef{
+			{Name: "Pricing", Event: "page_viewed", Path: "/pricing*"},
+			{Name: "CTA", Event: "cta_clicked", CTA: "start_pro"},
+			{Name: "Paid", Event: "checkout_paid"},
+		},
+	}, links)
+	if err != nil {
+		t.Fatalf("EvaluateFunnel(day): %v", err)
+	}
+	// Overall: Pricing=2 (alice, bob; erasedUser excluded), CTA=2 (alice, bob), Paid=1 (alice only; bob outside 1h window!).
+	if len(funnelRes.Steps) != 3 || funnelRes.Steps[0].Actors != 2 || funnelRes.Steps[1].Actors != 2 || funnelRes.Steps[2].Actors != 1 {
+		t.Fatalf("EvaluateFunnel overall steps = %+v, want [2, 2, 1]", funnelRes.Steps)
+	}
+	if len(funnelRes.Buckets) != 2 {
+		t.Fatalf("EvaluateFunnel day buckets = %d, want 2: %+v", len(funnelRes.Buckets), funnelRes.Buckets)
+	}
+	if funnelRes.Buckets[0].Steps[0].Actors != 1 || funnelRes.Buckets[0].Steps[2].Actors != 1 {
+		t.Fatalf("day1 bucket = %+v, want [1, 1, 1]", funnelRes.Buckets[0].Steps)
+	}
+	if funnelRes.Buckets[1].Steps[0].Actors != 1 || funnelRes.Buckets[1].Steps[1].Actors != 1 || funnelRes.Buckets[1].Steps[2].Actors != 0 {
+		t.Fatalf("day2 bucket = %+v, want [1, 1, 0]", funnelRes.Buckets[1].Steps)
+	}
+
+	// Hour grain check.
+	hourRes, err := st.EvaluateFunnel(ctx, journey.EvaluateFunnelParams{
+		Scope:         scope,
+		WindowSeconds: 3600,
+		From:          day1,
+		To:            day2.AddDate(0, 0, 1),
+		Grain:         "hour",
+		Steps: []journey.FunnelStepDef{
+			{Name: "Pricing", Event: "page_viewed", Path: "/pricing*"},
+			{Name: "Paid", Event: "checkout_paid"},
+		},
+	}, links)
+	if err != nil || len(hourRes.Buckets) != 2 {
+		t.Fatalf("EvaluateFunnel(hour) buckets=%d err=%v", len(hourRes.Buckets), err)
+	}
+
+	// 4. HasMatchingEvent: fast PK lookup + subject filter + erasure.
+	hasAlice, err := st.HasMatchingEvent(ctx, activity.HasMatchingEventQuery{
+		Scope:         scope,
+		UserID:        alice.String(),
+		Events:        []behavior.Kind{"lesson_watched"},
+		SubjectSystem: "lms",
+		SubjectType:   "video",
+		SubjectID:     contentA.String(),
+		Since:         day1,
+	})
+	if err != nil || !hasAlice {
+		t.Fatalf("HasMatchingEvent(alice lesson_watched) = (%v, %v), want (true, nil)", hasAlice, err)
+	}
+	hasErased, err := st.HasMatchingEvent(ctx, activity.HasMatchingEventQuery{
+		Scope:  scope,
+		UserID: erasedUser.String(),
+		Events: []behavior.Kind{behavior.KindCheckoutPaid},
+		Since:  day1,
+	})
+	if err != nil || hasErased {
+		t.Fatalf("HasMatchingEvent(erasedUser) = (%v, %v), want (false, nil)", hasErased, err)
+	}
+
+	// 5. SubjectsMatchingEvent: ui_links + MinCount + erasure.
+	matchedSubjs, err := st.SubjectsMatchingEvent(ctx, activity.SubjectsMatchingEventQuery{
+		Scope:    scope,
+		Event:    behavior.KindCTAClicked,
+		Since:    day1,
+		MinCount: 1,
+		Links:    links,
+	})
+	if err != nil || len(matchedSubjs) != 2 {
+		t.Fatalf("SubjectsMatchingEvent(cta_clicked) = %v, err=%v, want [alice, bob]", matchedSubjs, err)
+	}
+
+	// 6. Conversions: idempotency dedup (Alice's duplicate ord_alice_1 counted ONCE!), erasedUser excluded!
+	convs, err := st.Conversions(ctx, activity.ConversionsQuery{
+		Scope:            scope,
+		Since:            day1,
+		Before:           day2.AddDate(0, 0, 1),
+		ConversionEvents: []string{"checkout_paid", "commerce.subscription_renewed"},
+		Links:            links,
+	})
+	if err != nil {
+		t.Fatalf("Conversions: %v", err)
+	}
+	// Expect 3 deduplicated conversions: Alice (49.50), Charlie (25.00), Bob (19.00).
+	if len(convs) != 3 {
+		t.Fatalf("Conversions = %+v (len=%d), want 3 deduplicated rows", convs, len(convs))
+	}
+
+	// 7. SearchAnalytics: 3 searches, 1 zero-result ("nomatchquery"), 2 clicked searches (pos 2 & pos 1 -> avg 1.5, MRR (0.5+1.0)/3 = 0.5).
+	sa, err := st.SearchAnalytics(ctx, scope, behavior.SearchAnalyticsOptions{
+		Since: day1,
+		Until: day2,
+	})
+	if err != nil {
+		t.Fatalf("SearchAnalytics: %v", err)
+	}
+	if sa.TotalSearches != 3 || sa.ZeroResultSearches != 1 || sa.AttributedClicks != 2 ||
+		math.Abs(sa.ClickThroughRate-(2.0/3.0)) > 1e-6 ||
+		math.Abs(sa.AverageClickPosition-1.5) > 1e-6 ||
+		math.Abs(sa.MRR-0.5) > 1e-6 ||
+		len(sa.TopNoResultQueries) != 1 || sa.TopNoResultQueries[0].Query != "nomatchquery" {
+		t.Fatalf("unexpected SearchAnalytics: %+v", sa)
+	}
+}
+
+func TestIntegration_EmbeddedUnifiedZeroPostgresBehaviorWritesAndGDPR(t *testing.T) {
+	env := requireClickHouse(t)
+	if env.pgURL == "" {
+		t.Skip("USER_INTELLIGENCE_TEST_URL not set; skipping embedded Postgres+ClickHouse unified test")
+	}
+	ctx := context.Background()
+
+	pgPool, err := pgxpool.New(ctx, env.pgURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pgPool.Close()
+
+	chStore, _ := openTestStore(t, env, env.cluster != "")
+	writer := NewWriter(func() *Store { return chStore }, quietLogger())
+
+	schema := "ui_ch_unif_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	t.Cleanup(func() {
+		_, _ = pgPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	})
+
+	now := utcDay(time.Now()).AddDate(0, 0, -1).Add(14 * time.Hour)
+	eng, err := embedded.New(ctx, embedded.Config{
+		Schema:         schema,
+		Logger:         quietLogger(),
+		Now:            func() time.Time { return now },
+		ActivityWriter: writer,
+		ActivityEraser: chStore, // auto-detects ActivityEvents (EventQueryStore)!
+	}, embedded.Deps{Postgres: pgPool})
+	if err != nil {
+		t.Fatalf("embedded.New: %v", err)
+	}
+	defer eng.Close(context.Background())
+
+	scope := "site-e2e"
+	ui := eng.Scope(scope)
+	alice := uuid.NewString()
+	bob := uuid.NewString()
+
+	for _, uid := range []string{alice, bob} {
+		if _, err := ui.UpsertProfile(ctx, client.ProfileUpsert{
+			UserID: uid,
+			Traits: map[string]any{"cohort": "beta"},
+			Consent: &profiles.Consent{
+				EmailMarketing:    true,
+				ProactiveOutreach: true,
+			},
+		}); err != nil {
+			t.Fatalf("UpsertProfile(%s): %v", uid, err)
+		}
+	}
+
+	// Register custom rule via client SDK (persisted to PG behavior_event_schemas!).
+	if _, err := ui.RegisterEventSchema(ctx, behavior.EventRule{
+		Event:  "custom_milestone",
+		Signal: behavior.SignalPositive,
+		Weight: 3.0,
+	}); err != nil {
+		t.Fatalf("RegisterEventSchema: %v", err)
+	}
+
+	// Record funnel + commerce + custom events through embedded client -> 100% ClickHouse, ZERO PG behavior_events!
+	if _, err := ui.RecordEvents(ctx,
+		behavior.EventInput{Event: behavior.KindCTAClicked, UserID: alice, Path: "/pricing", OccurredAt: now.Add(-10 * time.Minute)},
+		behavior.EventInput{Event: "custom_milestone", UserID: alice, OccurredAt: now.Add(-5 * time.Minute)},
+		behavior.EventInput{Event: behavior.KindCheckoutPaid, UserID: alice, Value: behavior.Float64(39.0), ValueCurrency: "USD", OccurredAt: now.Add(-2 * time.Minute)},
+		behavior.EventInput{Event: behavior.KindCTAClicked, UserID: bob, Path: "/pricing", OccurredAt: now.Add(-8 * time.Minute)},
+	); err != nil {
+		t.Fatalf("RecordEvents: %v", err)
+	}
+	if err := writer.Flush(ctx); err != nil {
+		t.Fatalf("writer.Flush: %v", err)
+	}
+
+	// Prove ZERO rows in PostgreSQL behavior_events!
+	var pgBehaviorCount int64
+	if err := pgPool.QueryRow(ctx, `SELECT count(*) FROM `+schema+`.behavior_events WHERE scope=$1`, scope).Scan(&pgBehaviorCount); err != nil {
+		t.Fatalf("count pg behavior_events: %v", err)
+	}
+	if pgBehaviorCount != 0 {
+		t.Fatalf("expected 0 rows in PG behavior_events when ClickHouse attached, got %d", pgBehaviorCount)
+	}
+
+	// QuerySegments resolves HasEvent/NotEvent via ClickHouse EventResolver!
+	segPage, err := ui.QuerySegments(ctx, profiles.SegmentQuery{
+		HasEvent: &profiles.SegmentEventFilter{Event: "cta_clicked", WithinSeconds: 3600},
+		NotEvent: &profiles.SegmentEventFilter{Event: "checkout_paid", WithinSeconds: 3600},
+	})
+	if err != nil {
+		t.Fatalf("QuerySegments: %v", err)
+	}
+	if len(segPage.Items) != 1 || segPage.Items[0].UserID != bob {
+		t.Fatalf("QuerySegments = %+v, want only bob", segPage.Items)
+	}
+
+	// Outbox Dispatch aborts Alice via ClickHouse abort_if_event!
+	dispRes, err := eng.Outbox().Dispatch(ctx, scope, outbox.DispatchRequest{
+		ID:             "abort-ch-1",
+		UserID:         alice,
+		Channel:        outbox.ChannelInbox,
+		Category:       "recovery.cart",
+		Classification: outbox.ClassificationOutreach,
+		Title:          "Still thinking?",
+		Guardrails: &outbox.GuardrailPolicy{
+			AbortIfEvent: &outbox.AbortIfEvent{
+				Events: []behavior.Kind{behavior.KindCheckoutPaid},
+				Since:  now.Add(-time.Hour),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Outbox.Dispatch: %v", err)
+	}
+	if dispRes.Decision != outbox.DecisionAborted {
+		t.Fatalf("Outbox.Dispatch(alice) = %+v, want DecisionAborted via ClickHouse", dispRes)
+	}
+
+	// Atomic GDPR EraseUser erases Alice's custom/funnel/commerce events from ClickHouse reads immediately!
+	if err := ui.EraseUser(ctx, alice); err != nil {
+		t.Fatalf("EraseUser(alice): %v", err)
+	}
+	aliceEvents, err := ui.ListEvents(ctx, behavior.ListEventsOptions{UserID: alice})
+	if err != nil {
+		t.Fatalf("ListEvents(alice after erase): %v", err)
+	}
+	if len(aliceEvents.Items) != 0 {
+		t.Fatalf("expected 0 ClickHouse events for erased Alice, got %+v", aliceEvents.Items)
 	}
 }

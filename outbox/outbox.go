@@ -113,6 +113,13 @@ type Config struct {
 	// journey_events used by Summary for re-subscribe / recovery conversion
 	// attribution unless overridden per call.
 	JourneySchema string
+	// AbortEvents optionally evaluates AbortIfEvent guardrails against an
+	// external event store (such as ClickHouse activity) instead of PostgreSQL
+	// behavior_events. When nil, Dispatch and Process fall back to PostgreSQL.
+	AbortEvents AbortEventChecker
+	// Attribution optionally supplies default conversion events for Summary
+	// (such as from ClickHouse activity) when SummaryOptions.Attribution is nil.
+	Attribution AttributionQuery
 }
 
 // Outbox is a configured outbox, safe for concurrent use.

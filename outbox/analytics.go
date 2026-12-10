@@ -309,6 +309,11 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 	WHERE ` + where + `
 )`
 
+	attrQuery := opts.Attribution
+	if attrQuery == nil {
+		attrQuery = o.cfg.Attribution
+	}
+
 	var (
 		attrCTEs  string
 		convUsers []string
@@ -317,7 +322,7 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		convCurrs []string
 	)
 	switch {
-	case opts.Attribution != nil:
+	case attrQuery != nil:
 		out.AttributionEnabled = true
 		req := AttributionRequest{
 			Scope:            o.cfg.Scope,
@@ -329,7 +334,7 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		if out.Before != nil {
 			req.Before = out.Before.Add(window)
 		}
-		events, err := opts.Attribution.Conversions(ctx, req)
+		events, err := attrQuery.Conversions(ctx, req)
 		if err != nil {
 			return Analytics{}, fmt.Errorf("outbox: attribution query: %w", err)
 		}
@@ -646,7 +651,7 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 	if totalHoldoutUsers > 0 && out.AttributionEnabled {
 		hConverted, hRev, herr := o.computeHoldoutAttribution(
 			ctx, out.Since, out.Before, ch, cat, expKey, window,
-			opts.Attribution != nil, eventsTable, convEvents,
+			attrQuery != nil, eventsTable, convEvents,
 			convUsers, convTimes, convVals, convCurrs,
 		)
 		if herr != nil {
