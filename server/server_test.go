@@ -24,6 +24,7 @@ import (
 	"github.com/open-rails/user-intelligence/journey"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
 )
 
@@ -1566,6 +1567,45 @@ func TestBatchPartialFailureAndCompositeEventCursor(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("all-rejected catalog delete = %d, want 400", resp.StatusCode)
 	}
+
+	// 6. New immediate delete/unpublish routes: RoleIngest forbidden, RoleService allowed.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/catalog/items/delete", map[string]any{"refs": []map[string]any{{"id": "sku_2"}}}},
+		{http.MethodPost, "/v1/catalog/items/unpublish", map[string]any{"refs": []map[string]any{{"id": "sku_2"}}}},
+		{http.MethodDelete, "/v1/catalog/items/contentkit/gallery/sku_2", nil},
+		{http.MethodPost, "/v1/catalog/items/contentkit/gallery/sku_2/unpublish", nil},
+	} {
+		r := doReq(t, tc.method, env.srv.URL+tc.path, testIngestKey, nil, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("ingest %s %s = %d, want 403", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"items": []map[string]any{
+			{"system": "contentkit", "type": "gallery", "id": "sku_2", "title": "Item Two", "active": true},
+			{"system": "contentkit", "type": "gallery", "id": "sku_3", "title": "Item Three", "active": true},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed sku_2/sku_3 = %d", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodPost, env.srv.URL+"/v1/catalog/items/contentkit/gallery/sku_2/unpublish", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("single unpublish = %d, want 204", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodDelete, env.srv.URL+"/v1/catalog/items/contentkit/gallery/sku_3", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("single delete = %d, want 204", resp.StatusCode)
+	}
 }
 
 type stubServerActivity struct {
@@ -1662,5 +1702,220 @@ func TestServerActivityRoutingAndFailClosedErasure(t *testing.T) {
 	wantAcct := activity.SubjectUUID(testScopeA, testUserAlice, nil)
 	if !slices.Contains(act.erased, wantAcct) {
 		t.Fatalf("erased subjects = %v, want %s", act.erased, wantAcct)
+	}
+}
+
+func TestServerQueryTokenAuthNonBypassableForcedFiltersAndIdentityLocking(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalogStore()
+	beh := newMemBehaviorStore()
+	prof := newMemProfileStore()
+
+	keyA := querytoken.SigningKey{Scope: testScopeA, Secret: []byte("server-test-query-secret-alpha-012345"), Name: "v1"}
+	keyB := querytoken.SigningKey{Scope: testScopeB, Secret: []byte("server-test-query-secret-beta--012345"), Name: "v1"}
+
+	srv, err := New(Config{
+		Keys: []APIKey{
+			{Scope: testScopeA, Secret: testSvcKey, Role: RoleService},
+			{Scope: testScopeA, Secret: testIngestKey, Role: RoleIngest},
+		},
+		QueryTokenKeys: []querytoken.SigningKey{keyA, keyB},
+		Profiles:       prof,
+		Behavior:       beh,
+		Catalog:        cat,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Seed 4 items: all_ages + r18, plus seen and hidden items for Alice.
+	if err := cat.Upsert(t.Context(), testScopeA,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_safe_1", Title: "Starlight Safe One",
+			Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"all_ages"}},
+			Card: map[string]any{"slug": "safe-1"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_safe_seen", Title: "Starlight Safe Seen",
+			Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"all_ages"}},
+			Card: map[string]any{"slug": "safe-seen"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_safe_hidden", Title: "Starlight Safe Hidden",
+			Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"all_ages"}},
+			Card: map[string]any{"slug": "safe-hidden"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g_r18", Title: "Starlight Restricted",
+			Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"r18"}},
+			Card: map[string]any{"slug": "r18"}, Active: true,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beh.Record(t.Context(), behavior.EventInput{
+		Scope: testScopeA, Event: behavior.KindContentViewed, UserID: testUserAlice,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_safe_seen"}, OccurredAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beh.Record(t.Context(), behavior.EventInput{
+		Scope: testScopeA, Event: behavior.KindContentHidden, UserID: testUserAlice,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_safe_hidden"},
+		Value:   behavior.Float64(1), OccurredAt: now.Add(-30 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	signerA, err := querytoken.NewSigner(keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerA.WithNow(func() time.Time { return now })
+
+	aliceAnon := "alice_anon_token_0123456789abcdef"
+	tok, err := signerA.Sign(querytoken.Claims{
+		UserID:        testUserAlice,
+		AnonymousID:   aliceAnon,
+		ForcedFilters: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-discovery endpoints MUST reject query tokens with 401.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/catalog/items", map[string]any{"items": []map[string]any{{"id": "x", "title": "X"}}}},
+		{http.MethodGet, "/v1/profiles/" + testUserAlice, nil},
+		{http.MethodPost, "/v1/events", map[string]any{"event": "content_viewed", "user_id": testUserAlice}},
+		{http.MethodGet, "/v1/polls", nil},
+	} {
+		resp := doReq(t, tc.method, ts.URL+tc.path, tok, nil, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("query token on non-discovery %s %s = %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// 2. Non-bypassable forced_filters: attempting to OR rating=r18 still excludes g_r18!
+	// Also tests X-UI-Bound-Scope + ExcludeSeen + ExcludeHidden with locked token identity.
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/search", tok, map[string]string{
+		HeaderExpectedScope: testScopeA,
+	}, map[string]any{
+		"query":          "Starlight",
+		"exclude_seen":   true,
+		"exclude_hidden": true,
+		"filter": map[string]any{
+			"or": []map[string]any{
+				{"facet_eq": map[string]any{"key": "rating", "value": "r18"}},
+				{"facet_eq": map[string]any{"key": "rating", "value": "all_ages"}},
+			},
+		},
+	})
+	var sRes recommend.SearchResult
+	_ = json.NewDecoder(resp.Body).Decode(&sRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(HeaderBoundScope) != testScopeA {
+		t.Fatalf("POST /v1/search with query token = %d bound=%q, want 200/%q", resp.StatusCode, resp.Header.Get(HeaderBoundScope), testScopeA)
+	}
+	if len(sRes.Items) != 1 || sRes.Items[0].ID != "g_safe_1" {
+		t.Fatalf("forced_filters + exclude_seen/hidden leaked items: %+v", sRes.Items)
+	}
+
+	// 3. Depth-4 user filter combined with forced_filters succeeds cleanly (ComposeForcedFilters depth allowance).
+	depth4User := map[string]any{
+		"and": []map[string]any{{
+			"or": []map[string]any{{
+				"not": map[string]any{
+					"facet_eq": map[string]any{"key": "rating", "value": "r18"},
+				},
+			}},
+		}},
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/rankings", tok, nil, map[string]any{
+		"exclude_seen":   true,
+		"exclude_hidden": true,
+		"filter":         depth4User,
+	})
+	var rRes recommend.RankingsResult
+	_ = json.NewDecoder(resp.Body).Decode(&rRes)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(rRes.Items) != 1 || rRes.Items[0].ID != "g_safe_1" {
+		t.Fatalf("depth-4 user + forced filter rankings = %d items=%+v", resp.StatusCode, rRes.Items)
+	}
+
+	// Depth-5 user filter is rejected with 400 before composition.
+	depth5User := map[string]any{"not": depth4User}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/rankings", tok, nil, map[string]any{"filter": depth5User})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("depth-5 user filter = %d, want 400", resp.StatusCode)
+	}
+
+	// 4. Identity locking: mismatched body or header user_id / anonymous_id rejected with 403!
+	otherUser := "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		body    map[string]any
+	}{
+		{"body user_id mismatch", nil, map[string]any{"user_id": otherUser}},
+		{"header user_id mismatch", map[string]string{HeaderUserID: otherUser}, map[string]any{}},
+		{"body anonymous_id mismatch", nil, map[string]any{"anonymous_id": "other_anon_token_0123456789"}},
+		{"header anonymous_id mismatch", map[string]string{HeaderAnonymousID: "other_anon_token_0123456789"}, map[string]any{}},
+	} {
+		r := doReq(t, http.MethodPost, ts.URL+"/v1/recommend", tok, tc.headers, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s = %d, want 403", tc.name, r.StatusCode)
+		}
+	}
+
+	// 5. X-UI-Expected-Scope mismatch rejected with 403 scope_mismatch.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/rankings", tok, map[string]string{HeaderExpectedScope: testScopeB}, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("scope mismatch = %d, want 403", resp.StatusCode)
+	}
+
+	// 6. AllowedEndpoints restriction returns 403 on disallowed endpoint.
+	searchOnlyTok, err := signerA.Sign(querytoken.Claims{
+		AllowedEndpoints: []string{querytoken.EndpointSearch},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/recommend", searchOnlyTok, nil, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disallowed endpoint = %d, want 403", resp.StatusCode)
+	}
+
+	// 7. Expired token rejected with 401.
+	expiredTok, err := signerA.Sign(querytoken.Claims{
+		IssuedAt:  now.Add(-20 * time.Minute).Unix(),
+		ExpiresAt: now.Add(-5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/rankings", expiredTok, nil, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired token = %d, want 401", resp.StatusCode)
+	}
+
+	// 8. RoleIngest API key still rejected with 403 on discovery endpoints.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/search", testIngestKey, nil, map[string]any{"query": "Starlight"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest key on /v1/search = %d, want 403", resp.StatusCode)
 	}
 }

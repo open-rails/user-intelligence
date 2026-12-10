@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -24,22 +25,38 @@ const (
 
 // Bounds enforced on catalog items and queries.
 const (
-	MaxScopeBytes       = 512
-	MaxIDBytes          = 512
-	MaxTitleBytes       = 512
-	MaxDescriptionBytes = 8192
-	MaxTagBytes         = 128
-	MaxTags             = 128
-	MaxCreatorBytes     = 128
-	MaxCreators         = 64
-	MaxLanguageBytes    = 16
-	MaxAccessTierBytes  = 64
-	MaxAccessTiers      = 32
-	MaxBlockedCountries = 64
-	MaxMetadataBytes    = 8192
-	MaxBatchSize        = 500
-	DefaultListLimit    = 100
-	MaxListLimit        = 1000
+	MaxScopeBytes         = 512
+	MaxIDBytes            = 512
+	MaxTitleBytes         = 512
+	MaxDescriptionBytes   = 8192
+	MaxAliasBytes         = 512
+	MaxAliases            = 64
+	MaxTagBytes           = 128
+	MaxTags               = 128
+	MaxCreatorBytes       = 128
+	MaxCreators           = 64
+	MaxLanguageBytes      = 16
+	MaxAccessTierBytes    = 64
+	MaxAccessTiers        = 32
+	MaxBlockedCountries   = 64
+	MaxFacetKeys          = 64
+	MaxFacetValuesPerKey  = 64
+	MaxFacetValueBytes    = 128
+	MaxFacetsBytes        = 8192
+	MaxNumericFacetKeys   = 32
+	MaxNumericFacetsBytes = 2048
+	MaxCardBytes          = 8192
+	MaxCardDepth          = 6
+	MaxMetadataBytes      = 8192
+	MaxBatchSize          = 500
+	DefaultListLimit      = 100
+	MaxListLimit          = 1000
+
+	// Pre-DB bounds enforced on lexical/fuzzy search queries.
+	MaxSearchQueryBytes = 1024
+	MaxSearchQueryRunes = 256
+	MaxSearchTokens     = 16
+	MaxSearchTokenRunes = 128
 )
 
 var (
@@ -53,21 +70,25 @@ var (
 // recommendations, and search. Media URLs, paywalls, and site-specific
 // authorization remain on the host application server.
 type Item struct {
-	Scope       string         `json:"scope,omitempty"`
-	System      string         `json:"system"`
-	Type        string         `json:"type"`
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	Description string         `json:"description,omitempty"`
-	Tags             []string       `json:"tags,omitempty"`
-	Creators         []string       `json:"creators,omitempty"`
-	Language         string         `json:"language,omitempty"`
-	AccessTiers      []string       `json:"access_tiers,omitempty"`
-	BlockedCountries []string       `json:"blocked_countries,omitempty"`
-	PublishedAt      *time.Time     `json:"published_at,omitempty"`
-	Active      bool           `json:"active"`
-	Metadata    map[string]any `json:"metadata,omitempty"`
-	UpdatedAt   time.Time      `json:"updated_at,omitempty"`
+	Scope            string              `json:"scope,omitempty"`
+	System           string              `json:"system"`
+	Type             string              `json:"type"`
+	ID               string              `json:"id"`
+	Title            string              `json:"title"`
+	Description      string              `json:"description,omitempty"`
+	Aliases          []string            `json:"aliases,omitempty"`
+	Tags             []string            `json:"tags,omitempty"`
+	Creators         []string            `json:"creators,omitempty"`
+	Language         string              `json:"language,omitempty"`
+	AccessTiers      []string            `json:"access_tiers,omitempty"`
+	BlockedCountries []string            `json:"blocked_countries,omitempty"`
+	Facets           map[string][]string `json:"facets,omitempty"`
+	NumericFacets    map[string]float64  `json:"numeric_facets,omitempty"`
+	Card             map[string]any      `json:"card,omitempty"`
+	PublishedAt      *time.Time          `json:"published_at,omitempty"`
+	Active           bool                `json:"active"`
+	Metadata         map[string]any      `json:"metadata,omitempty"`
+	UpdatedAt        time.Time           `json:"updated_at,omitempty"`
 }
 
 // DeleteRef identifies one catalog item to remove by its composite key.
@@ -91,6 +112,7 @@ type ListFilter struct {
 	Language           string   `json:"language,omitempty"`
 	AllowedAccessTiers []string `json:"allowed_access_tiers,omitempty"`
 	Country            string   `json:"country,omitempty"`
+	Filter             *Filter  `json:"filter,omitempty"`
 	ActiveOnly         bool     `json:"active_only,omitempty"`
 	Limit              int      `json:"limit,omitempty"`
 	Cursor             string   `json:"cursor,omitempty"`
@@ -123,6 +145,44 @@ type Store interface {
 	Delete(ctx context.Context, scope string, refs ...DeleteRef) error
 	Get(ctx context.Context, scope, system, itemType, id string) (Item, error)
 	List(ctx context.Context, scope string, filter ListFilter) (ItemPage, error)
+}
+
+// LifecycleStore is an optional extension of Store supporting non-destructive
+// activation toggles (e.g. unpublishing items without deleting historical rows).
+// *catalog/postgres.Store implements LifecycleStore directly.
+type LifecycleStore interface {
+	SetActive(ctx context.Context, scope string, active bool, refs ...DeleteRef) error
+}
+
+// LexicalSearchQuery configures a store-native lexical and fuzzy search over
+// active catalog items.
+type LexicalSearchQuery struct {
+	Query              string   `json:"query"`
+	System             string   `json:"system,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	Tags               []string `json:"tags,omitempty"`
+	Creators           []string `json:"creators,omitempty"`
+	Language           string   `json:"language,omitempty"`
+	PreferredLanguage  string   `json:"preferred_language,omitempty"`
+	AllowedAccessTiers []string `json:"allowed_access_tiers,omitempty"`
+	Country            string   `json:"country,omitempty"`
+	ExcludeIDs         []string `json:"exclude_ids,omitempty"`
+	Filter             *Filter  `json:"filter,omitempty"`
+	Limit              int      `json:"limit,omitempty"`
+}
+
+// LexicalSearchHit is one candidate returned by LexicalSearcher.SearchLexical.
+type LexicalSearchHit struct {
+	Item   Item    `json:"item"`
+	Score  float64 `json:"score"`
+	Reason string  `json:"reason,omitempty"`
+}
+
+// LexicalSearcher is an optional extension of Store implemented by backends
+// with native indexed multi-language lexical and fuzzy search (such as
+// *catalog/postgres.Store).
+type LexicalSearcher interface {
+	SearchLexical(ctx context.Context, scope string, q LexicalSearchQuery) ([]LexicalSearchHit, error)
 }
 
 var keyRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
@@ -268,6 +328,14 @@ func cloneAny(v any) any {
 			out[i] = cloneAny(elem)
 		}
 		return out
+	case []string:
+		return append([]string(nil), x...)
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, elem := range x {
+			out[i] = cloneMap(elem)
+		}
+		return out
 	default:
 		return v
 	}
@@ -282,6 +350,199 @@ func cloneMap(m map[string]any) map[string]any {
 		out[k] = cloneAny(v)
 	}
 	return out
+}
+
+func normalizeAliases(values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) > MaxAliases {
+		return nil, fmt.Errorf("%w: aliases exceeds %d entries", ErrInvalid, MaxAliases)
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if len(v) > MaxAliasBytes || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return nil, fmt.Errorf("%w: aliases entry must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, MaxAliasBytes)
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// ValidateFacets validates and canonicalizes generic flat string-array facets.
+func ValidateFacets(facets map[string][]string) (map[string][]string, error) {
+	if len(facets) == 0 {
+		return nil, nil
+	}
+	if len(facets) > MaxFacetKeys {
+		return nil, fmt.Errorf("%w: facets exceeds %d keys", ErrInvalid, MaxFacetKeys)
+	}
+	out := make(map[string][]string, len(facets))
+	for rawKey, rawVals := range facets {
+		k := strings.TrimSpace(rawKey)
+		if !ValidKey(k) {
+			return nil, fmt.Errorf("%w: invalid facet key %q", ErrInvalid, rawKey)
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate facet key %q", ErrInvalid, k)
+		}
+		vals, err := normalizeStringList("facets."+k, rawVals, MaxFacetValuesPerKey, MaxFacetValueBytes)
+		if err != nil {
+			return nil, err
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		out[k] = vals
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("%w: facets must be JSON-encodable: %w", ErrInvalid, err)
+	}
+	if len(raw) > MaxFacetsBytes {
+		return nil, fmt.Errorf("%w: facets exceeds %d bytes", ErrInvalid, MaxFacetsBytes)
+	}
+	return out, nil
+}
+
+// ValidateNumericFacets validates and canonicalizes numeric facets, rejecting
+// NaN and Inf values.
+func ValidateNumericFacets(nf map[string]float64) (map[string]float64, error) {
+	if len(nf) == 0 {
+		return nil, nil
+	}
+	if len(nf) > MaxNumericFacetKeys {
+		return nil, fmt.Errorf("%w: numeric_facets exceeds %d keys", ErrInvalid, MaxNumericFacetKeys)
+	}
+	out := make(map[string]float64, len(nf))
+	for rawKey, v := range nf {
+		k := strings.TrimSpace(rawKey)
+		if !ValidKey(k) {
+			return nil, fmt.Errorf("%w: invalid numeric_facets key %q", ErrInvalid, rawKey)
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate numeric_facets key %q", ErrInvalid, k)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("%w: numeric_facets.%s must be finite", ErrInvalid, k)
+		}
+		if v == 0 {
+			v = 0
+		}
+		out[k] = v
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("%w: numeric_facets must be JSON-encodable: %w", ErrInvalid, err)
+	}
+	if len(raw) > MaxNumericFacetsBytes {
+		return nil, fmt.Errorf("%w: numeric_facets exceeds %d bytes", ErrInvalid, MaxNumericFacetsBytes)
+	}
+	return out, nil
+}
+
+func checkCardMap(m map[string]any, depth int) error {
+	if depth > MaxCardDepth {
+		return fmt.Errorf("%w: card nesting depth exceeds %d", ErrInvalid, MaxCardDepth)
+	}
+	for k, v := range m {
+		if k == "" || !utf8.ValidString(k) || strings.ContainsRune(k, 0) {
+			return fmt.Errorf("%w: card key must be nonempty valid UTF-8 without NUL", ErrInvalid)
+		}
+		if err := checkCardValue(v, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkCardValue(v any, depth int) error {
+	switch x := v.(type) {
+	case string:
+		if !utf8.ValidString(x) || strings.ContainsRune(x, 0) {
+			return fmt.Errorf("%w: card string contains invalid UTF-8 or NUL", ErrInvalid)
+		}
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return fmt.Errorf("%w: card number must be finite", ErrInvalid)
+		}
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return fmt.Errorf("%w: card number must be finite", ErrInvalid)
+		}
+	case map[string]any:
+		return checkCardMap(x, depth)
+	case []any:
+		if depth > MaxCardDepth {
+			return fmt.Errorf("%w: card nesting depth exceeds %d", ErrInvalid, MaxCardDepth)
+		}
+		for _, elem := range x {
+			if err := checkCardValue(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	case []string:
+		if depth > MaxCardDepth {
+			return fmt.Errorf("%w: card nesting depth exceeds %d", ErrInvalid, MaxCardDepth)
+		}
+		for _, elem := range x {
+			if !utf8.ValidString(elem) || strings.ContainsRune(elem, 0) {
+				return fmt.Errorf("%w: card string contains invalid UTF-8 or NUL", ErrInvalid)
+			}
+		}
+	case []map[string]any:
+		if depth > MaxCardDepth {
+			return fmt.Errorf("%w: card nesting depth exceeds %d", ErrInvalid, MaxCardDepth)
+		}
+		for _, elem := range x {
+			if err := checkCardMap(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateCard validates UTF-8, absence of NUL bytes, finite numbers,
+// MaxCardDepth, JSON-encodability, and MaxCardBytes, returning a deep copy.
+func ValidateCard(card map[string]any) (map[string]any, error) {
+	if len(card) == 0 {
+		return nil, nil
+	}
+	if err := checkCardMap(card, 1); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return nil, fmt.Errorf("%w: card must be JSON-encodable: %w", ErrInvalid, err)
+	}
+	if len(raw) > MaxCardBytes {
+		return nil, fmt.Errorf("%w: card exceeds %d bytes", ErrInvalid, MaxCardBytes)
+	}
+	if strings.ContainsRune(string(raw), 0) {
+		return nil, fmt.Errorf("%w: card must not contain NUL", ErrInvalid)
+	}
+	return CloneMap(card), nil
+}
+
+// CloneMap returns a deep copy of a JSON-compatible map[string]any.
+func CloneMap(m map[string]any) map[string]any {
+	return cloneMap(m)
 }
 
 // ValidateMetadata validates UTF-8, absence of NUL bytes, JSON-encodability,
@@ -341,6 +602,9 @@ func ValidateItem(item Item) (Item, error) {
 	if item.Description, err = validateText("description", item.Description, false, MaxDescriptionBytes); err != nil {
 		return Item{}, err
 	}
+	if item.Aliases, err = normalizeAliases(item.Aliases); err != nil {
+		return Item{}, err
+	}
 	if item.Tags, err = normalizeStringList("tags", item.Tags, MaxTags, MaxTagBytes); err != nil {
 		return Item{}, err
 	}
@@ -356,6 +620,15 @@ func ValidateItem(item Item) (Item, error) {
 		return Item{}, err
 	}
 	if item.BlockedCountries, err = normalizeCountryList("blocked_countries", item.BlockedCountries, MaxBlockedCountries); err != nil {
+		return Item{}, err
+	}
+	if item.Facets, err = ValidateFacets(item.Facets); err != nil {
+		return Item{}, err
+	}
+	if item.NumericFacets, err = ValidateNumericFacets(item.NumericFacets); err != nil {
+		return Item{}, err
+	}
+	if item.Card, err = ValidateCard(item.Card); err != nil {
 		return Item{}, err
 	}
 	if item.PublishedAt != nil {
@@ -426,6 +699,13 @@ func ValidateListFilter(f ListFilter) (ListFilter, error) {
 	if f.Country, err = NormalizeCountry(f.Country); err != nil {
 		return ListFilter{}, err
 	}
+	if f.Filter != nil {
+		norm, ferr := f.Filter.Normalize()
+		if ferr != nil {
+			return ListFilter{}, ferr
+		}
+		f.Filter = norm
+	}
 	if f.Limit < 0 || f.Limit > MaxListLimit {
 		return ListFilter{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxListLimit)
 	}
@@ -442,7 +722,7 @@ func ValidateListFilter(f ListFilter) (ListFilter, error) {
 // ListFilterFingerprint computes a deterministic SHA-256 fingerprint for a
 // normalized ListFilter so cursors cannot cross filter shapes.
 func ListFilterFingerprint(f ListFilter) string {
-	b, _ := json.Marshal([]any{f.System, f.Type, f.Tags, f.Creators, f.Language, f.AllowedAccessTiers, f.Country, f.ActiveOnly})
+	b, _ := json.Marshal([]any{f.System, f.Type, f.Tags, f.Creators, f.Language, f.AllowedAccessTiers, f.Country, f.ActiveOnly, f.Filter})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 

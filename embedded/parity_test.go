@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -23,6 +25,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
 	"github.com/open-rails/user-intelligence/server"
 )
@@ -672,6 +675,29 @@ func (c parityCatalog) Delete(_ context.Context, scope string, refs ...catalog.D
 	return nil
 }
 
+func (c parityCatalog) SetActive(_ context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	c.m.mu.Lock()
+	defer c.m.mu.Unlock()
+	now := c.m.now().UTC()
+	for _, raw := range refs {
+		r, err := catalog.ValidateDeleteRef(raw)
+		if err != nil {
+			return err
+		}
+		k := c.key(scope, r.System, r.Type, r.ID)
+		if it, ok := c.m.catalog[k]; ok {
+			it.Active = active
+			it.UpdatedAt = now
+			c.m.catalog[k] = it
+		}
+	}
+	return nil
+}
+
 func (c parityCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
@@ -765,6 +791,9 @@ func (c parityCatalog) List(_ context.Context, scope string, filter catalog.List
 			continue
 		}
 		if f.ActiveOnly && !it.Active {
+			continue
+		}
+		if f.Filter != nil && !f.Filter.Matches(it) {
 			continue
 		}
 		if len(f.Tags) > 0 {
@@ -1465,17 +1494,26 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_1",
 			Title: "Mecha Dawn", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"},
-			Language: "en", PublishedAt: &tOld, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"all_ages"}},
+			Card:     map[string]any{"code": "mecha1"},
+			PublishedAt: &tOld, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_2",
 			Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"studio-x"},
-			Language: "en", PublishedAt: &tNew, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"all_ages"}},
+			Card:     map[string]any{"code": "mecha2"},
+			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_fantasy_1",
 			Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"studio-f"},
-			Language: "en", PublishedAt: &tNew, Active: true,
+			Language: "en",
+			Facets:   map[string][]string{"rating": {"mature"}},
+			Card:     map[string]any{"code": "fantasy1"},
+			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_temp",
@@ -1640,6 +1678,45 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	rankingsAfterDel, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10})
 	if err != nil || len(rankingsAfterDel.Items) != 3 {
 		t.Fatalf("Rankings after delete: %+v, err=%v", rankingsAfterDel, err)
+	}
+	if rankingsAfterDel.Items[0].Card["code"] != "fantasy1" {
+		t.Fatalf("expected Card payload on RankedItem: %+v", rankingsAfterDel.Items[0])
+	}
+
+	// Filter parity on Rankings + immediate single-item DeleteCatalogItem & UnpublishCatalogItems/UnpublishCatalogItem.
+	filteredRankings, err := c.Rankings(ctx, recommend.RankingsQuery{
+		System: "contentkit",
+		Type:   "gallery",
+		Filter: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		Limit:  10,
+	})
+	if err != nil || len(filteredRankings.Items) != 2 {
+		t.Fatalf("Rankings with Filter: %+v, err=%v", filteredRankings, err)
+	}
+
+	if _, err := c.UpsertCatalogItems(ctx,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unpub_batch", Title: "Unpub Batch", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unpub_single", Title: "Unpub Single", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_del_single", Title: "Del Single", Active: true},
+	); err != nil {
+		t.Fatalf("UpsertCatalogItems lifecycle items: %v", err)
+	}
+	unpubRes, err := c.UnpublishCatalogItems(ctx,
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_unpub_batch"},
+		catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: ""},
+	)
+	if err != nil || unpubRes.Accepted != 1 || len(unpubRes.Rejected) != 1 || unpubRes.Rejected[0].Index != 1 {
+		t.Fatalf("UnpublishCatalogItems partial: %+v, err=%v", unpubRes, err)
+	}
+	if err := c.UnpublishCatalogItem(ctx, catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_unpub_single"}); err != nil {
+		t.Fatalf("UnpublishCatalogItem: %v", err)
+	}
+	if err := c.DeleteCatalogItem(ctx, catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_del_single"}); err != nil {
+		t.Fatalf("DeleteCatalogItem: %v", err)
+	}
+	rankingsAfterLifecycle, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "gallery", Limit: 10})
+	if err != nil || len(rankingsAfterLifecycle.Items) != 3 {
+		t.Fatalf("Rankings after unpublish/delete lifecycle = %+v, err=%v", rankingsAfterLifecycle, err)
 	}
 
 	// 5. Recommend for Alice (tag+creator affinity boosts g_mecha_2, ExcludeSeen drops g_mecha_1).
@@ -2277,4 +2354,177 @@ func TestActivityRoutingSearchFacetsAndErasureParity(t *testing.T) {
 			t.Fatalf("ActivityWriter lifecycle started=%d closed=%d, want 1/1", act.started, act.closed)
 		}
 	})
+}
+
+func TestEmbeddedDiscoveryHandlerParity(t *testing.T) {
+	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	qtKey := querytoken.SigningKey{Scope: parityScope, Secret: []byte("embedded-discovery-handler-secret-12345")}
+	signer, err := querytoken.NewSigner(qtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.WithNow(nowFn)
+	verifier, err := querytoken.NewVerifier(qtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier.WithNow(nowFn)
+
+	store := newParityMemoryStore(nowFn)
+	act := newMockActivityRecorder()
+	eng, err := embedded.NewWithStores(embedded.Stores{
+		Profiles:       store,
+		Behavior:       store,
+		Catalog:        parityCatalog{m: store},
+		ActivityWriter: act,
+	}, embedded.WithNow(nowFn))
+	if err != nil {
+		t.Fatalf("embedded.NewWithStores: %v", err)
+	}
+
+	ui := eng.Scope(parityScope)
+	if _, err := ui.UpsertCatalogItems(t.Context(),
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "e_safe", Title: "Aurora Safe",
+			Facets: map[string][]string{"rating": {"all_ages"}}, Card: map[string]any{"k": "safe"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "e_hidden", Title: "Aurora Hidden",
+			Facets: map[string][]string{"rating": {"all_ages"}}, Card: map[string]any{"k": "hidden"}, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "e_r18", Title: "Aurora Mature",
+			Facets: map[string][]string{"rating": {"r18"}}, Card: map[string]any{"k": "r18"}, Active: true,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Seed hide event directly in behavior store so baseline excludes e_hidden.
+	if _, err := store.Record(t.Context(), behavior.EventInput{
+		Scope: parityScope, Event: behavior.KindContentHidden, UserID: parityAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "e_hidden"},
+		Value:   behavior.Float64(1), OccurredAt: now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/intelligence/", http.StripPrefix("/api/v1/intelligence", eng.DiscoveryHandler(verifier)))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	tok, err := signer.Sign(querytoken.Claims{
+		UserID:        parityAliceID,
+		ForcedFilters: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(path string, bearer string, headers map[string]string, body any) *http.Response {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Both /search and /v1/search work when mounted at /api/v1/intelligence/.
+	for _, path := range []string{"/api/v1/intelligence/search", "/api/v1/intelligence/v1/search"} {
+		resp := post(path, tok, map[string]string{client.HeaderExpectedScope: parityScope}, map[string]any{
+			"query":          "Aurora",
+			"exclude_hidden": true,
+			"filter": map[string]any{
+				"or": []map[string]any{
+					{"facet_eq": map[string]any{"key": "rating", "value": "r18"}},
+					{"facet_eq": map[string]any{"key": "rating", "value": "all_ages"}},
+				},
+			},
+		})
+		var res recommend.SearchResult
+		_ = json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(client.HeaderBoundScope) != parityScope {
+			t.Fatalf("POST %s = %d bound=%q", path, resp.StatusCode, resp.Header.Get(client.HeaderBoundScope))
+		}
+		if len(res.Items) != 1 || res.Items[0].ID != "e_safe" || res.Items[0].Card["k"] != "safe" {
+			t.Fatalf("POST %s items = %+v, want [e_safe]", path, res.Items)
+		}
+	}
+
+	// ActivityWriter recorded both search queries.
+	act.mu.Lock()
+	searchRows := len(act.rows[parityScope])
+	act.mu.Unlock()
+	if searchRows != 2 {
+		t.Fatalf("expected 2 ActionSearch rows recorded by embedded DiscoveryHandler, got %d", searchRows)
+	}
+
+	// Both /rankings & /v1/rankings and /recommend & /v1/recommend enforce forced_filters + exclude_hidden.
+	for _, path := range []string{
+		"/api/v1/intelligence/rankings",
+		"/api/v1/intelligence/v1/rankings",
+		"/api/v1/intelligence/recommend",
+		"/api/v1/intelligence/v1/recommend",
+	} {
+		resp := post(path, tok, nil, map[string]any{"exclude_hidden": true})
+		var res recommend.RankingsResult
+		_ = json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || len(res.Items) != 1 || res.Items[0].ID != "e_safe" {
+			t.Fatalf("POST %s = %d items=%+v, want 200 [e_safe]", path, resp.StatusCode, res.Items)
+		}
+	}
+
+	// Identity locking rejects mismatched user_id (body & header) with 403.
+	resp := post("/api/v1/intelligence/recommend", tok, nil, map[string]any{"user_id": parityBobID})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("body user_id mismatch = %d, want 403", resp.StatusCode)
+	}
+	resp = post("/api/v1/intelligence/recommend", tok, map[string]string{client.HeaderUserID: parityBobID}, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("header user_id mismatch = %d, want 403", resp.StatusCode)
+	}
+
+	// Scope mismatch -> 403; missing/API key -> 401; nil verifier -> 501.
+	resp = post("/api/v1/intelligence/rankings", tok, map[string]string{client.HeaderExpectedScope: "other-scope"}, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("scope mismatch = %d, want 403", resp.StatusCode)
+	}
+	resp = post("/api/v1/intelligence/rankings", paritySvcKey, nil, map[string]any{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("non-query-token bearer = %d, want 401", resp.StatusCode)
+	}
+	nilSrv := httptest.NewServer(eng.DiscoveryHandler(nil))
+	defer nilSrv.Close()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, nilSrv.URL+"/search", bytes.NewReader([]byte(`{"query":"a"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	nilResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nilResp.Body.Close()
+	if nilResp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("nil verifier = %d, want 501", nilResp.StatusCode)
+	}
 }

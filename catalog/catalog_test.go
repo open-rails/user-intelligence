@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -136,5 +137,80 @@ func TestValidateDeleteRefAndListFilter(t *testing.T) {
 	}
 	if _, err := ValidateListFilter(ListFilter{Cursor: strings.Repeat("a", 1025)}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for oversized cursor, got %v", err)
+	}
+}
+
+func TestValidateItemAliasesFacetsAndCard(t *testing.T) {
+	in := Item{
+		System:        "contentkit",
+		Type:          "gallery",
+		ID:            "gal_100",
+		Title:         "Attack on Titan",
+		Aliases:       []string{" 進撃の巨人 ", "Shingeki no Kyojin", "進撃の巨人", "  "},
+		Facets:        map[string][]string{"rating": {" All_Ages ", "all_ages"}, "series": {"AOT"}, "empty_key": {"  "}},
+		NumericFacets: map[string]float64{"pages": 42, "rating_score": 4.8},
+		Card: map[string]any{
+			"title": "Attack on Titan",
+			"cover": []map[string]any{{"url": "https://cdn.example/cover.webp", "w": 400}},
+		},
+		Active: true,
+	}
+	got, err := ValidateItem(in)
+	if err != nil {
+		t.Fatalf("ValidateItem: %v", err)
+	}
+	if !slices.Equal(got.Aliases, []string{"進撃の巨人", "Shingeki no Kyojin"}) {
+		t.Fatalf("Aliases = %v", got.Aliases)
+	}
+	if !slices.Equal(got.Facets["rating"], []string{"all_ages"}) || !slices.Equal(got.Facets["series"], []string{"aot"}) {
+		t.Fatalf("Facets = %+v", got.Facets)
+	}
+	if _, exists := got.Facets["empty_key"]; exists {
+		t.Fatalf("expected empty facet key omitted: %+v", got.Facets)
+	}
+	if got.NumericFacets["pages"] != 42 || got.NumericFacets["rating_score"] != 4.8 {
+		t.Fatalf("NumericFacets = %+v", got.NumericFacets)
+	}
+	// Mutating input Card must not mutate returned deep copy.
+	in.Card["title"] = "mutated"
+	if got.Card["title"] != "Attack on Titan" {
+		t.Fatalf("Card was not cloned: %+v", got.Card)
+	}
+
+	// Nesting depth 6 succeeds, depth 7 fails.
+	nest := func(depth int) map[string]any {
+		cur := map[string]any{"leaf": "ok"}
+		for i := 1; i < depth; i++ {
+			cur = map[string]any{"n": cur}
+		}
+		return cur
+	}
+	if _, err := ValidateCard(nest(MaxCardDepth)); err != nil {
+		t.Fatalf("ValidateCard depth %d: %v", MaxCardDepth, err)
+	}
+	if _, err := ValidateCard(nest(MaxCardDepth + 1)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for card depth %d, got %v", MaxCardDepth+1, err)
+	}
+
+	errCases := []struct {
+		name string
+		item Item
+	}{
+		{name: "too many aliases", item: Item{ID: "1", Title: "T", Aliases: make([]string, MaxAliases+1)}},
+		{name: "alias nul", item: Item{ID: "1", Title: "T", Aliases: []string{"a\x00b"}}},
+		{name: "bad facet key", item: Item{ID: "1", Title: "T", Facets: map[string][]string{"BadKey": {"a"}}}},
+		{name: "bad numeric key", item: Item{ID: "1", Title: "T", NumericFacets: map[string]float64{"1bad": 1}}},
+		{name: "numeric NaN", item: Item{ID: "1", Title: "T", NumericFacets: map[string]float64{"pages": math.NaN()}}},
+		{name: "numeric Inf", item: Item{ID: "1", Title: "T", NumericFacets: map[string]float64{"pages": math.Inf(-1)}}},
+		{name: "card NUL", item: Item{ID: "1", Title: "T", Card: map[string]any{"k": "bad\x00val"}}},
+		{name: "card NaN", item: Item{ID: "1", Title: "T", Card: map[string]any{"k": math.NaN()}}},
+		{name: "oversized card", item: Item{ID: "1", Title: "T", Card: map[string]any{"blob": strings.Repeat("x", MaxCardBytes+10)}}},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateItem(tc.item); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("expected ErrInvalid, got %v", err)
+			}
+		})
 	}
 }

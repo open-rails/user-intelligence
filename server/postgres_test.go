@@ -15,11 +15,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	userintelligence "github.com/open-rails/user-intelligence"
 	"github.com/open-rails/user-intelligence/behavior"
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
 	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/querytoken"
+	"github.com/open-rails/user-intelligence/recommend"
 )
 
 func postgresTestServer(t *testing.T) (*pgxpool.Pool, string, *httptest.Server) {
@@ -404,5 +407,113 @@ func TestPostgresDeliverabilityConsentSyncAndAtomicSuppressionErasure(t *testing
 	resp.Body.Close()
 	if erasedProf.ErasedAt == nil || erasedProf.Timezone != "" || erasedProf.Consent.DiscordDM || erasedProf.Consent.ConsentedAt != nil || erasedProf.Consent.ConsentSource != "" {
 		t.Fatalf("profile new columns not wiped on erasure: %+v", erasedProf)
+	}
+}
+
+func TestPostgresServerQueryTokenDiscovery(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL server integration tests")
+	}
+	pool, err := pgxpool.New(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "crm_srv_qt_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(ctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		pool.Close()
+	})
+	if err := userintelligence.Migrate(t.Context(), pool, schema); err != nil {
+		t.Fatal(err)
+	}
+
+	qtKey := querytoken.SigningKey{Scope: testScopeA, Secret: []byte("pg-server-query-token-secret-01234567")}
+	srv, err := NewPostgres(PostgresConfig{
+		Pool:   pool,
+		Schema: schema,
+		Keys: []APIKey{
+			{Scope: testScopeA, Secret: testSvcKey, Role: RoleService},
+		},
+		QueryTokenKeys: []querytoken.SigningKey{qtKey},
+	})
+	if err != nil {
+		t.Fatalf("NewPostgres: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Seed catalog items via service key.
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/catalog/items", testSvcKey, nil, map[string]any{
+		"items": []map[string]any{
+			{
+				"system": "contentkit", "type": "gallery", "id": "pg_safe",
+				"title": "Postgres Dragon Safe", "facets": map[string][]string{"rating": {"all_ages"}},
+				"card": map[string]any{"badge": "safe"}, "active": true,
+			},
+			{
+				"system": "contentkit", "type": "gallery", "id": "pg_hidden",
+				"title": "Postgres Dragon Hidden", "facets": map[string][]string{"rating": {"all_ages"}},
+				"card": map[string]any{"badge": "hidden"}, "active": true,
+			},
+			{
+				"system": "contentkit", "type": "gallery", "id": "pg_r18",
+				"title": "Postgres Dragon Mature", "facets": map[string][]string{"rating": {"r18"}},
+				"card": map[string]any{"badge": "r18"}, "active": true,
+			},
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed catalog = %d", resp.StatusCode)
+	}
+
+	// Record content_hidden for Alice on pg_hidden.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "content_hidden",
+		"user_id": testUserAlice,
+		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": "pg_hidden"},
+		"value":   1,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("record content_hidden = %d", resp.StatusCode)
+	}
+
+	signer, err := querytoken.NewSigner(qtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := signer.Sign(querytoken.Claims{
+		UserID:        testUserAlice,
+		ForcedFilters: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Browser calls /v1/search directly with signed token, attempting to OR rating=r18.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/search", tok, map[string]string{
+		HeaderExpectedScope: testScopeA,
+	}, map[string]any{
+		"query":          "Dragon",
+		"exclude_hidden": true,
+		"filter": map[string]any{
+			"or": []map[string]any{
+				{"facet_eq": map[string]any{"key": "rating", "value": "r18"}},
+				{"facet_eq": map[string]any{"key": "rating", "value": "all_ages"}},
+			},
+		},
+	})
+	var res recommend.SearchResult
+	_ = json.NewDecoder(resp.Body).Decode(&res)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/search = %d", resp.StatusCode)
+	}
+	if len(res.Items) != 1 || res.Items[0].ID != "pg_safe" || res.Items[0].Card["badge"] != "safe" {
+		t.Fatalf("unexpected Postgres query-token search result: %+v", res.Items)
 	}
 }

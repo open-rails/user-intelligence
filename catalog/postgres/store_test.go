@@ -271,3 +271,376 @@ func TestStoreSearchFacets(t *testing.T) {
 		t.Fatalf("supporter+JP list = %+v, err=%v", jp.Items, err)
 	}
 }
+
+func f64ptr(v float64) *float64 { return &v }
+
+func TestStoreFacetsAliasesCardSetActiveAndFilterParity(t *testing.T) {
+	st, _, _ := testStore(t)
+	ctx := t.Context()
+
+	t1 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 8, 3, 10, 0, 0, 0, time.UTC)
+
+	seed := []catalog.Item{
+		{
+			System:        "contentkit",
+			Type:          "gallery",
+			ID:            "g_1",
+			Title:         "Cyber Café",
+			Aliases:       []string{"サイバーカフェ", "Neon Coffee"},
+			Description:   "Anthology of neon nights",
+			Tags:          []string{"sci-fi", "cyberpunk"},
+			Creators:      []string{"studio-nova"},
+			Language:      "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}, "series": {"neon"}},
+			NumericFacets: map[string]float64{"pages": 32, "likes": 120},
+			Card:          map[string]any{"code": "abc123", "pages": float64(32), "cover": "https://cdn.example/1.webp"},
+			PublishedAt:   &t1,
+			Active:        true,
+		},
+		{
+			System:        "contentkit",
+			Type:          "gallery",
+			ID:            "g_2",
+			Title:         "Moonlight Sonata",
+			Aliases:       []string{"月光"},
+			Description:   "Classical drama",
+			Tags:          []string{"drama"},
+			Creators:      []string{"rin"},
+			Language:      "ja",
+			Facets:        map[string][]string{"rating": {"mature"}, "series": {"classic"}},
+			NumericFacets: map[string]float64{"pages": 120, "likes": 500},
+			Card:          map[string]any{"code": "def456", "pages": float64(120)},
+			PublishedAt:   &t2,
+			Active:        true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "video",
+			ID:          "v_1",
+			Title:       "No Numerics Clip",
+			Description: "Short promo without page count",
+			Tags:        []string{"sci-fi"},
+			Creators:    []string{"rin"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t3,
+			Active:      true,
+		},
+	}
+	if err := st.Upsert(ctx, "site-p", seed...); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// Verify round-trip of Aliases, Facets, NumericFacets, Card.
+	got, err := st.Get(ctx, "site-p", "contentkit", "gallery", "g_1")
+	if err != nil {
+		t.Fatalf("Get g_1: %v", err)
+	}
+	if !slices.Equal(got.Aliases, []string{"サイバーカフェ", "Neon Coffee"}) ||
+		!slices.Equal(got.Facets["rating"], []string{"all_ages"}) ||
+		got.NumericFacets["pages"] != 32 ||
+		got.Card["code"] != "abc123" {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+
+	// Verify SQL compiler vs in-memory (*catalog.Filter).Matches exact parity.
+	depth4User := &catalog.Filter{
+		Or: []*catalog.Filter{
+			{And: []*catalog.Filter{
+				{Not: &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "mature"}}},
+			}},
+		},
+	}
+	composedForced, err := catalog.ComposeForcedFilters(
+		&catalog.Filter{KindIn: []string{"gallery", "video"}},
+		depth4User,
+	)
+	if err != nil {
+		t.Fatalf("ComposeForcedFilters: %v", err)
+	}
+
+	filters := []*catalog.Filter{
+		{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		{FacetIn: &catalog.FacetIn{Key: "series", Values: []string{"neon", "classic"}}},
+		{NumRange: &catalog.NumRange{Key: "pages", Min: f64ptr(32), Max: f64ptr(120)}},
+		{NumRange: &catalog.NumRange{Key: "pages", Min: f64ptr(32), MinExclusive: true}},
+		{Not: &catalog.Filter{NumRange: &catalog.NumRange{Key: "pages", Min: f64ptr(1)}}}, // must match v_1 (missing key)
+		{And: []*catalog.Filter{
+			{KindIn: []string{"gallery"}},
+			{Or: []*catalog.Filter{
+				{TagIn: []string{"cyberpunk"}},
+				{CreatorIn: []string{"rin"}},
+			}},
+		}},
+		composedForced,
+	}
+
+	for idx, flt := range filters {
+		page, err := st.List(ctx, "site-p", catalog.ListFilter{
+			Filter:     flt,
+			ActiveOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("filter[%d] List: %v", idx, err)
+		}
+		var sqlIDs []string
+		for _, it := range page.Items {
+			sqlIDs = append(sqlIDs, it.ID)
+		}
+		slices.Sort(sqlIDs)
+
+		var memIDs []string
+		for _, it := range seed {
+			if flt.Matches(it) {
+				memIDs = append(memIDs, it.ID)
+			}
+		}
+		slices.Sort(memIDs)
+
+		if !slices.Equal(sqlIDs, memIDs) {
+			t.Fatalf("filter[%d] SQL vs Matches mismatch: sql=%v mem=%v", idx, sqlIDs, memIDs)
+		}
+	}
+
+	// SetActive(false) unpublishes without deleting the row; SetActive(true) restores it.
+	ref := catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "g_1"}
+	if err := st.SetActive(ctx, "site-p", false, ref); err != nil {
+		t.Fatalf("SetActive(false): %v", err)
+	}
+	inactiveRow, err := st.Get(ctx, "site-p", "contentkit", "gallery", "g_1")
+	if err != nil || inactiveRow.Active {
+		t.Fatalf("expected row to remain with Active=false: %+v err=%v", inactiveRow, err)
+	}
+	activeList, err := st.List(ctx, "site-p", catalog.ListFilter{ActiveOnly: true})
+	if err != nil || len(activeList.Items) != 2 {
+		t.Fatalf("expected 2 active items after unpublish, got %d err=%v", len(activeList.Items), err)
+	}
+	if err := st.SetActive(ctx, "site-p", true, ref); err != nil {
+		t.Fatalf("SetActive(true): %v", err)
+	}
+	activeList, err = st.List(ctx, "site-p", catalog.ListFilter{ActiveOnly: true})
+	if err != nil || len(activeList.Items) != 3 {
+		t.Fatalf("expected 3 active items after republish, got %d err=%v", len(activeList.Items), err)
+	}
+}
+
+func TestStoreSearchLexicalMultiLanguageAndTiers(t *testing.T) {
+	st, pool, _ := testStore(t)
+	ctx := t.Context()
+
+	t1 := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	items := []catalog.Item{
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "exact_title",
+			Title:       "Café Noir",
+			Description: "Detective mystery",
+			Tags:        []string{"noir"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			Card:        map[string]any{"title": "Café Noir"},
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "exact_alias",
+			Title:       "Midnight Coffee",
+			Aliases:     []string{"Cafe Noir", "alpha", "beta"},
+			Description: "Late night stories",
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "prefix_title",
+			Title:       "Cafe Noir Chronicles",
+			Description: "Extended edition",
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "sub_title",
+			Title:       "Return to Cafe Noir City",
+			Description: "Sequel volume",
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "body_match",
+			Title:       "Rainy Alley",
+			Description: "Set inside the legendary cafe noir district",
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "stopword_title",
+			Title:       "The",
+			Aliases:     []string{"La Mer"},
+			Description: "Short stopword title preserved intact",
+			Language:    "fr",
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "jp_ga",
+			Title:       "ガラスの仮面",
+			Aliases:     []string{"進撃の巨人", "ドラえもん"},
+			Description: "Japanese title with dakuten",
+			Language:    "ja",
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "jp_ka",
+			Title:       "カラスの詩",
+			Description: "Japanese title without dakuten",
+			Language:    "ja",
+			PublishedAt: &t1,
+			Active:      true,
+		},
+		{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "inactive_match",
+			Title:       "Cafe Noir",
+			Language:    "en",
+			PublishedAt: &t1,
+			Active:      false,
+		},
+	}
+	if err := st.Upsert(ctx, "site-s", items...); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// 1. Diacritic folding + strict non-overlapping tier ordering.
+	hits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{
+		Query: "cafe\u200B noir", // includes zero-width space to verify stripping
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("SearchLexical cafe noir: %v", err)
+	}
+	gotIDs := make([]string, len(hits))
+	for i, h := range hits {
+		gotIDs[i] = h.Item.ID
+	}
+	wantOrder := []string{"exact_title", "exact_alias", "prefix_title", "sub_title", "body_match"}
+	if !slices.Equal(gotIDs, wantOrder) {
+		t.Fatalf("tier order = %v, want %v (hits=%+v)", gotIDs, wantOrder, hits)
+	}
+	if hits[0].Score < 0.99 || hits[1].Score != 0.92 || hits[2].Score < 0.84 || hits[2].Score > 0.89 ||
+		hits[3].Score < 0.76 || hits[3].Score > 0.81 || hits[4].Score < 0.55 || hits[4].Score > 0.74 {
+		t.Fatalf("tier scores out of bounds: %+v", hits)
+	}
+	if hits[0].Item.Card["title"] != "Café Noir" {
+		t.Fatalf("expected Card returned on SearchLexical hit: %+v", hits[0].Item.Card)
+	}
+
+	// 2. Short non-English / stopword title preserved (no global English stopword stripping).
+	stopHits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: "The", Limit: 10})
+	if err != nil || len(stopHits) == 0 || stopHits[0].Item.ID != "stopword_title" {
+		t.Fatalf("stopword title search = %+v, err=%v", stopHits, err)
+	}
+
+	// 3. Japanese CJK + dakuten preservation: ガラス must match jp_ga and NOT jp_ka (カラス).
+	gaHits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: "ガラス", Limit: 10})
+	if err != nil || len(gaHits) != 1 || gaHits[0].Item.ID != "jp_ga" {
+		t.Fatalf("dakuten query ガラス = %+v, err=%v", gaHits, err)
+	}
+	kanjiHits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: "進撃", Limit: 10})
+	if err != nil || len(kanjiHits) != 1 || kanjiHits[0].Item.ID != "jp_ga" {
+		t.Fatalf("kanji alias query 進撃 = %+v, err=%v", kanjiHits, err)
+	}
+
+	// 4. Newline-delimited names_text: adjacent aliases ["alpha", "beta"] must NOT match "alpha\nbeta" or "abeta".
+	crossHits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: "abeta", Limit: 10})
+	if err != nil {
+		t.Fatalf("cross-alias query: %v", err)
+	}
+	for _, h := range crossHits {
+		if h.Item.ID == "exact_alias" && h.Reason == "substring_match" {
+			t.Fatalf("adjacent aliases leaked across delimiter: %+v", h)
+		}
+	}
+
+	// 5. Filter + ExcludeIDs enforced on SearchLexical.
+	filteredHits, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{
+		Query:      "cafe noir",
+		ExcludeIDs: []string{"exact_title"},
+		Filter:     &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		Limit:      10,
+	})
+	if err != nil {
+		t.Fatalf("filtered SearchLexical: %v", err)
+	}
+	for _, h := range filteredHits {
+		if h.Item.ID == "exact_title" {
+			t.Fatalf("excluded ID returned in SearchLexical")
+		}
+	}
+
+	// 6. Pre-DB bounds rejected as catalog.ErrInvalid.
+	if _, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: strings.Repeat("a", catalog.MaxSearchQueryBytes+1)}); !errors.Is(err, catalog.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for oversized query, got %v", err)
+	}
+	if _, err := st.SearchLexical(ctx, "site-s", catalog.LexicalSearchQuery{Query: strings.Repeat("w ", catalog.MaxSearchTokens+1)}); !errors.Is(err, catalog.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for too many tokens, got %v", err)
+	}
+
+	// 7. pg_trgm typo-safe fuzzy search (enabled dynamically if available in test DB).
+	t.Run("pg_trgm typo fuzzy match", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
+			t.Skipf("pg_trgm extension unavailable in test Postgres: %v", err)
+		}
+		// Fresh schema migrated with pg_trgm active creates catalog_items_body_trgm_idx.
+		trgmStore, _, _ := testStore(t)
+		if err := trgmStore.Upsert(ctx, "site-trgm", catalog.Item{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "cyber_1",
+			Title:       "Cyberpunk Odyssey",
+			Description: "Futuristic adventure",
+			Language:    "en",
+			Active:      true,
+		}); err != nil {
+			t.Fatalf("Upsert trgm: %v", err)
+		}
+		typoHits, err := trgmStore.SearchLexical(ctx, "site-trgm", catalog.LexicalSearchQuery{
+			Query: "cyberpnk",
+			Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("SearchLexical typo: %v", err)
+		}
+		if len(typoHits) != 1 || typoHits[0].Item.ID != "cyber_1" || typoHits[0].Reason != "fuzzy_match" {
+			t.Fatalf("expected fuzzy_match for cyberpnk -> cyber_1, got %+v", typoHits)
+		}
+		if typoHits[0].Score < 0.20 || typoHits[0].Score > 0.495 {
+			t.Fatalf("fuzzy score out of tier bounds [0.20, 0.495]: %v", typoHits[0].Score)
+		}
+	})
+}

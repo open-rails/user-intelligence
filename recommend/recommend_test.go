@@ -449,3 +449,238 @@ func TestBaselineAlgoliaFacets(t *testing.T) {
 		t.Fatalf("Search filtered = %+v, want [g_vip]", s1.Items)
 	}
 }
+
+type lexicalStubCatalog struct {
+	*memCatalog
+	hits   []catalog.LexicalSearchHit
+	called bool
+	lastQ  catalog.LexicalSearchQuery
+}
+
+func (l *lexicalStubCatalog) SearchLexical(_ context.Context, _ string, q catalog.LexicalSearchQuery) ([]catalog.LexicalSearchHit, error) {
+	l.called = true
+	l.lastQ = q
+	return l.hits, nil
+}
+
+func TestBaselineFilterCardAndLexicalSearcherDelegation(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	minPages := 50.0
+	item1 := catalog.Item{
+		System:        "contentkit",
+		Type:          "gallery",
+		ID:            "g_long",
+		Title:         "Long Anthology",
+		Aliases:       []string{"長いアンソロジー"},
+		Tags:          []string{"sci-fi"},
+		Creators:      []string{"nova"},
+		Language:      "en",
+		Facets:        map[string][]string{"rating": {"all_ages"}},
+		NumericFacets: map[string]float64{"pages": 80},
+		Card:          map[string]any{"title": "Long Anthology", "pages": 80},
+		Active:        true,
+	}
+	item2 := catalog.Item{
+		System:        "contentkit",
+		Type:          "gallery",
+		ID:            "g_short",
+		Title:         "Short Anthology",
+		Tags:          []string{"sci-fi"},
+		Creators:      []string{"rin"},
+		Language:      "en",
+		Facets:        map[string][]string{"rating": {"mature"}},
+		NumericFacets: map[string]float64{"pages": 12},
+		Card:          map[string]any{"title": "Short Anthology", "pages": 12},
+		Active:        true,
+	}
+	_ = cat.Upsert(t.Context(), testScope, item1, item2)
+
+	eng := recommend.NewBaseline(cat, nil, recommend.WithNow(func() time.Time { return now }))
+
+	// Invalid Filter rejected cleanly as recommend.ErrInvalid.
+	if _, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		Filter: &catalog.Filter{},
+	}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected recommend.ErrInvalid for empty filter, got %v", err)
+	}
+
+	flt := &catalog.Filter{
+		And: []*catalog.Filter{
+			{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+			{NumRange: &catalog.NumRange{Key: "pages", Min: &minPages}},
+		},
+	}
+
+	rRes, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{Filter: flt})
+	if err != nil || len(rRes.Items) != 1 || rRes.Items[0].ID != "g_long" || rRes.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("Rankings with filter+card: %+v err=%v", rRes, err)
+	}
+	// Mutating returned Card must not corrupt catalog store.
+	rRes.Items[0].Card["title"] = "mutated"
+	rRes2, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{Filter: flt})
+	if err != nil || rRes2.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("Card was not cloned: %+v", rRes2)
+	}
+
+	recRes, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{Filter: flt})
+	if err != nil || len(recRes.Items) != 1 || recRes.Items[0].ID != "g_long" || recRes.Items[0].Card["pages"] != 80 {
+		t.Fatalf("Recommend with filter+card: %+v err=%v", recRes, err)
+	}
+
+	// Alias match in fallback in-memory Search.
+	sRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "長いアンソロジー", Filter: flt})
+	if err != nil || len(sRes.Items) != 1 || sRes.Items[0].ID != "g_long" {
+		t.Fatalf("Search alias fallback: %+v err=%v", sRes, err)
+	}
+
+	// Store implementing catalog.LexicalSearcher is invoked directly and fused with affinity.
+	lexCat := &lexicalStubCatalog{
+		memCatalog: cat,
+		hits: []catalog.LexicalSearchHit{
+			{Item: item2, Score: 0.70, Reason: "lexical_match"},
+			{Item: item1, Score: 0.70, Reason: "lexical_match"},
+		},
+	}
+	beh := &memBehavior{}
+	beh.add(behavior.EventInput{
+		Scope:      testScope,
+		Event:      behavior.KindContentFavorited,
+		UserID:     testAliceID,
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_long"},
+		OccurredAt: now.Add(-time.Hour),
+	})
+	lexEng := recommend.NewBaseline(lexCat, beh, recommend.WithNow(func() time.Time { return now }))
+	lexRes, err := lexEng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query:  "anthology",
+		UserID: testAliceID,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("LexicalSearcher Search: %v", err)
+	}
+	if !lexCat.called || lexCat.lastQ.Query != "anthology" {
+		t.Fatalf("expected SearchLexical to be called")
+	}
+	// Tied lexical score (0.70) must be broken by Alice's affinity for nova/g_long.
+	if len(lexRes.Items) != 2 || lexRes.Items[0].ID != "g_long" || lexRes.Items[0].Card["title"] != "Long Anthology" {
+		t.Fatalf("expected affinity-boosted lexical order [g_long g_short], got %+v", lexRes.Items)
+	}
+}
+
+func TestBaselineExcludeSeenAndExcludeHiddenAcrossEndpoints(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	beh := &memBehavior{}
+
+	itemSeen := catalog.Item{System: "contentkit", Type: "gallery", ID: "g_seen", Title: "Starlight Seen", Tags: []string{"sci-fi"}, Active: true}
+	itemHidden := catalog.Item{System: "contentkit", Type: "gallery", ID: "g_hidden", Title: "Starlight Hidden", Tags: []string{"sci-fi"}, Active: true}
+	itemUnhidden := catalog.Item{System: "contentkit", Type: "gallery", ID: "g_unhidden", Title: "Starlight Unhidden", Tags: []string{"sci-fi"}, Active: true}
+	itemFresh := catalog.Item{System: "contentkit", Type: "gallery", ID: "g_fresh", Title: "Starlight Fresh", Tags: []string{"sci-fi"}, Active: true}
+	_ = cat.Upsert(t.Context(), testScope, itemSeen, itemHidden, itemUnhidden, itemFresh)
+
+	// Alice views g_seen.
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentViewed, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_seen"}, OccurredAt: now.Add(-3 * time.Hour),
+	})
+	// Alice hides g_hidden (using shorthand "hide" with value=1).
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.Kind("hide"), UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_hidden"},
+		Value:   behavior.Float64(1), OccurredAt: now.Add(-2 * time.Hour),
+	})
+	// Alice hides g_unhidden, then unhides it later (value=0) -> must reappear and NOT count as seen!
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentHidden, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unhidden"},
+		Value:   behavior.Float64(1), OccurredAt: now.Add(-48 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope: testScope, Event: behavior.KindContentHidden, UserID: testAliceID,
+		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unhidden"},
+		Value:   behavior.Float64(0), OccurredAt: now.Add(-1 * time.Hour),
+	})
+
+	eng := recommend.NewBaseline(cat, beh, recommend.WithNow(func() time.Time { return now }))
+
+	idsOf := func(items []recommend.RankedItem) []string {
+		out := make([]string, len(items))
+		for i, it := range items {
+			out[i] = it.ID
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	// 1. Rankings: ExcludeSeen + ExcludeHidden drops g_seen & g_hidden, keeps g_unhidden & g_fresh.
+	rankRes, err := eng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		UserID: testAliceID, ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil {
+		t.Fatalf("Rankings: %v", err)
+	}
+	if got := idsOf(rankRes.Items); !slices.Equal(got, []string{"g_fresh", "g_unhidden"}) {
+		t.Fatalf("Rankings ExcludeSeen+ExcludeHidden = %v, want [g_fresh g_unhidden]", got)
+	}
+
+	// 2. Recommend: ExcludeHidden only drops g_hidden, keeps g_seen, g_unhidden, g_fresh.
+	recRes, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{
+		UserID: testAliceID, ExcludeHidden: true,
+	})
+	if err != nil {
+		t.Fatalf("Recommend: %v", err)
+	}
+	if got := idsOf(recRes.Items); !slices.Equal(got, []string{"g_fresh", "g_seen", "g_unhidden"}) {
+		t.Fatalf("Recommend ExcludeHidden = %v, want [g_fresh g_seen g_unhidden]", got)
+	}
+
+	// 3. Search (in-memory path): ExcludeSeen + ExcludeHidden drops g_seen & g_hidden.
+	sRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Starlight", UserID: testAliceID, ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if got := idsOf(sRes.Items); !slices.Equal(got, []string{"g_fresh", "g_unhidden"}) {
+		t.Fatalf("Search ExcludeSeen+ExcludeHidden = %v, want [g_fresh g_unhidden]", got)
+	}
+
+	// 4. Search (LexicalSearcher path): ExcludeSeen + ExcludeHidden drops g_seen & g_hidden.
+	lexCat := &lexicalStubCatalog{
+		memCatalog: cat,
+		hits: []catalog.LexicalSearchHit{
+			{Item: itemSeen, Score: 0.9, Reason: "lexical_match"},
+			{Item: itemHidden, Score: 0.85, Reason: "lexical_match"},
+			{Item: itemUnhidden, Score: 0.8, Reason: "lexical_match"},
+			{Item: itemFresh, Score: 0.75, Reason: "lexical_match"},
+		},
+	}
+	lexEng := recommend.NewBaseline(lexCat, beh, recommend.WithNow(func() time.Time { return now }))
+	lexRes, err := lexEng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Starlight", UserID: testAliceID, ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil {
+		t.Fatalf("Lexical Search: %v", err)
+	}
+	if got := idsOf(lexRes.Items); !slices.Equal(got, []string{"g_fresh", "g_unhidden"}) {
+		t.Fatalf("Lexical Search ExcludeSeen+ExcludeHidden = %v, want [g_fresh g_unhidden]", got)
+	}
+
+	// 5. Graceful degradation when behavior store is nil.
+	nilBehEng := recommend.NewBaseline(cat, nil, recommend.WithNow(func() time.Time { return now }))
+	rNil, err := nilBehEng.Rankings(t.Context(), testScope, recommend.RankingsQuery{
+		UserID: testAliceID, ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || len(rNil.Items) != 4 {
+		t.Fatalf("nil behavior Rankings = (%d, %v), want (4, nil)", len(rNil.Items), err)
+	}
+
+	// 6. ValidateRankingsQuery rejects malformed UserID / AnonymousID.
+	if _, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{UserID: "bad-uuid"}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bad RankingsQuery.UserID, got %v", err)
+	}
+	if _, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{AnonymousID: "short"}); !errors.Is(err, recommend.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for short RankingsQuery.AnonymousID, got %v", err)
+	}
+}

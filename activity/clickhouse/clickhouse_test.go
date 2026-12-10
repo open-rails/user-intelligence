@@ -701,6 +701,154 @@ func TestRecommenderOutageFallbackAndAffinityMath(t *testing.T) {
 	}
 }
 
+func TestRecommenderFilterAndCardParity(t *testing.T) {
+	ctx := context.Background()
+	cat := &memCatalog{}
+	pub := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	minPages := 40.0
+	if err := cat.Upsert(ctx, "site-main",
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g-match",
+			Title: "Starlight Deluxe", Aliases: []string{"スターライト"},
+			Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}},
+			NumericFacets: map[string]float64{"pages": 64},
+			Card:          map[string]any{"code": "deluxe", "pages": 64},
+			PublishedAt:   &pub, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "g-skip",
+			Title: "Starlight Mini",
+			Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+			Facets:        map[string][]string{"rating": {"all_ages"}},
+			NumericFacets: map[string]float64{"pages": 8},
+			Card:          map[string]any{"code": "mini", "pages": 8},
+			PublishedAt:   &pub, Active: true,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	flt := &catalog.Filter{
+		And: []*catalog.Filter{
+			{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+			{NumRange: &catalog.NumRange{Key: "pages", Min: &minPages}},
+		},
+	}
+
+	// Verify filterItems honors catalog.Filter and toRankedItems clones Card.
+	filtered := filterItems(cat.items, facetSpec{filter: flt})
+	if len(filtered) != 1 || filtered[0].ID != "g-match" {
+		t.Fatalf("filterItems with catalog.Filter = %+v", filtered)
+	}
+	ranked := toRankedItems([]scoredCandidate{{item: filtered[0], score: 1.0, reason: "test"}}, 10)
+	if len(ranked) != 1 || ranked[0].Card["code"] != "deluxe" {
+		t.Fatalf("toRankedItems Card = %+v", ranked)
+	}
+
+	// Verify fallback through Recommender preserves Filter and Card across all 3 methods.
+	rec := NewRecommender(func() *Store { return nil }, cat, nil, WithRecommenderLogger(quietLogger()))
+	rRes, err := rec.Rankings(ctx, "site-main", recommend.RankingsQuery{Filter: flt})
+	if err != nil || len(rRes.Items) != 1 || rRes.Items[0].ID != "g-match" || rRes.Items[0].Card["code"] != "deluxe" {
+		t.Fatalf("Rankings with filter+card: %+v err=%v", rRes, err)
+	}
+	sRes, err := rec.Search(ctx, "site-main", recommend.SearchQuery{Query: "スターライト", Filter: flt})
+	if err != nil || len(sRes.Items) != 1 || sRes.Items[0].ID != "g-match" || sRes.Items[0].Card["code"] != "deluxe" {
+		t.Fatalf("Search alias+filter+card: %+v err=%v", sRes, err)
+	}
+}
+
+func TestSubjectExclusionsQueryAndFallbackOnError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cidSeen := uuid.New()
+	cidHidden := uuid.New()
+	cidBoth := uuid.New()
+
+	var capturedSQL string
+	conn := &mockConn{
+		queryFn: func(_ context.Context, query string, _ ...any) (driver.Rows, error) {
+			capturedSQL = query
+			return &mockRows{
+				rows: [][]any{
+					{cidSeen, true, false},
+					{cidHidden, false, true},
+					{cidBoth, true, true},
+				},
+			}, nil
+		},
+	}
+	st, err := NewStore(conn, "analytics")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen, hidden, err := st.SubjectExclusions(ctx, "site-main", []uuid.UUID{uuid.New()}, nil, now.Add(-24*time.Hour), now, true, true, 50000)
+	if err != nil {
+		t.Fatalf("SubjectExclusions: %v", err)
+	}
+	for _, want := range []string{
+		"action IN ('open', 'progress', 'hide')",
+		"subject IN (SELECT subject FROM ui_subjects)",
+		"analytics.erasures",
+		"argMaxIf(value, ts, action = 'hide') = 1",
+		"LIMIT 10000",
+		"SETTINGS max_execution_time = 5",
+	} {
+		if !strings.Contains(capturedSQL, want) {
+			t.Fatalf("SubjectExclusions SQL missing %q:\n%s", want, capturedSQL)
+		}
+	}
+	if _, ok := seen[cidSeen]; !ok {
+		t.Fatal("expected cidSeen in seen")
+	}
+	if _, ok := seen[cidBoth]; !ok {
+		t.Fatal("expected cidBoth in seen")
+	}
+	if _, ok := seen[cidHidden]; ok {
+		t.Fatal("cidHidden should not be in seen")
+	}
+	if _, ok := hidden[cidHidden]; !ok {
+		t.Fatal("expected cidHidden in hidden")
+	}
+	if _, ok := hidden[cidBoth]; !ok {
+		t.Fatal("expected cidBoth in hidden")
+	}
+	if _, ok := hidden[cidSeen]; ok {
+		t.Fatal("cidSeen should not be in hidden")
+	}
+
+	// Verify ClickHouse SubjectExclusions error falls back cleanly in Search and Rankings.
+	cat := &memCatalog{}
+	pub := now.Add(-24 * time.Hour)
+	_ = cat.Upsert(ctx, "site-main", catalog.Item{
+		System: "contentkit", Type: "gallery", ID: "g-1", Title: "Starlight", Active: true, PublishedAt: &pub,
+	})
+	failConn := &mockConn{
+		queryFn: func(_ context.Context, query string, _ ...any) (driver.Rows, error) {
+			if strings.Contains(query, "argMaxIf(value, ts, action = 'hide')") {
+				return nil, errors.New("clickhouse timeout")
+			}
+			return &mockRows{}, nil
+		},
+	}
+	failStore, _ := NewStore(failConn, "analytics")
+	rec := NewRecommender(func() *Store { return failStore }, cat, nil, WithRecommenderNow(func() time.Time { return now }), WithRecommenderLogger(quietLogger()))
+
+	sRes, err := rec.Search(ctx, "site-main", recommend.SearchQuery{
+		Query: "Starlight", UserID: uuid.NewString(), ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || sRes.Model != recommend.ModelBaselineSearch || len(sRes.Items) != 1 {
+		t.Fatalf("Search fallback on exclusions error: %+v err=%v", sRes, err)
+	}
+	rRes, err := rec.Rankings(ctx, "site-main", recommend.RankingsQuery{
+		UserID: uuid.NewString(), ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || rRes.Model != recommend.ModelBaselinePopularity || len(rRes.Items) != 1 {
+		t.Fatalf("Rankings fallback on exclusions error: %+v err=%v", rRes, err)
+	}
+}
+
 func TestJobScheduleAndCallbacks(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 0, 20, 0, 0, time.UTC) // past 00:15 UTC CloseDelay

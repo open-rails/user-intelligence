@@ -107,7 +107,44 @@ func defaultSignalWeights() map[behavior.Kind]float64 {
 		behavior.Kind("play"):      1.0,
 		// Negative / non-boosting signals.
 		behavior.KindContentReported: 0.0,
+		behavior.KindContentHidden:   0.0,
+		behavior.Kind("hide"):        0.0,
 	}
+}
+
+func isHideEvent(k behavior.Kind) bool {
+	return k == behavior.KindContentHidden || k == behavior.Kind("hide")
+}
+
+func computeExclusions(events []behavior.Event) (seenKeys, hiddenKeys map[itemKey]struct{}) {
+	seenKeys = make(map[itemKey]struct{})
+	hiddenKeys = make(map[itemKey]struct{})
+	if len(events) == 0 {
+		return seenKeys, hiddenKeys
+	}
+	ordered := slices.Clone(events)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if !ordered[i].OccurredAt.Equal(ordered[j].OccurredAt) {
+			return ordered[i].OccurredAt.Before(ordered[j].OccurredAt)
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	for _, ev := range ordered {
+		if ev.Subject == nil {
+			continue
+		}
+		k := keyForSubject(ev.Subject)
+		if isHideEvent(ev.Event) {
+			if ev.Value != nil && *ev.Value == 0 {
+				delete(hiddenKeys, k)
+			} else {
+				hiddenKeys[k] = struct{}{}
+			}
+			continue
+		}
+		seenKeys[k] = struct{}{}
+	}
+	return seenKeys, hiddenKeys
 }
 
 // NewBaseline constructs a deterministic Baseline Engine over catalogStore and
@@ -222,12 +259,17 @@ func toRankedItems(cands []scoredCandidate, limit int) []RankedItem {
 	}
 	out := make([]RankedItem, len(cands))
 	for i, c := range cands {
+		var card map[string]any
+		if len(c.item.Card) > 0 {
+			card = catalog.CloneMap(c.item.Card)
+		}
 		out[i] = RankedItem{
 			System: c.item.System,
 			Type:   c.item.Type,
 			ID:     c.item.ID,
 			Score:  roundScore(c.score),
 			Reason: c.reason,
+			Card:   card,
 		}
 	}
 	return out
@@ -283,6 +325,7 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		Language:           q.Language,
 		AllowedAccessTiers: q.AllowedAccessTiers,
 		Country:            q.Country,
+		Filter:             q.Filter,
 		ActiveOnly:         true,
 		Limit:              catalog.MaxListLimit,
 	})
@@ -296,6 +339,14 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		return RankingsResult{}, err
 	}
 
+	var seenKeys, hiddenKeys map[itemKey]struct{}
+	if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
+		seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type)
+		if err != nil {
+			return RankingsResult{}, err
+		}
+	}
+
 	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
 	for _, id := range q.ExcludeIDs {
 		excludeIDs[id] = struct{}{}
@@ -304,13 +355,27 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	popReason := windowReason(q.Window)
 	cands := make([]scoredCandidate, 0, len(items))
 	for _, it := range items {
+		k := keyForItem(it)
 		if _, excluded := excludeIDs[it.ID]; excluded {
 			continue
+		}
+		if q.ExcludeSeen {
+			if _, seen := seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := hiddenKeys[k]; hidden {
+				continue
+			}
 		}
 		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
 			continue
 		}
-		sc := popScores[keyForItem(it)]
+		if q.Filter != nil && !q.Filter.Matches(it) {
+			continue
+		}
+		sc := popScores[k]
 		reason := popReason
 		if sc == 0 {
 			reason = "recent"
@@ -331,10 +396,33 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 }
 
 type actorAffinity struct {
-	tags     map[string]float64
-	creators map[string]float64
-	seenIDs  map[string]struct{}
-	seenKeys map[itemKey]struct{}
+	tags       map[string]float64
+	creators   map[string]float64
+	seenIDs    map[string]struct{}
+	seenKeys   map[itemKey]struct{}
+	hiddenKeys map[itemKey]struct{}
+}
+
+func (b *Baseline) loadActorExclusions(ctx context.Context, scope, userID, visitorToken, system, kind string) (seenKeys, hiddenKeys map[itemKey]struct{}, err error) {
+	if b.behavior == nil || (userID == "" && visitorToken == "") {
+		return nil, nil, nil
+	}
+	opts := behavior.ListOptions{
+		SubjectSystem: system,
+		SubjectType:   kind,
+		Limit:         behavior.MaxListLimit,
+	}
+	var events []behavior.Event
+	if userID != "" {
+		events, err = b.behavior.ListByUser(ctx, scope, userID, opts)
+	} else {
+		events, err = b.behavior.ListByVisitor(ctx, scope, visitorToken, opts)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	seenKeys, hiddenKeys = computeExclusions(events)
+	return seenKeys, hiddenKeys, nil
 }
 
 func (b *Baseline) buildActorAffinity(
@@ -344,10 +432,11 @@ func (b *Baseline) buildActorAffinity(
 	now time.Time,
 ) (actorAffinity, error) {
 	aff := actorAffinity{
-		tags:     make(map[string]float64),
-		creators: make(map[string]float64),
-		seenIDs:  make(map[string]struct{}),
-		seenKeys: make(map[itemKey]struct{}),
+		tags:       make(map[string]float64),
+		creators:   make(map[string]float64),
+		seenIDs:    make(map[string]struct{}),
+		seenKeys:   make(map[itemKey]struct{}),
+		hiddenKeys: make(map[itemKey]struct{}),
 	}
 	if b.behavior == nil || (userID == "" && visitorToken == "") {
 		return aff, nil
@@ -371,6 +460,11 @@ func (b *Baseline) buildActorAffinity(
 		return actorAffinity{}, err
 	}
 
+	aff.seenKeys, aff.hiddenKeys = computeExclusions(events)
+	for k := range aff.seenKeys {
+		aff.seenIDs[k.id] = struct{}{}
+	}
+
 	extraCache := make(map[itemKey]catalog.Item)
 	extraMiss := make(map[itemKey]struct{})
 	extraLookups := 0
@@ -380,8 +474,6 @@ func (b *Baseline) buildActorAffinity(
 			continue
 		}
 		k := keyForSubject(ev.Subject)
-		aff.seenIDs[ev.Subject.ID] = struct{}{}
-		aff.seenKeys[k] = struct{}{}
 
 		w := b.weightForEvent(ev, now)
 		if w <= 0 {
@@ -460,6 +552,7 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 		Language:           q.Language,
 		AllowedAccessTiers: q.AllowedAccessTiers,
 		Country:            q.Country,
+		Filter:             q.Filter,
 		ActiveOnly:         true,
 		Limit:              catalog.MaxListLimit,
 	})
@@ -496,8 +589,16 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
 			continue
 		}
+		if q.Filter != nil && !q.Filter.Matches(it) {
+			continue
+		}
 		if q.ExcludeSeen {
 			if _, seen := aff.seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := aff.hiddenKeys[k]; hidden {
 				continue
 			}
 		}
@@ -573,6 +674,140 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 	}
 
 	now := b.now().UTC().Truncate(time.Microsecond)
+	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
+	for _, id := range q.ExcludeIDs {
+		excludeIDs[id] = struct{}{}
+	}
+
+	// Prefer store-native indexed multi-language lexical/fuzzy search when
+	// available (e.g. *catalog/postgres.Store), preserving its tier scoring and
+	// fusing with popularity and personal affinity via RRF.
+	if ls, ok := b.catalog.(catalog.LexicalSearcher); ok && q.Query != "" {
+		candLimit := q.Limit * 4
+		if candLimit < 100 {
+			candLimit = 100
+		}
+		if candLimit > catalog.MaxListLimit {
+			candLimit = catalog.MaxListLimit
+		}
+		hits, err := ls.SearchLexical(ctx, scope, catalog.LexicalSearchQuery{
+			Query:              q.Query,
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         q.ExcludeIDs,
+			Filter:             q.Filter,
+			Limit:              candLimit,
+		})
+		if err != nil {
+			return SearchResult{}, err
+		}
+
+		index := make(map[itemKey]catalog.Item, len(hits))
+		filteredHits := make([]catalog.LexicalSearchHit, 0, len(hits))
+		for _, h := range hits {
+			if _, excluded := excludeIDs[h.Item.ID]; excluded {
+				continue
+			}
+			if !matchesAccessAndCountry(h.Item, q.AllowedAccessTiers, q.Country) {
+				continue
+			}
+			if q.Filter != nil && !q.Filter.Matches(h.Item) {
+				continue
+			}
+			index[keyForItem(h.Item)] = h.Item
+			filteredHits = append(filteredHits, h)
+		}
+
+		aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type, index, now)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		if q.ExcludeSeen || q.ExcludeHidden {
+			kept := filteredHits[:0]
+			for _, h := range filteredHits {
+				k := keyForItem(h.Item)
+				if q.ExcludeSeen {
+					if _, seen := aff.seenKeys[k]; seen {
+						continue
+					}
+				}
+				if q.ExcludeHidden {
+					if _, hidden := aff.hiddenKeys[k]; hidden {
+						continue
+					}
+				}
+				kept = append(kept, h)
+			}
+			filteredHits = kept
+		}
+		popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, DefaultRankingsWindow, now)
+		if err != nil {
+			return SearchResult{}, err
+		}
+
+		type hitSignals struct {
+			aff float64
+			pop float64
+		}
+		sigs := make([]hitSignals, len(filteredHits))
+		var affOrder, popOrder []int
+		for i, h := range filteredHits {
+			ts, cs := scoreAffinity(h.Item, aff)
+			sigs[i].aff = ts + cs
+			sigs[i].pop = popScores[keyForItem(h.Item)]
+			if sigs[i].aff > 0 {
+				affOrder = append(affOrder, i)
+			}
+			if sigs[i].pop > 0 {
+				popOrder = append(popOrder, i)
+			}
+		}
+		sort.SliceStable(affOrder, func(a, b int) bool { return sigs[affOrder[a]].aff > sigs[affOrder[b]].aff })
+		sort.SliceStable(popOrder, func(a, b int) bool { return sigs[popOrder[a]].pop > sigs[popOrder[b]].pop })
+
+		affRank := make(map[int]int, len(affOrder))
+		for r, idx := range affOrder {
+			affRank[idx] = r + 1
+		}
+		popRank := make(map[int]int, len(popOrder))
+		for r, idx := range popOrder {
+			popRank[idx] = r + 1
+		}
+
+		const rrfK = 60.0
+		cands := make([]scoredCandidate, 0, len(filteredHits))
+		for i, h := range filteredHits {
+			score := h.Score
+			if r, ok := affRank[i]; ok {
+				score += 0.05 * (rrfK / (rrfK + float64(r)))
+			}
+			if r, ok := popRank[i]; ok {
+				score += 0.02 * (rrfK / (rrfK + float64(r)))
+			}
+			reason := h.Reason
+			if reason == "" {
+				reason = "keyword_match"
+			}
+			cands = append(cands, scoredCandidate{
+				item:   h.Item,
+				score:  score,
+				reason: reason,
+			})
+		}
+		sortCandidates(cands)
+		return SearchResult{
+			RequestID:   newRequestID(),
+			Items:       toRankedItems(cands, q.Limit),
+			Model:       ModelBaselineSearch,
+			GeneratedAt: now,
+		}, nil
+	}
+
 	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
 		System:             q.System,
 		Type:               q.Type,
@@ -581,6 +816,7 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		Language:           q.Language,
 		AllowedAccessTiers: q.AllowedAccessTiers,
 		Country:            q.Country,
+		Filter:             q.Filter,
 		ActiveOnly:         true,
 		Limit:              catalog.MaxListLimit,
 	})
@@ -604,17 +840,26 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		tokens = []string{queryLower}
 	}
 
-	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
-	for _, id := range q.ExcludeIDs {
-		excludeIDs[id] = struct{}{}
-	}
-
 	cands := make([]scoredCandidate, 0)
 	for _, it := range items {
+		k := keyForItem(it)
 		if _, excluded := excludeIDs[it.ID]; excluded {
 			continue
 		}
+		if q.ExcludeSeen {
+			if _, seen := aff.seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := aff.hiddenKeys[k]; hidden {
+				continue
+			}
+		}
 		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
+			continue
+		}
+		if q.Filter != nil && !q.Filter.Matches(it) {
 			continue
 		}
 		titleLower := strings.ToLower(it.Title)
@@ -624,9 +869,21 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		if strings.Contains(titleLower, queryLower) {
 			kwScore += 6.0
 		}
+		for _, alias := range it.Aliases {
+			if strings.Contains(strings.ToLower(alias), queryLower) {
+				kwScore += 5.0
+				break
+			}
+		}
 		for _, tok := range tokens {
 			if strings.Contains(titleLower, tok) {
 				kwScore += 3.0
+			}
+			for _, alias := range it.Aliases {
+				if strings.Contains(strings.ToLower(alias), tok) {
+					kwScore += 2.5
+					break
+				}
 			}
 			if strings.Contains(descLower, tok) {
 				kwScore += 1.0

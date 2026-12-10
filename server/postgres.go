@@ -23,6 +23,7 @@ import (
 	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
 	"github.com/open-rails/user-intelligence/profiles"
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
+	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
 )
 
@@ -30,9 +31,10 @@ import (
 // PostgreSQL User Intelligence stores in one call.
 type PostgresConfig struct {
 	Pool         *pgxpool.Pool
-	Schema       string // default "crm"
-	Keys         []APIKey
-	AppID        string
+	Schema         string // default "crm"
+	Keys           []APIKey
+	QueryTokenKeys []querytoken.SigningKey
+	AppID          string
 	Intelligence recommend.Engine
 	Outbox            *outbox.Outbox
 	Inbox             *inbox.Inbox
@@ -55,10 +57,11 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		return nil, errors.New("server: PostgreSQL pool is required")
 	}
 	return New(Config{
-		Pool:         cfg.Pool,
-		Schema:       cfg.Schema,
-		Keys:         cfg.Keys,
-		Intelligence: cfg.Intelligence,
+		Pool:           cfg.Pool,
+		Schema:         cfg.Schema,
+		Keys:           cfg.Keys,
+		QueryTokenKeys: cfg.QueryTokenKeys,
+		Intelligence:   cfg.Intelligence,
 		Outbox:            cfg.Outbox,
 		Inbox:             cfg.Inbox,
 		ActivityWriter:    cfg.ActivityWriter,

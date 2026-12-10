@@ -2,14 +2,16 @@ package contentkit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/recommend"
 )
@@ -261,35 +263,87 @@ func (c *LazyRankingsCache) reportError(ctx context.Context, key string, err err
 func cloneRankingsResult(in recommend.RankingsResult) recommend.RankingsResult {
 	out := in
 	if in.Items != nil {
-		out.Items = append([]recommend.RankedItem(nil), in.Items...)
+		out.Items = make([]recommend.RankedItem, len(in.Items))
+		for i, it := range in.Items {
+			if len(it.Card) > 0 {
+				it.Card = catalog.CloneMap(it.Card)
+			}
+			out.Items[i] = it
+		}
 	} else {
 		out.Items = []recommend.RankedItem{}
 	}
 	return out
 }
 
-func rankingsQueryFingerprint(q recommend.RankingsQuery) string {
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(q.System))
-	b.WriteByte('|')
-	b.WriteString(strings.TrimSpace(q.Type))
-	b.WriteByte('|')
-	b.WriteString(strconv.FormatInt(int64(q.Window), 10))
-	b.WriteByte('|')
-	b.WriteString(strings.ToLower(strings.TrimSpace(q.Language)))
-	b.WriteByte('|')
-	b.WriteString(strconv.Itoa(q.Limit))
-	b.WriteByte('|')
-	if len(q.Tags) > 0 {
-		tags := make([]string, 0, len(q.Tags))
-		for _, t := range q.Tags {
-			if clean := strings.ToLower(strings.TrimSpace(t)); clean != "" {
-				tags = append(tags, clean)
-			}
-		}
-		slices.Sort(tags)
-		tags = slices.Compact(tags)
-		b.WriteString(strings.Join(tags, ","))
+func normalizeLowerSorted(in []string) []string {
+	if len(in) == 0 {
+		return nil
 	}
-	return b.String()
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if clean := strings.ToLower(strings.TrimSpace(s)); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func normalizeExactSorted(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if clean := strings.TrimSpace(s); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func rankingsQueryFingerprint(q recommend.RankingsQuery) string {
+	var normFilter *catalog.Filter
+	if q.Filter != nil {
+		if nf, err := q.Filter.Normalize(); err == nil {
+			normFilter = nf
+		} else {
+			normFilter = q.Filter
+		}
+	}
+	payload := struct {
+		System             string          `json:"system,omitempty"`
+		Type               string          `json:"type,omitempty"`
+		Window             int64           `json:"window,omitempty"`
+		Language           string          `json:"language,omitempty"`
+		Limit              int             `json:"limit,omitempty"`
+		Tags               []string        `json:"tags,omitempty"`
+		Creators           []string        `json:"creators,omitempty"`
+		AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
+		Country            string          `json:"country,omitempty"`
+		ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+		Filter             *catalog.Filter `json:"filter,omitempty"`
+	}{
+		System:             strings.TrimSpace(q.System),
+		Type:               strings.TrimSpace(q.Type),
+		Window:             int64(q.Window),
+		Language:           strings.ToLower(strings.TrimSpace(q.Language)),
+		Limit:              q.Limit,
+		Tags:               normalizeLowerSorted(q.Tags),
+		Creators:           normalizeLowerSorted(q.Creators),
+		AllowedAccessTiers: normalizeLowerSorted(q.AllowedAccessTiers),
+		Country:            strings.ToUpper(strings.TrimSpace(q.Country)),
+		ExcludeIDs:         normalizeExactSorted(q.ExcludeIDs),
+		Filter:             normFilter,
+	}
+	raw, _ := json.Marshal(payload)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }

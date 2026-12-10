@@ -441,11 +441,31 @@ func (b *httpBackend) UpsertCatalogItems(ctx context.Context, items []catalog.It
 func (b *httpBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error) {
 	body := map[string]any{"refs": refs}
 	var res BatchResult
-	err := b.doWithErrorDst(ctx, http.MethodDelete, "/v1/catalog/items", true, nil, body, &res, &res)
+	err := b.doWithErrorDst(ctx, http.MethodPost, "/v1/catalog/items/delete", true, nil, body, &res, &res)
 	if res.Rejected == nil {
 		res.Rejected = []BatchRejection{}
 	}
 	return res, err
+}
+
+func (b *httpBackend) UnpublishCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error) {
+	body := map[string]any{"refs": refs}
+	var res BatchResult
+	err := b.doWithErrorDst(ctx, http.MethodPost, "/v1/catalog/items/unpublish", true, nil, body, &res, &res)
+	if res.Rejected == nil {
+		res.Rejected = []BatchRejection{}
+	}
+	return res, err
+}
+
+func (b *httpBackend) DeleteCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	path := "/v1/catalog/items/" + url.PathEscape(ref.System) + "/" + url.PathEscape(ref.Type) + "/" + url.PathEscape(ref.ID)
+	return b.do(ctx, http.MethodDelete, path, true, nil, nil, nil)
+}
+
+func (b *httpBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
+	path := "/v1/catalog/items/" + url.PathEscape(ref.System) + "/" + url.PathEscape(ref.Type) + "/" + url.PathEscape(ref.ID) + "/unpublish"
+	return b.do(ctx, http.MethodPost, path, true, nil, nil, nil)
 }
 
 func (b *httpBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {

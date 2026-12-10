@@ -29,15 +29,21 @@ import (
 	"github.com/open-rails/user-intelligence/client"
 )
 
-// ContentKit content lifecycle event types emitted by GET /v1/events.
+// ContentKit content and version lifecycle event types emitted by GET /v1/events.
 const (
-	EventContentCreated     = "content.created"
-	EventContentPublished   = "content.published"
-	EventContentUpdated     = "content.updated"
-	EventContentRestored    = "content.restored"
-	EventContentUnpublished = "content.unpublished"
-	EventContentDeleted     = "content.deleted"
-	EventContentPurged      = "content.purged"
+	EventContentCreated              = "content.created"
+	EventContentPublished            = "content.published"
+	EventContentUpdated              = "content.updated"
+	EventContentRestored             = "content.restored"
+	EventContentUnpublished          = "content.unpublished"
+	EventContentDeleted              = "content.deleted"
+	EventContentPurged               = "content.purged"
+	EventVersionPublished            = "version.published"
+	EventVersionUpdated              = "version.updated"
+	EventVersionDeleted              = "version.deleted"
+	EventVersionPurged               = "version.purged"
+	EventVersionAudienceReleased     = "version.audience_released"
+	EventVersionPublicationCompleted = "version.publication_completed"
 )
 
 // Defaults and bounds for ContentKit event polling and catalog sync.
@@ -146,7 +152,18 @@ type CatalogSink interface {
 	DeleteCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (client.BatchResult, error)
 }
 
-var _ CatalogSink = (*client.Client)(nil)
+// CatalogUnpublisher is an optional extension of CatalogSink for non-destructive
+// unpublish (setting active=false). *client.Client satisfies CatalogUnpublisher
+// directly. When a sink does not implement CatalogUnpublisher, unpublish actions
+// fall back to DeleteCatalogItems.
+type CatalogUnpublisher interface {
+	UnpublishCatalogItems(ctx context.Context, refs ...catalog.DeleteRef) (client.BatchResult, error)
+}
+
+var (
+	_ CatalogSink        = (*client.Client)(nil)
+	_ CatalogUnpublisher = (*client.Client)(nil)
+)
 
 // HTTPEventSourceConfig configures NewHTTPEventSource.
 type HTTPEventSourceConfig struct {
@@ -211,7 +228,7 @@ func NewHTTPEventSource(cfg HTTPEventSourceConfig) (*HTTPEventSource, error) {
 	}, nil
 }
 
-// ListEvents calls GET {BaseURL}/v1/events with optional after, limit, and types query params.
+// ListEvents calls GET {BaseURL}/v1/events with optional after, limit, and repeated type query params.
 func (s *HTTPEventSource) ListEvents(ctx context.Context, after string, limit int, types []string) (EventPage, error) {
 	q := url.Values{}
 	if cur := strings.TrimSpace(after); cur != "" {
@@ -220,15 +237,9 @@ func (s *HTTPEventSource) ListEvents(ctx context.Context, after string, limit in
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	if len(types) > 0 {
-		cleaned := make([]string, 0, len(types))
-		for _, t := range types {
-			if trimmed := strings.TrimSpace(t); trimmed != "" {
-				cleaned = append(cleaned, trimmed)
-			}
-		}
-		if len(cleaned) > 0 {
-			q.Set("types", strings.Join(cleaned, ","))
+	for _, t := range types {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			q.Add("type", trimmed)
 		}
 	}
 
@@ -348,6 +359,7 @@ type CatalogSyncerConfig struct {
 type SyncStats struct {
 	EventsSeen  int
 	Upserted    int
+	Unpublished int
 	Deleted     int
 	Ignored     int
 	HasMore     bool
@@ -452,6 +464,7 @@ type eventAction uint8
 const (
 	actionNone eventAction = iota
 	actionUpsert
+	actionUnpublish
 	actionDelete
 )
 
@@ -460,10 +473,17 @@ func classifyContentEvent(eventType string) eventAction {
 	case EventContentCreated,
 		EventContentPublished,
 		EventContentUpdated,
-		EventContentRestored:
+		EventContentRestored,
+		EventVersionPublished,
+		EventVersionUpdated,
+		EventVersionDeleted,
+		EventVersionPurged,
+		EventVersionAudienceReleased,
+		EventVersionPublicationCompleted:
 		return actionUpsert
-	case EventContentUnpublished,
-		EventContentDeleted,
+	case EventContentUnpublished:
+		return actionUnpublish
+	case EventContentDeleted,
 		EventContentPurged:
 		return actionDelete
 	default:
@@ -543,12 +563,26 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 		actions[ref] = act
 	}
 
+	unpubSink, supportsUnpublish := s.sink.(CatalogUnpublisher)
+
 	var toUpsert []ContentRef
+	var toUnpublish []catalog.DeleteRef
 	var toDelete []catalog.DeleteRef
 	for _, ref := range order {
 		switch actions[ref] {
 		case actionUpsert:
 			toUpsert = append(toUpsert, ref)
+		case actionUnpublish:
+			delRef := catalog.DeleteRef{
+				System: s.system,
+				Type:   ref.Kind,
+				ID:     ref.ContentID,
+			}
+			if supportsUnpublish {
+				toUnpublish = append(toUnpublish, delRef)
+			} else {
+				toDelete = append(toDelete, delRef)
+			}
 		case actionDelete:
 			toDelete = append(toDelete, catalog.DeleteRef{
 				System: s.system,
@@ -563,17 +597,52 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 		if err != nil {
 			return stats, fmt.Errorf("contentkit: hydrate catalog items: %w", err)
 		}
+		foundActive := make(map[ContentRef]struct{}, len(items))
+		activeItems := make([]catalog.Item, 0, len(items))
 		for i := range items {
 			if strings.TrimSpace(items[i].System) == "" {
 				items[i].System = s.system
 			}
-		}
-		for start := 0; start < len(items); start += catalog.MaxBatchSize {
-			end := start + catalog.MaxBatchSize
-			if end > len(items) {
-				end = len(items)
+			ref := ContentRef{Kind: strings.TrimSpace(items[i].Type), ContentID: strings.TrimSpace(items[i].ID)}
+			if !items[i].Active {
+				delRef := catalog.DeleteRef{
+					System: items[i].System,
+					Type:   ref.Kind,
+					ID:     ref.ContentID,
+				}
+				if supportsUnpublish {
+					toUnpublish = append(toUnpublish, delRef)
+				} else {
+					toDelete = append(toDelete, delRef)
+				}
+				foundActive[ref] = struct{}{}
+				continue
 			}
-			res, err := s.sink.UpsertCatalogItems(ctx, items[start:end]...)
+			foundActive[ref] = struct{}{}
+			activeItems = append(activeItems, items[i])
+		}
+		// Any ref requested for hydration that was omitted (deleted or no live
+		// published versions remaining) is unpublished/removed from the catalog.
+		for _, ref := range toUpsert {
+			if _, ok := foundActive[ref]; !ok {
+				delRef := catalog.DeleteRef{
+					System: s.system,
+					Type:   ref.Kind,
+					ID:     ref.ContentID,
+				}
+				if supportsUnpublish {
+					toUnpublish = append(toUnpublish, delRef)
+				} else {
+					toDelete = append(toDelete, delRef)
+				}
+			}
+		}
+		for start := 0; start < len(activeItems); start += catalog.MaxBatchSize {
+			end := start + catalog.MaxBatchSize
+			if end > len(activeItems) {
+				end = len(activeItems)
+			}
+			res, err := s.sink.UpsertCatalogItems(ctx, activeItems[start:end]...)
 			if err != nil {
 				return stats, fmt.Errorf("contentkit: upsert catalog items: %w", err)
 			}
@@ -582,7 +651,25 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
 			}
 		}
-		stats.Upserted = len(items)
+		stats.Upserted = len(activeItems)
+	}
+
+	if len(toUnpublish) > 0 {
+		for start := 0; start < len(toUnpublish); start += catalog.MaxBatchSize {
+			end := start + catalog.MaxBatchSize
+			if end > len(toUnpublish) {
+				end = len(toUnpublish)
+			}
+			res, err := unpubSink.UnpublishCatalogItems(ctx, toUnpublish[start:end]...)
+			if err != nil {
+				return stats, fmt.Errorf("contentkit: unpublish catalog items: %w", err)
+			}
+			if len(res.Rejected) > 0 {
+				return stats, fmt.Errorf("contentkit: unpublish catalog items rejected %d ref(s): index %d (%s): %s",
+					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
+			}
+		}
+		stats.Unpublished = len(toUnpublish)
 	}
 
 	if len(toDelete) > 0 {

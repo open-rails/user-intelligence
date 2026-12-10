@@ -30,6 +30,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
 )
 
@@ -106,6 +107,10 @@ type Config struct {
 	Schema string
 	// Keys lists the scope-bound API keys authorized to call the server.
 	Keys []APIKey
+	// QueryTokenKeys optionally lists scope-bound HMAC-SHA256 signing keys for
+	// frontend query tokens (uiqt_...) permitted on /v1/search, /v1/recommend,
+	// and /v1/rankings only.
+	QueryTokenKeys []querytoken.SigningKey
 
 	// Optional explicit store wiring (for custom implementations or unit tests).
 	Profiles      ProfileStore
@@ -147,10 +152,11 @@ type Config struct {
 
 // Server serves the standalone User Intelligence HTTP API.
 type Server struct {
-	pool         *pgxpool.Pool
-	schema       string
-	keys         []compiledKey
-	profiles     ProfileStore
+	pool          *pgxpool.Pool
+	schema        string
+	keys          []compiledKey
+	queryVerifier *querytoken.Verifier
+	profiles      ProfileStore
 	behavior     BehaviorStore
 	catalog      catalog.Store
 	intelligence recommend.Engine
@@ -185,6 +191,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var queryVerifier *querytoken.Verifier
+	if len(cfg.QueryTokenKeys) > 0 {
+		queryVerifier, err = querytoken.NewVerifier(cfg.QueryTokenKeys...)
+		if err != nil {
+			return nil, err
+		}
+	}
 	orWebhooks, err := compileOpenRailsWebhooks(cfg.OpenRailsWebhooks)
 	if err != nil {
 		return nil, err
@@ -209,11 +222,15 @@ func New(cfg Config) (*Server, error) {
 	if now == nil {
 		now = time.Now
 	}
+	if queryVerifier != nil {
+		queryVerifier.WithNow(now)
+	}
 
 	s := &Server{
-		pool:         cfg.Pool,
-		schema:       schema,
-		keys:         compiled,
+		pool:              cfg.Pool,
+		schema:            schema,
+		keys:              compiled,
+		queryVerifier:     queryVerifier,
 		profiles:          cfg.Profiles,
 		behavior:          cfg.Behavior,
 		catalog:           cfg.Catalog,
@@ -331,9 +348,13 @@ func (s *Server) buildMux() {
 	// media URLs in a single browser round-trip.
 	mux.Handle("POST /v1/catalog/items", s.guard(s.handleUpsertCatalogItems, RoleService, RoleAdmin))
 	mux.Handle("DELETE /v1/catalog/items", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
-	mux.Handle("POST /v1/rankings", s.guard(s.handleRankings, RoleService, RoleAdmin))
-	mux.Handle("POST /v1/recommend", s.guard(s.handleRecommend, RoleService, RoleAdmin))
-	mux.Handle("POST /v1/search", s.guard(s.handleSearch, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/delete", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("DELETE /v1/catalog/items/{system}/{type}/{id}", s.guard(s.handleDeleteCatalogItem, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/unpublish", s.guard(s.handleUnpublishCatalogItems, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/catalog/items/{system}/{type}/{id}/unpublish", s.guard(s.handleUnpublishCatalogItem, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/rankings", s.guardDiscovery(querytoken.EndpointRankings, s.handleRankings))
+	mux.Handle("POST /v1/recommend", s.guardDiscovery(querytoken.EndpointRecommend, s.handleRecommend))
+	mux.Handle("POST /v1/search", s.guardDiscovery(querytoken.EndpointSearch, s.handleSearch))
 
 	// Feedback.
 	mux.Handle("POST /v1/feedback", s.guard(s.handleRecordFeedback, RoleService))
@@ -461,6 +482,129 @@ func (s *Server) guard(next authedHandler, allowedRoles ...Role) http.Handler {
 
 		next(w, r, key)
 	})
+}
+
+type discoveryAuth struct {
+	scope  string
+	claims *querytoken.Claims
+}
+
+type discoveryHandler func(w http.ResponseWriter, r *http.Request, auth discoveryAuth)
+
+// guardDiscovery protects POST /v1/rankings, POST /v1/recommend, and
+// POST /v1/search ONLY. Signed frontend query tokens ("uiqt_...") are verified
+// with per-scope HMAC-SHA256 keys and endpoint allowlists; all other bearer
+// credentials fall back to RoleService / RoleAdmin API keys.
+func (s *Server) guardDiscovery(endpoint string, next discoveryHandler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok, hasTok := bearerToken(r)
+		if hasTok && strings.HasPrefix(tok, querytoken.Prefix) {
+			if s.queryVerifier == nil {
+				replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "query tokens are not configured")
+				return
+			}
+			claims, err := s.queryVerifier.Verify(tok)
+			if err != nil {
+				msg := "invalid query token"
+				if errors.Is(err, querytoken.ErrExpired) {
+					msg = "query token expired"
+				}
+				replyError(w, http.StatusUnauthorized, CodeUnauthenticated, msg)
+				return
+			}
+			w.Header().Set(HeaderBoundScope, claims.Scope)
+			if expected := strings.TrimSpace(r.Header.Get(HeaderExpectedScope)); expected != "" && expected != claims.Scope {
+				replyError(w, http.StatusForbidden, CodeScopeMismatch, "query token is bound to a different scope")
+				return
+			}
+			if !claims.AllowsEndpoint(endpoint) {
+				replyError(w, http.StatusForbidden, CodeForbidden, "query token does not permit this endpoint")
+				return
+			}
+			next(w, r, discoveryAuth{scope: claims.Scope, claims: &claims})
+			return
+		}
+
+		key, ok := s.authenticate(r)
+		if !ok {
+			replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "invalid or missing API key")
+			return
+		}
+		w.Header().Set(HeaderBoundScope, key.scope)
+		if expected := strings.TrimSpace(r.Header.Get(HeaderExpectedScope)); expected != "" && expected != key.scope {
+			replyError(w, http.StatusForbidden, CodeScopeMismatch, "API key is bound to a different scope")
+			return
+		}
+		if key.role != RoleService && key.role != RoleAdmin {
+			replyError(w, http.StatusForbidden, CodeForbidden, "API key role is not permitted for this route")
+			return
+		}
+		next(w, r, discoveryAuth{scope: key.scope})
+	})
+}
+
+func (s *Server) enforceDiscoveryIdentity(w http.ResponseWriter, r *http.Request, claims *querytoken.Claims, bodyUserID, bodyAnonID string) (string, string, bool) {
+	if claims != nil {
+		if raw := strings.TrimSpace(bodyUserID); raw != "" {
+			if canon, err := behavior.ValidateUserID(raw); err == nil {
+				raw = canon
+			}
+			if raw != claims.UserID {
+				replyError(w, http.StatusForbidden, CodeForbidden, "user_id does not match query token")
+				return "", "", false
+			}
+		}
+		if raw := strings.TrimSpace(r.Header.Get(HeaderUserID)); raw != "" {
+			if canon, err := behavior.ValidateUserID(raw); err == nil {
+				raw = canon
+			}
+			if raw != claims.UserID {
+				replyError(w, http.StatusForbidden, CodeForbidden, HeaderUserID+" does not match query token")
+				return "", "", false
+			}
+		}
+		if raw := strings.TrimSpace(bodyAnonID); raw != "" && raw != claims.AnonymousID {
+			replyError(w, http.StatusForbidden, CodeForbidden, "anonymous_id does not match query token")
+			return "", "", false
+		}
+		if raw := strings.TrimSpace(r.Header.Get(HeaderAnonymousID)); raw != "" && raw != claims.AnonymousID {
+			replyError(w, http.StatusForbidden, CodeForbidden, HeaderAnonymousID+" does not match query token")
+			return "", "", false
+		}
+		return claims.UserID, claims.AnonymousID, true
+	}
+
+	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	if !ok {
+		return "", "", false
+	}
+	userID := strings.TrimSpace(bodyUserID)
+	anonID := strings.TrimSpace(bodyAnonID)
+	if userID == "" && headerUserID != "" {
+		userID = headerUserID
+	}
+	if userID == "" && anonID == "" {
+		anonID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
+	}
+	return userID, anonID, true
+}
+
+func composeDiscoveryFilter(w http.ResponseWriter, claims *querytoken.Claims, userFilter *catalog.Filter) (*catalog.Filter, bool) {
+	if claims == nil || claims.ForcedFilters == nil {
+		return userFilter, true
+	}
+	if userFilter != nil {
+		if _, err := userFilter.Normalize(); err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return nil, false
+		}
+	}
+	composed, err := catalog.ComposeForcedFilters(claims.ForcedFilters, userFilter)
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return nil, false
+	}
+	return composed, true
 }
 
 func (s *Server) handleNotConfigured(name string) authedHandler {
@@ -1767,9 +1911,113 @@ func (s *Server) handleDeleteCatalogItems(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleDeleteCatalogItem(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{
+		System: r.PathValue("system"),
+		Type:   r.PathValue("type"),
+		ID:     r.PathValue("id"),
+	})
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	if err := s.catalog.Delete(r.Context(), key.scope, ref); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUnpublishCatalogItems(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req deleteCatalogRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	if len(req.Refs) == 0 {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs must be non-empty")
+		return
+	}
+	if len(req.Refs) > catalog.MaxBatchSize {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "refs exceeds maximum batch size")
+		return
+	}
+	validRefs := make([]catalog.DeleteRef, 0, len(req.Refs))
+	rejected := []client.BatchRejection{}
+	for i, ref := range req.Refs {
+		v, err := catalog.ValidateDeleteRef(ref)
+		if err != nil {
+			rejected = append(rejected, client.BatchRejection{
+				Index:   i,
+				Code:    CodeInvalidRequest,
+				Message: err.Error(),
+			})
+			continue
+		}
+		validRefs = append(validRefs, v)
+	}
+	if len(validRefs) == 0 {
+		replyBatchAllRejected(w, CodeInvalidRequest, "all refs in batch were rejected", rejected)
+		return
+	}
+	if lc, ok := s.catalog.(catalog.LifecycleStore); ok {
+		if err := lc.SetActive(r.Context(), key.scope, false, validRefs...); err != nil {
+			s.failCatalog(w, r, err)
+			return
+		}
+	} else if err := s.catalog.Delete(r.Context(), key.scope, validRefs...); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.BatchResult{
+		Accepted: len(validRefs),
+		Rejected: rejected,
+	})
+}
+
+func (s *Server) handleUnpublishCatalogItem(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.catalog == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	ref, err := catalog.ValidateDeleteRef(catalog.DeleteRef{
+		System: r.PathValue("system"),
+		Type:   r.PathValue("type"),
+		ID:     r.PathValue("id"),
+	})
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	if lc, ok := s.catalog.(catalog.LifecycleStore); ok {
+		if err := lc.SetActive(r.Context(), key.scope, false, ref); err != nil {
+			s.failCatalog(w, r, err)
+			return
+		}
+	} else if err := s.catalog.Delete(r.Context(), key.scope, ref); err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
 	if s.intelligence == nil {
-		s.handleNotConfigured("intelligence")(w, r, key)
+		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "intelligence subsystem is not configured")
 		return
 	}
 	var req recommend.RankingsQuery
@@ -1787,7 +2035,18 @@ func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key comp
 			}
 		}
 	}
-	res, err := s.intelligence.Rankings(r.Context(), key.scope, req)
+	userID, anonID, ok := s.enforceDiscoveryIdentity(w, r, auth.claims, req.UserID, req.AnonymousID)
+	if !ok {
+		return
+	}
+	req.UserID = userID
+	req.AnonymousID = anonID
+	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
+	if !ok {
+		return
+	}
+	req.Filter = flt
+	res, err := s.intelligence.Rankings(r.Context(), auth.scope, req)
 	if err != nil {
 		s.failRecommend(w, r, err)
 		return
@@ -1798,9 +2057,9 @@ func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, key comp
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
 	if s.intelligence == nil {
-		s.handleNotConfigured("intelligence")(w, r, key)
+		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "intelligence subsystem is not configured")
 		return
 	}
 	if !requireJSON(w, r) {
@@ -1814,17 +2073,18 @@ func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, key com
 	if !decodeStrictJSON(w, raw, &req) {
 		return
 	}
-	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	userID, anonID, ok := s.enforceDiscoveryIdentity(w, r, auth.claims, req.UserID, req.AnonymousID)
 	if !ok {
 		return
 	}
-	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
-		req.UserID = headerUserID
+	req.UserID = userID
+	req.AnonymousID = anonID
+	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
+	if !ok {
+		return
 	}
-	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.AnonymousID) == "" {
-		req.AnonymousID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
-	}
-	res, err := s.intelligence.Recommend(r.Context(), key.scope, req)
+	req.Filter = flt
+	res, err := s.intelligence.Recommend(r.Context(), auth.scope, req)
 	if err != nil {
 		s.failRecommend(w, r, err)
 		return
@@ -1835,9 +2095,9 @@ func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request, key com
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compiledKey) {
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
 	if s.intelligence == nil {
-		s.handleNotConfigured("intelligence")(w, r, key)
+		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "intelligence subsystem is not configured")
 		return
 	}
 	if !requireJSON(w, r) {
@@ -1851,17 +2111,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compil
 	if !decodeStrictJSON(w, raw, &req) {
 		return
 	}
-	headerUserID, ok := s.parseOptionalHeaderUserID(w, r)
+	userID, anonID, ok := s.enforceDiscoveryIdentity(w, r, auth.claims, req.UserID, req.AnonymousID)
 	if !ok {
 		return
 	}
-	if strings.TrimSpace(req.UserID) == "" && headerUserID != "" {
-		req.UserID = headerUserID
+	req.UserID = userID
+	req.AnonymousID = anonID
+	flt, ok := composeDiscoveryFilter(w, auth.claims, req.Filter)
+	if !ok {
+		return
 	}
-	if strings.TrimSpace(req.UserID) == "" && strings.TrimSpace(req.AnonymousID) == "" {
-		req.AnonymousID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
-	}
-	res, err := s.intelligence.Search(r.Context(), key.scope, req)
+	req.Filter = flt
+	res, err := s.intelligence.Search(r.Context(), auth.scope, req)
 	if err != nil {
 		s.failRecommend(w, r, err)
 		return
@@ -1870,7 +2131,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compil
 		res.Items = []recommend.RankedItem{}
 	}
 	if s.activityWriter != nil {
-		s.activityWriter.Add(key.scope, buildSearchActivityRow(key.scope, req, res, s.now().UTC()))
+		s.activityWriter.Add(auth.scope, buildSearchActivityRow(auth.scope, req, res, s.now().UTC()))
 	}
 	writeJSON(w, http.StatusOK, res)
 }

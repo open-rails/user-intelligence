@@ -24,6 +24,16 @@ type Eraser interface {
 	DeleteErased(ctx context.Context, scope string, since time.Time) (time.Time, error)
 }
 
+// MaxExcludedContentIDs caps per-actor seen/hidden content exclusion sets
+// returned by ExclusionStore.SubjectExclusions.
+const MaxExcludedContentIDs = 10_000
+
+// ExclusionStore is an optional interface implemented by activity stores that
+// support fast per-actor seen and hidden content ID lookups.
+type ExclusionStore interface {
+	SubjectExclusions(ctx context.Context, scope string, subjects []uuid.UUID, links []Link, from, to time.Time, wantSeen, wantHidden bool, limit int) (seen, hidden map[uuid.UUID]struct{}, err error)
+}
+
 // Store is the full ClickHouse activity log, daily rollup, popularity, and
 // erasure contract implemented by the activity/clickhouse submodule.
 type Store interface {

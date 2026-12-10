@@ -694,3 +694,145 @@ func TestIntegration_GDPRErasureEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 rows remaining in activity after DeleteErased, got %d", remaining)
 	}
 }
+
+func TestIntegration_SubjectExclusionsAndDiscoveryFlags(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+	st, _ := openTestStore(t, env, env.cluster != "")
+
+	scope := "scope-excl"
+	now := utcDay(time.Now()).AddDate(0, 0, -1).Add(12 * time.Hour)
+	day1 := utcDay(now).AddDate(0, 0, -2)
+	day2 := utcDay(now)
+
+	idSeen := uuid.New()
+	idHidden := uuid.New()
+	idUnhidden := uuid.New()
+	idFresh := uuid.New()
+
+	cat := &memCatalog{}
+	pub := day1
+	if err := cat.Upsert(ctx, scope,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: idSeen.String(), Title: "Nebula Seen", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: &pub, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: idHidden.String(), Title: "Nebula Hidden", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: &pub, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: idUnhidden.String(), Title: "Nebula Unhidden", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: &pub, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: idFresh.String(), Title: "Nebula Fresh", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: &pub, Active: true},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	userID := uuid.NewString()
+	acct := activity.SubjectUUID(scope, userID, nil)
+	anonToken := "anon_excl_visitor_token_1234567890"
+	anon := activity.SubjectUUID(scope, "", behavior.HashVisitor(scope, anonToken))
+	other := uuid.New()
+
+	rows := []activity.Row{
+		// Popularity baseline so ClickHouse Rankings is warm for all 4 items.
+		{Subject: other, At: day2.Add(time.Hour), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: idSeen, Domain: "e.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: other, At: day2.Add(time.Hour), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: idHidden, Domain: "e.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: other, At: day2.Add(time.Hour), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: idUnhidden, Domain: "e.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: other, At: day2.Add(time.Hour), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: idFresh, Domain: "e.test", Language: "en", Access: activity.AccessAccount},
+
+		// Anonymous subject opened idSeen (folded into account via link!).
+		{Subject: anon, At: day1.Add(2 * time.Hour), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: idSeen, Domain: "e.test", Language: "en", Access: activity.AccessAnonymous},
+		// Account hid idHidden on day1.
+		{Subject: acct, At: day1.Add(3 * time.Hour), Action: activity.ActionHide, ContentKind: "gallery", ContentID: idHidden, Domain: "e.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		// Account hid idUnhidden on day1, then unhid (value=0) on day2 -> must reappear!
+		{Subject: acct, At: day1.Add(4 * time.Hour), Action: activity.ActionHide, ContentKind: "gallery", ContentID: idUnhidden, Domain: "e.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: acct, At: day2.Add(4 * time.Hour), Action: activity.ActionHide, ContentKind: "gallery", ContentID: idUnhidden, Domain: "e.test", Language: "en", Access: activity.AccessAccount, Value: 0},
+	}
+	if _, err := st.Insert(ctx, scope, rows); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if err := st.RebuildDay(ctx, scope, activity.DefaultThresholds, day2, nil, activity.Audience{}, now); err != nil {
+		t.Fatalf("RebuildDay: %v", err)
+	}
+
+	links := []activity.Link{{Anonymous: anon, Account: acct}}
+	from := day1.AddDate(0, 0, -1)
+	to := day2.AddDate(0, 0, 1)
+
+	seen, hidden, err := st.SubjectExclusions(ctx, scope, []uuid.UUID{acct}, links, from, to, true, true, MaxExcludedContentIDs)
+	if err != nil {
+		t.Fatalf("SubjectExclusions: %v", err)
+	}
+	if _, ok := seen[idSeen]; !ok {
+		t.Fatalf("expected linked anonymous open idSeen in seen map: %v", seen)
+	}
+	if _, ok := seen[idHidden]; ok {
+		t.Fatalf("hide-only item should not be in seen map: %v", seen)
+	}
+	if _, ok := hidden[idHidden]; !ok {
+		t.Fatalf("expected idHidden in hidden map: %v", hidden)
+	}
+	if _, ok := hidden[idUnhidden]; ok {
+		t.Fatalf("cross-day unhidden item must NOT be in hidden map: %v", hidden)
+	}
+
+	rec := NewRecommender(
+		func() *Store { return st },
+		cat,
+		nil,
+		WithRecommenderNow(func() time.Time { return now }),
+		WithRecommenderDomain("e.test"),
+		WithRecommenderLinks(func(_ context.Context, _ string, _ time.Time) ([]activity.Link, error) {
+			return links, nil
+		}),
+	)
+
+	hasID := func(items []recommend.RankedItem, id uuid.UUID) bool {
+		want := id.String()
+		for _, it := range items {
+			if it.ID == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Rankings with ExcludeSeen + ExcludeHidden drops idSeen & idHidden, keeps idUnhidden & idFresh.
+	rankRes, err := rec.Rankings(ctx, scope, recommend.RankingsQuery{
+		UserID: userID, Language: "en", ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || rankRes.Model != ModelPopularity {
+		t.Fatalf("Rankings: model=%q err=%v", rankRes.Model, err)
+	}
+	if hasID(rankRes.Items, idSeen) || hasID(rankRes.Items, idHidden) || !hasID(rankRes.Items, idUnhidden) || !hasID(rankRes.Items, idFresh) {
+		t.Fatalf("unexpected Rankings items: %+v", rankRes.Items)
+	}
+
+	// Recommend with ExcludeSeen + ExcludeHidden drops idSeen & idHidden, keeps idUnhidden & idFresh.
+	recRes, err := rec.Recommend(ctx, scope, recommend.RecommendQuery{
+		UserID: userID, Language: "en", ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || recRes.Model != ModelAffinity {
+		t.Fatalf("Recommend: model=%q err=%v", recRes.Model, err)
+	}
+	if hasID(recRes.Items, idSeen) || hasID(recRes.Items, idHidden) || !hasID(recRes.Items, idUnhidden) || !hasID(recRes.Items, idFresh) {
+		t.Fatalf("unexpected Recommend items: %+v", recRes.Items)
+	}
+
+	// Search with ExcludeSeen + ExcludeHidden drops idSeen & idHidden, keeps idUnhidden & idFresh.
+	sRes, err := rec.Search(ctx, scope, recommend.SearchQuery{
+		Query: "Nebula", UserID: userID, Language: "en", ExcludeSeen: true, ExcludeHidden: true,
+	})
+	if err != nil || sRes.Model != ModelSearch {
+		t.Fatalf("Search: model=%q err=%v", sRes.Model, err)
+	}
+	if hasID(sRes.Items, idSeen) || hasID(sRes.Items, idHidden) || !hasID(sRes.Items, idUnhidden) || !hasID(sRes.Items, idFresh) {
+		t.Fatalf("unexpected Search items: %+v", sRes.Items)
+	}
+
+	// GDPR erasure immediately suppresses exclusions for erased subject.
+	if err := st.Erase(ctx, scope, []uuid.UUID{acct, anon}, now); err != nil {
+		t.Fatalf("Erase: %v", err)
+	}
+	seenAfter, hiddenAfter, err := st.SubjectExclusions(ctx, scope, []uuid.UUID{acct}, links, from, to, true, true, MaxExcludedContentIDs)
+	if err != nil {
+		t.Fatalf("SubjectExclusions after erase: %v", err)
+	}
+	if len(seenAfter) != 0 || len(hiddenAfter) != 0 {
+		t.Fatalf("expected empty exclusions after erasure, got seen=%v hidden=%v", seenAfter, hiddenAfter)
+	}
+}
