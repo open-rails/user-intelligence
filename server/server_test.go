@@ -26,6 +26,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 const (
@@ -2298,5 +2299,275 @@ func TestServerDiscoveryCompletenessSystemLockSimilarAndEmptySearchGuard(t *test
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("POST /v1/similar with search-only token = %d, want 403", resp.StatusCode)
+	}
+}
+
+type stubReadingStateStore struct {
+	mu          sync.Mutex
+	items       map[string]activity.ReadingState
+	seq         int64
+	lastUser    string
+	lastKind    string
+	lastDeleted string
+}
+
+func (s *stubReadingStateStore) ApplyReadingStates(_ context.Context, scope string, deltas []activity.ReadingStateDelta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = map[string]activity.ReadingState{}
+	}
+	now := time.Now().UTC()
+	for _, d := range deltas {
+		s.seq++
+		var ls *time.Time
+		if !d.LastSeen.IsZero() {
+			t := d.LastSeen.UTC()
+			ls = &t
+		}
+		s.items[scope+":"+d.UserID.String()+":"+d.ContentID.String()] = activity.ReadingState{
+			Scope:       scope,
+			UserID:      d.UserID.String(),
+			ContentID:   d.ContentID.String(),
+			ContentKind: d.ContentKind,
+			VersionID:   d.VersionID,
+			LastSeen:    ls,
+			Outcome:     d.Outcome,
+			Furthest:    d.Furthest,
+			Position:    d.Position,
+			UpdatedAt:   now,
+			ChangeSeq:   s.seq,
+		}
+	}
+	return nil
+}
+
+func (s *stubReadingStateStore) ListReadingState(_ context.Context, scope, userID string, opts activity.ListReadingStateOptions) (activity.ReadingStatePage, error) {
+	if _, err := activity.ValidateListReadingStateOptions(scope, userID, opts); err != nil {
+		return activity.ReadingStatePage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastKind = opts.ContentKind
+	out := []activity.ReadingState{}
+	for _, it := range s.items {
+		if it.Scope == scope && it.UserID == userID && it.DeletedAt == nil {
+			out = append(out, it)
+		}
+	}
+	return activity.ReadingStatePage{Items: out}, nil
+}
+
+func (s *stubReadingStateStore) DeleteReadingState(_ context.Context, scope, userID, contentID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastDeleted = contentID
+	k := scope + ":" + userID + ":" + contentID
+	if it, ok := s.items[k]; ok && it.DeletedAt == nil {
+		now := time.Now().UTC()
+		s.seq++
+		it.DeletedAt = &now
+		it.UpdatedAt = now
+		it.ChangeSeq = s.seq
+		s.items[k] = it
+	}
+	return nil
+}
+
+func (s *stubReadingStateStore) ClearReadingState(_ context.Context, scope, userID, contentKind string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUser = userID
+	s.lastKind = contentKind
+	var n int64
+	now := time.Now().UTC()
+	for k, it := range s.items {
+		if it.Scope == scope && it.UserID == userID && it.DeletedAt == nil && (contentKind == "" || it.ContentKind == contentKind) {
+			s.seq++
+			t := now
+			it.DeletedAt = &t
+			it.UpdatedAt = t
+			it.ChangeSeq = s.seq
+			s.items[k] = it
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *stubReadingStateStore) ListReadingStateChanges(_ context.Context, scope string, opts activity.ListReadingStateChangesOptions) (activity.ReadingStateChangesPage, error) {
+	norm, err := activity.ValidateListReadingStateChangesOptions(scope, opts)
+	if err != nil {
+		return activity.ReadingStateChangesPage{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []activity.ReadingState{}
+	for _, it := range s.items {
+		if it.Scope != scope {
+			continue
+		}
+		if norm.UserID != "" && it.UserID != norm.UserID {
+			continue
+		}
+		if norm.Cursor != nil && it.ChangeSeq <= norm.Cursor.Seq {
+			continue
+		}
+		out = append(out, it)
+	}
+	return activity.ReadingStateChangesPage{
+		Changes:    out,
+		NextCursor: activity.EncodeReadingStateChangeCursor(scope, norm.UserID, s.seq),
+	}, nil
+}
+
+func TestReadingStateRoutesAuthQueryParamsAndWebhooks(t *testing.T) {
+	const whSecret = "whsec_server_reading_state_test_secret"
+	var whMu sync.Mutex
+	var whEvents []string
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		if err := webhook.Verify(whSecret, r.Header, buf.Bytes(), webhook.DefaultMaxSkew); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		whMu.Lock()
+		whEvents = append(whEvents, r.Header.Get(webhook.HeaderEvent))
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	rsStore := &stubReadingStateStore{}
+	srv, err := New(Config{
+		Keys: []APIKey{
+			{Scope: testScopeA, Role: RoleService, Secret: testSvcKey},
+			{Scope: testScopeA, Role: RoleAdmin, Secret: testAdminKey},
+			{Scope: testScopeA, Role: RoleIngest, Secret: testIngestKey},
+		},
+		Behavior:          newMemBehaviorStore(),
+		ReadingStateStore: rsStore,
+		WebhookDispatcher: webhook.NewDispatcher(webhook.DispatcherConfig{AllowLoopback: true}),
+		ReadingStateWebhooks: []ReadingStateWebhookConfig{
+			{Scope: testScopeA, Endpoint: webhook.Endpoint{URL: whSrv.URL, Secret: whSecret}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	contentID := "11111111-2222-4333-8444-555555555555"
+
+	// 1. RoleIngest is forbidden on /v1/reading-state and /v1/reading-state/changes.
+	for _, path := range []string{"/v1/reading-state?user_id=" + testUserAlice, "/v1/reading-state/changes"} {
+		resp := doReq(t, http.MethodGet, ts.URL+path, testIngestKey, nil, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("ingest key GET %s = %d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// 2. Missing user_id or conflicting header vs query returns 400.
+	resp := doReq(t, http.MethodGet, ts.URL+"/v1/reading-state", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing user_id = %d, want 400", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state?user_id=7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conflicting header vs query user_id = %d, want 400", resp.StatusCode)
+	}
+
+	// 3. Record signed-in event -> Flush -> query with ?user_id=... and RoleAdmin.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "content_progress",
+		"user_id": testUserAlice,
+		"subject": map[string]any{"system": "contentkit", "type": "gallery", "id": contentID},
+		"properties": map[string]any{
+			"version_id": "v9",
+			"furthest":   4,
+			"current":    4,
+			"length":     10,
+			"unit":       "page",
+		},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/events = %d, want 202", resp.StatusCode)
+	}
+	if err := srv.ReadingState().Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state?user_id="+testUserAlice, testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state?user_id = %d, want 200", resp.StatusCode)
+	}
+	var listPage activity.ReadingStatePage
+	if err := json.NewDecoder(resp.Body).Decode(&listPage); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(listPage.Items) != 1 || listPage.Items[0].ContentID != contentID || listPage.Items[0].VersionID != "v9" {
+		t.Fatalf("GET /v1/reading-state items = %+v", listPage.Items)
+	}
+
+	// 4. DELETE /v1/reading-state/{content_id} -> 204, DELETE /v1/reading-state -> 200 {"deleted": 0}.
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/reading-state/"+contentID, testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/reading-state/{content_id} = %d, want 204", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/reading-state?content_kind=gallery", testSvcKey, map[string]string{
+		HeaderUserID: testUserAlice,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/reading-state = %d, want 200", resp.StatusCode)
+	}
+	var clr struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&clr); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if clr.Deleted != 0 {
+		t.Fatalf("DELETE /v1/reading-state deleted = %d, want 0", clr.Deleted)
+	}
+
+	// 5. GET /v1/reading-state/changes returns tombstone + NextCursor.
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/reading-state/changes", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state/changes = %d, want 200", resp.StatusCode)
+	}
+	var chgPage activity.ReadingStateChangesPage
+	if err := json.NewDecoder(resp.Body).Decode(&chgPage); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(chgPage.Changes) != 1 || chgPage.Changes[0].DeletedAt == nil || chgPage.NextCursor == "" {
+		t.Fatalf("GET /v1/reading-state/changes = %+v", chgPage)
+	}
+
+	// 6. Close drains async webhook deliveries cleanly -> both updated & deleted verified!
+	if err := srv.Close(context.Background()); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	whMu.Lock()
+	gotEvents := slices.Clone(whEvents)
+	whMu.Unlock()
+	if !slices.Contains(gotEvents, activity.WebhookEventReadingStateUpdated) ||
+		!slices.Contains(gotEvents, activity.WebhookEventReadingStateDeleted) {
+		t.Fatalf("expected both reading_state.updated & deleted webhooks, got %v", gotEvents)
 	}
 }

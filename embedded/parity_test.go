@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
 	"github.com/open-rails/user-intelligence/server"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 const (
@@ -2942,4 +2944,567 @@ func TestDiscoveryCompletenessEmbeddedRemoteParity(t *testing.T) {
 		}
 		runParity(t, c, act)
 	})
+}
+
+type memReadingStateStore struct {
+	mu   sync.Mutex
+	now  func() time.Time
+	seq  int64
+	rows map[string]activity.ReadingState // scope:user:content
+}
+
+func newMemReadingStateStore(now func() time.Time) *memReadingStateStore {
+	return &memReadingStateStore{
+		now:  now,
+		rows: map[string]activity.ReadingState{},
+	}
+}
+
+func (m *memReadingStateStore) ApplyReadingStates(_ context.Context, scope string, deltas []activity.ReadingStateDelta) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now().UTC()
+	for _, d := range deltas {
+		k := scope + ":" + d.UserID.String() + ":" + d.ContentID.String()
+		existing, ok := m.rows[k]
+		m.seq++
+		var dayStr string
+		if !d.Day.IsZero() {
+			dayStr = d.Day.UTC().Format(time.DateOnly)
+		}
+		var ls *time.Time
+		if !d.LastSeen.IsZero() {
+			t := d.LastSeen.UTC()
+			ls = &t
+		}
+		var pos *uint32
+		if d.Position != nil {
+			p := *d.Position
+			pos = &p
+		}
+		if !ok || existing.DeletedAt != nil {
+			hidden := false
+			if d.Hidden != nil {
+				hidden = *d.Hidden
+			}
+			m.rows[k] = activity.ReadingState{
+				Scope:       scope,
+				UserID:      d.UserID.String(),
+				ContentID:   d.ContentID.String(),
+				ContentKind: d.ContentKind,
+				VersionID:   d.VersionID,
+				Day:         dayStr,
+				LastSeen:    ls,
+				Outcome:     d.Outcome,
+				Furthest:    d.Furthest,
+				Position:    pos,
+				Hidden:      hidden,
+				UpdatedAt:   now,
+				ChangeSeq:   m.seq,
+			}
+			continue
+		}
+		if d.ContentKind != "" {
+			existing.ContentKind = d.ContentKind
+		}
+		if d.VersionID != "" {
+			existing.VersionID = d.VersionID
+		}
+		if dayStr != "" && (existing.Day == "" || dayStr < existing.Day) {
+			existing.Day = dayStr
+		}
+		if ls != nil && (existing.LastSeen == nil || ls.After(*existing.LastSeen)) {
+			existing.LastSeen = ls
+		}
+		if d.Outcome > existing.Outcome {
+			existing.Outcome = d.Outcome
+		}
+		if d.Furthest > existing.Furthest {
+			existing.Furthest = d.Furthest
+		}
+		if pos != nil {
+			existing.Position = pos
+		}
+		if d.Hidden != nil {
+			existing.Hidden = *d.Hidden
+		}
+		existing.UpdatedAt = now
+		existing.ChangeSeq = m.seq
+		m.rows[k] = existing
+	}
+	return nil
+}
+
+func (m *memReadingStateStore) ListReadingState(_ context.Context, scope, userID string, opts activity.ListReadingStateOptions) (activity.ReadingStatePage, error) {
+	norm, err := activity.ValidateListReadingStateOptions(scope, userID, opts)
+	if err != nil {
+		return activity.ReadingStatePage{Items: []activity.ReadingState{}}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var list []activity.ReadingState
+	for _, r := range m.rows {
+		if r.Scope != norm.Scope || r.UserID != norm.UserID || r.DeletedAt != nil {
+			continue
+		}
+		if norm.ContentKind != "" && r.ContentKind != norm.ContentKind {
+			continue
+		}
+		if len(norm.ContentIDs) > 0 && !slices.Contains(norm.ContentIDs, r.ContentID) {
+			continue
+		}
+		if norm.Hidden != nil && r.Hidden != *norm.Hidden {
+			continue
+		}
+		if norm.MinOutcome != nil && r.Outcome < *norm.MinOutcome {
+			continue
+		}
+		if norm.Cursor != nil {
+			if norm.Cursor.LastSeen != nil {
+				if r.LastSeen != nil {
+					if r.LastSeen.After(*norm.Cursor.LastSeen) {
+						continue
+					}
+					if r.LastSeen.Equal(*norm.Cursor.LastSeen) && r.ContentID <= norm.Cursor.ContentID {
+						continue
+					}
+				}
+			} else {
+				if r.LastSeen != nil || r.ContentID <= norm.Cursor.ContentID {
+					continue
+				}
+			}
+		}
+		list = append(list, r)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		switch {
+		case a.LastSeen != nil && b.LastSeen == nil:
+			return true
+		case a.LastSeen == nil && b.LastSeen != nil:
+			return false
+		case a.LastSeen != nil && b.LastSeen != nil && !a.LastSeen.Equal(*b.LastSeen):
+			return a.LastSeen.After(*b.LastSeen)
+		default:
+			return a.ContentID < b.ContentID
+		}
+	})
+	page := activity.ReadingStatePage{Items: []activity.ReadingState{}}
+	if len(list) > norm.Limit {
+		list = list[:norm.Limit]
+		last := list[norm.Limit-1]
+		page.NextCursor = activity.EncodeReadingStateListCursor(norm.Scope, norm.Filter, last.LastSeen, last.ContentID)
+		page.HasMore = true
+	}
+	page.Items = append(page.Items, list...)
+	return page, nil
+}
+
+func (m *memReadingStateStore) DeleteReadingState(_ context.Context, scope, userID, contentID string) error {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	uid, err := behavior.ValidateUserID(userID)
+	if err != nil {
+		return err
+	}
+	cid, err := activity.ValidateContentID(contentID)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := scope + ":" + uid + ":" + cid
+	if r, ok := m.rows[k]; ok && r.DeletedAt == nil {
+		now := m.now().UTC()
+		m.seq++
+		r.DeletedAt = &now
+		r.UpdatedAt = now
+		r.ChangeSeq = m.seq
+		m.rows[k] = r
+	}
+	return nil
+}
+
+func (m *memReadingStateStore) ClearReadingState(_ context.Context, scope, userID, contentKind string) (int64, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return 0, err
+	}
+	uid, err := behavior.ValidateUserID(userID)
+	if err != nil {
+		return 0, err
+	}
+	kind, err := activity.ValidateOptionalContentKind(contentKind)
+	if err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	now := m.now().UTC()
+	for k, r := range m.rows {
+		if r.Scope != scope || r.UserID != uid || r.DeletedAt != nil {
+			continue
+		}
+		if kind != "" && r.ContentKind != kind {
+			continue
+		}
+		m.seq++
+		t := now
+		r.DeletedAt = &t
+		r.UpdatedAt = t
+		r.ChangeSeq = m.seq
+		m.rows[k] = r
+		n++
+	}
+	return n, nil
+}
+
+func (m *memReadingStateStore) ListReadingStateChanges(_ context.Context, scope string, opts activity.ListReadingStateChangesOptions) (activity.ReadingStateChangesPage, error) {
+	norm, err := activity.ValidateListReadingStateChangesOptions(scope, opts)
+	if err != nil {
+		return activity.ReadingStateChangesPage{Changes: []activity.ReadingState{}}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var list []activity.ReadingState
+	var maxSeq int64
+	for _, r := range m.rows {
+		if r.Scope != norm.Scope {
+			continue
+		}
+		if norm.UserID != "" && r.UserID != norm.UserID {
+			continue
+		}
+		if r.ChangeSeq > maxSeq {
+			maxSeq = r.ChangeSeq
+		}
+		if norm.Cursor != nil {
+			if r.ChangeSeq <= norm.Cursor.Seq {
+				continue
+			}
+		} else if !norm.Since.IsZero() && r.UpdatedAt.Before(norm.Since) {
+			continue
+		}
+		list = append(list, r)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ChangeSeq < list[j].ChangeSeq })
+	page := activity.ReadingStateChangesPage{Changes: []activity.ReadingState{}}
+	if len(list) > norm.Limit {
+		list = list[:norm.Limit]
+		page.HasMore = true
+	}
+	page.Changes = append(page.Changes, list...)
+	hw := maxSeq
+	if len(page.Changes) > 0 {
+		hw = page.Changes[len(page.Changes)-1].ChangeSeq
+	} else if norm.Cursor != nil {
+		hw = norm.Cursor.Seq
+	}
+	page.NextCursor = activity.EncodeReadingStateChangeCursor(norm.Scope, norm.UserID, hw)
+	return page, nil
+}
+
+type mockForgetStore struct {
+	mu    sync.Mutex
+	calls []struct {
+		scope    string
+		subjects []uuid.UUID
+		kind     string
+		ids      []uuid.UUID
+	}
+}
+
+func (f *mockForgetStore) Forget(_ context.Context, scope string, subjects []uuid.UUID, contentKind string, contentIDs []uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, struct {
+		scope    string
+		subjects []uuid.UUID
+		kind     string
+		ids      []uuid.UUID
+	}{
+		scope:    scope,
+		subjects: slices.Clone(subjects),
+		kind:     contentKind,
+		ids:      slices.Clone(contentIDs),
+	})
+	return nil
+}
+
+func TestEmbeddedRemoteParityReadingStateAndWebhooks(t *testing.T) {
+	const whSecret = "whsec_reading_state_parity_test_secret"
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	c1 := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	c2 := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	c3 := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+
+	type receivedWebhook struct {
+		EventType string
+		Scope     string
+		Body      []byte
+	}
+
+	type paritySummary struct {
+		page1IDs       []string
+		page1HasMore   bool
+		page2IDs       []string
+		c1Outcome      int16
+		c1Version      string
+		filteredIDs    []string
+		afterDeleteIDs []string
+		clearedCount   int64
+		tombstoneSeen  bool
+		caughtUpEchoed bool
+		forgetCalls    int
+		webhookTypes   []string
+	}
+
+	runScenario := func(t *testing.T, mode string) paritySummary {
+		t.Helper()
+		ctx := context.Background()
+		curTime := baseNow
+		nowFn := func() time.Time { return curTime }
+
+		var whMu sync.Mutex
+		var received []receivedWebhook
+		whServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if err := webhook.VerifyAt(whSecret, r.Header, raw, webhook.DefaultMaxSkew, curTime); err != nil {
+				http.Error(w, "bad signature: "+err.Error(), http.StatusUnauthorized)
+				return
+			}
+			whMu.Lock()
+			received = append(received, receivedWebhook{
+				EventType: r.Header.Get(webhook.HeaderEvent),
+				Scope:     r.Header.Get(webhook.HeaderScope),
+				Body:      raw,
+			})
+			whMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer whServer.Close()
+
+		mem := newParityMemoryStore(nowFn)
+		rsStore := newMemReadingStateStore(nowFn)
+		forget := &mockForgetStore{}
+		disp := webhook.NewDispatcher(webhook.DispatcherConfig{AllowLoopback: true, Now: nowFn})
+		ep := webhook.Endpoint{URL: whServer.URL, Secret: whSecret}
+
+		var (
+			c       *client.Client
+			flushRS func()
+			closeFn func()
+		)
+		if mode == "embedded" {
+			eng, err := embedded.NewWithStores(embedded.Stores{
+				Behavior:          mem,
+				ReadingStateStore: rsStore,
+				ActivityForget:    forget,
+				WebhookDispatcher: disp,
+				ReadingStateWebhooks: []embedded.ReadingStateWebhookConfig{
+					{Scope: parityScope, Endpoint: ep},
+				},
+			}, embedded.WithNow(nowFn))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if eng.ReadingState() == nil {
+				t.Fatal("embedded engine must auto-create ReadingStateExtractor when ReadingStateStore is present")
+			}
+			c = eng.Scope(parityScope)
+			flushRS = func() {
+				if err := eng.ReadingState().Flush(ctx); err != nil {
+					t.Fatalf("Flush: %v", err)
+				}
+			}
+			closeFn = func() { _ = eng.Close(ctx) }
+		} else {
+			srv, err := server.New(server.Config{
+				Keys:              []server.APIKey{{Scope: parityScope, Role: server.RoleService, Secret: paritySvcKey}},
+				Behavior:          mem,
+				ReadingStateStore: rsStore,
+				ActivityForget:    forget,
+				WebhookDispatcher: disp,
+				ReadingStateWebhooks: []server.ReadingStateWebhookConfig{
+					{Scope: parityScope, Endpoint: ep},
+				},
+				Now: nowFn,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if srv.ReadingState() == nil {
+				t.Fatal("server must auto-create ReadingStateExtractor when ReadingStateStore is present")
+			}
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			c, err = client.New(client.Config{BaseURL: ts.URL, APIKey: paritySvcKey, ExpectedScope: parityScope})
+			if err != nil {
+				t.Fatal(err)
+			}
+			flushRS = func() {
+				if err := srv.ReadingState().Flush(ctx); err != nil {
+					t.Fatalf("Flush: %v", err)
+				}
+			}
+			closeFn = func() { _ = srv.Close(ctx) }
+		}
+
+		// Record signed-in content_progress (3/10 = 30% -> OutcomeGood with unified 0.30 threshold!) + version_id.
+		if _, err := c.RecordEvents(ctx,
+			behavior.EventInput{
+				Event:      behavior.KindContentProgress,
+				UserID:     parityAliceID,
+				Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: c1.String()},
+				OccurredAt: curTime.Add(-2 * time.Minute),
+				Properties: map[string]any{"version_id": "rev-1", "furthest": 3, "current": 3, "length": 10, "unit": "page"},
+			},
+			behavior.EventInput{
+				Event:      behavior.KindContentProgress,
+				UserID:     parityAliceID,
+				Subject:    &behavior.Subject{System: "contentkit", Type: "video", ID: c2.String()},
+				OccurredAt: curTime.Add(-3 * time.Minute),
+				Properties: map[string]any{"version_id": "enc-2", "furthest": 92, "current": 92, "length": 100, "unit": "second"},
+			},
+			behavior.EventInput{
+				Event:      behavior.KindContentHidden,
+				UserID:     parityAliceID,
+				Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: c3.String()},
+				OccurredAt: curTime.Add(-time.Minute),
+				Properties: map[string]any{"value": 1},
+			},
+		); err != nil {
+			t.Fatalf("RecordEvents: %v", err)
+		}
+		flushRS()
+
+		// ListReadingState keyset pagination (limit 2 -> [c1, c2], then [c3]).
+		p1, err := c.ListReadingState(ctx, parityAliceID, activity.ListReadingStateOptions{Limit: 2})
+		if err != nil {
+			t.Fatalf("ListReadingState page1: %v", err)
+		}
+		p2, err := c.ListReadingState(ctx, parityAliceID, activity.ListReadingStateOptions{Limit: 2, Cursor: p1.NextCursor})
+		if err != nil {
+			t.Fatalf("ListReadingState page2: %v", err)
+		}
+
+		// Filter by content_kind=video & min_outcome=4 (Complete).
+		mo := activity.OutcomeComplete
+		flt, err := c.ListReadingState(ctx, parityAliceID, activity.ListReadingStateOptions{
+			ContentKind: "video",
+			MinOutcome:  &mo,
+		})
+		if err != nil {
+			t.Fatalf("ListReadingState filtered: %v", err)
+		}
+
+		// Buffer a fresh tick for c1 WITHOUT flushing, then DeleteReadingState(c1) -> Drop must prevent resurrection!
+		if _, err := c.RecordEvent(ctx, behavior.EventInput{
+			Event:      behavior.KindContentProgress,
+			UserID:     parityAliceID,
+			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: c1.String()},
+			OccurredAt: curTime.Add(time.Second),
+			Properties: map[string]any{"furthest": 8, "current": 8, "length": 10, "unit": "page"},
+		}); err != nil {
+			t.Fatalf("RecordEvent buffered c1: %v", err)
+		}
+		chgBeforeDel, err := c.ListReadingStateChanges(ctx, activity.ListReadingStateChangesOptions{UserID: parityAliceID})
+		if err != nil {
+			t.Fatalf("ListReadingStateChanges before delete: %v", err)
+		}
+		if err := c.DeleteReadingState(ctx, parityAliceID, c1.String()); err != nil {
+			t.Fatalf("DeleteReadingState(c1): %v", err)
+		}
+		// Flush now: if Drop failed, c1 would resurrect!
+		flushRS()
+		afterDel, err := c.ListReadingState(ctx, parityAliceID, activity.ListReadingStateOptions{})
+		if err != nil {
+			t.Fatalf("ListReadingState after delete: %v", err)
+		}
+
+		// Incremental changes from cursor must show c1 tombstone, and second poll echoes NextCursor!
+		chgAfterDel, err := c.ListReadingStateChanges(ctx, activity.ListReadingStateChangesOptions{
+			UserID: parityAliceID,
+			Cursor: chgBeforeDel.NextCursor,
+		})
+		if err != nil {
+			t.Fatalf("ListReadingStateChanges after delete: %v", err)
+		}
+		caughtUp, err := c.ListReadingStateChanges(ctx, activity.ListReadingStateChangesOptions{
+			UserID: parityAliceID,
+			Cursor: chgAfterDel.NextCursor,
+		})
+		if err != nil {
+			t.Fatalf("ListReadingStateChanges caughtUp: %v", err)
+		}
+
+		// ClearReadingState(content_kind="gallery") clears c3 (count=1), keeping c2 (video).
+		cleared, err := c.ClearReadingState(ctx, parityAliceID, "gallery")
+		if err != nil {
+			t.Fatalf("ClearReadingState: %v", err)
+		}
+
+		// Wait for async webhooks to finish cleanly via Close.
+		closeFn()
+
+		extractIDs := func(items []activity.ReadingState) []string {
+			ids := make([]string, len(items))
+			for i, it := range items {
+				ids[i] = it.ContentID
+			}
+			return ids
+		}
+		whMu.Lock()
+		whTypes := make([]string, len(received))
+		for i, r := range received {
+			whTypes[i] = r.EventType
+		}
+		whMu.Unlock()
+		slices.Sort(whTypes)
+
+		tombstone := len(chgAfterDel.Changes) == 1 &&
+			chgAfterDel.Changes[0].ContentID == c1.String() &&
+			chgAfterDel.Changes[0].DeletedAt != nil
+
+		return paritySummary{
+			page1IDs:       extractIDs(p1.Items),
+			page1HasMore:   p1.HasMore,
+			page2IDs:       extractIDs(p2.Items),
+			c1Outcome:      p1.Items[0].Outcome,
+			c1Version:      p1.Items[0].VersionID,
+			filteredIDs:    extractIDs(flt.Items),
+			afterDeleteIDs: extractIDs(afterDel.Items),
+			clearedCount:   cleared,
+			tombstoneSeen:  tombstone,
+			caughtUpEchoed: len(caughtUp.Changes) == 0 && caughtUp.NextCursor == chgAfterDel.NextCursor,
+			forgetCalls:    len(forget.calls),
+			webhookTypes:   whTypes,
+		}
+	}
+
+	emb := runScenario(t, "embedded")
+	rem := runScenario(t, "remote")
+
+	if !reflect.DeepEqual(emb, rem) {
+		t.Fatalf("embedded vs remote reading_state parity mismatch:\nembedded: %+v\nremote:   %+v", emb, rem)
+	}
+	if emb.c1Outcome != activity.OutcomeGood || emb.c1Version != "rev-1" {
+		t.Fatalf("unexpected c1 outcome/version: %+v", emb)
+	}
+	if !emb.tombstoneSeen || !emb.caughtUpEchoed || emb.clearedCount != 1 || emb.forgetCalls != 2 {
+		t.Fatalf("unexpected reading_state summary: %+v", emb)
+	}
+	if !slices.Contains(emb.webhookTypes, activity.WebhookEventReadingStateUpdated) ||
+		!slices.Contains(emb.webhookTypes, activity.WebhookEventReadingStateDeleted) {
+		t.Fatalf("expected both updated & deleted webhooks, got %v", emb.webhookTypes)
+	}
+	// Verify c1 did NOT resurrect after Delete + Flush.
+	if slices.Contains(emb.afterDeleteIDs, c1.String()) {
+		t.Fatalf("c1 resurrected after DeleteReadingState + Flush: %+v", emb.afterDeleteIDs)
+	}
 }

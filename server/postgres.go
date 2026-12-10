@@ -27,6 +27,7 @@ import (
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // PostgresConfig configures a standalone Server backed automatically by all
@@ -43,12 +44,15 @@ type PostgresConfig struct {
 	Inbox             *inbox.Inbox
 	EventSchema       *behavior.Schema
 	EventRegistry     *behavior.SchemaRegistry
-	ActivityWriter    activity.Writer
-	ActivityEraser    activity.Eraser
-	ActivityEvents    activity.EventQueryStore
-	ReadingStateSink  activity.ReadingStateSink
-	ReadingState      *activity.ReadingStateExtractor
-	OpenRailsWebhooks []OpenRailsWebhookConfig
+	ActivityWriter       activity.Writer
+	ActivityEraser       activity.Eraser
+	ActivityEvents       activity.EventQueryStore
+	ActivityForget       activity.ForgetStore
+	ReadingStateSink     activity.ReadingStateSink
+	ReadingState         *activity.ReadingStateExtractor
+	WebhookDispatcher    *webhook.Dispatcher
+	ReadingStateWebhooks []ReadingStateWebhookConfig
+	OpenRailsWebhooks    []OpenRailsWebhookConfig
 	AuthKitWebhooks   []AuthKitWebhookConfig
 	WebhookMaxSkew    time.Duration
 	Logger            *slog.Logger
@@ -73,12 +77,15 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		Inbox:             cfg.Inbox,
 		EventSchema:       cfg.EventSchema,
 		EventRegistry:     cfg.EventRegistry,
-		ActivityWriter:    cfg.ActivityWriter,
-		ActivityEraser:    cfg.ActivityEraser,
-		ActivityEvents:    cfg.ActivityEvents,
-		ReadingStateSink:  cfg.ReadingStateSink,
-		ReadingState:      cfg.ReadingState,
-		OpenRailsWebhooks: cfg.OpenRailsWebhooks,
+		ActivityWriter:       cfg.ActivityWriter,
+		ActivityEraser:       cfg.ActivityEraser,
+		ActivityEvents:       cfg.ActivityEvents,
+		ActivityForget:       cfg.ActivityForget,
+		ReadingStateSink:     cfg.ReadingStateSink,
+		ReadingState:         cfg.ReadingState,
+		WebhookDispatcher:    cfg.WebhookDispatcher,
+		ReadingStateWebhooks: cfg.ReadingStateWebhooks,
+		OpenRailsWebhooks:    cfg.OpenRailsWebhooks,
 		AuthKitWebhooks:   cfg.AuthKitWebhooks,
 		WebhookMaxSkew:    cfg.WebhookMaxSkew,
 		Logger:            cfg.Logger,
@@ -261,6 +268,9 @@ func (s *Server) initPostgresStores() error {
 		if behPG, err = behaviorpg.New(s.pool, behaviorpg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {
 			return err
 		}
+	}
+	if s.readingStateStore == nil {
+		s.readingStateStore = behPG
 	}
 	if jrnPG == nil {
 		if jrnPG, err = journeypg.New(s.pool, journeypg.Config{Schema: s.schema, Logger: s.log, Now: s.now}); err != nil {

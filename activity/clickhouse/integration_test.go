@@ -1759,3 +1759,356 @@ func TestIntegration_DiscoveryCompletenessAllTimeRangeSimilarAndBoundedHydration
 		t.Fatal("expected DiscoveryStore.Browse to be invoked for SQL-sorted empty-query Search")
 	}
 }
+
+func TestIntegration_MigrationUpgrade0002To0003(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+
+	admin, err := Open(Config{
+		Addr:     env.addr,
+		Database: "default",
+		Username: env.user,
+		Password: env.password,
+	})
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	defer admin.Close()
+
+	// 1. Standalone 0001+0002 -> seed v2 row -> MigrateStandalone (applies 0003) -> CheckSchema + version_id round-trip!
+	standaloneDB := uniqueDBName("ui_upg3_solo")
+	t.Cleanup(func() {
+		_ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+standaloneDB+" SYNC")
+	})
+	if err := CreateDatabase(ctx, admin, standaloneDB, ""); err != nil {
+		t.Fatalf("CreateDatabase standalone: %v", err)
+	}
+	singleSteps, err := loadMigrations(false)
+	if err != nil {
+		t.Fatalf("loadMigrations(false): %v", err)
+	}
+	for _, step := range singleSteps[:2] {
+		for _, stmt := range splitSQL(renderStandaloneSQL(step.Content, standaloneDB, "")) {
+			if err := admin.Exec(ctx, stmt); err != nil {
+				t.Fatalf("apply %s standalone: %v", step.Name, err)
+			}
+		}
+	}
+	v2Subj := uuid.New()
+	v2Content := uuid.New()
+	now := utcDay(time.Now()).Add(-12 * time.Hour)
+	if err := admin.Exec(ctx,
+		`INSERT INTO `+standaloneDB+`.activity (tenant, subject, ts, action, content_kind, content_id, domain, language, access, utc_offset, request_id, surface, position, active_ms, furthest, current, length, unit, value, reason, query, results, event_id, event, signal, currency, amount, properties)
+VALUES (?, ?, ?, 'open', 'gallery', ?, 'v2.test', 'en', 'account', 0, '00000000-0000-0000-0000-000000000000', 'home', 0, 0, 0, 0, 0, '', 0, '', '', [], 'ev-v2-1', 'content_viewed', 'open', '', 0, '')`,
+		"site-v2", v2Subj.String(), now.UTC().Format(tsLayout), v2Content.String(),
+	); err != nil {
+		t.Fatalf("insert v2 row: %v", err)
+	}
+	if err := MigrateStandalone(ctx, admin, standaloneDB, "", false); err != nil {
+		t.Fatalf("MigrateStandalone 0002->0003: %v", err)
+	}
+	if err := CheckSchema(ctx, admin, standaloneDB); err != nil {
+		t.Fatalf("CheckSchema after standalone 0003 upgrade: %v", err)
+	}
+
+	soloConn, err := Open(Config{Addr: env.addr, Database: standaloneDB, Username: env.user, Password: env.password})
+	if err != nil {
+		t.Fatalf("Open soloConn: %v", err)
+	}
+	defer soloConn.Close()
+	soloStore, err := NewStore(soloConn, standaloneDB)
+	if err != nil {
+		t.Fatalf("NewStore solo: %v", err)
+	}
+	v3Content := uuid.New()
+	if _, err := soloStore.Insert(ctx, "site-v2", []activity.Row{{
+		Subject:     v2Subj,
+		At:          now.Add(time.Minute),
+		Action:      activity.ActionProgress,
+		ContentKind: "gallery",
+		ContentID:   v3Content,
+		VersionID:   "rev-2026-12-10",
+		Access:      activity.AccessAccount,
+		ActiveMS:    5000,
+		Furthest:    3,
+		Current:     3,
+		Length:      10,
+		Unit:        activity.UnitPage,
+	}}); err != nil {
+		t.Fatalf("Insert v3 row with VersionID: %v", err)
+	}
+	var gotVersion string
+	rows, err := soloConn.Query(ctx, `SELECT version_id FROM `+standaloneDB+`.activity WHERE tenant = ? AND content_id = ?`, "site-v2", v3Content.String())
+	if err != nil {
+		t.Fatalf("query version_id: %v", err)
+	}
+	if rows.Next() {
+		if err := rows.Scan(&gotVersion); err != nil {
+			rows.Close()
+			t.Fatalf("scan version_id: %v", err)
+		}
+	}
+	rows.Close()
+	if gotVersion != "rev-2026-12-10" {
+		t.Fatalf("version_id round-trip = %q, want %q", gotVersion, "rev-2026-12-10")
+	}
+
+	// 2. Replicated Migrate 0002 -> 0003 via chmigrate Postgres ledger.
+	if env.pgURL != "" {
+		pgPool, err := pgxpool.New(ctx, env.pgURL)
+		if err != nil {
+			t.Fatalf("pgxpool.New: %v", err)
+		}
+		defer pgPool.Close()
+
+		repDB := uniqueDBName("ui_upg3_rep")
+		t.Cleanup(func() {
+			dropSQL := "DROP DATABASE IF EXISTS " + repDB
+			if env.cluster != "" {
+				dropSQL += " ON CLUSTER " + env.cluster
+			}
+			dropSQL += " SYNC"
+			_ = admin.Exec(context.Background(), dropSQL)
+		})
+		if err := CreateDatabase(ctx, admin, repDB, env.cluster); err != nil {
+			t.Fatalf("CreateDatabase rep: %v", err)
+		}
+		cfg := Config{
+			Addr:      env.addr,
+			Database:  repDB,
+			Username:  env.user,
+			Password:  env.password,
+			Cluster:   env.cluster,
+			LedgerApp: "ui_upg3_" + repDB,
+		}
+		repSteps, err := loadMigrations(cfg.isReplicated())
+		if err != nil {
+			t.Fatalf("loadMigrations(rep): %v", err)
+		}
+		sqlDB := stdlib.OpenDBFromPool(pgPool)
+		defer sqlDB.Close()
+		m := chmigrate.New(&chmigrate.Config{
+			ClientAddr: env.addr,
+			Database:   repDB,
+			Username:   env.user,
+			Password:   env.password,
+			Cluster:    env.cluster,
+			App:        cfg.LedgerApp,
+			PostgresDB: sqlDB,
+		})
+		if err := m.ApplyMigrations(ctx, repSteps[:2]); err != nil {
+			m.Close()
+			t.Fatalf("apply 0001+0002 replicated: %v", err)
+		}
+		m.Close()
+
+		if err := Migrate(ctx, pgPool, cfg); err != nil {
+			t.Fatalf("Migrate 0002->0003 replicated: %v", err)
+		}
+		if err := CheckSchema(ctx, admin, repDB); err != nil {
+			t.Fatalf("CheckSchema after replicated 0003 upgrade: %v", err)
+		}
+	}
+}
+
+func TestIntegration_OutcomePaceGuardAndIndependentReactions(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+	st, _ := openTestStore(t, env, env.cluster != "")
+
+	scope := "scope-outcome-fixes"
+	day := utcDay(time.Now()).AddDate(0, 0, -2).Add(12 * time.Hour)
+	u := uuid.New()
+
+	cDay2Resume := uuid.New()
+	cIntroSkip := uuid.New()
+	cVideo2x := uuid.New()
+	cFavThenLike := uuid.New()
+	cFavLikeUnfav := uuid.New()
+	cHideUnhideFav := uuid.New()
+	cHideUnhideDislike := uuid.New()
+
+	rows := []activity.Row{
+		// 1. Day-2 resume: opens at page 80 -> reads to page 100 in 32s (only 20 pages advancement * 1.5s = 30s!) -> complete!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: cDay2Resume, VersionID: "v1", Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(2 * time.Second), Action: activity.ActionProgress, ContentKind: "gallery", ContentID: cDay2Resume, VersionID: "v1", Domain: "d.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 2000, Furthest: 80, Current: 80, Length: 100, Unit: activity.UnitPage},
+		{Subject: u, At: day.Add(34 * time.Second), Action: activity.ActionProgress, ContentKind: "gallery", ContentID: cDay2Resume, VersionID: "v1", Domain: "d.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 30000, Furthest: 100, Current: 100, Length: 100, Unit: activity.UnitPage},
+
+		// 2. Intro-skip video: 300s video, skips 90s intro, watches 90->280s in 80s (>= 190 * 400ms = 76s) -> complete!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "video", ContentID: cIntroSkip, VersionID: "enc-2", Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(5 * time.Second), Action: activity.ActionProgress, ContentKind: "video", ContentID: cIntroSkip, VersionID: "enc-2", Domain: "d.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 5000, Furthest: 90, Current: 90, Length: 300, Unit: activity.UnitSecond},
+		{Subject: u, At: day.Add(85 * time.Second), Action: activity.ActionProgress, ContentKind: "video", ContentID: cIntroSkip, VersionID: "enc-2", Domain: "d.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 75000, Furthest: 280, Current: 280, Length: 300, Unit: activity.UnitSecond},
+
+		// 3. 2x video playback (400ms threshold): 90/100s in 40s (>= 90 * 400ms = 36s; previously failed at 500ms = 45s!) -> complete!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "video", ContentID: cVideo2x, Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(40 * time.Second), Action: activity.ActionProgress, ContentKind: "video", ContentID: cVideo2x, Domain: "d.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 40000, Furthest: 90, Current: 90, Length: 100, Unit: activity.UnitSecond},
+
+		// 4. Favorite then Like: liking a favorited item MUST keep 'favorite' (not downgrade to 'like')!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: cFavThenLike, Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(1 * time.Second), Action: activity.ActionFavorite, ContentKind: "gallery", ContentID: cFavThenLike, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: day.Add(2 * time.Second), Action: activity.ActionReaction, ContentKind: "gallery", ContentID: cFavThenLike, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+
+		// 5. Favorite + Like + Unfavorite: unfavoriting MUST preserve active 'like'!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: cFavLikeUnfav, Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(1 * time.Second), Action: activity.ActionFavorite, ContentKind: "gallery", ContentID: cFavLikeUnfav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: day.Add(2 * time.Second), Action: activity.ActionReaction, ContentKind: "gallery", ContentID: cFavLikeUnfav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: day.Add(3 * time.Second), Action: activity.ActionFavorite, ContentKind: "gallery", ContentID: cFavLikeUnfav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 0},
+
+		// 6. Favorite + Hide + Unhide: unhiding falls back cleanly to active 'favorite'!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: cHideUnhideFav, Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(1 * time.Second), Action: activity.ActionFavorite, ContentKind: "gallery", ContentID: cHideUnhideFav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: day.Add(2 * time.Second), Action: activity.ActionHide, ContentKind: "gallery", ContentID: cHideUnhideFav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1, Reason: "spam"},
+		{Subject: u, At: day.Add(3 * time.Second), Action: activity.ActionHide, ContentKind: "gallery", ContentID: cHideUnhideFav, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 0},
+
+		// 7. Dislike(not_into) + Hide + Unhide: unhiding falls back cleanly to 'dislike' with reason 'not_into'!
+		{Subject: u, At: day, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: cHideUnhideDislike, Domain: "d.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: day.Add(1 * time.Second), Action: activity.ActionReaction, ContentKind: "gallery", ContentID: cHideUnhideDislike, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: -1, Reason: activity.NotInto},
+		{Subject: u, At: day.Add(2 * time.Second), Action: activity.ActionHide, ContentKind: "gallery", ContentID: cHideUnhideDislike, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: day.Add(3 * time.Second), Action: activity.ActionHide, ContentKind: "gallery", ContentID: cHideUnhideDislike, Domain: "d.test", Language: "en", Access: activity.AccessAccount, Value: 0},
+	}
+	if _, err := st.Insert(ctx, scope, rows); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	outcomes, err := st.Outcomes(ctx, scope, activity.DefaultThresholds, []uuid.UUID{u}, nil, utcDay(day), utcDay(day).AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatalf("Outcomes: %v", err)
+	}
+	byID := map[uuid.UUID]activity.Outcome{}
+	for _, o := range outcomes {
+		byID[o.ContentID] = o
+	}
+	check := func(id uuid.UUID, wantClass, wantReaction, wantReason string) {
+		t.Helper()
+		o, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing outcome for %s", id)
+		}
+		if o.Class != wantClass || o.Reaction != wantReaction || o.Reason != wantReason {
+			t.Fatalf("content %s: got class=%q reaction=%q reason=%q, want (%q, %q, %q)",
+				id, o.Class, o.Reaction, o.Reason, wantClass, wantReaction, wantReason)
+		}
+	}
+	check(cDay2Resume, activity.ClassComplete, "", "")
+	check(cIntroSkip, activity.ClassComplete, "", "")
+	check(cVideo2x, activity.ClassComplete, "", "")
+	check(cFavThenLike, activity.ClassNeutral, activity.ReactionFavorite, "")
+	check(cFavLikeUnfav, activity.ClassNeutral, activity.ReactionLike, "")
+	check(cHideUnhideFav, activity.ClassNeutral, activity.ReactionFavorite, "")
+	check(cHideUnhideDislike, activity.ClassNeutral, activity.ReactionDislike, activity.NotInto)
+
+	// Per-kind threshold override via OutcomesWithQuery: stricter video SecondTime (500ms) downgrades cVideo2x (40s for 90s) to neutral while keeping gallery complete!
+	strictOut, err := st.OutcomesWithQuery(ctx, activity.OutcomesQuery{
+		Scope:      scope,
+		Thresholds: activity.DefaultThresholds,
+		KindThresholds: map[string]activity.Thresholds{
+			"video": {SecondTime: 500 * time.Millisecond},
+		},
+		Subjects: []uuid.UUID{u},
+		From:     utcDay(day),
+		To:       utcDay(day).AddDate(0, 0, 1),
+	})
+	if err != nil {
+		t.Fatalf("OutcomesWithQuery: %v", err)
+	}
+	strictByID := map[uuid.UUID]activity.Outcome{}
+	for _, o := range strictOut {
+		strictByID[o.ContentID] = o
+	}
+	if strictByID[cVideo2x].Class != activity.ClassNeutral {
+		t.Fatalf("strict video kind threshold: cVideo2x class = %q, want neutral", strictByID[cVideo2x].Class)
+	}
+	if strictByID[cDay2Resume].Class != activity.ClassComplete {
+		t.Fatalf("strict video kind threshold must not affect gallery: cDay2Resume class = %q, want complete", strictByID[cDay2Resume].Class)
+	}
+}
+
+func TestIntegration_ForgetHistoryClearsExclusionsWithoutErasingAccount(t *testing.T) {
+	env := requireClickHouse(t)
+	ctx := context.Background()
+	st, _ := openTestStore(t, env, env.cluster != "")
+
+	scope := "scope-forget"
+	now := utcDay(time.Now()).AddDate(0, 0, -1).Add(12 * time.Hour)
+	u := uuid.New()
+	g1 := uuid.New()
+	g2 := uuid.New()
+	v1 := uuid.New()
+
+	rows := []activity.Row{
+		// g1: open + progress + hide + favorite (Forget(g1) must clear open/progress/hide while preserving favorite!)
+		{Subject: u, At: now, Action: activity.ActionOpen, ContentKind: "gallery", ContentID: g1, Domain: "f.test", Language: "en", Access: activity.AccessAccount},
+		{Subject: u, At: now.Add(5 * time.Second), Action: activity.ActionProgress, ContentKind: "gallery", ContentID: g1, Domain: "f.test", Language: "en", Access: activity.AccessAccount, ActiveMS: 5000, Furthest: 5, Current: 5, Length: 10, Unit: activity.UnitPage},
+		{Subject: u, At: now.Add(6 * time.Second), Action: activity.ActionHide, ContentKind: "gallery", ContentID: g1, Domain: "f.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		{Subject: u, At: now.Add(7 * time.Second), Action: activity.ActionFavorite, ContentKind: "gallery", ContentID: g1, Domain: "f.test", Language: "en", Access: activity.AccessAccount, Value: 1},
+		// g2: open (gallery)
+		{Subject: u, At: now.Add(10 * time.Second), Action: activity.ActionOpen, ContentKind: "gallery", ContentID: g2, Domain: "f.test", Language: "en", Access: activity.AccessAccount},
+		// v1: open (video)
+		{Subject: u, At: now.Add(12 * time.Second), Action: activity.ActionOpen, ContentKind: "video", ContentID: v1, Domain: "f.test", Language: "en", Access: activity.AccessAccount},
+	}
+	if _, err := st.Insert(ctx, scope, rows); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	from := utcDay(now).AddDate(0, 0, -1)
+	to := utcDay(now).AddDate(0, 0, 2)
+
+	// 1. Before Forget: g1, g2, v1 are seen; g1 is hidden.
+	seen, hidden, err := st.SubjectExclusions(ctx, scope, []uuid.UUID{u}, nil, from, to, true, true, MaxExcludedContentIDs)
+	if err != nil {
+		t.Fatalf("SubjectExclusions before: %v", err)
+	}
+	if len(seen) != 3 || len(hidden) != 1 {
+		t.Fatalf("before Forget: seen=%v hidden=%v, want 3 seen / 1 hidden", seen, hidden)
+	}
+
+	// 2. Forget single item g1: g1 removed from seen & hidden; g2 & v1 still seen; favorite on g1 preserved!
+	if err := st.Forget(ctx, scope, []uuid.UUID{u}, "", []uuid.UUID{g1}); err != nil {
+		t.Fatalf("Forget(g1): %v", err)
+	}
+	seen, hidden, err = st.SubjectExclusions(ctx, scope, []uuid.UUID{u}, nil, from, to, true, true, MaxExcludedContentIDs)
+	if err != nil {
+		t.Fatalf("SubjectExclusions after Forget(g1): %v", err)
+	}
+	if _, ok := seen[g1]; ok {
+		t.Fatalf("g1 still in seen after Forget(g1)")
+	}
+	if _, ok := hidden[g1]; ok {
+		t.Fatalf("g1 still in hidden after Forget(g1)")
+	}
+	if _, ok := seen[g2]; !ok {
+		t.Fatalf("g2 missing from seen after Forget(g1)")
+	}
+	if _, ok := seen[v1]; !ok {
+		t.Fatalf("v1 missing from seen after Forget(g1)")
+	}
+
+	// Verify favorite on g1 was NOT erased (account still alive, non-reading reaction preserved).
+	outcomes, err := st.Outcomes(ctx, scope, activity.DefaultThresholds, []uuid.UUID{u}, nil, utcDay(now), utcDay(now).AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatalf("Outcomes after Forget(g1): %v", err)
+	}
+	foundG1Fav := false
+	for _, o := range outcomes {
+		if o.ContentID == g1 && o.Reaction == activity.ReactionFavorite && o.Class == activity.ClassNone {
+			foundG1Fav = true
+		}
+	}
+	if !foundG1Fav {
+		t.Fatalf("expected g1 favorite preserved after Forget(g1), got outcomes=%+v", outcomes)
+	}
+
+	// 3. Forget by kind "gallery": clears g2 while keeping v1 (video)!
+	if err := st.Forget(ctx, scope, []uuid.UUID{u}, "gallery", nil); err != nil {
+		t.Fatalf("Forget(gallery): %v", err)
+	}
+	seen, _, err = st.SubjectExclusions(ctx, scope, []uuid.UUID{u}, nil, from, to, true, true, MaxExcludedContentIDs)
+	if err != nil {
+		t.Fatalf("SubjectExclusions after Forget(gallery): %v", err)
+	}
+	if _, ok := seen[g2]; ok {
+		t.Fatalf("g2 still in seen after Forget(gallery)")
+	}
+	if _, ok := seen[v1]; !ok {
+		t.Fatalf("v1 (video) should remain in seen after Forget(gallery)")
+	}
+}

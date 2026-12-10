@@ -39,20 +39,24 @@ type Config struct {
 
 // Store persists and queries behavioral events across scopes in one PostgreSQL schema.
 type Store struct {
-	pool           *pgxpool.Pool
-	events         string
-	links          string
-	eventSchemas   string
-	unlinkedRetain time.Duration
-	linkedRetain   time.Duration
-	log            *slog.Logger
-	now            func() time.Time
+	pool            *pgxpool.Pool
+	events          string
+	links           string
+	eventSchemas    string
+	readingState    string
+	readingStateSeq string
+	unlinkedRetain  time.Duration
+	linkedRetain    time.Duration
+	log             *slog.Logger
+	now             func() time.Time
 }
 
-// Compile-time checks that *Store satisfies behavior.Recorder and behavior.Store.
+// Compile-time checks that *Store satisfies behavior.Recorder, behavior.Store,
+// and activity.ReadingStateStore.
 var (
-	_ behavior.Recorder = (*Store)(nil)
-	_ behavior.Store    = (*Store)(nil)
+	_ behavior.Recorder          = (*Store)(nil)
+	_ behavior.Store             = (*Store)(nil)
+	_ activity.ReadingStateStore = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -81,14 +85,16 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:           pool,
-		events:         schema + `.behavior_events`,
-		links:          schema + `.behavior_visitor_links`,
-		eventSchemas:   schema + `.behavior_event_schemas`,
-		unlinkedRetain: unlinked,
-		linkedRetain:   linked,
-		log:            log,
-		now:            now,
+		pool:            pool,
+		events:          schema + `.behavior_events`,
+		links:           schema + `.behavior_visitor_links`,
+		eventSchemas:    schema + `.behavior_event_schemas`,
+		readingState:    schema + `.reading_state`,
+		readingStateSeq: schema + `.reading_state_change_seq`,
+		unlinkedRetain:  unlinked,
+		linkedRetain:    linked,
+		log:             log,
+		now:             now,
 	}, nil
 }
 
@@ -1059,6 +1065,12 @@ func (s *Store) EraseUserReturningHashesTx(ctx context.Context, tx pgx.Tx, scope
 			return nil, fmt.Errorf("behavior: erase visitor events: %w", err)
 		}
 	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM `+s.readingState+` WHERE scope=$1 AND user_id=$2`,
+		scope, uid,
+	); err != nil {
+		return nil, fmt.Errorf("behavior: erase reading state: %w", err)
+	}
 	return hashes, nil
 }
 
@@ -1146,6 +1158,10 @@ func (s *Store) Prune(ctx context.Context, opts behavior.PruneOptions) (int64, e
 	deleted += n
 
 	if _, err := s.PruneVisitorLinks(ctx, linkedCutoff, batchSize); err != nil {
+		return deleted, err
+	}
+
+	if _, err := s.PruneReadingStateTombstones(ctx, now.Add(-activity.DefaultReadingStateTombstoneRetain), batchSize); err != nil {
 		return deleted, err
 	}
 

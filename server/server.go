@@ -33,6 +33,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // DefaultMaxBodyBytes is the default HTTP request body bound (1 MiB).
@@ -133,13 +134,17 @@ type Config struct {
 	ProfileMerger  ProfileMerger
 
 	// Optional declarative event schema & ClickHouse activity log + reading_state ETL hooks.
-	EventSchema      *behavior.Schema
-	EventRegistry    *behavior.SchemaRegistry
-	ActivityWriter   activity.Writer
-	ActivityEraser   activity.Eraser
-	ActivityEvents   activity.EventQueryStore
-	ReadingStateSink activity.ReadingStateSink
-	ReadingState     *activity.ReadingStateExtractor
+	EventSchema          *behavior.Schema
+	EventRegistry        *behavior.SchemaRegistry
+	ActivityWriter       activity.Writer
+	ActivityEraser       activity.Eraser
+	ActivityEvents       activity.EventQueryStore
+	ActivityForget       activity.ForgetStore
+	ReadingStateStore    activity.ReadingStateStore
+	ReadingStateSink     activity.ReadingStateSink
+	ReadingState         *activity.ReadingStateExtractor
+	WebhookDispatcher    *webhook.Dispatcher
+	ReadingStateWebhooks []ReadingStateWebhookConfig
 
 	// Optional Standard Webhooks receivers. Each signing secret binds
 	// cryptographically to a fixed tenant scope; payload scope fields are
@@ -182,7 +187,10 @@ type Server struct {
 	activityWriter    activity.Writer
 	activityEraser    activity.Eraser
 	activityEvents    activity.EventQueryStore
+	activityForget    activity.ForgetStore
+	readingStateStore activity.ReadingStateStore
 	readingState      *activity.ReadingStateExtractor
+	rsWebhooks        *readingStateWebhookEmitter
 	pgEraser          *pgAtomicEraser
 	pgMerger          *pgAtomicMerger
 	openrailsWebhooks []compiledWebhookScope
@@ -239,6 +247,10 @@ func New(cfg Config) (*Server, error) {
 	if queryVerifier != nil {
 		queryVerifier.WithNow(now)
 	}
+	rsEmitter, err := newReadingStateWebhookEmitter(cfg.ReadingStateWebhooks, cfg.WebhookDispatcher, log, now)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		pool:              cfg.Pool,
@@ -263,7 +275,10 @@ func New(cfg Config) (*Server, error) {
 		activityWriter:    cfg.ActivityWriter,
 		activityEraser:    cfg.ActivityEraser,
 		activityEvents:    cfg.ActivityEvents,
+		activityForget:    cfg.ActivityForget,
+		readingStateStore: cfg.ReadingStateStore,
 		readingState:      cfg.ReadingState,
+		rsWebhooks:        rsEmitter,
 		openrailsWebhooks: orWebhooks,
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -277,16 +292,33 @@ func New(cfg Config) (*Server, error) {
 			s.activityEvents = eq
 		}
 	}
+	if s.activityForget == nil {
+		if fs, ok := s.activityEraser.(activity.ForgetStore); ok {
+			s.activityForget = fs
+		} else if fs, ok := s.activityEvents.(activity.ForgetStore); ok {
+			s.activityForget = fs
+		}
+	}
 	if s.eventSchema == nil {
 		s.eventSchema = behavior.DefaultSchema()
-	}
-	if s.readingState == nil && cfg.ReadingStateSink != nil {
-		s.readingState = activity.NewReadingStateExtractor(cfg.ReadingStateSink, activity.WithReadingStateLogger(log))
 	}
 	if s.pool != nil {
 		if err := s.initPostgresStores(); err != nil {
 			return nil, err
 		}
+	}
+	if s.readingStateStore == nil {
+		if rsStore, ok := s.behavior.(activity.ReadingStateStore); ok {
+			s.readingStateStore = rsStore
+		}
+	}
+	if s.readingState == nil && (s.readingStateStore != nil || cfg.ReadingStateSink != nil || s.rsWebhooks != nil) {
+		fanout := &readingStateFanoutSink{
+			local:   s.readingStateStore,
+			host:    cfg.ReadingStateSink,
+			emitter: s.rsWebhooks,
+		}
+		s.readingState = activity.NewReadingStateExtractor(fanout, activity.WithReadingStateLogger(log))
 	}
 	if s.eventRegistry == nil {
 		var schemaStore behavior.SchemaStore
@@ -342,12 +374,22 @@ func (s *Server) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if s.rsWebhooks != nil {
+		if err := s.rsWebhooks.wait(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
 // ReadingState returns the server's configured ReadingStateExtractor, if any.
 func (s *Server) ReadingState() *activity.ReadingStateExtractor {
 	return s.readingState
+}
+
+// ReadingStateStore returns the server's configured ReadingStateStore, if any.
+func (s *Server) ReadingStateStore() activity.ReadingStateStore {
+	return s.readingStateStore
 }
 
 func (s *Server) buildMux() {
@@ -443,9 +485,10 @@ func (s *Server) buildMux() {
 	// Deliverability events and suppression ledger.
 	s.registerDeliverabilityRoutes(mux)
 
-	// Outreach dispatch, zero-PII AI outreach context, profile merge & segments.
+	// Outreach dispatch, zero-PII AI outreach context, profile merge, segments & reading_state sync-back.
 	s.registerOutreachRoutes(mux)
 	s.registerSegmentRoutes(mux)
+	s.registerReadingStateRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyError(w, http.StatusNotFound, CodeNotFound, "no such route")
@@ -818,6 +861,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request, key
 }
 
 func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, discordUserID string) error {
+	s.dropReadingStateUser(scope, userID)
 	if s.pgEraser != nil {
 		return s.pgEraser.eraseUser(ctx, scope, userID, email, phone, discordUserID)
 	}

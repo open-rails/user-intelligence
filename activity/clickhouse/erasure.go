@@ -7,7 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/activity"
 )
+
+// Compile-time check that *Store implements activity.ForgetStore.
+var _ activity.ForgetStore = (*Store)(nil)
 
 // Erase records subjects in erasures; when erasures is replicated across
 // multiple replicas (total_replicas > 1 in system.replicas), it executes a
@@ -102,21 +106,34 @@ func (st *Store) DeleteErased(ctx context.Context, scope string, since time.Time
 	return newest, nil
 }
 
-// Forget deletes subjects' activity: of the contents in ids, of one kind
-// (when ids is empty), or all of it (when both kind and ids are empty).
+// Forget deletes subjects' reading/hide activity ('open', 'progress', 'hide')
+// for the contents in ids and/or of contentKind (or all reading/hide history
+// when both kind and ids are empty) without erasing the user account or
+// non-reading actions (reactions, favorites, conversions, searches).
 func (st *Store) Forget(ctx context.Context, scope string, subjects []uuid.UUID, kind string, ids []uuid.UUID) error {
 	if len(subjects) == 0 {
 		return nil
 	}
-	where, args := "tenant = ? AND subject IN ?", []any{scope, uuidStrings(subjects)}
-	switch {
-	case len(ids) > 0:
-		where, args = where+" AND content_id IN ?", append(args, uuidStrings(ids))
-	case kind != "":
-		where, args = where+" AND content_kind = ?", append(args, kind)
+	scope = strings.TrimSpace(scope)
+	kind = strings.TrimSpace(kind)
+	baseWhere := "tenant = ? AND subject IN ? AND action IN ('open', 'progress', 'hide')"
+	baseArgs := []any{scope, uuidStrings(subjects)}
+	if kind != "" {
+		baseWhere += " AND content_kind = ?"
+		baseArgs = append(baseArgs, kind)
 	}
-	if err := st.conn.Exec(ctx, `DELETE FROM `+st.db+`.activity WHERE `+where, args...); err != nil {
-		return fmt.Errorf("clickhouse: forget activity: %w", err)
+	if len(ids) == 0 {
+		if err := st.conn.Exec(ctx, `DELETE FROM `+st.db+`.activity WHERE `+baseWhere, baseArgs...); err != nil {
+			return fmt.Errorf("clickhouse: forget activity: %w", err)
+		}
+		return nil
+	}
+	for start := 0; start < len(ids); start += eraseBatch {
+		chunk := uuidStrings(ids[start:min(start+eraseBatch, len(ids))])
+		args := append(append([]any{}, baseArgs...), chunk)
+		if err := st.conn.Exec(ctx, `DELETE FROM `+st.db+`.activity WHERE `+baseWhere+` AND content_id IN ?`, args...); err != nil {
+			return fmt.Errorf("clickhouse: forget activity: %w", err)
+		}
 	}
 	return nil
 }

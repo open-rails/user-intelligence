@@ -96,6 +96,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 	if err != nil {
 		return err
 	}
+	b.engine.dropReadingStateUser(b.scope, uid)
 	if b.engine.pool != nil {
 		return pgx.BeginFunc(ctx, b.engine.pool, func(tx pgx.Tx) error {
 			return b.engine.eraseUserTx(ctx, tx, b.scope, uid, params)
