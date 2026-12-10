@@ -18,6 +18,13 @@ type VisitorLinkLister interface {
 	ListVisitorLinks(ctx context.Context, scope string, since time.Time) ([]Link, error)
 }
 
+// UserVisitorLinkLister supplies anonymous-to-account visitor links for a
+// single signed-in user via an indexed (scope, user_id) lookup, avoiding full
+// scope scans on single-actor hot paths.
+type UserVisitorLinkLister interface {
+	ListVisitorLinksByUser(ctx context.Context, scope, userID string) ([]Link, error)
+}
+
 // HasMatchingEventQuery checks whether a user (or any of Subjects) recorded at
 // least one matching event at or after Since.
 type HasMatchingEventQuery struct {

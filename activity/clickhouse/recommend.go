@@ -122,11 +122,25 @@ func WithRecommenderGatedDays(fn GatedDaysProvider) RecommenderOption {
 	}
 }
 
+// UserLinksProvider supplies anonymous->account subject links for a single
+// signed-in user (e.g. behavior/postgres.Store.ListVisitorLinksByUser) via an
+// indexed (scope, user_id) lookup instead of scanning every link in the scope.
+type UserLinksProvider func(ctx context.Context, scope, userID string) ([]activity.Link, error)
+
 // WithRecommenderLinks supplies anonymous->account subject links (e.g.
 // behavior/postgres.Store.ListVisitorLinks) for user affinity folding.
 func WithRecommenderLinks(fn LinksProvider) RecommenderOption {
 	return func(r *Recommender) {
 		r.links = fn
+	}
+}
+
+// WithRecommenderUserLinks supplies per-user anonymous->account subject links
+// (e.g. behavior/postgres.Store.ListVisitorLinksByUser). When set, single-actor
+// paths call it instead of scanning every visitor link in the scope.
+func WithRecommenderUserLinks(fn UserLinksProvider) RecommenderOption {
+	return func(r *Recommender) {
+		r.userLinks = fn
 	}
 }
 
@@ -175,6 +189,7 @@ type Recommender struct {
 	segment        func(contentKind string) string
 	gatedDays      GatedDaysProvider
 	links          LinksProvider
+	userLinks      UserLinksProvider
 	log            *slog.Logger
 	affinityWindow time.Duration
 	trendingMax    time.Duration
@@ -750,7 +765,14 @@ func (r *Recommender) Recommend(ctx context.Context, scope string, q recommend.R
 	}
 
 	var exclSeen, exclHidden map[uuid.UUID]struct{}
-	if q.ExcludeSeen || q.ExcludeHidden {
+	if q.ExcludeSeen && !q.ExcludeHidden {
+		exclSeen = make(map[uuid.UUID]struct{}, len(outcomes))
+		for _, o := range outcomes {
+			if !o.FirstAt.IsZero() || !o.LastAt.IsZero() || o.HasProgress || o.Class != "" {
+				exclSeen[o.ContentID] = struct{}{}
+			}
+		}
+	} else if q.ExcludeSeen || q.ExcludeHidden {
 		exclSeen, exclHidden, err = ch.SubjectExclusions(ctx, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden, MaxExcludedContentIDs)
 		if err != nil {
 			r.log.Warn("user-intelligence: ClickHouse exclusions query for recommend failed; falling back", "scope", scope, "err", err)
@@ -1870,7 +1892,18 @@ func (r *Recommender) resolveActorSubjects(ctx context.Context, scope, userID, a
 		if anon != uuid.Nil && anon != acct {
 			links = append(links, activity.Link{Anonymous: anon, Account: acct})
 		}
-		if r.links != nil {
+		if r.userLinks != nil {
+			userLinks, err := r.userLinks(ctx, scope, userID)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, l := range userLinks {
+				if l.Account == acct && l.Anonymous != uuid.Nil {
+					addSubject(l.Anonymous)
+					links = append(links, l)
+				}
+			}
+		} else if r.links != nil {
 			allLinks, err := r.links(ctx, scope, time.Time{})
 			if err != nil {
 				return nil, nil, err
