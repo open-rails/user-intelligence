@@ -164,14 +164,14 @@ func (s *Store) QuerySegments(ctx context.Context, scope string, q profiles.Segm
 		}
 	}
 	if afterUserID != "" {
-		where += ` AND p.user_id::text > ` + arg(afterUserID)
+		where += ` AND p.user_id > ` + arg(afterUserID) + `::uuid`
 	}
 
 	limitArg := arg(q.Limit + 1)
 	sqlQuery := `SELECT ` + profileSelectCols("$2") + `
 FROM ` + s.profiles + ` p
 WHERE ` + where + `
-ORDER BY p.user_id::text ASC
+ORDER BY p.user_id ASC
 LIMIT ` + limitArg
 
 	rows, err := s.pool.Query(ctx, sqlQuery, args...)

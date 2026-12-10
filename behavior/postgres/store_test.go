@@ -707,6 +707,17 @@ func TestListVisitorLinks(t *testing.T) {
 	if len(recent) != 1 || recent[0].Account != activity.SubjectUUID("site-a", bob, nil) {
 		t.Fatalf("ListVisitorLinks(since) = %+v, want only bob", recent)
 	}
+
+	byAlice, err := s.ListVisitorLinksByUser(t.Context(), "site-a", alice)
+	check(t, err)
+	if len(byAlice) != 1 || byAlice[0].Anonymous != wantAnonA || byAlice[0].Account != wantAcctA {
+		t.Fatalf("ListVisitorLinksByUser(alice) = %+v, want [%s -> %s]", byAlice, wantAnonA, wantAcctA)
+	}
+	byInvalid, err := s.ListVisitorLinksByUser(t.Context(), "site-a", "not-a-uuid")
+	check(t, err)
+	if len(byInvalid) != 0 {
+		t.Fatalf("ListVisitorLinksByUser(invalid) = %+v, want empty", byInvalid)
+	}
 }
 
 func TestEventSchemaPersistence(t *testing.T) {

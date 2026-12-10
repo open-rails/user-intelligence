@@ -838,7 +838,15 @@ func newActivityAbortChecker(eq activity.EventQueryStore, lister activity.Visito
 		subjects := make([]uuid.UUID, 0, 4)
 		if acct != uuid.Nil {
 			subjects = append(subjects, acct)
-			if lister != nil {
+			if byUser, ok := lister.(activity.UserVisitorLinkLister); ok && byUser != nil {
+				if links, err := byUser.ListVisitorLinksByUser(ctx, scope, userID); err == nil {
+					for _, l := range links {
+						if l.Account == acct && l.Anonymous != uuid.Nil {
+							subjects = append(subjects, l.Anonymous)
+						}
+					}
+				}
+			} else if lister != nil {
 				if links, err := lister.ListVisitorLinks(ctx, scope, time.Time{}); err == nil {
 					for _, l := range links {
 						if l.Account == acct && l.Anonymous != uuid.Nil {
