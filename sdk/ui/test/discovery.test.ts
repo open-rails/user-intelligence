@@ -20,6 +20,15 @@ function makeFakeQueryToken(claims: Record<string, unknown>, sig = "c2lnbmF0dXJl
   return `uiqt_${payload}.${sig}`
 }
 
+function makeFakeAsymmetricQueryToken(claims: Record<string, unknown>, sig = "bWxkc2Etc2ln"): string {
+  const header = Buffer.from(
+    JSON.stringify({ alg: "ML-DSA-65", kid: "mldsa-1", typ: "discovery+jwt" }),
+    "utf8"
+  ).toString("base64url")
+  const payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")
+  return `${header}.${payload}.${sig}`
+}
+
 test("createDiscoveryClient caches token, singleflights concurrent getToken calls, and proactively refreshes before exp", async () => {
   assert.equal(createDiscoveryClient, createDiscoveryClientFromClient)
 
@@ -212,4 +221,62 @@ test("createDiscoveryClient rejects mismatched X-UI-Bound-Scope and empty tokens
       return true
     }
   )
+})
+
+test("createDiscoveryClient decodes exp, caches, and proactively refreshes 3-part discovery+jwt asymmetric tokens", async () => {
+  let nowSec = 1_796_900_000
+  let tokenFetches = 0
+  const seenAuth: string[] = []
+
+  const client = createDiscoveryClient({
+    baseUrl: "https://ui.example.com",
+    expectedScope: "site-main",
+    refreshBufferSeconds: 30,
+    now: () => nowSec * 1000,
+    getToken: async () => {
+      tokenFetches += 1
+      const idx = tokenFetches
+      return makeFakeAsymmetricQueryToken(
+        {
+          iss: "https://auth.example.com",
+          aud: "user-intelligence",
+          scope: "site-main",
+          iat: nowSec,
+          exp: nowSec + 120,
+        },
+        `mldsa_sig_${idx}`
+      )
+    },
+    fetch: async (_input, init) => {
+      const headers = new Headers(init?.headers)
+      seenAuth.push(headers.get("Authorization") ?? "")
+      return Response.json(
+        {
+          request_id: "req_jws",
+          model: "baseline-search-v1",
+          generated_at: "2026-12-10T12:00:00Z",
+          items: [],
+        },
+        { status: 200, headers: { "X-UI-Bound-Scope": "site-main" } }
+      )
+    },
+  })
+
+  await Promise.all([client.search({ query: "starlight" }), client.rankings()])
+  assert.equal(tokenFetches, 1)
+  assert.equal(seenAuth.length, 2)
+  assert.equal(seenAuth[0], seenAuth[1])
+  assert.ok(seenAuth[0]?.startsWith("Bearer "))
+  assert.equal(seenAuth[0]?.slice("Bearer ".length).split(".").length, 3)
+
+  // Still inside fresh window (now = t0 + 89s < exp - 30s = t0 + 90s) -> reuses cached JWS.
+  nowSec += 89
+  await client.rankings()
+  assert.equal(tokenFetches, 1)
+
+  // Enters proactive refresh window (now = t0 + 90s >= exp - 30s) -> fetches a fresh JWS!
+  nowSec += 1
+  await client.rankings()
+  assert.equal(tokenFetches, 2)
+  assert.notEqual(seenAuth[3], seenAuth[0])
 })

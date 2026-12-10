@@ -19,8 +19,9 @@ import (
 const discoveryMaxBodyBytes int64 = 1 << 20
 
 // DiscoveryHandler returns a reusable http.Handler serving direct browser
-// discovery requests authenticated by HMAC-SHA256 signed query tokens
-// ("uiqt_..."). It mounts:
+// discovery requests authenticated by signed query tokens (asymmetric JWS
+// "discovery+jwt" verified via JWKS / PublicKeyProvider, or legacy HMAC-SHA256
+// "uiqt_..."). It mounts:
 //
 //   - POST /search    and POST /v1/search
 //   - POST /recommend and POST /v1/recommend
@@ -70,11 +71,11 @@ func (h *discoveryHandler) guard(endpoint string, next func(http.ResponseWriter,
 		}
 
 		tok, ok := discoveryBearerToken(r)
-		if !ok || !strings.HasPrefix(tok, querytoken.Prefix) {
+		if !ok {
 			writeDiscoveryError(w, http.StatusUnauthorized, "unauthenticated", "invalid or missing query token")
 			return
 		}
-		claims, err := h.verifier.Verify(tok)
+		claims, err := h.verifier.VerifyContext(r.Context(), tok)
 		if err != nil {
 			msg := "invalid query token"
 			if errors.Is(err, querytoken.ErrExpired) {

@@ -1,11 +1,18 @@
-// Package querytoken implements HMAC-SHA256 signed, scope-bound frontend query
-// tokens ("uiqt_...") for direct browser discovery calls (/v1/search,
-// /v1/recommend, /v1/rankings) with non-bypassable server-side forced_filters
-// and locked actor identity.
+// Package querytoken implements scope-bound frontend discovery query tokens for
+// direct browser calls (/v1/search, /v1/recommend, /v1/rankings) with
+// non-bypassable server-side forced_filters and locked actor identity.
+//
+// Primary format: compact asymmetric JWS ("discovery+jwt", ML-DSA-65 / EdDSA /
+// ES256 / RS256) verified via JWKS or an in-process PublicKeyProvider (such as
+// AuthKit's keys.Source) with zero shared secrets.
+//
+// Optional fallback format: HMAC-SHA256 signed "uiqt_..." tokens for external
+// hosts without JWKS.
 package querytoken
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -32,8 +39,9 @@ const (
 	MaxTTL = 24 * time.Hour
 	// MaxClockSkew is the clock drift tolerance applied to IssuedAt and ExpiresAt.
 	MaxClockSkew = 60 * time.Second
-	// MaxTokenBytes bounds the total wire length of a token.
-	MaxTokenBytes = 8192
+	// MaxTokenBytes bounds the total wire length of a token (accommodating
+	// post-quantum ML-DSA-87 signatures plus compact forced_filters).
+	MaxTokenBytes = 16384
 
 	EndpointSearch    = "search"
 	EndpointRecommend = "recommend"
@@ -63,8 +71,9 @@ type SigningKey struct {
 	Name   string // optional rotation label
 }
 
-// Claims are the signed payload carried inside a uiqt_ query token.
+// Claims are the signed payload carried inside a discovery query token.
 type Claims struct {
+	Issuer           string          `json:"-"` // populated for asymmetric discovery+jwt tokens
 	Scope            string          `json:"scope"`
 	UserID           string          `json:"user_id,omitempty"`
 	AnonymousID      string          `json:"anonymous_id,omitempty"`
@@ -332,50 +341,110 @@ func (s *Signer) Sign(claims Claims) (string, error) {
 	return token, nil
 }
 
-// Verifier validates uiqt_ query tokens against scope-bound HMAC-SHA256 keys.
-// Multiple keys may be registered for the same scope to support key rotation.
+// VerifierConfig configures a Verifier with asymmetric JWKS/Provider issuers
+// and/or optional HMAC-SHA256 signing keys.
+type VerifierConfig struct {
+	Issuers  []IssuerConfig
+	HMACKeys []SigningKey
+}
+
+// Verifier validates asymmetric ("discovery+jwt") and/or HMAC ("uiqt_...") query
+// tokens against scope-bound keys.
 type Verifier struct {
 	byScope map[string][]SigningKey
+	issuers map[issuerKey]*compiledIssuer
 	now     func() time.Time
 }
 
-// NewVerifier constructs a Verifier from one or more scope-bound SigningKeys.
+// NewVerifier constructs a Verifier from one or more scope-bound HMAC
+// SigningKeys. For asymmetric JWS/JWKS verification (or mixed mode), use
+// NewVerifierWithConfig.
 func NewVerifier(keys ...SigningKey) (*Verifier, error) {
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("%w: at least one signing key is required", ErrInvalidConfig)
 	}
+	return NewVerifierWithConfig(VerifierConfig{HMACKeys: keys})
+}
+
+// NewVerifierWithConfig constructs a Verifier configured with asymmetric
+// issuers and/or HMAC signing keys.
+func NewVerifierWithConfig(cfg VerifierConfig) (*Verifier, error) {
+	if len(cfg.Issuers) == 0 && len(cfg.HMACKeys) == 0 {
+		return nil, fmt.Errorf("%w: at least one issuer or signing key is required", ErrInvalidConfig)
+	}
 	byScope := make(map[string][]SigningKey)
-	for i, k := range keys {
+	for i, k := range cfg.HMACKeys {
 		valid, err := validateSigningKey(k)
 		if err != nil {
 			return nil, fmt.Errorf("key %d: %w", i, err)
 		}
 		byScope[valid.Scope] = append(byScope[valid.Scope], valid)
 	}
+	nowFn := time.Now
+	issuers := make(map[issuerKey]*compiledIssuer, len(cfg.Issuers))
+	for i, ic := range cfg.Issuers {
+		ci, err := compileIssuer(ic, nowFn)
+		if err != nil {
+			return nil, fmt.Errorf("issuer %d: %w", i, err)
+		}
+		k := issuerKey{scope: ci.scope, issuer: ci.issuer}
+		if _, dup := issuers[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate issuer %q for scope %q", ErrInvalidConfig, ci.issuer, ci.scope)
+		}
+		issuers[k] = ci
+	}
 	return &Verifier{
 		byScope: byScope,
-		now:     time.Now,
+		issuers: issuers,
+		now:     nowFn,
 	}, nil
 }
 
-// WithNow overrides the clock used by Verify (primarily for deterministic tests).
+// WithNow overrides the clock used by Verify/VerifyContext (primarily for
+// deterministic tests).
 func (v *Verifier) WithNow(now func() time.Time) *Verifier {
 	if now != nil {
 		v.now = now
+		for _, ci := range v.issuers {
+			ci.setNow(now)
+		}
 	}
 	return v
 }
 
-// Verify checks the wire format, per-scope HMAC-SHA256 signature (in constant
-// time across all keys registered for the token's scope), clock bounds, and
-// claim hygiene, returning canonicalized Claims on success.
+// Verify checks the token using context.Background(). Callers with an HTTP
+// request context should prefer VerifyContext so remote JWKS fetches honor
+// request cancellation and deadlines.
 func (v *Verifier) Verify(token string) (Claims, error) {
-	if v == nil || len(v.byScope) == 0 {
+	return v.VerifyContext(context.Background(), token)
+}
+
+// VerifyContext checks the wire format, cryptographic signature (asymmetric
+// JWS/JWKS for "discovery+jwt" or per-scope HMAC-SHA256 for "uiqt_..."), clock
+// bounds, and claim hygiene, returning canonicalized Claims on success.
+func (v *Verifier) VerifyContext(ctx context.Context, token string) (Claims, error) {
+	if v == nil || (len(v.byScope) == 0 && len(v.issuers) == 0) {
 		return Claims{}, fmt.Errorf("%w: verifier is not configured", ErrInvalidConfig)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if token == "" || len(token) > MaxTokenBytes {
 		return Claims{}, fmt.Errorf("%w: empty or oversized token", ErrInvalidToken)
 	}
+	if strings.ContainsAny(token, " \t\r\n") {
+		return Claims{}, fmt.Errorf("%w: token must not contain whitespace", ErrInvalidToken)
+	}
+	if strings.HasPrefix(token, Prefix) {
+		return v.verifyHMAC(token)
+	}
+	if strings.Count(token, ".") == 2 {
+		return v.verifyAsymmetric(ctx, token)
+	}
+	return Claims{}, fmt.Errorf("%w: unrecognized token format", ErrInvalidToken)
+}
+
+func (v *Verifier) verifyHMAC(token string) (Claims, error) {
 	rest, ok := strings.CutPrefix(token, Prefix)
 	if !ok {
 		return Claims{}, fmt.Errorf("%w: missing %q prefix", ErrInvalidToken, Prefix)
@@ -385,9 +454,6 @@ func (v *Verifier) Verify(token string) (Claims, error) {
 		return Claims{}, fmt.Errorf("%w: malformed token structure", ErrInvalidToken)
 	}
 
-	if strings.ContainsAny(rest, " \t\r\n") {
-		return Claims{}, fmt.Errorf("%w: token must not contain whitespace", ErrInvalidToken)
-	}
 	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil || len(sig) != sha256.Size {
 		return Claims{}, fmt.Errorf("%w: malformed signature encoding", ErrInvalidToken)
@@ -425,19 +491,8 @@ func (v *Verifier) Verify(token string) (Claims, error) {
 		return Claims{}, ErrInvalidSignature
 	}
 
-	nowUnix := v.now().UTC().Unix()
-	skew := int64(MaxClockSkew / time.Second)
-	if claims.IssuedAt <= 0 || claims.ExpiresAt <= 0 || claims.ExpiresAt <= claims.IssuedAt {
-		return Claims{}, fmt.Errorf("%w: invalid iat/exp timestamps", ErrInvalidToken)
-	}
-	if claims.ExpiresAt-claims.IssuedAt > int64(MaxTTL/time.Second) {
-		return Claims{}, fmt.Errorf("%w: token TTL exceeds %s", ErrInvalidToken, MaxTTL)
-	}
-	if claims.IssuedAt > nowUnix+skew {
-		return Claims{}, fmt.Errorf("%w: token issued in the future", ErrInvalidToken)
-	}
-	if nowUnix > claims.ExpiresAt+skew {
-		return Claims{}, ErrExpired
+	if err := v.validateTimestamps(claims); err != nil {
+		return Claims{}, err
 	}
 
 	norm, err := normalizeClaimsFields(claims)
@@ -445,4 +500,22 @@ func (v *Verifier) Verify(token string) (Claims, error) {
 		return Claims{}, err
 	}
 	return norm, nil
+}
+
+func (v *Verifier) validateTimestamps(claims Claims) error {
+	nowUnix := v.now().UTC().Unix()
+	skew := int64(MaxClockSkew / time.Second)
+	if claims.IssuedAt <= 0 || claims.ExpiresAt <= 0 || claims.ExpiresAt <= claims.IssuedAt {
+		return fmt.Errorf("%w: invalid iat/exp timestamps", ErrInvalidToken)
+	}
+	if claims.ExpiresAt-claims.IssuedAt > int64(MaxTTL/time.Second) {
+		return fmt.Errorf("%w: token TTL exceeds %s", ErrInvalidToken, MaxTTL)
+	}
+	if claims.IssuedAt > nowUnix+skew {
+		return fmt.Errorf("%w: token issued in the future", ErrInvalidToken)
+	}
+	if nowUnix > claims.ExpiresAt+skew {
+		return ErrExpired
+	}
+	return nil
 }

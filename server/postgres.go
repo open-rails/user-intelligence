@@ -32,8 +32,9 @@ import (
 type PostgresConfig struct {
 	Pool         *pgxpool.Pool
 	Schema         string // default "crm"
-	Keys           []APIKey
-	QueryTokenKeys []querytoken.SigningKey
+	Keys              []APIKey
+	QueryTokenIssuers []querytoken.IssuerConfig
+	QueryTokenKeys    []querytoken.SigningKey
 	AppID          string
 	Intelligence recommend.Engine
 	Outbox            *outbox.Outbox
@@ -59,8 +60,9 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 	return New(Config{
 		Pool:           cfg.Pool,
 		Schema:         cfg.Schema,
-		Keys:           cfg.Keys,
-		QueryTokenKeys: cfg.QueryTokenKeys,
+		Keys:              cfg.Keys,
+		QueryTokenIssuers: cfg.QueryTokenIssuers,
+		QueryTokenKeys:    cfg.QueryTokenKeys,
 		Intelligence:   cfg.Intelligence,
 		Outbox:            cfg.Outbox,
 		Inbox:             cfg.Inbox,
