@@ -186,79 +186,111 @@ func (e *ReadingStateExtractor) RecordRow(scope string, row Row) {
 	e.RecordSignedInRow(scope, row.Subject, row)
 }
 
+// SignedInRow pairs a scope and signed-in user ID with an activity Row for
+// atomic batch recording into ReadingStateExtractor.
+type SignedInRow struct {
+	Scope  string
+	UserID uuid.UUID
+	Row    Row
+}
+
 // RecordSignedInRow extracts a ReadingStateDelta for an explicit signed-in
 // userID from row. ActionOpen and ActionHide trigger an immediate async wake;
 // ActionProgress batches on the periodic flush ticker.
 func (e *ReadingStateExtractor) RecordSignedInRow(scope string, userID uuid.UUID, row Row) {
-	if e == nil || e.sink == nil {
-		return
-	}
-	scope = strings.TrimSpace(scope)
-	if scope == "" || userID == uuid.Nil || row.ContentID == uuid.Nil {
-		return
-	}
+	e.RecordSignedInBatch([]SignedInRow{{Scope: scope, UserID: userID, Row: row}})
+}
 
-	at := row.At.UTC()
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-
-	var incoming bufferedDelta
-	var urgent bool
-	switch row.Action {
-	case ActionOpen:
-		incoming = bufferedDelta{
-			delta: ReadingStateDelta{
-				Scope:       scope,
-				UserID:      userID,
-				ContentID:   row.ContentID,
-				ContentKind: row.ContentKind,
-				Day:         utcDay(at),
-				LastSeen:    at,
-				Outcome:     OutcomeNone,
-			},
-		}
-		urgent = true
-	case ActionProgress:
-		var pos *uint32
-		if row.Current > 0 {
-			p := row.Current
-			pos = &p
-		}
-		incoming = bufferedDelta{
-			delta: ReadingStateDelta{
-				Scope:       scope,
-				UserID:      userID,
-				ContentID:   row.ContentID,
-				ContentKind: row.ContentKind,
-				Day:         utcDay(at),
-				LastSeen:    at,
-				Outcome:     BookmarkOutcome(row.Unit, row.Furthest, row.Length),
-				Furthest:    row.Furthest,
-				Position:    pos,
-			},
-			posAt: at,
-		}
-	case ActionHide:
-		hidden := row.Value > 0
-		incoming = bufferedDelta{
-			delta: ReadingStateDelta{
-				Scope:       scope,
-				UserID:      userID,
-				ContentID:   row.ContentID,
-				ContentKind: row.ContentKind,
-				Hidden:      &hidden,
-			},
-			hiddenAt: at,
-		}
-		urgent = true
-	default:
+// RecordSignedInBatch collapses a batch of signed-in activity rows under a
+// single lock before triggering at most one async wake, so an ActionOpen and
+// ActionProgress arriving in the same request always merge into one delta.
+func (e *ReadingStateExtractor) RecordSignedInBatch(rows []SignedInRow) {
+	if e == nil || e.sink == nil || len(rows) == 0 {
 		return
 	}
 
-	k := readingStateKey{scope: scope, userID: userID, contentID: row.ContentID}
+	type prepared struct {
+		key      readingStateKey
+		incoming bufferedDelta
+	}
+	batch := make([]prepared, 0, len(rows))
+	urgent := false
+
+	for _, item := range rows {
+		scope := strings.TrimSpace(item.Scope)
+		if scope == "" || item.UserID == uuid.Nil || item.Row.ContentID == uuid.Nil {
+			continue
+		}
+		at := item.Row.At.UTC()
+		if at.IsZero() {
+			at = time.Now().UTC()
+		}
+
+		var incoming bufferedDelta
+		switch item.Row.Action {
+		case ActionOpen:
+			incoming = bufferedDelta{
+				delta: ReadingStateDelta{
+					Scope:       scope,
+					UserID:      item.UserID,
+					ContentID:   item.Row.ContentID,
+					ContentKind: item.Row.ContentKind,
+					Day:         utcDay(at),
+					LastSeen:    at,
+					Outcome:     OutcomeNone,
+				},
+			}
+			urgent = true
+		case ActionProgress:
+			var pos *uint32
+			if item.Row.Current > 0 {
+				p := item.Row.Current
+				pos = &p
+			}
+			incoming = bufferedDelta{
+				delta: ReadingStateDelta{
+					Scope:       scope,
+					UserID:      item.UserID,
+					ContentID:   item.Row.ContentID,
+					ContentKind: item.Row.ContentKind,
+					Day:         utcDay(at),
+					LastSeen:    at,
+					Outcome:     BookmarkOutcome(item.Row.Unit, item.Row.Furthest, item.Row.Length),
+					Furthest:    item.Row.Furthest,
+					Position:    pos,
+				},
+				posAt: at,
+			}
+		case ActionHide:
+			hidden := item.Row.Value > 0
+			incoming = bufferedDelta{
+				delta: ReadingStateDelta{
+					Scope:       scope,
+					UserID:      item.UserID,
+					ContentID:   item.Row.ContentID,
+					ContentKind: item.Row.ContentKind,
+					Hidden:      &hidden,
+				},
+				hiddenAt: at,
+			}
+			urgent = true
+		default:
+			continue
+		}
+
+		batch = append(batch, prepared{
+			key:      readingStateKey{scope: scope, userID: item.UserID, contentID: item.Row.ContentID},
+			incoming: incoming,
+		})
+	}
+	if len(batch) == 0 {
+		return
+	}
+
 	e.mu.Lock()
-	e.mergeLocked(k, incoming)
+	for _, p := range batch {
+		e.mergeLocked(p.key, p.incoming)
+	}
 	e.mu.Unlock()
 
 	if urgent {

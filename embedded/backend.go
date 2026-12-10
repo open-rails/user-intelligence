@@ -202,6 +202,8 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	stored := make([]behavior.Event, len(validEntries))
 	var pgIndices []int
 	var pgInputs []behavior.EventInput
+	var actRows []activity.Row
+	var rsRows []activity.SignedInRow
 
 	for i, entry := range validEntries {
 		if b.engine.activityWriter != nil && activity.IsContentActivity(entry.val.Event) {
@@ -212,10 +214,10 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 			in.Properties = entry.val.Properties
 			in.OccurredAt = entry.val.OccurredAt
 			if row, ok := activity.FromBehaviorEvent(in, entry.val.OccurredAt); ok {
-				b.engine.activityWriter.Add(b.scope, row)
+				actRows = append(actRows, row)
 				if b.engine.readingState != nil && entry.val.UserID != "" {
 					if uid, err := uuid.Parse(entry.val.UserID); err == nil && uid != uuid.Nil {
-						b.engine.readingState.RecordSignedInRow(b.scope, uid, row)
+						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
 					}
 				}
 				ev := entry.val
@@ -226,6 +228,9 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 		}
 		pgIndices = append(pgIndices, i)
 		pgInputs = append(pgInputs, entry.in)
+	}
+	if len(actRows) > 0 {
+		b.engine.activityWriter.Add(b.scope, actRows...)
 	}
 
 	if len(pgInputs) > 0 {
@@ -263,11 +268,14 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 					in.Properties = validEntries[idx].val.Properties
 					in.OccurredAt = validEntries[idx].val.OccurredAt
 					if row, ok := activity.FromBehaviorEvent(in, validEntries[idx].val.OccurredAt); ok {
-						b.engine.readingState.RecordSignedInRow(b.scope, uid, row)
+						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
 					}
 				}
 			}
 		}
+	}
+	if len(rsRows) > 0 {
+		b.engine.readingState.RecordSignedInBatch(rsRows)
 	}
 
 	return client.EventBatchResult{

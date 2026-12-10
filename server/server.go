@@ -810,8 +810,10 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 	}
 
 	now := s.now().UTC().Truncate(time.Microsecond)
+	var pendingAct []activity.Row
+	var pendingRS []activity.SignedInRow
 	routeActivity := func(in behavior.EventInput) (behavior.Event, bool) {
-		if !activity.IsContentActivity(in.Event) {
+		if (s.activityWriter == nil && s.readingState == nil) || !activity.IsContentActivity(in.Event) {
 			return behavior.Event{}, false
 		}
 		val, err := behavior.Validate(in)
@@ -832,15 +834,25 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		}
 		if s.readingState != nil && val.UserID != "" {
 			if uid, uerr := uuid.Parse(val.UserID); uerr == nil && uid != uuid.Nil {
-				s.readingState.RecordSignedInRow(val.Scope, uid, row)
+				pendingRS = append(pendingRS, activity.SignedInRow{Scope: val.Scope, UserID: uid, Row: row})
 			}
 		}
 		if s.activityWriter != nil {
-			s.activityWriter.Add(val.Scope, row)
+			pendingAct = append(pendingAct, row)
 			val.ID = newServerUUID()
 			return val, true
 		}
 		return behavior.Event{}, false
+	}
+	flushPendingActivity := func() {
+		if len(pendingAct) > 0 && s.activityWriter != nil {
+			s.activityWriter.Add(key.scope, pendingAct...)
+			pendingAct = nil
+		}
+		if len(pendingRS) > 0 && s.readingState != nil {
+			s.readingState.RecordSignedInBatch(pendingRS)
+			pendingRS = nil
+		}
 	}
 
 	if _, isBatch := probe["events"]; isBatch {
@@ -902,6 +914,7 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 				}
 			}
 		}
+		flushPendingActivity()
 		writeJSON(w, http.StatusAccepted, client.EventBatchResult{
 			Accepted: len(stored),
 			Rejected: rejected,
@@ -937,6 +950,7 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 			return
 		}
 	}
+	flushPendingActivity()
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted":    1,
 		"rejected":    []client.BatchRejection{},
