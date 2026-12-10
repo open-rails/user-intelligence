@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
@@ -86,6 +88,13 @@ type UserEraser interface {
 	EraseUser(ctx context.Context, scope, userID string) error
 }
 
+// VisitorHashEraser is an optional extension of UserEraser for non-pool stores
+// that return erased 32-byte visitor hashes so ActivityEraser erases both
+// account and anonymous ClickHouse subjects.
+type VisitorHashEraser interface {
+	EraseUserReturningHashes(ctx context.Context, scope, userID string) ([][]byte, error)
+}
+
 // Config configures the standalone User Intelligence HTTP server.
 type Config struct {
 	// Pool enables readiness pings, automatic PostgreSQL store wiring (when
@@ -112,6 +121,12 @@ type Config struct {
 	Deliverability DeliverabilityStore
 	Outreach       OutreachDispatcher
 	ProfileMerger  ProfileMerger
+
+	// Optional ClickHouse activity log + reading_state ETL hooks.
+	ActivityWriter   activity.Writer
+	ActivityEraser   activity.Eraser
+	ReadingStateSink activity.ReadingStateSink
+	ReadingState     *activity.ReadingStateExtractor
 
 	// Optional Standard Webhooks receivers. Each signing secret binds
 	// cryptographically to a fixed tenant scope; payload scope fields are
@@ -148,6 +163,9 @@ type Server struct {
 	deliverability    DeliverabilityStore
 	outreach          OutreachDispatcher
 	merger            ProfileMerger
+	activityWriter    activity.Writer
+	activityEraser    activity.Eraser
+	readingState      *activity.ReadingStateExtractor
 	pgEraser          *pgAtomicEraser
 	pgMerger          *pgAtomicMerger
 	openrailsWebhooks []compiledWebhookScope
@@ -209,6 +227,9 @@ func New(cfg Config) (*Server, error) {
 		deliverability:    cfg.Deliverability,
 		outreach:          cfg.Outreach,
 		merger:            cfg.ProfileMerger,
+		activityWriter:    cfg.ActivityWriter,
+		activityEraser:    cfg.ActivityEraser,
+		readingState:      cfg.ReadingState,
 		openrailsWebhooks: orWebhooks,
 		authkitWebhooks:   akWebhooks,
 		webhookMaxSkew:    cfg.WebhookMaxSkew,
@@ -217,6 +238,9 @@ func New(cfg Config) (*Server, error) {
 		now:               now,
 	}
 
+	if s.readingState == nil && cfg.ReadingStateSink != nil {
+		s.readingState = activity.NewReadingStateExtractor(cfg.ReadingStateSink, activity.WithReadingStateLogger(log))
+	}
 	if s.pool != nil {
 		if err := s.initPostgresStores(); err != nil {
 			return nil, err
@@ -242,6 +266,39 @@ func New(cfg Config) (*Server, error) {
 // ServeHTTP dispatches HTTP requests to the standalone User Intelligence API.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+// Start launches any configured background activity writer and reading_state
+// extractor loops. Idempotent.
+func (s *Server) Start() {
+	if s.activityWriter != nil {
+		s.activityWriter.Start()
+	}
+	if s.readingState != nil {
+		s.readingState.Start()
+	}
+}
+
+// Close stops and drains any configured reading_state extractor and activity
+// writer within ctx.
+func (s *Server) Close(ctx context.Context) error {
+	var errs []error
+	if s.readingState != nil {
+		if err := s.readingState.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.activityWriter != nil {
+		if err := s.activityWriter.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ReadingState returns the server's configured ReadingStateExtractor, if any.
+func (s *Server) ReadingState() *activity.ReadingStateExtractor {
+	return s.readingState
 }
 
 func (s *Server) buildMux() {
@@ -575,6 +632,7 @@ func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, dis
 	// Non-pool mode (e.g., unit tests with injected in-memory stores):
 	// invoke EraseUser on every configured store implementing UserEraser.
 	seen := map[any]struct{}{}
+	var erasedHashes [][]byte
 	eraseStore := func(candidate any) error {
 		if candidate == nil {
 			return nil
@@ -583,6 +641,14 @@ func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, dis
 			return nil
 		}
 		seen[candidate] = struct{}{}
+		if he, ok := candidate.(VisitorHashEraser); ok {
+			hashes, err := he.EraseUserReturningHashes(ctx, scope, userID)
+			if err != nil {
+				return err
+			}
+			erasedHashes = append(erasedHashes, hashes...)
+			return nil
+		}
 		if eraser, ok := candidate.(UserEraser); ok {
 			return eraser.EraseUser(ctx, scope, userID)
 		}
@@ -593,7 +659,25 @@ func (s *Server) eraseUser(ctx context.Context, scope, userID, email, phone, dis
 			return err
 		}
 	}
+	if s.activityEraser != nil {
+		if err := s.activityEraser.Erase(ctx, scope, activitySubjects(scope, userID, erasedHashes), s.now().UTC()); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func activitySubjects(scope, userID string, visitorHashes [][]byte) []uuid.UUID {
+	subjects := make([]uuid.UUID, 0, 1+len(visitorHashes))
+	if acct := activity.SubjectUUID(scope, userID, nil); acct != uuid.Nil {
+		subjects = append(subjects, acct)
+	}
+	for _, h := range visitorHashes {
+		if anon := activity.SubjectUUID(scope, "", h); anon != uuid.Nil {
+			subjects = append(subjects, anon)
+		}
+	}
+	return subjects
 }
 
 func (s *Server) failProfiles(w http.ResponseWriter, r *http.Request, err error) {
@@ -644,7 +728,7 @@ type behaviorBatchPayload struct {
 }
 
 func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key compiledKey) {
-	if s.behavior == nil {
+	if s.behavior == nil && s.activityWriter == nil {
 		s.handleNotConfigured("behavior")(w, r, key)
 		return
 	}
@@ -725,6 +809,40 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		return in, "", nil
 	}
 
+	now := s.now().UTC().Truncate(time.Microsecond)
+	routeActivity := func(in behavior.EventInput) (behavior.Event, bool) {
+		if !activity.IsContentActivity(in.Event) {
+			return behavior.Event{}, false
+		}
+		val, err := behavior.Validate(in)
+		if err != nil {
+			return behavior.Event{}, false
+		}
+		if val.OccurredAt.IsZero() {
+			val.OccurredAt = now
+		}
+		in.Scope = val.Scope
+		in.UserID = val.UserID
+		in.VisitorHash = val.VisitorHash
+		in.Properties = val.Properties
+		in.OccurredAt = val.OccurredAt
+		row, ok := activity.FromBehaviorEvent(in, val.OccurredAt)
+		if !ok {
+			return behavior.Event{}, false
+		}
+		if s.readingState != nil && val.UserID != "" {
+			if uid, uerr := uuid.Parse(val.UserID); uerr == nil && uid != uuid.Nil {
+				s.readingState.RecordSignedInRow(val.Scope, uid, row)
+			}
+		}
+		if s.activityWriter != nil {
+			s.activityWriter.Add(val.Scope, row)
+			val.ID = newServerUUID()
+			return val, true
+		}
+		return behavior.Event{}, false
+	}
+
 	if _, isBatch := probe["events"]; isBatch {
 		var batchReq behaviorBatchPayload
 		if !decodeStrictJSON(w, raw, &batchReq) {
@@ -756,13 +874,33 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 			replyBatchAllRejected(w, CodeInvalidRequest, "all events in batch were rejected", rejected)
 			return
 		}
-		stored, err := s.behavior.RecordBatch(r.Context(), validInputs)
-		if err != nil {
-			s.failBehavior(w, r, err)
-			return
+
+		stored := make([]behavior.Event, len(validInputs))
+		var pgIndices []int
+		var pgInputs []behavior.EventInput
+		for i, in := range validInputs {
+			if ev, routed := routeActivity(in); routed {
+				stored[i] = ev
+				continue
+			}
+			pgIndices = append(pgIndices, i)
+			pgInputs = append(pgInputs, in)
 		}
-		if stored == nil {
-			stored = []behavior.Event{}
+		if len(pgInputs) > 0 {
+			if s.behavior == nil {
+				s.handleNotConfigured("behavior")(w, r, key)
+				return
+			}
+			pgStored, err := s.behavior.RecordBatch(r.Context(), pgInputs)
+			if err != nil {
+				s.failBehavior(w, r, err)
+				return
+			}
+			for k, idx := range pgIndices {
+				if k < len(pgStored) {
+					stored[idx] = pgStored[k]
+				}
+			}
 		}
 		writeJSON(w, http.StatusAccepted, client.EventBatchResult{
 			Accepted: len(stored),
@@ -785,10 +923,19 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		}})
 		return
 	}
-	stored, err := s.behavior.Record(r.Context(), in)
-	if err != nil {
-		s.failBehavior(w, r, err)
-		return
+	var stored behavior.Event
+	if ev, routed := routeActivity(in); routed {
+		stored = ev
+	} else {
+		if s.behavior == nil {
+			s.handleNotConfigured("behavior")(w, r, key)
+			return
+		}
+		stored, err = s.behavior.Record(r.Context(), in)
+		if err != nil {
+			s.failBehavior(w, r, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted":    1,
@@ -797,6 +944,13 @@ func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request, key 
 		"occurred_at": stored.OccurredAt,
 		"events":      []behavior.Event{stored},
 	})
+}
+
+func newServerUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
 }
 
 type behaviorIdentifyPayload struct {
@@ -1701,7 +1855,43 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, key compil
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
+	if s.activityWriter != nil {
+		s.activityWriter.Add(key.scope, buildSearchActivityRow(key.scope, req, res, s.now().UTC()))
+	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func buildSearchActivityRow(scope string, q recommend.SearchQuery, res recommend.SearchResult, now time.Time) activity.Row {
+	var visitorHash []byte
+	if tok := strings.TrimSpace(q.AnonymousID); tok != "" {
+		visitorHash = behavior.HashVisitor(scope, tok)
+	}
+	subject := activity.SubjectUUID(scope, q.UserID, visitorHash)
+	access := activity.AccessAnonymous
+	if strings.TrimSpace(q.UserID) != "" {
+		access = activity.AccessAccount
+	}
+	at := res.GeneratedAt.UTC()
+	if at.IsZero() {
+		at = now.UTC()
+	}
+	results := make([]uuid.UUID, 0, len(res.Items))
+	for _, it := range res.Items {
+		if id := activity.ContentUUID(scope, it.Type, it.ID); id != uuid.Nil {
+			results = append(results, id)
+		}
+	}
+	return activity.Row{
+		Subject:   subject,
+		At:        at,
+		Action:    activity.ActionSearch,
+		Language:  strings.ToLower(strings.TrimSpace(q.Language)),
+		Access:    access,
+		RequestID: activity.RequestUUID(res.RequestID),
+		Surface:   strings.TrimSpace(q.Surface),
+		Query:     strings.TrimSpace(q.Query),
+		Results:   results,
+	}
 }
 
 func (s *Server) failCatalog(w http.ResponseWriter, r *http.Request, err error) {

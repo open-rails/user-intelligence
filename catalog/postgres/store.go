@@ -54,11 +54,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	}, nil
 }
 
-const itemColumns = `scope,system,kind,id,title,description,tags,creators,language,published_at,active,metadata,updated_at`
+const itemColumns = `scope,system,kind,id,title,description,tags,creators,language,access_tiers,blocked_countries,published_at,active,metadata,updated_at`
 
 func scanItem(row pgx.Row) (catalog.Item, error) {
 	var it catalog.Item
-	var tags, creators []string
+	var tags, creators, accessTiers, blockedCountries []string
 	var metaRaw []byte
 	err := row.Scan(
 		&it.Scope,
@@ -70,6 +70,8 @@ func scanItem(row pgx.Row) (catalog.Item, error) {
 		&tags,
 		&creators,
 		&it.Language,
+		&accessTiers,
+		&blockedCountries,
 		&it.PublishedAt,
 		&it.Active,
 		&metaRaw,
@@ -88,6 +90,12 @@ func scanItem(row pgx.Row) (catalog.Item, error) {
 	}
 	if len(creators) > 0 {
 		it.Creators = creators
+	}
+	if len(accessTiers) > 0 {
+		it.AccessTiers = accessTiers
+	}
+	if len(blockedCountries) > 0 {
+		it.BlockedCountries = blockedCountries
 	}
 	if len(metaRaw) > 0 {
 		var m map[string]any
@@ -117,10 +125,12 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 	now := s.now().UTC().Truncate(time.Microsecond)
 
 	type prepared struct {
-		item     catalog.Item
-		tags     []string
-		creators []string
-		metaJSON []byte
+		item             catalog.Item
+		tags             []string
+		creators         []string
+		accessTiers      []string
+		blockedCountries []string
+		metaJSON         []byte
 	}
 	batchItems := make([]prepared, len(items))
 	for i, raw := range items {
@@ -137,6 +147,14 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 		if creators == nil {
 			creators = []string{}
 		}
+		accessTiers := valid.AccessTiers
+		if accessTiers == nil {
+			accessTiers = []string{}
+		}
+		blockedCountries := valid.BlockedCountries
+		if blockedCountries == nil {
+			blockedCountries = []string{}
+		}
 		metaJSON := []byte("{}")
 		if len(valid.Metadata) > 0 {
 			metaJSON, err = json.Marshal(valid.Metadata)
@@ -145,22 +163,26 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 			}
 		}
 		batchItems[i] = prepared{
-			item:     valid,
-			tags:     tags,
-			creators: creators,
-			metaJSON: metaJSON,
+			item:             valid,
+			tags:             tags,
+			creators:         creators,
+			accessTiers:      accessTiers,
+			blockedCountries: blockedCountries,
+			metaJSON:         metaJSON,
 		}
 	}
 
 	query := `INSERT INTO ` + s.items + ` (
-	scope,system,kind,id,title,description,tags,creators,language,published_at,active,metadata,updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7::text[],$8::text[],$9,$10,$11,$12::jsonb,$13)
+	scope,system,kind,id,title,description,tags,creators,language,access_tiers,blocked_countries,published_at,active,metadata,updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7::text[],$8::text[],$9,$10::text[],$11::text[],$12,$13,$14::jsonb,$15)
 ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 	title = EXCLUDED.title,
 	description = EXCLUDED.description,
 	tags = EXCLUDED.tags,
 	creators = EXCLUDED.creators,
 	language = EXCLUDED.language,
+	access_tiers = EXCLUDED.access_tiers,
+	blocked_countries = EXCLUDED.blocked_countries,
 	published_at = EXCLUDED.published_at,
 	active = EXCLUDED.active,
 	metadata = EXCLUDED.metadata,
@@ -173,6 +195,7 @@ ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 				scope, p.item.System, p.item.Type, p.item.ID,
 				p.item.Title, p.item.Description,
 				p.tags, p.creators, p.item.Language,
+				p.accessTiers, p.blockedCountries,
 				p.item.PublishedAt, p.item.Active, p.metaJSON, now,
 			)
 		}
@@ -294,6 +317,12 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	}
 	if f.Language != "" {
 		where += ` AND language=` + arg(f.Language)
+	}
+	if len(f.AllowedAccessTiers) > 0 {
+		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(f.AllowedAccessTiers) + `::text[])`
+	}
+	if f.Country != "" {
+		where += ` AND NOT (` + arg(f.Country) + ` = ANY(blocked_countries))`
 	}
 	if f.ActiveOnly {
 		where += ` AND active=true`

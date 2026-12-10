@@ -191,3 +191,83 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestStoreSearchFacets(t *testing.T) {
+	st, _, _ := testStore(t)
+	ctx := t.Context()
+
+	t1 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	if err := st.Upsert(ctx, "site-f",
+		catalog.Item{
+			System:           "contentkit",
+			Type:             "gallery",
+			ID:               "free_global",
+			Title:            "Free Global",
+			Language:         "en",
+			Creators:         []string{"rin"},
+			PublishedAt:      &t1,
+			Active:           true,
+		},
+		catalog.Item{
+			System:           "contentkit",
+			Type:             "gallery",
+			ID:               "supporter_no_jp",
+			Title:            "Supporter Blocked JP",
+			Language:         "en",
+			Creators:         []string{"rin"},
+			AccessTiers:      []string{"supporter", "vip"},
+			BlockedCountries: []string{"JP", "DE"},
+			PublishedAt:      &t1,
+			Active:           true,
+		},
+		catalog.Item{
+			System:           "contentkit",
+			Type:             "gallery",
+			ID:               "vip_only",
+			Title:            "VIP Only",
+			Language:         "en",
+			Creators:         []string{"nova"},
+			AccessTiers:      []string{"vip"},
+			PublishedAt:      &t1,
+			Active:           true,
+		},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	got, err := st.Get(ctx, "site-f", "contentkit", "gallery", "supporter_no_jp")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !slices.Equal(got.AccessTiers, []string{"supporter", "vip"}) || !slices.Equal(got.BlockedCountries, []string{"JP", "DE"}) {
+		t.Fatalf("persisted facets mismatch: %+v", got)
+	}
+
+	// Empty AllowedAccessTiers returns all (admin/internal mode).
+	all, err := st.List(ctx, "site-f", catalog.ListFilter{ActiveOnly: true})
+	if err != nil || len(all.Items) != 3 {
+		t.Fatalf("unfiltered list = %d, err=%v", len(all.Items), err)
+	}
+
+	// AllowedAccessTiers=["supporter"] includes free_global (empty tiers) + supporter_no_jp, excludes vip_only.
+	sup, err := st.List(ctx, "site-f", catalog.ListFilter{
+		AllowedAccessTiers: []string{"supporter"},
+		ActiveOnly:         true,
+	})
+	if err != nil {
+		t.Fatalf("List supporter: %v", err)
+	}
+	if len(sup.Items) != 2 {
+		t.Fatalf("supporter list len = %d, want 2: %+v", len(sup.Items), sup.Items)
+	}
+
+	// Country="jp" excludes supporter_no_jp (case-insensitive input normalized to JP).
+	jp, err := st.List(ctx, "site-f", catalog.ListFilter{
+		AllowedAccessTiers: []string{"supporter"},
+		Country:            "jp",
+		ActiveOnly:         true,
+	})
+	if err != nil || len(jp.Items) != 1 || jp.Items[0].ID != "free_global" {
+		t.Fatalf("supporter+JP list = %+v, err=%v", jp.Items, err)
+	}
+}

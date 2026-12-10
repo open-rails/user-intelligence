@@ -17,9 +17,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	userintelligence "github.com/open-rails/user-intelligence"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
 	"github.com/open-rails/user-intelligence/catalog"
@@ -95,6 +97,13 @@ type UserEraser interface {
 	EraseUser(ctx context.Context, scope, userID string) error
 }
 
+// VisitorHashEraser is an optional extension of UserEraser for non-pool stores
+// that can return erased 32-byte visitor hashes so ActivityEraser erases both
+// account and anonymous ClickHouse subjects.
+type VisitorHashEraser interface {
+	EraseUserReturningHashes(ctx context.Context, scope, userID string) ([][]byte, error)
+}
+
 // Config configures an embedded User Intelligence Engine backed by PostgreSQL.
 type Config struct {
 	// Schema is the PostgreSQL schema containing User Intelligence tables;
@@ -109,6 +118,18 @@ type Config struct {
 	Now func() time.Time
 	// Recommender overrides the default recommend.NewBaseline intelligence engine.
 	Recommender recommend.Engine
+	// ActivityWriter optionally routes high-volume content activity events and
+	// search queries directly to ClickHouse (skipping Postgres behavior_events).
+	ActivityWriter activity.Writer
+	// ActivityEraser optionally records fail-closed GDPR subject erasures in
+	// ClickHouse alongside PostgreSQL erasure.
+	ActivityEraser activity.Eraser
+	// ReadingStateSink optionally receives collapsed signed-in reading_state
+	// deltas extracted from content activity (auto-creates ReadingState when
+	// ReadingState is nil).
+	ReadingStateSink activity.ReadingStateSink
+	// ReadingState optionally supplies a pre-configured ReadingStateExtractor.
+	ReadingState *activity.ReadingStateExtractor
 	// PruneInterval overrides the background pruner interval started by Start.
 	PruneInterval time.Duration
 }
@@ -136,9 +157,13 @@ type Stores struct {
 	Inbox          *inbox.Inbox
 	Outbox         *outbox.Outbox
 	Deliverability DeliverabilityStore
-	Outreach       OutreachDispatcher
-	ProfileMerger  ProfileMerger
-	Eraser         UserEraser
+	Outreach         OutreachDispatcher
+	ProfileMerger    ProfileMerger
+	Eraser           UserEraser
+	ActivityWriter   activity.Writer
+	ActivityEraser   activity.Eraser
+	ReadingStateSink activity.ReadingStateSink
+	ReadingState     *activity.ReadingStateExtractor
 }
 
 // Option configures NewWithStores.
@@ -196,6 +221,9 @@ type Engine struct {
 	outreach       OutreachDispatcher
 	merger         ProfileMerger
 	eraser         UserEraser
+	activityWriter activity.Writer
+	activityEraser activity.Eraser
+	readingState   *activity.ReadingStateExtractor
 
 	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
 	pgProfiles *profilespg.Store
@@ -323,6 +351,11 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now))
 	}
 
+	rs := cfg.ReadingState
+	if rs == nil && cfg.ReadingStateSink != nil {
+		rs = activity.NewReadingStateExtractor(cfg.ReadingStateSink, activity.WithReadingStateLogger(log))
+	}
+
 	return &Engine{
 		pool:           deps.Postgres,
 		schema:         schema,
@@ -339,6 +372,9 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		inbox:          inb,
 		outbox:         out,
 		deliverability: &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		activityWriter: cfg.ActivityWriter,
+		activityEraser: cfg.ActivityEraser,
+		readingState:   rs,
 		pgProfiles:     profPG,
 		pgBehavior:     behPG,
 		pgJourney:      jrnPG,
@@ -370,11 +406,17 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		outreach:       stores.Outreach,
 		merger:         stores.ProfileMerger,
 		eraser:         stores.Eraser,
+		activityWriter: stores.ActivityWriter,
+		activityEraser: stores.ActivityEraser,
+		readingState:   stores.ReadingState,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(e)
 		}
+	}
+	if e.readingState == nil && stores.ReadingStateSink != nil {
+		e.readingState = activity.NewReadingStateExtractor(stores.ReadingStateSink, activity.WithReadingStateLogger(e.log))
 	}
 	if e.pollsAdmin == nil {
 		if admin, ok := e.polls.(polls.AdminStore); ok {
@@ -414,11 +456,15 @@ func (e *Engine) Polls() polls.Store               { return e.polls }
 func (e *Engine) PollsAdmin() polls.AdminStore     { return e.pollsAdmin }
 func (e *Engine) Recommend() recommend.Engine      { return e.recommend }
 func (e *Engine) Inbox() *inbox.Inbox              { return e.inbox }
-func (e *Engine) Outbox() *outbox.Outbox           { return e.outbox }
-func (e *Engine) Deliverability() DeliverabilityStore { return e.deliverability }
+func (e *Engine) Outbox() *outbox.Outbox                     { return e.outbox }
+func (e *Engine) Deliverability() DeliverabilityStore        { return e.deliverability }
+func (e *Engine) ActivityWriter() activity.Writer            { return e.activityWriter }
+func (e *Engine) ActivityEraser() activity.Eraser            { return e.activityEraser }
+func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
 
-// Start launches the background retention pruner (behavior) in a goroutine
-// until Close is called or ctx is cancelled. Start is idempotent.
+// Start launches the background retention pruner (behavior) and any configured
+// activity writer / reading_state extractor until Close is called or ctx is
+// cancelled. Start is idempotent.
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -431,6 +477,12 @@ func (e *Engine) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
 	e.started = true
+	if e.activityWriter != nil {
+		e.activityWriter.Start()
+	}
+	if e.readingState != nil {
+		e.readingState.Start()
+	}
 	for _, p := range e.pruners {
 		pr := p
 		e.wg.Add(1)
@@ -442,8 +494,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops background pruners started by Start and waits for them to exit
-// (bounded by ctx if non-nil). It never closes the host-owned PostgreSQL pool.
+// Close stops background pruners and drains any configured reading_state
+// extractor and activity writer (bounded by ctx if non-nil). It never closes
+// the host-owned PostgreSQL pool.
 func (e *Engine) Close(ctx context.Context) error {
 	e.mu.Lock()
 	cancel := e.cancel
@@ -459,16 +512,27 @@ func (e *Engine) Close(ctx context.Context) error {
 		e.wg.Wait()
 		close(done)
 	}()
+	var errs []error
 	if ctx == nil {
 		<-done
-		return nil
+	} else {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			errs = append(errs, ctx.Err())
+		}
 	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if e.readingState != nil {
+		if err := e.readingState.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	if e.activityWriter != nil {
+		if err := e.activityWriter.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // EraseUserTx executes atomic cross-subsystem GDPR erasure inside a host-owned
@@ -565,7 +629,26 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 			}
 		}
 	}
+	if e.activityEraser != nil {
+		subjects := activitySubjects(scope, uid, behHashes)
+		if err := e.activityEraser.Erase(ctx, scope, subjects, e.now().UTC()); err != nil {
+			return fmt.Errorf("embedded: erase activity: %w", err)
+		}
+	}
 	return nil
+}
+
+func activitySubjects(scope, userID string, visitorHashes [][]byte) []uuid.UUID {
+	subjects := make([]uuid.UUID, 0, 1+len(visitorHashes))
+	if acct := activity.SubjectUUID(scope, userID, nil); acct != uuid.Nil {
+		subjects = append(subjects, acct)
+	}
+	for _, h := range visitorHashes {
+		if anon := activity.SubjectUUID(scope, "", h); anon != uuid.Nil {
+			subjects = append(subjects, anon)
+		}
+	}
+	return subjects
 }
 
 type pgFeedbackStore struct {

@@ -25,8 +25,10 @@ import (
 	"github.com/open-rails/authkit/verify"
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	"github.com/open-rails/user-intelligence/embedded"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/journey"
@@ -146,6 +148,16 @@ type Config struct {
 	// DirectPeerIP disables trusting proxy country headers regardless of
 	// TrustedProxies.
 	DirectPeerIP bool
+	// Engine optionally supplies an embedded User Intelligence engine whose
+	// ActivityWriter and ReadingStateExtractor are wired into BehaviorHandler
+	// when not overridden explicitly below.
+	Engine *embedded.Engine
+	// ActivityWriter optionally routes high-volume content activity events on
+	// BehaviorHandler directly to ClickHouse (skipping Postgres writes).
+	ActivityWriter activity.Writer
+	// ReadingState optionally extracts signed-in reading_state deltas from
+	// content activity events on BehaviorHandler.
+	ReadingState *activity.ReadingStateExtractor
 	// Logger records server failures; nil defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -158,6 +170,8 @@ type CRM struct {
 	behavior       *behaviorpg.Store
 	journey        *journeypg.Store
 	polls          *pollspg.Store
+	activityWriter activity.Writer
+	readingState   *activity.ReadingStateExtractor
 	scope          string
 	trustedProxies []netip.Prefix
 	log            *slog.Logger
@@ -245,11 +259,24 @@ func New(cfg Config) (*CRM, error) {
 		return nil, fmt.Errorf("user-intelligence/authkit: %w", err)
 	}
 
+	activityWriter := cfg.ActivityWriter
+	readingState := cfg.ReadingState
+	if cfg.Engine != nil {
+		if activityWriter == nil {
+			activityWriter = cfg.Engine.ActivityWriter()
+		}
+		if readingState == nil {
+			readingState = cfg.Engine.ReadingState()
+		}
+	}
+
 	return &CRM{
 		in:             in,
 		behavior:       behaviorStore,
 		journey:        journeyStore,
 		polls:          pollsStore,
+		activityWriter: activityWriter,
+		readingState:   readingState,
 		scope:          scope,
 		trustedProxies: trustedProxies,
 		log:            log,
@@ -299,7 +326,14 @@ func (c *CRM) Handler() http.Handler {
 // Config.TrustedProxies (and DirectPeerIP is false). Raw IPs and raw User-Agent
 // strings are never persisted.
 func (c *CRM) BehaviorHandler() http.Handler {
-	return behavior.Handler(c.behavior, BehaviorIdentify(c.scope, c.trustedProxies), behavior.WithLogger(c.log))
+	opts := []behavior.HandlerOption{behavior.WithLogger(c.log)}
+	if c.activityWriter != nil {
+		opts = append(opts, activity.WithActivityWriter(c.activityWriter))
+	}
+	if c.readingState != nil {
+		opts = append(opts, activity.WithReadingStateExtractor(c.readingState))
+	}
+	return behavior.Handler(c.behavior, BehaviorIdentify(c.scope, c.trustedProxies), opts...)
 }
 
 // PollsHandler serves customer poll routes (GET /questions, GET /questions/{id},

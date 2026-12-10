@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -1563,5 +1565,102 @@ func TestBatchPartialFailureAndCompositeEventCursor(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("all-rejected catalog delete = %d, want 400", resp.StatusCode)
+	}
+}
+
+type stubServerActivity struct {
+	mu       sync.Mutex
+	rows     []activity.Row
+	erased   []uuid.UUID
+	eraseErr error
+}
+
+func (s *stubServerActivity) Add(_ string, rows ...activity.Row) {
+	s.mu.Lock()
+	s.rows = append(s.rows, rows...)
+	s.mu.Unlock()
+}
+func (s *stubServerActivity) Flush(context.Context) error { return nil }
+func (s *stubServerActivity) Start()                      {}
+func (s *stubServerActivity) Close(context.Context) error { return nil }
+func (s *stubServerActivity) Erase(_ context.Context, _ string, subjects []uuid.UUID, _ time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.eraseErr != nil {
+		return s.eraseErr
+	}
+	s.erased = append(s.erased, subjects...)
+	return nil
+}
+func (s *stubServerActivity) DeleteErased(context.Context, string, time.Time) (time.Time, error) {
+	return time.Time{}, nil
+}
+
+func TestServerActivityRoutingAndFailClosedErasure(t *testing.T) {
+	beh := newMemBehaviorStore()
+	prof := newMemProfileStore()
+	act := &stubServerActivity{}
+
+	srv, err := New(Config{
+		Keys:           []APIKey{{Scope: testScopeA, Secret: testSvcKey, Role: RoleService}},
+		Profiles:       prof,
+		Behavior:       beh,
+		ActivityWriter: act,
+		ActivityEraser: act,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Single content_viewed routes to ActivityWriter with zero behavior_events write.
+	resp := doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "content_viewed",
+		"user_id": testUserAlice,
+		"item_id": "11111111-1111-4111-8111-111111111111",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("single content_viewed = %d, want 202", resp.StatusCode)
+	}
+	if len(beh.events) != 0 {
+		t.Fatalf("expected 0 behavior_events writes, got %d", len(beh.events))
+	}
+	if len(act.rows) != 1 || act.rows[0].Action != activity.ActionOpen {
+		t.Fatalf("expected 1 ActionOpen row, got %+v", act.rows)
+	}
+
+	// Single cta_clicked writes to behavior_events as before.
+	resp = doReq(t, http.MethodPost, ts.URL+"/v1/events", testSvcKey, nil, map[string]any{
+		"event":   "cta_clicked",
+		"user_id": testUserAlice,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("single cta_clicked = %d, want 202", resp.StatusCode)
+	}
+	if len(beh.events) != 1 || beh.events[0].Event != behavior.KindCTAClicked {
+		t.Fatalf("expected 1 cta_clicked in behavior_events, got %+v", beh.events)
+	}
+
+	// Fail-closed ActivityEraser error returns 500 on DELETE /v1/profiles/{user_id}.
+	act.eraseErr = errors.New("clickhouse replica down")
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("fail-closed erase = %d, want 500", resp.StatusCode)
+	}
+
+	// When ActivityEraser succeeds, DELETE /v1/profiles/{user_id} returns 204 and records account subject.
+	act.eraseErr = nil
+	resp = doReq(t, http.MethodDelete, ts.URL+"/v1/profiles/"+testUserAlice, testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("erase = %d, want 204", resp.StatusCode)
+	}
+	wantAcct := activity.SubjectUUID(testScopeA, testUserAlice, nil)
+	if !slices.Contains(act.erased, wantAcct) {
+		t.Fatalf("erased subjects = %v, want %s", act.erased, wantAcct)
 	}
 }

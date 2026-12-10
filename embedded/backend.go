@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
@@ -99,11 +101,26 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 		})
 	}
 	if b.engine.eraser != nil {
-		return b.engine.eraser.EraseUser(ctx, b.scope, uid)
+		var hashes [][]byte
+		if he, ok := b.engine.eraser.(VisitorHashEraser); ok {
+			hashes, err = he.EraseUserReturningHashes(ctx, b.scope, uid)
+			if err != nil {
+				return err
+			}
+		} else if err := b.engine.eraser.EraseUser(ctx, b.scope, uid); err != nil {
+			return err
+		}
+		if b.engine.activityEraser != nil {
+			if err := b.engine.activityEraser.Erase(ctx, b.scope, activitySubjects(b.scope, uid, hashes), b.engine.now().UTC()); err != nil {
+				return fmt.Errorf("embedded: erase activity: %w", err)
+			}
+		}
+		return nil
 	}
 	// Non-pool mode (e.g. unit tests with injected in-memory stores):
 	// invoke EraseUser on every unique configured store implementing UserEraser.
 	seen := map[any]struct{}{}
+	var erasedHashes [][]byte
 	for _, candidate := range []any{
 		b.engine.profiles,
 		b.engine.behavior,
@@ -118,10 +135,23 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 			continue
 		}
 		seen[candidate] = struct{}{}
+		if he, ok := candidate.(VisitorHashEraser); ok {
+			hashes, err := he.EraseUserReturningHashes(ctx, b.scope, uid)
+			if err != nil {
+				return err
+			}
+			erasedHashes = append(erasedHashes, hashes...)
+			continue
+		}
 		if eraser, ok := candidate.(UserEraser); ok {
 			if err := eraser.EraseUser(ctx, b.scope, uid); err != nil {
 				return err
 			}
+		}
+	}
+	if b.engine.activityEraser != nil {
+		if err := b.engine.activityEraser.Erase(ctx, b.scope, activitySubjects(b.scope, uid, erasedHashes), b.engine.now().UTC()); err != nil {
+			return fmt.Errorf("embedded: erase activity: %w", err)
 		}
 	}
 	return nil
@@ -129,7 +159,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 
 func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (client.EventBatchResult, error) {
 	empty := client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}
-	if b.engine.behavior == nil {
+	if b.engine.behavior == nil && b.engine.activityWriter == nil {
 		return empty, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
 	if len(events) == 0 {
@@ -138,11 +168,17 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	if len(events) > behavior.MaxBatchSize {
 		return empty, fmt.Errorf("%w: events exceeds maximum batch size", behavior.ErrInvalid)
 	}
-	validInputs := make([]behavior.EventInput, 0, len(events))
+	now := b.engine.now().UTC().Truncate(time.Microsecond)
+	type validEntry struct {
+		in  behavior.EventInput
+		val behavior.Event
+	}
+	validEntries := make([]validEntry, 0, len(events))
 	rejected := []client.BatchRejection{}
 	for i, ev := range events {
 		ev.Scope = b.scope
-		if _, err := behavior.Validate(ev); err != nil {
+		val, err := behavior.Validate(ev)
+		if err != nil {
 			rejected = append(rejected, client.BatchRejection{
 				Index:   i,
 				Code:    "invalid_request",
@@ -150,39 +186,102 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 			})
 			continue
 		}
-		validInputs = append(validInputs, ev)
+		if val.OccurredAt.IsZero() {
+			val.OccurredAt = now
+		}
+		validEntries = append(validEntries, validEntry{in: ev, val: val})
 	}
-	if len(validInputs) == 0 {
+	if len(validEntries) == 0 {
 		return client.EventBatchResult{
 			Accepted: 0,
 			Rejected: rejected,
 			Events:   []behavior.Event{},
 		}, fmt.Errorf("%w: all events in batch were rejected", behavior.ErrInvalid)
 	}
-	var (
-		stored []behavior.Event
-		err    error
-	)
-	if len(validInputs) == 1 && len(events) == 1 {
-		var one behavior.Event
-		one, err = b.engine.behavior.Record(ctx, validInputs[0])
-		if err == nil {
-			stored = []behavior.Event{one}
+
+	stored := make([]behavior.Event, len(validEntries))
+	var pgIndices []int
+	var pgInputs []behavior.EventInput
+
+	for i, entry := range validEntries {
+		if b.engine.activityWriter != nil && activity.IsContentActivity(entry.val.Event) {
+			in := entry.in
+			in.Scope = entry.val.Scope
+			in.UserID = entry.val.UserID
+			in.VisitorHash = entry.val.VisitorHash
+			in.Properties = entry.val.Properties
+			in.OccurredAt = entry.val.OccurredAt
+			if row, ok := activity.FromBehaviorEvent(in, entry.val.OccurredAt); ok {
+				b.engine.activityWriter.Add(b.scope, row)
+				if b.engine.readingState != nil && entry.val.UserID != "" {
+					if uid, err := uuid.Parse(entry.val.UserID); err == nil && uid != uuid.Nil {
+						b.engine.readingState.RecordSignedInRow(b.scope, uid, row)
+					}
+				}
+				ev := entry.val
+				ev.ID = newEventUUID()
+				stored[i] = ev
+				continue
+			}
 		}
-	} else {
-		stored, err = b.engine.behavior.RecordBatch(ctx, validInputs)
+		pgIndices = append(pgIndices, i)
+		pgInputs = append(pgInputs, entry.in)
 	}
-	if err != nil {
-		return empty, err
+
+	if len(pgInputs) > 0 {
+		if b.engine.behavior == nil {
+			return empty, fmt.Errorf("%w: behavior", ErrNotConfigured)
+		}
+		var (
+			pgStored []behavior.Event
+			err      error
+		)
+		if len(pgInputs) == 1 && len(events) == 1 {
+			var one behavior.Event
+			one, err = b.engine.behavior.Record(ctx, pgInputs[0])
+			if err == nil {
+				pgStored = []behavior.Event{one}
+			}
+		} else {
+			pgStored, err = b.engine.behavior.RecordBatch(ctx, pgInputs)
+		}
+		if err != nil {
+			return empty, err
+		}
+		for k, idx := range pgIndices {
+			if k < len(pgStored) {
+				stored[idx] = pgStored[k]
+			}
+			// If ActivityWriter is nil but ReadingStateExtractor is wired, still
+			// feed signed-in content activity into reading_state.
+			if b.engine.activityWriter == nil && b.engine.readingState != nil && activity.IsContentActivity(validEntries[idx].val.Event) && validEntries[idx].val.UserID != "" {
+				if uid, uerr := uuid.Parse(validEntries[idx].val.UserID); uerr == nil && uid != uuid.Nil {
+					in := validEntries[idx].in
+					in.Scope = validEntries[idx].val.Scope
+					in.UserID = validEntries[idx].val.UserID
+					in.VisitorHash = validEntries[idx].val.VisitorHash
+					in.Properties = validEntries[idx].val.Properties
+					in.OccurredAt = validEntries[idx].val.OccurredAt
+					if row, ok := activity.FromBehaviorEvent(in, validEntries[idx].val.OccurredAt); ok {
+						b.engine.readingState.RecordSignedInRow(b.scope, uid, row)
+					}
+				}
+			}
+		}
 	}
-	if stored == nil {
-		stored = []behavior.Event{}
-	}
+
 	return client.EventBatchResult{
 		Accepted: len(stored),
 		Rejected: rejected,
 		Events:   stored,
 	}, nil
+}
+
+func newEventUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
 }
 
 func (b *scopedBackend) Identify(ctx context.Context, anonymousID, userID string) (int64, error) {
@@ -496,7 +595,43 @@ func (b *scopedBackend) Search(ctx context.Context, query recommend.SearchQuery)
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}
 	}
+	if b.engine.activityWriter != nil {
+		b.engine.activityWriter.Add(b.scope, buildSearchActivityRow(b.scope, query, res, b.engine.now().UTC()))
+	}
 	return res, nil
+}
+
+func buildSearchActivityRow(scope string, q recommend.SearchQuery, res recommend.SearchResult, now time.Time) activity.Row {
+	var visitorHash []byte
+	if tok := strings.TrimSpace(q.AnonymousID); tok != "" {
+		visitorHash = behavior.HashVisitor(scope, tok)
+	}
+	subject := activity.SubjectUUID(scope, q.UserID, visitorHash)
+	access := activity.AccessAnonymous
+	if strings.TrimSpace(q.UserID) != "" {
+		access = activity.AccessAccount
+	}
+	at := res.GeneratedAt.UTC()
+	if at.IsZero() {
+		at = now.UTC()
+	}
+	results := make([]uuid.UUID, 0, len(res.Items))
+	for _, it := range res.Items {
+		if id := activity.ContentUUID(scope, it.Type, it.ID); id != uuid.Nil {
+			results = append(results, id)
+		}
+	}
+	return activity.Row{
+		Subject:   subject,
+		At:        at,
+		Action:    activity.ActionSearch,
+		Language:  strings.ToLower(strings.TrimSpace(q.Language)),
+		Access:    access,
+		RequestID: activity.RequestUUID(res.RequestID),
+		Surface:   strings.TrimSpace(q.Surface),
+		Query:     strings.TrimSpace(q.Query),
+		Results:   results,
+	}
 }
 
 func (b *scopedBackend) RecordDeliverabilityEvents(ctx context.Context, events []client.DeliverabilityEvent) (client.DeliverabilityIngestResult, error) {

@@ -10,6 +10,8 @@ require (
 	github.com/open-rails/user-intelligence v0.9.0
 )
 
+replace github.com/open-rails/user-intelligence => ../..
+
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.6 // indirect

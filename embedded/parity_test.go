@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/client"
@@ -173,7 +174,12 @@ func (m *parityMemoryStore) SetTimezone(_ context.Context, scope, userID, tz str
 	return p, nil
 }
 
-func (m *parityMemoryStore) EraseUser(_ context.Context, scope, userID string) error {
+func (m *parityMemoryStore) EraseUser(ctx context.Context, scope, userID string) error {
+	_, err := m.EraseUserReturningHashes(ctx, scope, userID)
+	return err
+}
+
+func (m *parityMemoryStore) EraseUserReturningHashes(_ context.Context, scope, userID string) ([][]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := scope + ":" + userID
@@ -234,7 +240,7 @@ func (m *parityMemoryStore) EraseUser(_ context.Context, scope, userID string) e
 			m.feedback[i].ErasedAt = &t
 		}
 	}
-	return nil
+	return erasedHashes, nil
 }
 
 func cutPrefix(s, prefix string) (string, bool) {
@@ -784,6 +790,21 @@ func (c parityCatalog) List(_ context.Context, scope string, filter catalog.List
 			if !ok {
 				continue
 			}
+		}
+		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
+			ok := false
+			for _, tier := range it.AccessTiers {
+				if slices.Contains(f.AllowedAccessTiers, tier) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
+			continue
 		}
 		if curItem != nil && compareCatalogOrder(it, *curItem) <= 0 {
 			continue
@@ -1993,4 +2014,267 @@ func TestEmbeddedVsRemoteParity(t *testing.T) {
 	if !reflect.DeepEqual(embeddedSnap, remoteSnap) {
 		t.Fatalf("embedded vs remote parity divergence:\nembedded: %+v\nremote:   %+v", embeddedSnap, remoteSnap)
 	}
+}
+
+type mockActivityRecorder struct {
+	mu      sync.Mutex
+	rows    map[string][]activity.Row
+	erased  map[string][]uuid.UUID
+	deltas  map[string][]activity.ReadingStateDelta
+	started int
+	closed  int
+}
+
+func newMockActivityRecorder() *mockActivityRecorder {
+	return &mockActivityRecorder{
+		rows:   map[string][]activity.Row{},
+		erased: map[string][]uuid.UUID{},
+		deltas: map[string][]activity.ReadingStateDelta{},
+	}
+}
+
+func (m *mockActivityRecorder) Add(scope string, rows ...activity.Row) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rows[scope] = append(m.rows[scope], rows...)
+}
+func (m *mockActivityRecorder) Flush(context.Context) error { return nil }
+func (m *mockActivityRecorder) Start() {
+	m.mu.Lock()
+	m.started++
+	m.mu.Unlock()
+}
+func (m *mockActivityRecorder) Close(context.Context) error {
+	m.mu.Lock()
+	m.closed++
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockActivityRecorder) Erase(_ context.Context, scope string, subjects []uuid.UUID, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.erased[scope] = append(m.erased[scope], subjects...)
+	return nil
+}
+func (m *mockActivityRecorder) DeleteErased(context.Context, string, time.Time) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (m *mockActivityRecorder) ApplyReadingStates(_ context.Context, scope string, deltas []activity.ReadingStateDelta) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deltas[scope] = append(m.deltas[scope], deltas...)
+	return nil
+}
+
+func TestActivityRoutingSearchFacetsAndErasureParity(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return fixedNow }
+	const (
+		galFreeID      = "11111111-1111-4111-8111-111111111111"
+		galSupporterID = "22222222-2222-4222-8222-222222222222"
+		galVIPID       = "33333333-3333-4333-8333-333333333333"
+		anonTok        = "vis_activity_parity_0123456789abcdef"
+	)
+
+	runSuite := func(t *testing.T, c *client.Client, store *parityMemoryStore, act *mockActivityRecorder, flushRS func(context.Context) error) {
+		t.Helper()
+		ctx := t.Context()
+
+		// 1. Upsert catalog items with Algolia-style facets.
+		if _, err := c.UpsertCatalogItems(ctx,
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: galFreeID, Title: "Starlight Free",
+				Tags: []string{"sci-fi"}, Creators: []string{"rin"}, Language: "en", Active: true,
+			},
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: galSupporterID, Title: "Starlight Supporter",
+				Tags: []string{"sci-fi"}, Creators: []string{"rin"}, Language: "en",
+				AccessTiers: []string{"supporter", "vip"}, BlockedCountries: []string{"JP"}, Active: true,
+			},
+			catalog.Item{
+				System: "contentkit", Type: "gallery", ID: galVIPID, Title: "Starlight VIP",
+				Tags: []string{"sci-fi"}, Creators: []string{"nova"}, Language: "en",
+				AccessTiers: []string{"vip"}, Active: true,
+			},
+		); err != nil {
+			t.Fatalf("UpsertCatalogItems: %v", err)
+		}
+
+		// 2. Verify Algolia-style facets over Rankings, Recommend, and Search.
+		rk, err := c.Rankings(ctx, recommend.RankingsQuery{
+			Language:           "en",
+			AllowedAccessTiers: []string{"supporter"},
+			Country:            "US",
+			Creators:           []string{"rin"},
+			ExcludeIDs:         []string{galFreeID},
+		})
+		if err != nil || len(rk.Items) != 1 || rk.Items[0].ID != galSupporterID {
+			t.Fatalf("Rankings facets = %+v, err=%v", rk.Items, err)
+		}
+
+		sr, err := c.Search(ctx, recommend.SearchQuery{
+			Query:              "starlight",
+			UserID:             parityAliceID,
+			Surface:            "search_page",
+			Language:           "en",
+			AllowedAccessTiers: []string{"supporter"},
+			Country:            "JP",
+		})
+		if err != nil || len(sr.Items) != 1 || sr.Items[0].ID != galFreeID {
+			t.Fatalf("Search facets = %+v, err=%v", sr.Items, err)
+		}
+
+		// Verify Search automatically logged ActionSearch to ActivityWriter.
+		act.mu.Lock()
+		searchLogged := false
+		for _, r := range act.rows[parityScope] {
+			if r.Action == activity.ActionSearch && r.Query == "starlight" && r.Surface == "search_page" &&
+				r.Language == "en" && len(r.Results) == 1 && r.Results[0] == uuid.MustParse(galFreeID) &&
+				r.RequestID == uuid.MustParse(sr.RequestID) {
+				searchLogged = true
+			}
+		}
+		act.mu.Unlock()
+		if !searchLogged {
+			t.Fatalf("Search did not log expected ActionSearch row: %+v", act.rows[parityScope])
+		}
+
+		// 3. Record mixed batch: content_viewed + content_progress route to
+		// ActivityWriter + ReadingStateExtractor with ZERO Postgres behavior_events,
+		// while cta_clicked + checkout_paid still persist to behavior_events!
+		res, err := c.RecordEvents(ctx,
+			behavior.EventInput{
+				Event:   behavior.KindContentViewed,
+				UserID:  parityAliceID,
+				Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: galFreeID},
+				Surface: "home",
+			},
+			behavior.EventInput{
+				Event:      behavior.KindContentProgress,
+				UserID:     parityAliceID,
+				Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: galFreeID},
+				Properties: map[string]any{"furthest": 10, "current": 10, "length": 10, "unit": "page"},
+			},
+			behavior.EventInput{
+				Event:   behavior.KindCTAClicked,
+				UserID:  parityAliceID,
+				Surface: "banner",
+			},
+			behavior.EventInput{
+				Event:  behavior.KindCheckoutPaid,
+				UserID: parityAliceID,
+			},
+		)
+		if err != nil || res.Accepted != 4 || len(res.Events) != 4 {
+			t.Fatalf("RecordEvents mixed batch = %+v, err=%v", res, err)
+		}
+
+		// Only cta_clicked and checkout_paid hit Postgres behavior_events!
+		store.mu.Lock()
+		pgKinds := make([]behavior.Kind, 0, len(store.behavior))
+		for _, ev := range store.behavior {
+			pgKinds = append(pgKinds, ev.Event)
+		}
+		store.mu.Unlock()
+		if !slices.Equal(pgKinds, []behavior.Kind{behavior.KindCTAClicked, behavior.KindCheckoutPaid}) {
+			t.Fatalf("Postgres behavior_events = %v, want only [cta_clicked checkout_paid]", pgKinds)
+		}
+
+		// Flush ReadingStateExtractor and verify collapsed Complete delta for galFreeID.
+		if err := flushRS(ctx); err != nil {
+			t.Fatalf("flushRS: %v", err)
+		}
+		act.mu.Lock()
+		deltas := append([]activity.ReadingStateDelta(nil), act.deltas[parityScope]...)
+		act.mu.Unlock()
+		if len(deltas) != 1 || deltas[0].ContentID != uuid.MustParse(galFreeID) || deltas[0].Outcome != activity.OutcomeComplete {
+			t.Fatalf("ReadingState deltas = %+v, want 1 Complete delta for galFreeID", deltas)
+		}
+
+		// 4. Identify anonymous visitor, then EraseUser -> ActivityEraser receives BOTH
+		// account UUID and hashed anonymous visitor UUID!
+		if _, err := c.Identify(ctx, anonTok, parityAliceID); err != nil {
+			t.Fatalf("Identify: %v", err)
+		}
+		if err := c.EraseUser(ctx, parityAliceID); err != nil {
+			t.Fatalf("EraseUser: %v", err)
+		}
+		wantAcct := activity.SubjectUUID(parityScope, parityAliceID, nil)
+		wantAnon := activity.SubjectUUID(parityScope, "", behavior.HashVisitor(parityScope, anonTok))
+		act.mu.Lock()
+		erased := append([]uuid.UUID(nil), act.erased[parityScope]...)
+		act.mu.Unlock()
+		if !slices.Contains(erased, wantAcct) || !slices.Contains(erased, wantAnon) {
+			t.Fatalf("ActivityEraser.Erase subjects = %v, want both acct=%s and anon=%s", erased, wantAcct, wantAnon)
+		}
+	}
+
+	t.Run("embedded", func(t *testing.T) {
+		store := newParityMemoryStore(nowFn)
+		act := newMockActivityRecorder()
+		eng, err := embedded.NewWithStores(embedded.Stores{
+			Profiles:         store,
+			Behavior:         store,
+			Catalog:          parityCatalog{m: store},
+			ActivityWriter:   act,
+			ActivityEraser:   act,
+			ReadingStateSink: act,
+		}, embedded.WithNow(nowFn))
+		if err != nil {
+			t.Fatalf("embedded.NewWithStores: %v", err)
+		}
+		if err := eng.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		runSuite(t, eng.Scope(parityScope), store, act, func(ctx context.Context) error {
+			return eng.ReadingState().Flush(ctx)
+		})
+		if err := eng.Close(t.Context()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if act.started != 1 || act.closed != 1 {
+			t.Fatalf("ActivityWriter lifecycle started=%d closed=%d, want 1/1", act.started, act.closed)
+		}
+	})
+
+	t.Run("remote", func(t *testing.T) {
+		store := newParityMemoryStore(nowFn)
+		act := newMockActivityRecorder()
+		srv, err := server.New(server.Config{
+			Keys: []server.APIKey{
+				{Scope: parityScope, Secret: paritySvcKey, Role: server.RoleService, Name: "act"},
+			},
+			Profiles:         store,
+			Behavior:         store,
+			Catalog:          parityCatalog{m: store},
+			ActivityWriter:   act,
+			ActivityEraser:   act,
+			ReadingStateSink: act,
+			Now:              nowFn,
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		srv.Start()
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		c, err := client.New(client.Config{
+			BaseURL:       ts.URL,
+			APIKey:        paritySvcKey,
+			ExpectedScope: parityScope,
+		})
+		if err != nil {
+			t.Fatalf("client.New: %v", err)
+		}
+		runSuite(t, c, store, act, func(ctx context.Context) error {
+			return srv.ReadingState().Flush(ctx)
+		})
+		if err := srv.Close(t.Context()); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		if act.started != 1 || act.closed != 1 {
+			t.Fatalf("ActivityWriter lifecycle started=%d closed=%d, want 1/1", act.started, act.closed)
+		}
+	})
 }
