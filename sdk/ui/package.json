@@ -50,6 +50,10 @@
       "types": "./dist/analytics.d.ts",
       "import": "./dist/analytics.js"
     },
+    "./discovery": {
+      "types": "./dist/discovery.d.ts",
+      "import": "./dist/discovery.js"
+    },
     "./locales/*": {
       "types": "./dist/locales/*.d.ts",
       "import": "./dist/locales/*.js"

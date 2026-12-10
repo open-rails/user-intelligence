@@ -8,12 +8,15 @@ import {
   FeedbackBox,
   NotificationBell,
   NotificationInbox,
+  createDiscoveryClient,
   createEmailAnalyticsClient,
   createEventTracker,
   createInboxClient,
   useEventTracker,
   useNotificationInbox,
   useNotificationUnread,
+  type DiscoveryClient,
+  type DiscoveryClientOptions,
   type EventTracker,
   type InboxClient,
 } from "../../src/index.js"
@@ -38,7 +41,13 @@ const session = {
 
 declare global {
   interface Window {
-    uii: { client: InboxClient; events: EventTracker; signIn(id: string): void; signOut(): void }
+    uii: {
+      client: InboxClient
+      events: EventTracker
+      createDiscoveryClient(options: DiscoveryClientOptions): DiscoveryClient
+      signIn(id: string): void
+      signOut(): void
+    }
   }
 }
 
@@ -110,7 +119,13 @@ function App() {
       }),
     [current]
   )
-  window.uii = { client, events: eventsTracker, signIn: (id) => session.set(id), signOut: () => session.set(null) }
+  window.uii = {
+    client,
+    events: eventsTracker,
+    createDiscoveryClient,
+    signIn: (id) => session.set(id),
+    signOut: () => session.set(null),
+  }
   return (
     <main>
       <output data-testid="session-user">{current ?? ""}</output>
