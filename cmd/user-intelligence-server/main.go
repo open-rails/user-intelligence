@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	userintelligence "github.com/open-rails/user-intelligence"
+	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/server"
 )
 
@@ -52,6 +53,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	queryTokenKeys, err := querytoken.ParseSigningKeysEnv(os.Getenv("UI_QUERY_TOKEN_KEYS"))
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -74,10 +79,11 @@ func run(logger *slog.Logger) error {
 	}
 
 	srvHandler, err := server.NewPostgres(server.PostgresConfig{
-		Pool:   pool,
-		Schema: schema,
-		Keys:   keys,
-		Logger: logger,
+		Pool:           pool,
+		Schema:         schema,
+		Keys:           keys,
+		QueryTokenKeys: queryTokenKeys,
+		Logger:         logger,
 	})
 	if err != nil {
 		return err

@@ -107,7 +107,44 @@ func defaultSignalWeights() map[behavior.Kind]float64 {
 		behavior.Kind("play"):      1.0,
 		// Negative / non-boosting signals.
 		behavior.KindContentReported: 0.0,
+		behavior.KindContentHidden:   0.0,
+		behavior.Kind("hide"):        0.0,
 	}
+}
+
+func isHideEvent(k behavior.Kind) bool {
+	return k == behavior.KindContentHidden || k == behavior.Kind("hide")
+}
+
+func computeExclusions(events []behavior.Event) (seenKeys, hiddenKeys map[itemKey]struct{}) {
+	seenKeys = make(map[itemKey]struct{})
+	hiddenKeys = make(map[itemKey]struct{})
+	if len(events) == 0 {
+		return seenKeys, hiddenKeys
+	}
+	ordered := slices.Clone(events)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if !ordered[i].OccurredAt.Equal(ordered[j].OccurredAt) {
+			return ordered[i].OccurredAt.Before(ordered[j].OccurredAt)
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	for _, ev := range ordered {
+		if ev.Subject == nil {
+			continue
+		}
+		k := keyForSubject(ev.Subject)
+		if isHideEvent(ev.Event) {
+			if ev.Value != nil && *ev.Value == 0 {
+				delete(hiddenKeys, k)
+			} else {
+				hiddenKeys[k] = struct{}{}
+			}
+			continue
+		}
+		seenKeys[k] = struct{}{}
+	}
+	return seenKeys, hiddenKeys
 }
 
 // NewBaseline constructs a deterministic Baseline Engine over catalogStore and
@@ -302,6 +339,14 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		return RankingsResult{}, err
 	}
 
+	var seenKeys, hiddenKeys map[itemKey]struct{}
+	if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
+		seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type)
+		if err != nil {
+			return RankingsResult{}, err
+		}
+	}
+
 	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
 	for _, id := range q.ExcludeIDs {
 		excludeIDs[id] = struct{}{}
@@ -310,8 +355,19 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	popReason := windowReason(q.Window)
 	cands := make([]scoredCandidate, 0, len(items))
 	for _, it := range items {
+		k := keyForItem(it)
 		if _, excluded := excludeIDs[it.ID]; excluded {
 			continue
+		}
+		if q.ExcludeSeen {
+			if _, seen := seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := hiddenKeys[k]; hidden {
+				continue
+			}
 		}
 		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
 			continue
@@ -319,7 +375,7 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		if q.Filter != nil && !q.Filter.Matches(it) {
 			continue
 		}
-		sc := popScores[keyForItem(it)]
+		sc := popScores[k]
 		reason := popReason
 		if sc == 0 {
 			reason = "recent"
@@ -340,10 +396,33 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 }
 
 type actorAffinity struct {
-	tags     map[string]float64
-	creators map[string]float64
-	seenIDs  map[string]struct{}
-	seenKeys map[itemKey]struct{}
+	tags       map[string]float64
+	creators   map[string]float64
+	seenIDs    map[string]struct{}
+	seenKeys   map[itemKey]struct{}
+	hiddenKeys map[itemKey]struct{}
+}
+
+func (b *Baseline) loadActorExclusions(ctx context.Context, scope, userID, visitorToken, system, kind string) (seenKeys, hiddenKeys map[itemKey]struct{}, err error) {
+	if b.behavior == nil || (userID == "" && visitorToken == "") {
+		return nil, nil, nil
+	}
+	opts := behavior.ListOptions{
+		SubjectSystem: system,
+		SubjectType:   kind,
+		Limit:         behavior.MaxListLimit,
+	}
+	var events []behavior.Event
+	if userID != "" {
+		events, err = b.behavior.ListByUser(ctx, scope, userID, opts)
+	} else {
+		events, err = b.behavior.ListByVisitor(ctx, scope, visitorToken, opts)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	seenKeys, hiddenKeys = computeExclusions(events)
+	return seenKeys, hiddenKeys, nil
 }
 
 func (b *Baseline) buildActorAffinity(
@@ -353,10 +432,11 @@ func (b *Baseline) buildActorAffinity(
 	now time.Time,
 ) (actorAffinity, error) {
 	aff := actorAffinity{
-		tags:     make(map[string]float64),
-		creators: make(map[string]float64),
-		seenIDs:  make(map[string]struct{}),
-		seenKeys: make(map[itemKey]struct{}),
+		tags:       make(map[string]float64),
+		creators:   make(map[string]float64),
+		seenIDs:    make(map[string]struct{}),
+		seenKeys:   make(map[itemKey]struct{}),
+		hiddenKeys: make(map[itemKey]struct{}),
 	}
 	if b.behavior == nil || (userID == "" && visitorToken == "") {
 		return aff, nil
@@ -380,6 +460,11 @@ func (b *Baseline) buildActorAffinity(
 		return actorAffinity{}, err
 	}
 
+	aff.seenKeys, aff.hiddenKeys = computeExclusions(events)
+	for k := range aff.seenKeys {
+		aff.seenIDs[k.id] = struct{}{}
+	}
+
 	extraCache := make(map[itemKey]catalog.Item)
 	extraMiss := make(map[itemKey]struct{})
 	extraLookups := 0
@@ -389,8 +474,6 @@ func (b *Baseline) buildActorAffinity(
 			continue
 		}
 		k := keyForSubject(ev.Subject)
-		aff.seenIDs[ev.Subject.ID] = struct{}{}
-		aff.seenKeys[k] = struct{}{}
 
 		w := b.weightForEvent(ev, now)
 		if w <= 0 {
@@ -511,6 +594,11 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 		}
 		if q.ExcludeSeen {
 			if _, seen := aff.seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := aff.hiddenKeys[k]; hidden {
 				continue
 			}
 		}
@@ -639,6 +727,24 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		if err != nil {
 			return SearchResult{}, err
 		}
+		if q.ExcludeSeen || q.ExcludeHidden {
+			kept := filteredHits[:0]
+			for _, h := range filteredHits {
+				k := keyForItem(h.Item)
+				if q.ExcludeSeen {
+					if _, seen := aff.seenKeys[k]; seen {
+						continue
+					}
+				}
+				if q.ExcludeHidden {
+					if _, hidden := aff.hiddenKeys[k]; hidden {
+						continue
+					}
+				}
+				kept = append(kept, h)
+			}
+			filteredHits = kept
+		}
 		popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, DefaultRankingsWindow, now)
 		if err != nil {
 			return SearchResult{}, err
@@ -736,8 +842,19 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 
 	cands := make([]scoredCandidate, 0)
 	for _, it := range items {
+		k := keyForItem(it)
 		if _, excluded := excludeIDs[it.ID]; excluded {
 			continue
+		}
+		if q.ExcludeSeen {
+			if _, seen := aff.seenKeys[k]; seen {
+				continue
+			}
+		}
+		if q.ExcludeHidden {
+			if _, hidden := aff.hiddenKeys[k]; hidden {
+				continue
+			}
 		}
 		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
 			continue

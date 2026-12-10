@@ -66,3 +66,21 @@ export {
   type EmailCategoryAnalytics,
   type EmailFailureSummary,
 } from "../analytics.js"
+export {
+  createDiscoveryClient,
+  type DiscoveryClient,
+  type DiscoveryClientOptions,
+  type DiscoveryRequestOptions,
+  type DiscoveryResult,
+  type FacetEq,
+  type FacetIn,
+  type Filter,
+  type NumRange,
+  type RankedItem,
+  type RankingsQuery,
+  type RankingsResult,
+  type RecommendQuery,
+  type RecommendResult,
+  type SearchQuery,
+  type SearchResult,
+} from "../discovery.js"

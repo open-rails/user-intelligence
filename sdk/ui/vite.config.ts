@@ -25,6 +25,7 @@ export default defineConfig({
         events: src("events.ts"),
         polls: src("polls.ts"),
         analytics: src("analytics.ts"),
+        discovery: src("discovery.ts"),
         ...Object.fromEntries(LOCALES.map((l) => [`locales/${l}`, src(`locales/${l}.ts`)])),
       },
       formats: ["es"],

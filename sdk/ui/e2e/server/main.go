@@ -26,12 +26,16 @@ import (
 	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/behavior"
 	behaviorpg "github.com/open-rails/user-intelligence/behavior/postgres"
+	"github.com/open-rails/user-intelligence/catalog"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
+	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/querytoken"
 )
 
 type fixtureEmailSender struct {
@@ -102,6 +106,9 @@ func main() {
 	if err := behaviorpg.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
+	if err := catalogpg.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
 
 	emailSender := &fixtureEmailSender{}
 	trackingBase := "http://" + *addr + "/api/inbox"
@@ -118,6 +125,30 @@ func main() {
 		log.Fatal(err)
 	}
 	bstore, err := behaviorpg.New(pool, behaviorpg.Config{Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	catStore, err := catalogpg.New(pool, catalogpg.Config{Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	discEngine, err := embedded.NewWithStores(embedded.Stores{
+		Behavior: bstore,
+		Catalog:  catStore,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	qtKey := querytoken.SigningKey{
+		Scope:  scope,
+		Secret: []byte("e2e-browser-fixture-query-token-secret-012345"),
+		Name:   "e2e-v1",
+	}
+	qtSigner, err := querytoken.NewSigner(qtKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	qtVerifier, err := querytoken.NewVerifier(qtKey)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -162,6 +193,55 @@ func main() {
 		return behavior.Viewer{Scope: scope}, nil
 	}
 	mux.Handle("/api/v1/", http.StripPrefix("/api/v1", behavior.Handler(bstore, identifyEvents)))
+	mux.Handle("/api/v1/intelligence/", http.StripPrefix("/api/v1/intelligence", discEngine.DiscoveryHandler(qtVerifier)))
+	mux.HandleFunc("POST /__fixture/catalog", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Items []catalog.Item `json:"items"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := catStore.Upsert(r.Context(), scope, req.Items...); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /__fixture/query-token", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UserID           string          `json:"user_id,omitempty"`
+			AnonymousID      string          `json:"anonymous_id,omitempty"`
+			ForcedFilters    *catalog.Filter `json:"forced_filters,omitempty"`
+			AllowedEndpoints []string        `json:"allowed_endpoints,omitempty"`
+			Expired          bool            `json:"expired,omitempty"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		claims := querytoken.Claims{
+			Scope:            scope,
+			UserID:           req.UserID,
+			AnonymousID:      req.AnonymousID,
+			ForcedFilters:    req.ForcedFilters,
+			AllowedEndpoints: req.AllowedEndpoints,
+		}
+		if req.Expired {
+			past := time.Now().UTC().Add(-10 * time.Minute)
+			claims.IssuedAt = past.Add(-5 * time.Minute).Unix()
+			claims.ExpiresAt = past.Unix()
+		}
+		tok, err := qtSigner.Sign(claims)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": tok})
+	})
 	mux.HandleFunc("GET /__fixture/events", func(w http.ResponseWriter, r *http.Request) {
 		user := strings.TrimSpace(r.URL.Query().Get("user"))
 		if user == "" {

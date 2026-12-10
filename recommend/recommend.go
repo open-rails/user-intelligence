@@ -48,6 +48,8 @@ type RankedItem struct {
 
 // RankingsQuery requests popular/trending active catalog items within Window.
 type RankingsQuery struct {
+	UserID             string          `json:"user_id,omitempty"`
+	AnonymousID        string          `json:"anonymous_id,omitempty"`
 	System             string          `json:"system,omitempty"`
 	Type               string          `json:"type,omitempty"`
 	Window             time.Duration   `json:"window,omitempty"`
@@ -57,6 +59,8 @@ type RankingsQuery struct {
 	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
 	Country            string          `json:"country,omitempty"`
 	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	ExcludeSeen        bool            `json:"exclude_seen,omitempty"`
+	ExcludeHidden      bool            `json:"exclude_hidden,omitempty"`
 	Filter             *catalog.Filter `json:"filter,omitempty"`
 	Limit              int             `json:"limit,omitempty"`
 }
@@ -70,6 +74,7 @@ type RecommendQuery struct {
 	Type               string          `json:"type,omitempty"`
 	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
 	ExcludeSeen        bool            `json:"exclude_seen,omitempty"`
+	ExcludeHidden      bool            `json:"exclude_hidden,omitempty"`
 	Tags               []string        `json:"tags,omitempty"`
 	Creators           []string        `json:"creators,omitempty"`
 	Language           string          `json:"language,omitempty"`
@@ -94,6 +99,8 @@ type SearchQuery struct {
 	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
 	Country            string          `json:"country,omitempty"`
 	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	ExcludeSeen        bool            `json:"exclude_seen,omitempty"`
+	ExcludeHidden      bool            `json:"exclude_hidden,omitempty"`
 	Filter             *catalog.Filter `json:"filter,omitempty"`
 	Limit              int             `json:"limit,omitempty"`
 }
@@ -294,6 +301,10 @@ func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
 	}
 	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
 		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
+	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
+	if err != nil {
+		return RankingsQuery{}, err
+	}
 	if q.Window < 0 {
 		return RankingsQuery{}, fmt.Errorf("%w: window must be >= 0", ErrInvalid)
 	}
