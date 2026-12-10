@@ -93,6 +93,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	srvHandler.Start()
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -115,14 +116,19 @@ func run(logger *slog.Logger) error {
 
 	select {
 	case err := <-errCh:
+		drainCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srvHandler.Close(drainCtx)
 		return err
 	case <-ctx.Done():
 		logger.Info("shutting down user-intelligence-server")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = srvHandler.Close(shutdownCtx)
 			return err
 		}
+		_ = srvHandler.Close(shutdownCtx)
 		return <-errCh
 	}
 }

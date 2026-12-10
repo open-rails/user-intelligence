@@ -372,6 +372,9 @@ func TestFromBehaviorEventWithSchemaPropertyMapSignFromValueAndMeta(t *testing.T
 }
 
 func TestBookmarkOutcome(t *testing.T) {
+	if activity.DefaultThresholds.SecondTime != 400*time.Millisecond {
+		t.Fatalf("DefaultThresholds.SecondTime = %v, want 400ms", activity.DefaultThresholds.SecondTime)
+	}
 	cases := []struct {
 		unit            string
 		furthest, total uint32
@@ -380,18 +383,169 @@ func TestBookmarkOutcome(t *testing.T) {
 		{activity.UnitPage, 10, 10, activity.OutcomeComplete},
 		{activity.UnitPage, 12, 10, activity.OutcomeComplete},
 		{activity.UnitPage, 9, 10, activity.OutcomeGood},
-		{activity.UnitPage, 5, 10, activity.OutcomeGood},
-		{activity.UnitPage, 4, 10, activity.OutcomeNeutral},
+		{activity.UnitPage, 3, 10, activity.OutcomeGood},
+		{activity.UnitPage, 2, 10, activity.OutcomeNeutral},
 		{activity.UnitPage, 0, 0, activity.OutcomeNeutral},
 		{activity.UnitSecond, 90, 100, activity.OutcomeComplete},
 		{activity.UnitSecond, 89, 100, activity.OutcomeGood},
-		{activity.UnitSecond, 50, 100, activity.OutcomeGood},
-		{activity.UnitSecond, 49, 100, activity.OutcomeNeutral},
+		{activity.UnitSecond, 30, 100, activity.OutcomeGood},
+		{activity.UnitSecond, 29, 100, activity.OutcomeNeutral},
 	}
 	for _, tc := range cases {
 		if got := activity.BookmarkOutcome(tc.unit, tc.furthest, tc.total); got != tc.want {
 			t.Errorf("BookmarkOutcome(%q, %d, %d) = %d, want %d", tc.unit, tc.furthest, tc.total, got, tc.want)
 		}
+	}
+}
+
+func TestVersionIDExtractionMergeAndDrop(t *testing.T) {
+	userID := uuid.MustParse("4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f")
+	contentA := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	contentB := uuid.MustParse("22222222-2222-4333-8444-555555555555")
+	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+
+	// 1. FromBehaviorEvent extracts version_id and bounds it to 128 bytes.
+	longVer := strings.Repeat("v", 200)
+	row, ok := activity.FromBehaviorEvent(behavior.EventInput{
+		Scope:  "site-a",
+		Event:  behavior.KindContentProgress,
+		UserID: userID.String(),
+		Subject: &behavior.Subject{
+			System: "contentkit",
+			Type:   "gallery",
+			ID:     contentA.String(),
+		},
+		Properties: map[string]any{
+			"version_id": "  " + longVer + "  ",
+			"furthest":   4,
+			"current":    4,
+			"length":     10,
+			"unit":       "page",
+		},
+	}, t1)
+	if !ok {
+		t.Fatal("FromBehaviorEvent = false")
+	}
+	if len(row.VersionID) != activity.MaxVersionIDBytes {
+		t.Fatalf("len(row.VersionID) = %d, want %d", len(row.VersionID), activity.MaxVersionIDBytes)
+	}
+
+	// 2. ReadingStateExtractor keeps latest non-empty VersionID by timestamp,
+	//    and Drop() prevents buffered ticks from resurrecting on Flush.
+	sink := newFakeReadingStateSink()
+	ex := activity.NewReadingStateExtractor(sink, activity.WithReadingStateFlushInterval(time.Hour))
+
+	// Newer tick with v2 arrives first, then out-of-order earlier tick with v1 -> v2 must win!
+	ex.RecordSignedInRow("site-a", userID, activity.Row{
+		Subject:     userID,
+		At:          t2,
+		Action:      activity.ActionProgress,
+		ContentKind: "gallery",
+		ContentID:   contentA,
+		VersionID:   "ver-2",
+		Furthest:    5,
+		Current:     5,
+		Length:      10,
+		Unit:        activity.UnitPage,
+	})
+	ex.RecordSignedInRow("site-a", userID, activity.Row{
+		Subject:     userID,
+		At:          t1,
+		Action:      activity.ActionOpen,
+		ContentKind: "gallery",
+		ContentID:   contentA,
+		VersionID:   "ver-1",
+	})
+	// Also buffer contentB, then Drop(contentB) before Flush -> only contentA flushes!
+	ex.RecordSignedInRow("site-a", userID, activity.Row{
+		Subject:     userID,
+		At:          t2,
+		Action:      activity.ActionProgress,
+		ContentKind: "gallery",
+		ContentID:   contentB,
+		VersionID:   "ver-b",
+		Furthest:    3,
+		Current:     3,
+		Length:      10,
+		Unit:        activity.UnitPage,
+	})
+	ex.Drop("site-a", userID, contentB)
+	if err := ex.Flush(t.Context()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	deltas := sink.byScope["site-a"]
+	if len(deltas) != 1 || deltas[0].ContentID != contentA || deltas[0].VersionID != "ver-2" {
+		t.Fatalf("deltas = %+v, want single delta for contentA with VersionID=ver-2", deltas)
+	}
+
+	// Empty contentIDs Drop() clears ALL buffered entries for (scope, userID) without affecting other users.
+	otherUser := uuid.MustParse("99999999-2222-4333-8444-555555555555")
+	ex.RecordSignedInRow("site-a", userID, activity.Row{
+		Subject: userID, At: t2, Action: activity.ActionOpen, ContentID: contentA, VersionID: "ver-a2",
+	})
+	ex.RecordSignedInRow("site-a", userID, activity.Row{
+		Subject: userID, At: t2, Action: activity.ActionOpen, ContentID: contentB, VersionID: "ver-b2",
+	})
+	ex.RecordSignedInRow("site-a", otherUser, activity.Row{
+		Subject: otherUser, At: t2, Action: activity.ActionOpen, ContentID: contentA, VersionID: "ver-other",
+	})
+	ex.Drop("site-a", userID)
+	if err := ex.Flush(t.Context()); err != nil {
+		t.Fatalf("Flush after clear Drop: %v", err)
+	}
+	deltas = sink.byScope["site-a"]
+	if len(deltas) != 2 || deltas[1].UserID != otherUser {
+		t.Fatalf("after Drop(all for userID), deltas = %+v, want only otherUser added", deltas)
+	}
+}
+
+func TestReadingStateCursorValidation(t *testing.T) {
+	uid := "4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f"
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	norm, err := activity.ValidateListReadingStateOptions("site-a", uid, activity.ListReadingStateOptions{
+		ContentKind: "gallery",
+		Limit:       25,
+	})
+	if err != nil {
+		t.Fatalf("ValidateListReadingStateOptions: %v", err)
+	}
+	cur := activity.EncodeReadingStateListCursor("site-a", norm.Filter, &now, "cid-1")
+	if _, err := activity.ValidateListReadingStateOptions("site-a", uid, activity.ListReadingStateOptions{
+		ContentKind: "gallery",
+		Limit:       25,
+		Cursor:      cur,
+	}); err != nil {
+		t.Fatalf("valid cursor rejected: %v", err)
+	}
+	// Cross-scope replay must fail.
+	if _, err := activity.ValidateListReadingStateOptions("site-b", uid, activity.ListReadingStateOptions{
+		ContentKind: "gallery",
+		Cursor:      cur,
+	}); !errors.Is(err, activity.ErrInvalid) {
+		t.Fatalf("cross-scope cursor err = %v, want ErrInvalid", err)
+	}
+	// Filter mismatch must fail.
+	if _, err := activity.ValidateListReadingStateOptions("site-a", uid, activity.ListReadingStateOptions{
+		ContentKind: "video",
+		Cursor:      cur,
+	}); !errors.Is(err, activity.ErrInvalid) {
+		t.Fatalf("filter-mismatch cursor err = %v, want ErrInvalid", err)
+	}
+
+	chgCur := activity.EncodeReadingStateChangeCursor("site-a", uid, 42)
+	chgNorm, err := activity.ValidateListReadingStateChangesOptions("site-a", activity.ListReadingStateChangesOptions{
+		UserID: uid,
+		Cursor: chgCur,
+	})
+	if err != nil || chgNorm.Cursor == nil || chgNorm.Cursor.Seq != 42 {
+		t.Fatalf("ValidateListReadingStateChangesOptions = (%+v, %v), want seq=42", chgNorm, err)
+	}
+	if _, err := activity.ValidateListReadingStateChangesOptions("site-a", activity.ListReadingStateChangesOptions{
+		Cursor: chgCur, // missing user_id filter bound into cursor
+	}); !errors.Is(err, activity.ErrInvalid) {
+		t.Fatalf("user-mismatch change cursor err = %v, want ErrInvalid", err)
 	}
 }
 

@@ -34,6 +34,13 @@ type ExclusionStore interface {
 	SubjectExclusions(ctx context.Context, scope string, subjects []uuid.UUID, links []Link, from, to time.Time, wantSeen, wantHidden bool, limit int) (seen, hidden map[uuid.UUID]struct{}, err error)
 }
 
+// ForgetStore is an optional interface implemented by activity stores that
+// support clearing a user's reading/hide history (open, progress, hide)
+// without erasing their entire account.
+type ForgetStore interface {
+	Forget(ctx context.Context, scope string, subjects []uuid.UUID, contentKind string, contentIDs []uuid.UUID) error
+}
+
 // Store is the full ClickHouse activity log, daily rollup, popularity, and
 // erasure contract implemented by the activity/clickhouse submodule.
 type Store interface {

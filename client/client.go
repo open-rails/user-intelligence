@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/feedback"
@@ -190,6 +191,11 @@ type Backend interface {
 	GetOutreachContext(ctx context.Context, userID string, opts OutreachContextOptions) (OutreachContext, error)
 	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
 	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
+
+	ListReadingState(ctx context.Context, userID string, opts activity.ListReadingStateOptions) (activity.ReadingStatePage, error)
+	DeleteReadingState(ctx context.Context, userID, contentID string) error
+	ClearReadingState(ctx context.Context, userID, contentKind string) (int64, error)
+	ListReadingStateChanges(ctx context.Context, opts activity.ListReadingStateChangesOptions) (activity.ReadingStateChangesPage, error)
 }
 
 // Client is a safe-for-concurrent-use unified handle for User Intelligence,

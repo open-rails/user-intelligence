@@ -252,8 +252,8 @@ func TestMigrationSQLRenderingAndSplitting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(true): %v", err)
 	}
-	if len(repSteps) != 2 {
-		t.Fatalf("expected 2 migration steps (0001 + 0002), got %d", len(repSteps))
+	if len(repSteps) != 3 {
+		t.Fatalf("expected 3 migration steps (0001 + 0002 + 0003), got %d", len(repSteps))
 	}
 	sql := repSteps[0].Content
 	for _, want := range []string{
@@ -325,6 +325,25 @@ func TestMigrationSQLRenderingAndSplitting(t *testing.T) {
 	renderedCluster2 := renderStandaloneSQL(repSteps[1].Content, "analytics_test", "userintel")
 	if !strings.Contains(renderedCluster2, "ALTER TABLE analytics_test.activity") || !strings.Contains(renderedCluster2, "ON CLUSTER userintel") {
 		t.Fatalf("0002 cluster render missing qualified ALTER + ON CLUSTER:\n%s", renderedCluster2)
+	}
+
+	sql3 := repSteps[2].Content
+	for _, want := range []string{
+		"ALTER TABLE activity {{ON_CLUSTER}}",
+		"ADD COLUMN IF NOT EXISTS `version_id` String DEFAULT '' AFTER `content_id`",
+	} {
+		if !strings.Contains(sql3, want) {
+			t.Fatalf("0003 migration SQL missing %q", want)
+		}
+	}
+	rendered3 := renderStandaloneSQL(singleSteps[2].Content, "analytics_test", "")
+	stmts3 := splitSQL(rendered3)
+	if len(stmts3) != 1 || !strings.Contains(stmts3[0], "ALTER TABLE analytics_test.activity") {
+		t.Fatalf("0003 standalone render unexpected: %+v", stmts3)
+	}
+	renderedCluster3 := renderStandaloneSQL(repSteps[2].Content, "analytics_test", "userintel")
+	if !strings.Contains(renderedCluster3, "ALTER TABLE analytics_test.activity") || !strings.Contains(renderedCluster3, "ON CLUSTER userintel") {
+		t.Fatalf("0003 cluster render missing qualified ALTER + ON CLUSTER:\n%s", renderedCluster3)
 	}
 }
 
@@ -411,7 +430,7 @@ func TestStoreInsertChunkingAndPartialFailure(t *testing.T) {
 	conn := &mockConn{
 		execFn: func(_ context.Context, query string, args ...any) error {
 			calls++
-			totalPlaceholders += len(args) / 28
+			totalPlaceholders += len(args) / 29
 			if !strings.HasPrefix(query, "INSERT INTO analytics.activity (") {
 				t.Errorf("unexpected query prefix: %s", query)
 			}
@@ -466,12 +485,12 @@ func TestWriterAsyncBatchCapOutageAndDrain(t *testing.T) {
 		execFn: func(_ context.Context, _ string, args ...any) error {
 			mu.Lock()
 			defer mu.Unlock()
-			for i := 0; i < len(args); i += 28 {
+			for i := 0; i < len(args); i += 29 {
 				scope := args[i].(string)
 				inserted[scope] = append(inserted[scope], activity.Row{
 					Subject: uuid.MustParse(args[i+1].(string)),
 					Action:  args[i+3].(string),
-					Query:   args[i+20].(string),
+					Query:   args[i+21].(string),
 				})
 			}
 			return nil
@@ -1025,6 +1044,74 @@ func TestUnifiedEventQueriesSQLGeneration(t *testing.T) {
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected SQL fragment %q in:\n%s", want, joined)
+		}
+	}
+}
+
+func TestOutcomeSQLPaceGuardIndependentReactionsAndForgetSQL(t *testing.T) {
+	ctx := context.Background()
+	var capturedQueries []string
+	var capturedExecs []string
+	conn := &mockConn{
+		queryFn: func(_ context.Context, query string, _ ...any) (driver.Rows, error) {
+			capturedQueries = append(capturedQueries, query)
+			return &mockRows{}, nil
+		},
+		execFn: func(_ context.Context, query string, _ ...any) error {
+			capturedExecs = append(capturedExecs, query)
+			return nil
+		},
+	}
+	st, err := NewStore(conn, "analytics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	if _, err := st.OutcomesWithQuery(ctx, activity.OutcomesQuery{
+		Scope:      "site-a",
+		Thresholds: activity.DefaultThresholds,
+		KindThresholds: map[string]activity.Thresholds{
+			"video": {SecondTime: 300 * time.Millisecond},
+		},
+		Subjects: []uuid.UUID{uuid.New()},
+		From:     now.AddDate(0, 0, -1),
+		To:       now,
+	}); err != nil {
+		t.Fatalf("OutcomesWithQuery: %v", err)
+	}
+	if len(capturedQueries) != 1 {
+		t.Fatalf("expected 1 query, got %d", len(capturedQueries))
+	}
+	q := capturedQueries[0]
+	for _, want := range []string{
+		"minIf(a.current, a.action = 'progress' AND a.current > 0)",
+		"AS day_start",
+		"greatest(toInt64(furthest) - toInt64(day_start), 1)",
+		"argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'reaction') AS last_react",
+		"argMaxIf(a.value, a.ts, a.action = 'favorite') AS last_fav",
+		"argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'hide') AS last_hide",
+		"multiIf(last_hide.1 = 1, 'hidden', last_fav = 1, 'favorite', last_react.1 = -1, 'dislike', last_react.1 = 1, 'like', '') AS reaction",
+		"multiIf(content_kind = ?, ?, ?)",
+	} {
+		if !strings.Contains(q, want) {
+			t.Fatalf("outcomeSQL missing %q:\n%s", want, q)
+		}
+	}
+
+	if err := st.Forget(ctx, "site-a", []uuid.UUID{uuid.New()}, "gallery", []uuid.UUID{uuid.New()}); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	if len(capturedExecs) != 1 {
+		t.Fatalf("expected 1 Forget DELETE, got %d", len(capturedExecs))
+	}
+	fq := capturedExecs[0]
+	for _, want := range []string{
+		"DELETE FROM analytics.activity WHERE tenant = ? AND subject IN ? AND action IN ('open', 'progress', 'hide')",
+		"AND content_kind = ?",
+		"AND content_id IN ?",
+	} {
+		if !strings.Contains(fq, want) {
+			t.Fatalf("Forget SQL missing %q:\n%s", want, fq)
 		}
 	}
 }

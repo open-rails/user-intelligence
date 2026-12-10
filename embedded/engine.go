@@ -40,6 +40,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	profilespg "github.com/open-rails/user-intelligence/profiles/postgres"
 	"github.com/open-rails/user-intelligence/recommend"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // ErrNotConfigured indicates a subsystem store was not configured on this Engine.
@@ -138,12 +139,24 @@ type Config struct {
 	// and outbox abort/attribution queries. Automatically detected when nil
 	// and ActivityEraser implements activity.EventQueryStore.
 	ActivityEvents activity.EventQueryStore
+	// ActivityForget optionally clears ClickHouse open/progress/hide rows when
+	// reading_state is deleted or cleared. Automatically detected when nil and
+	// ActivityEraser or ActivityEvents implements activity.ForgetStore.
+	ActivityForget activity.ForgetStore
 	// ReadingStateSink optionally receives collapsed signed-in reading_state
-	// deltas extracted from content activity (auto-creates ReadingState when
-	// ReadingState is nil).
+	// deltas in addition to User Intelligence's built-in Postgres reading_state
+	// table (e.g. embedded ContentKit custom sink).
 	ReadingStateSink activity.ReadingStateSink
 	// ReadingState optionally supplies a pre-configured ReadingStateExtractor.
+	// When nil, New automatically creates one backed by Postgres reading_state
+	// plus any optional ReadingStateSink and ReadingStateWebhooks.
 	ReadingState *activity.ReadingStateExtractor
+	// WebhookDispatcher optionally delivers signed outbound webhook events
+	// (e.g. reading_state.updated, reading_state.deleted).
+	WebhookDispatcher *webhook.Dispatcher
+	// ReadingStateWebhooks optionally configures per-scope outbound signed
+	// webhook endpoints for reading_state.updated and reading_state.deleted.
+	ReadingStateWebhooks []ReadingStateWebhookConfig
 	// PruneInterval overrides the background pruner interval started by Start.
 	PruneInterval time.Duration
 }
@@ -176,11 +189,15 @@ type Stores struct {
 	Eraser           UserEraser
 	EventSchema      *behavior.Schema
 	EventRegistry    *behavior.SchemaRegistry
-	ActivityWriter   activity.Writer
-	ActivityEraser   activity.Eraser
-	ActivityEvents   activity.EventQueryStore
-	ReadingStateSink activity.ReadingStateSink
-	ReadingState     *activity.ReadingStateExtractor
+	ActivityWriter       activity.Writer
+	ActivityEraser       activity.Eraser
+	ActivityEvents       activity.EventQueryStore
+	ActivityForget       activity.ForgetStore
+	ReadingStateStore    activity.ReadingStateStore
+	ReadingStateSink     activity.ReadingStateSink
+	ReadingState         *activity.ReadingStateExtractor
+	WebhookDispatcher    *webhook.Dispatcher
+	ReadingStateWebhooks []ReadingStateWebhookConfig
 }
 
 // Option configures NewWithStores.
@@ -240,10 +257,13 @@ type Engine struct {
 	eraser         UserEraser
 	eventSchema    *behavior.Schema
 	eventRegistry  *behavior.SchemaRegistry
-	activityWriter activity.Writer
-	activityEraser activity.Eraser
-	activityEvents activity.EventQueryStore
-	readingState   *activity.ReadingStateExtractor
+	activityWriter    activity.Writer
+	activityEraser    activity.Eraser
+	activityEvents    activity.EventQueryStore
+	activityForget    activity.ForgetStore
+	readingStateStore activity.ReadingStateStore
+	readingState      *activity.ReadingStateExtractor
+	rsWebhooks        *readingStateWebhookEmitter
 
 	// Concrete Postgres handles used for atomic cross-subsystem erasure & pruning.
 	pgProfiles *profilespg.Store
@@ -326,6 +346,18 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 			actEvents = eq
 		}
 	}
+	actForget := cfg.ActivityForget
+	if actForget == nil {
+		if fs, ok := cfg.ActivityEraser.(activity.ForgetStore); ok {
+			actForget = fs
+		} else if fs, ok := actEvents.(activity.ForgetStore); ok {
+			actForget = fs
+		}
+	}
+	rsEmitter, err := newReadingStateWebhookEmitter(cfg.ReadingStateWebhooks, cfg.WebhookDispatcher, log, now)
+	if err != nil {
+		return nil, err
+	}
 
 	var segResolver profilespg.SegmentEventResolver
 	var abortEvents outbox.AbortEventChecker
@@ -405,38 +437,46 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	}
 
 	rs := cfg.ReadingState
-	if rs == nil && cfg.ReadingStateSink != nil {
-		rs = activity.NewReadingStateExtractor(cfg.ReadingStateSink, activity.WithReadingStateLogger(log))
+	if rs == nil {
+		fanout := &readingStateFanoutSink{
+			local:   behPG,
+			host:    cfg.ReadingStateSink,
+			emitter: rsEmitter,
+		}
+		rs = activity.NewReadingStateExtractor(fanout, activity.WithReadingStateLogger(log))
 	}
 
 	return &Engine{
-		pool:           deps.Postgres,
-		schema:         schema,
-		log:            log,
-		now:            now,
-		profiles:       profPG,
-		behavior:       behPG,
-		catalog:        catPG,
-		feedback:       &pgFeedbackStore{pool: deps.Postgres, schema: schema},
-		journeyFun:     jrnPG,
-		polls:          pollsPG,
-		pollsAdmin:     pollsPG,
-		recommend:      rec,
-		inbox:          inb,
-		outbox:         out,
-		deliverability: &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
-		eventSchema:    evSchema,
-		eventRegistry:  evRegistry,
-		activityWriter: cfg.ActivityWriter,
-		activityEraser: cfg.ActivityEraser,
-		activityEvents: actEvents,
-		readingState:   rs,
-		pgProfiles:     profPG,
-		pgBehavior:     behPG,
-		pgJourney:      jrnPG,
-		pgPolls:        pollsPG,
-		pruneEvery:     cfg.PruneInterval,
-		pruners:        []pruner{behPG},
+		pool:              deps.Postgres,
+		schema:            schema,
+		log:               log,
+		now:               now,
+		profiles:          profPG,
+		behavior:          behPG,
+		catalog:           catPG,
+		feedback:          &pgFeedbackStore{pool: deps.Postgres, schema: schema},
+		journeyFun:        jrnPG,
+		polls:             pollsPG,
+		pollsAdmin:        pollsPG,
+		recommend:         rec,
+		inbox:             inb,
+		outbox:            out,
+		deliverability:    &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		eventSchema:       evSchema,
+		eventRegistry:     evRegistry,
+		activityWriter:    cfg.ActivityWriter,
+		activityEraser:    cfg.ActivityEraser,
+		activityEvents:    actEvents,
+		activityForget:    actForget,
+		readingStateStore: behPG,
+		readingState:      rs,
+		rsWebhooks:        rsEmitter,
+		pgProfiles:        profPG,
+		pgBehavior:        behPG,
+		pgJourney:         jrnPG,
+		pgPolls:           pollsPG,
+		pruneEvery:        cfg.PruneInterval,
+		pruners:           []pruner{behPG},
 	}, nil
 }
 
@@ -464,10 +504,12 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		eraser:         stores.Eraser,
 		eventSchema:    stores.EventSchema,
 		eventRegistry:  stores.EventRegistry,
-		activityWriter: stores.ActivityWriter,
-		activityEraser: stores.ActivityEraser,
-		activityEvents: stores.ActivityEvents,
-		readingState:   stores.ReadingState,
+		activityWriter:    stores.ActivityWriter,
+		activityEraser:    stores.ActivityEraser,
+		activityEvents:    stores.ActivityEvents,
+		activityForget:    stores.ActivityForget,
+		readingStateStore: stores.ReadingStateStore,
+		readingState:      stores.ReadingState,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -479,6 +521,23 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 			e.activityEvents = eq
 		}
 	}
+	if e.activityForget == nil {
+		if fs, ok := e.activityEraser.(activity.ForgetStore); ok {
+			e.activityForget = fs
+		} else if fs, ok := e.activityEvents.(activity.ForgetStore); ok {
+			e.activityForget = fs
+		}
+	}
+	if e.readingStateStore == nil {
+		if rsStore, ok := e.behavior.(activity.ReadingStateStore); ok {
+			e.readingStateStore = rsStore
+		}
+	}
+	rsEmitter, err := newReadingStateWebhookEmitter(stores.ReadingStateWebhooks, stores.WebhookDispatcher, e.log, e.now)
+	if err != nil {
+		return nil, err
+	}
+	e.rsWebhooks = rsEmitter
 	if e.eventSchema == nil {
 		e.eventSchema = behavior.DefaultSchema()
 	}
@@ -489,8 +548,13 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		}
 		e.eventRegistry = behavior.NewSchemaRegistry(schemaStore, e.eventSchema)
 	}
-	if e.readingState == nil && stores.ReadingStateSink != nil {
-		e.readingState = activity.NewReadingStateExtractor(stores.ReadingStateSink, activity.WithReadingStateLogger(e.log))
+	if e.readingState == nil && (e.readingStateStore != nil || stores.ReadingStateSink != nil || e.rsWebhooks != nil) {
+		fanout := &readingStateFanoutSink{
+			local:   e.readingStateStore,
+			host:    stores.ReadingStateSink,
+			emitter: e.rsWebhooks,
+		}
+		e.readingState = activity.NewReadingStateExtractor(fanout, activity.WithReadingStateLogger(e.log))
 	}
 	if e.pollsAdmin == nil {
 		if admin, ok := e.polls.(polls.AdminStore); ok {
@@ -536,8 +600,9 @@ func (e *Engine) EventSchema() *behavior.Schema              { return e.eventSch
 func (e *Engine) EventRegistry() *behavior.SchemaRegistry    { return e.eventRegistry }
 func (e *Engine) ActivityWriter() activity.Writer            { return e.activityWriter }
 func (e *Engine) ActivityEraser() activity.Eraser            { return e.activityEraser }
-func (e *Engine) ActivityEvents() activity.EventQueryStore   { return e.activityEvents }
+func (e *Engine) ActivityEvents() activity.EventQueryStore      { return e.activityEvents }
 func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
+func (e *Engine) ReadingStateStore() activity.ReadingStateStore { return e.readingStateStore }
 
 // Start launches the background retention pruner (behavior) and any configured
 // activity writer / reading_state extractor until Close is called or ctx is
@@ -609,6 +674,11 @@ func (e *Engine) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if e.rsWebhooks != nil {
+		if err := e.rsWebhooks.wait(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -640,6 +710,8 @@ func (e *Engine) eraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if err != nil {
 		return err
 	}
+
+	e.dropReadingStateUser(scope, uid)
 
 	notifyStore, err := notifypg.New(e.pool, notifypg.Config{Schema: e.schema, Scope: scope})
 	if err != nil {

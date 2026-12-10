@@ -43,6 +43,10 @@ type GatedDaysProvider func(ctx context.Context, scope, language string, from, u
 // for scope. Nil defaults to activity.Defaults().
 type OutcomeValuesProvider func(ctx context.Context, scope string) (activity.Table, error)
 
+// ThresholdsProvider optionally supplies per-scope outcome classification
+// thresholds for Recommender. Nil falls back to Recommender's base Thresholds.
+type ThresholdsProvider func(ctx context.Context, scope string) (activity.Thresholds, error)
+
 // RecommenderOption configures NewRecommender.
 type RecommenderOption func(*Recommender)
 
@@ -66,7 +70,31 @@ func WithRecommenderDomain(domain string) RecommenderOption {
 // WithRecommenderThresholds overrides activity.DefaultThresholds for Outcomes.
 func WithRecommenderThresholds(t activity.Thresholds) RecommenderOption {
 	return func(r *Recommender) {
-		r.thresholds = t
+		r.thresholds = t.WithDefaults()
+	}
+}
+
+// WithRecommenderThresholdsProvider supplies per-scope Thresholds overrides.
+func WithRecommenderThresholdsProvider(fn ThresholdsProvider) RecommenderOption {
+	return func(r *Recommender) {
+		r.thresholdsProvider = fn
+	}
+}
+
+// WithRecommenderKindThresholds supplies optional per-content-kind Thresholds overrides.
+func WithRecommenderKindThresholds(byKind map[string]activity.Thresholds) RecommenderOption {
+	return func(r *Recommender) {
+		if len(byKind) == 0 {
+			r.kindThresholds = nil
+			return
+		}
+		cp := make(map[string]activity.Thresholds, len(byKind))
+		for k, v := range byKind {
+			if k = strings.TrimSpace(k); k != "" {
+				cp[k] = v.WithDefaults()
+			}
+		}
+		r.kindThresholds = cp
 	}
 }
 
@@ -139,9 +167,11 @@ type Recommender struct {
 	catalog        catalog.Store
 	fallback       recommend.Engine
 	now            func() time.Time
-	domain         string
-	thresholds     activity.Thresholds
-	values         OutcomeValuesProvider
+	domain             string
+	thresholds         activity.Thresholds
+	thresholdsProvider ThresholdsProvider
+	kindThresholds     map[string]activity.Thresholds
+	values             OutcomeValuesProvider
 	segment        func(contentKind string) string
 	gatedDays      GatedDaysProvider
 	links          LinksProvider
@@ -710,7 +740,7 @@ func (r *Recommender) Recommend(ctx context.Context, scope string, q recommend.R
 
 	from := utcDay(now.Add(-r.affinityWindow))
 	to := utcDay(now).AddDate(0, 0, 1)
-	outcomes, err := ch.Outcomes(ctx, scope, r.thresholds, subjects, links, from, to)
+	outcomes, err := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
 	if err != nil {
 		r.log.Warn("user-intelligence: ClickHouse outcomes query failed; falling back", "scope", scope, "err", err)
 		return r.fallbackRecommend(ctx, scope, q)
@@ -1471,7 +1501,7 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 						}, nil
 					}
 				}
-				outcomes, oerr := ch.Outcomes(ctx, scope, r.thresholds, subjects, links, from, to)
+				outcomes, oerr := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
 				if oerr != nil {
 					r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
 					return r.fallbackSearch(ctx, scope, q)
@@ -1628,7 +1658,7 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 					return r.fallbackSearch(ctx, scope, q)
 				}
 			}
-			outcomes, oerr := ch.Outcomes(ctx, scope, r.thresholds, subjects, links, from, to)
+			outcomes, oerr := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
 			if oerr != nil {
 				r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
 				return r.fallbackSearch(ctx, scope, q)
@@ -1753,6 +1783,26 @@ func (r *Recommender) loadValues(ctx context.Context, scope string) (activity.Ta
 		return r.values(ctx, scope)
 	}
 	return activity.Defaults(), nil
+}
+
+func (r *Recommender) loadOutcomes(ctx context.Context, ch *Store, scope string, subjects []uuid.UUID, links []activity.Link, from, to time.Time) ([]activity.Outcome, error) {
+	t := r.thresholds
+	if r.thresholdsProvider != nil {
+		var err error
+		t, err = r.thresholdsProvider(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ch.OutcomesWithQuery(ctx, activity.OutcomesQuery{
+		Scope:          scope,
+		Thresholds:     t,
+		KindThresholds: r.kindThresholds,
+		Subjects:       subjects,
+		Links:          links,
+		From:           from,
+		To:             to,
+	})
 }
 
 func (r *Recommender) windowBounds(window time.Duration, now time.Time) (from, until time.Time, trending bool) {

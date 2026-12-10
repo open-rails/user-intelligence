@@ -61,6 +61,7 @@ type Row struct {
 	Action      string
 	ContentKind string
 	ContentID   uuid.UUID
+	VersionID   string
 	Domain      string
 	Language    string
 	Access      string
@@ -101,14 +102,46 @@ type Thresholds struct {
 	PageTime, SecondTime time.Duration
 }
 
-// DefaultThresholds are the starting classification thresholds ported verbatim
-// from contentkit v0.158.0.
+// DefaultThresholds are the starting classification thresholds. SecondTime is
+// 400ms so legitimate 2x video playback (with heartbeat rounding) still passes
+// the pace guard while instant seek-cheating remains blocked.
 var DefaultThresholds = Thresholds{
 	BounceActive:     10 * time.Second,
 	GoodFraction:     0.3,
 	CompleteFraction: 0.9,
 	PageTime:         1500 * time.Millisecond,
-	SecondTime:       500 * time.Millisecond,
+	SecondTime:       400 * time.Millisecond,
+}
+
+// WithDefaults fills any unset (<= 0) threshold fields from DefaultThresholds.
+func (t Thresholds) WithDefaults() Thresholds {
+	if t.BounceActive <= 0 {
+		t.BounceActive = DefaultThresholds.BounceActive
+	}
+	if t.GoodFraction <= 0 {
+		t.GoodFraction = DefaultThresholds.GoodFraction
+	}
+	if t.CompleteFraction <= 0 {
+		t.CompleteFraction = DefaultThresholds.CompleteFraction
+	}
+	if t.PageTime <= 0 {
+		t.PageTime = DefaultThresholds.PageTime
+	}
+	if t.SecondTime <= 0 {
+		t.SecondTime = DefaultThresholds.SecondTime
+	}
+	return t
+}
+
+// OutcomesQuery configures ClickHouse OutcomesWithQuery with optional per-kind
+// Thresholds overrides (falling back to Thresholds, then DefaultThresholds).
+type OutcomesQuery struct {
+	Scope          string
+	Thresholds     Thresholds
+	KindThresholds map[string]Thresholds
+	Subjects       []uuid.UUID
+	Links          []Link
+	From, To       time.Time
 }
 
 // Link maps an anonymous subject to the account it signed in as: its rows

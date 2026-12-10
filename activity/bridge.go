@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/open-rails/user-intelligence/behavior"
@@ -334,6 +335,7 @@ func buildRowFromParts(
 		Action:      action,
 		ContentKind: contentKind,
 		ContentID:   contentID,
+		VersionID:   propBoundedString(props, "version_id", MaxVersionIDBytes),
 		Domain:      propString(props, kDomain),
 		Language:    strings.ToLower(propString(props, kLanguage)),
 		Access:      access,
@@ -490,6 +492,24 @@ func propString(props map[string]any, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(s)
+}
+
+func propBoundedString(props map[string]any, key string, maxBytes int) string {
+	s := propString(props, key)
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsRune(s, 0) {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return strings.TrimSpace(s[:end])
 }
 
 func propFloat64(props map[string]any, key string) (float64, bool) {

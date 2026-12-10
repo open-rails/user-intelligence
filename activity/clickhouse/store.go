@@ -60,11 +60,11 @@ func (st *Store) Database() string { return st.db }
 // Cluster returns the store's ClickHouse cluster name (empty on single-node).
 func (st *Store) Cluster() string { return st.cluster }
 
-const activityColumns = "tenant, subject, ts, action, content_kind, content_id, domain, language, access, utc_offset, request_id, surface, position, " +
+const activityColumns = "tenant, subject, ts, action, content_kind, content_id, version_id, domain, language, access, utc_offset, request_id, surface, position, " +
 	"active_ms, furthest, current, length, unit, value, reason, query, results, " +
 	"event_id, event, signal, currency, amount, properties"
 
-const activityPlaceholders = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+const activityPlaceholders = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 // insertRows bounds one INSERT statement.
 const insertRows = 1000
@@ -88,7 +88,7 @@ func (st *Store) Insert(ctx context.Context, scope string, rows []activity.Row) 
 	for start := 0; start < len(rows); start += insertRows {
 		chunk := rows[start:min(start+insertRows, len(rows))]
 		values := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*28)
+		args := make([]any, 0, len(chunk)*29)
 		for i, r := range chunk {
 			values[i] = activityPlaceholders
 			results := make([]string, len(r.Results))
@@ -106,6 +106,7 @@ func (st *Store) Insert(ctx context.Context, scope string, rows []activity.Row) 
 				r.Action,
 				r.ContentKind,
 				r.ContentID.String(),
+				r.VersionID,
 				r.Domain,
 				r.Language,
 				r.Access,
