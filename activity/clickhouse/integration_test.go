@@ -2,10 +2,12 @@ package clickhouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
+	catalogpg "github.com/open-rails/user-intelligence/catalog/postgres"
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/journey"
@@ -1439,5 +1442,320 @@ func TestIntegration_EmbeddedUnifiedZeroPostgresBehaviorWritesAndGDPR(t *testing
 	}
 	if len(aliceEvents.Items) != 0 {
 		t.Fatalf("expected 0 ClickHouse events for erased Alice, got %+v", aliceEvents.Items)
+	}
+}
+
+type boundedHydrationSpy struct {
+	*catalogpg.Store
+	listCalls           atomic.Int64
+	listByIDsCalls      atomic.Int64
+	listKindsCalls      atomic.Int64
+	browseCalls         atomic.Int64
+	countAndFacetsCalls atomic.Int64
+}
+
+func (s *boundedHydrationSpy) List(ctx context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
+	s.listCalls.Add(1)
+	return s.Store.List(ctx, scope, filter)
+}
+
+func (s *boundedHydrationSpy) ListByIDs(ctx context.Context, scope string, ids []string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	s.listByIDsCalls.Add(1)
+	return s.Store.ListByIDs(ctx, scope, ids, filter)
+}
+
+func (s *boundedHydrationSpy) ListKinds(ctx context.Context, scope, system string) ([]string, error) {
+	s.listKindsCalls.Add(1)
+	return s.Store.ListKinds(ctx, scope, system)
+}
+
+func (s *boundedHydrationSpy) Browse(ctx context.Context, scope string, q catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	s.browseCalls.Add(1)
+	return s.Store.Browse(ctx, scope, q)
+}
+
+func (s *boundedHydrationSpy) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	s.countAndFacetsCalls.Add(1)
+	return s.Store.CountAndFacets(ctx, scope, q)
+}
+
+func TestIntegration_DiscoveryCompletenessAllTimeRangeSimilarAndBoundedHydration(t *testing.T) {
+	env := requireClickHouse(t)
+	if env.pgURL == "" {
+		t.Skip("USER_INTELLIGENCE_TEST_URL not set; skipping Postgres + ClickHouse discovery completeness test")
+	}
+	ctx := context.Background()
+
+	pgPool, err := pgxpool.New(ctx, env.pgURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pgPool.Close()
+
+	schema := "ui_ch_disc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	t.Cleanup(func() {
+		_, _ = pgPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	})
+	if err := catalogpg.Migrate(ctx, pgPool, schema); err != nil {
+		t.Fatalf("catalogpg.Migrate: %v", err)
+	}
+	pgCat, err := catalogpg.New(pgPool, catalogpg.Config{Schema: schema})
+	if err != nil {
+		t.Fatalf("catalogpg.New: %v", err)
+	}
+	spyCat := &boundedHydrationSpy{Store: pgCat}
+
+	st, chDB := openTestStore(t, env, env.cluster != "")
+	scope := "site-disc-complete"
+	now := utcDay(time.Now()).Add(12 * time.Hour)
+	today := utcDay(now)
+	oldDay := today.AddDate(0, 0, -150) // >90 days ago (outside rolling MaxRankingsWindow!)
+
+	idOldChampion := uuid.New()
+	idRecentHot := uuid.New()
+	idCoEngaged := uuid.New()
+	idCoFiltered := uuid.New()
+	idCoHidden := uuid.New()
+	idCoSeen := uuid.New()
+	idMetaOnly := uuid.New()
+	idSeedInactive := uuid.New()
+
+	tOld := oldDay
+	tMid := today.AddDate(0, 0, -20)
+	tNew := today.AddDate(0, 0, -1)
+
+	if err := pgCat.Upsert(ctx, scope,
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idOldChampion.String(), Title: "Ancient Champion",
+			Tags: []string{"classic"}, Creators: []string{"old_master"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 300},
+			PublishedAt: &tOld, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idRecentHot.String(), Title: "Recent Spark",
+			Tags: []string{"action"}, Creators: []string{"nova"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 80},
+			PublishedAt: &tNew, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idCoEngaged.String(), Title: "CoEngaged Gem",
+			Tags: []string{"mystery"}, Creators: []string{"other_author"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 150},
+			PublishedAt: &tMid, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idCoFiltered.String(), Title: "CoEngaged Mature",
+			Tags: []string{"mystery"}, Creators: []string{"other_author"}, Language: "en",
+			Facets: map[string][]string{"rating": {"r18"}}, NumericFacets: map[string]float64{"pages": 90},
+			PublishedAt: &tMid, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idCoHidden.String(), Title: "CoEngaged Hidden",
+			Tags: []string{"mystery"}, Creators: []string{"other_author"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 70},
+			PublishedAt: &tMid, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idCoSeen.String(), Title: "CoEngaged Seen",
+			Tags: []string{"mystery"}, Creators: []string{"other_author"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 60},
+			PublishedAt: &tMid, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idMetaOnly.String(), Title: "Meta Similar Only",
+			Tags: []string{"mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 40},
+			PublishedAt: &tMid, Active: true,
+		},
+		catalog.Item{
+			System: "contentkit", Type: "gallery", ID: idSeedInactive.String(), Title: "Archived Seed",
+			Tags: []string{"mecha"}, Creators: []string{"rin"}, Language: "en",
+			Facets: map[string][]string{"rating": {"all_ages"}}, NumericFacets: map[string]float64{"pages": 50},
+			PublishedAt: &tOld, Active: false, // inactive seed must still work!
+		},
+	); err != nil {
+		t.Fatalf("pgCat.Upsert: %v", err)
+	}
+
+	// Seed historical content_daily >90 days ago (with two generations to verify latest-generation dedup)
+	// plus today's content_daily so idOldChampion wins AllTime/[oldDay, oldDay+2d), while idRecentHot wins 7d.
+	genOld1 := oldDay.Add(1 * time.Hour)
+	genOld2 := oldDay.Add(2 * time.Hour)
+	genToday := today.Add(2 * time.Hour)
+	insertDaily := `INSERT INTO ` + chDB + `.content_daily (tenant, domain, language, day, content_kind, content_id, audience, class, reaction, reason, people, generation) VALUES (?, ?, ?, toDate(?), ?, toUUID(?), ?, ?, ?, ?, ?, ?)`
+	for _, row := range []struct {
+		day    time.Time
+		cid    uuid.UUID
+		people uint32
+		gen    time.Time
+	}{
+		// Stale generation (must be ignored by max(generation)!)
+		{oldDay, idRecentHot, 999, genOld1},
+		// Latest generation for oldDay: idOldChampion dominates with 50 favorites.
+		{oldDay, idOldChampion, 50, genOld2},
+		// Today: idRecentHot has 5 favorites.
+		{today, idRecentHot, 5, genToday},
+	} {
+		if err := st.conn.Exec(ctx, insertDaily,
+			scope, "disc.test", "en", row.day.Format(time.DateOnly),
+			"gallery", row.cid.String(), true, activity.ClassComplete, activity.ReactionFavorite, "", row.people, row.gen,
+		); err != nil {
+			t.Fatalf("insert content_daily: %v", err)
+		}
+	}
+
+	// Seed ClickHouse activity for co-engagement (3 readers of idSeedInactive also read idCoEngaged, idCoFiltered, idCoHidden, idCoSeen)
+	// and viewer exclusions (viewer saw idCoSeen and hid idCoHidden).
+	viewer := uuid.New()
+	r1, r2, r3 := uuid.New(), uuid.New(), uuid.New()
+	var actRows []activity.Row
+	for _, reader := range []uuid.UUID{r1, r2, r3} {
+		for _, cid := range []uuid.UUID{idSeedInactive, idCoEngaged, idCoFiltered, idCoHidden, idCoSeen} {
+			actRows = append(actRows, activity.Row{
+				Subject: reader, At: now.Add(-2 * time.Hour), Action: activity.ActionOpen,
+				ContentKind: "gallery", ContentID: cid, Domain: "disc.test", Language: "en", Access: activity.AccessAccount,
+			})
+		}
+	}
+	actRows = append(actRows,
+		activity.Row{
+			Subject: viewer, At: now.Add(-1 * time.Hour), Action: activity.ActionOpen,
+			ContentKind: "gallery", ContentID: idCoSeen, Domain: "disc.test", Language: "en", Access: activity.AccessAccount,
+		},
+		activity.Row{
+			Subject: viewer, At: now.Add(-30 * time.Minute), Action: activity.ActionHide, Value: 1,
+			ContentKind: "gallery", ContentID: idCoHidden, Domain: "disc.test", Language: "en", Access: activity.AccessAccount,
+		},
+	)
+	if _, err := st.Insert(ctx, scope, actRows); err != nil {
+		t.Fatalf("st.Insert: %v", err)
+	}
+
+	rec := NewRecommender(
+		func() *Store { return st },
+		spyCat,
+		nil,
+		WithRecommenderNow(func() time.Time { return now }),
+		WithRecommenderDomain("disc.test"),
+	)
+
+	// 1. AllTime rankings finds >90-day idOldChampion #1 via bounded ListByIDs (zero Store.List full scan!).
+	allTimeRes, err := rec.Rankings(ctx, scope, recommend.RankingsQuery{
+		System:          "contentkit",
+		AllTime:         true,
+		Language:        "en",
+		Limit:           2,
+		Offset:          0,
+		FacetsRequested: []string{"rating", "tags"},
+	})
+	if err != nil {
+		t.Fatalf("Rankings(AllTime): %v", err)
+	}
+	if allTimeRes.Model != ModelPopularity || allTimeRes.Total != 7 || !allTimeRes.HasMore {
+		t.Fatalf("Rankings(AllTime) envelope unexpected: model=%s total=%d hasMore=%v", allTimeRes.Model, allTimeRes.Total, allTimeRes.HasMore)
+	}
+	if len(allTimeRes.Items) != 2 || allTimeRes.Items[0].ID != idOldChampion.String() || allTimeRes.Items[0].Reason != "popular_all_time" {
+		t.Fatalf("Rankings(AllTime) items = %+v, want idOldChampion #1", allTimeRes.Items)
+	}
+	if spyCat.listCalls.Load() != 0 || spyCat.listByIDsCalls.Load() == 0 || spyCat.listKindsCalls.Load() == 0 || spyCat.countAndFacetsCalls.Load() == 0 {
+		t.Fatalf("expected bounded ListByIDs hydration without Store.List scan: list=%d listByIDs=%d listKinds=%d countFacets=%d",
+			spyCat.listCalls.Load(), spyCat.listByIDsCalls.Load(), spyCat.listKindsCalls.Load(), spyCat.countAndFacetsCalls.Load())
+	}
+
+	// 2. Explicit calendar range [oldDay, oldDay+2d) (>90d ago, no 90d cap!) ranks idOldChampion #1 and ignores today's idRecentHot.
+	rangeFrom := oldDay
+	rangeTo := oldDay.AddDate(0, 0, 2)
+	rangeRes, err := rec.Rankings(ctx, scope, recommend.RankingsQuery{
+		System:   "contentkit",
+		From:     &rangeFrom,
+		To:       &rangeTo,
+		Language: "en",
+		Limit:    1,
+	})
+	if err != nil {
+		t.Fatalf("Rankings(From/To): %v", err)
+	}
+	if len(rangeRes.Items) != 1 || rangeRes.Items[0].ID != idOldChampion.String() || rangeRes.Items[0].Reason != "popular_range" {
+		t.Fatalf("Rankings(From/To) = %+v, want idOldChampion", rangeRes)
+	}
+
+	// 3. Similar on inactive seed blends ClickHouse co-engagement (co_readers=3 >= 2) with metadata similarity,
+	// enforces Filter (rating=all_ages excludes idCoFiltered), and enforces ExcludeSeen + ExcludeHidden!
+	simRes, err := rec.Similar(ctx, scope, recommend.SimilarQuery{
+		System:          "contentkit",
+		Type:            "gallery",
+		ID:              idSeedInactive.String(),
+		UserID:          viewer.String(),
+		ExcludeSeen:     true,
+		ExcludeHidden:   true,
+		Filter:          &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		FacetsRequested: []string{"tags"},
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("Similar: %v", err)
+	}
+	if simRes.Model != ModelSimilar || simRes.Total != 4 || simRes.HasMore {
+		t.Fatalf("Similar envelope unexpected: %+v", simRes)
+	}
+	var sawCoEngaged, sawMetaOnly bool
+	for _, it := range simRes.Items {
+		switch it.ID {
+		case idCoEngaged.String():
+			sawCoEngaged = true
+			if it.Reason != "co_engaged" {
+				t.Fatalf("expected co_engaged reason for idCoEngaged, got %q", it.Reason)
+			}
+		case idMetaOnly.String():
+			sawMetaOnly = true
+		case idCoFiltered.String(), idCoHidden.String(), idCoSeen.String(), idSeedInactive.String():
+			t.Fatalf("unexpected excluded/filtered item in Similar: %s", it.ID)
+		}
+	}
+	if !sawCoEngaged || !sawMetaOnly {
+		t.Fatalf("expected both idCoEngaged and idMetaOnly in Similar, got %+v", simRes.Items)
+	}
+	// Top 2 must be idMetaOnly & idCoEngaged (above facet_similar-only items).
+	top2 := map[string]bool{simRes.Items[0].ID: true, simRes.Items[1].ID: true}
+	if !top2[idCoEngaged.String()] || !top2[idMetaOnly.String()] {
+		t.Fatalf("expected idMetaOnly and idCoEngaged in top 2, got %+v", simRes.Items)
+	}
+	if _, err := rec.Similar(ctx, scope, recommend.SimilarQuery{
+		System: "contentkit", Type: "gallery", ID: uuid.NewString(),
+	}); !errors.Is(err, recommend.ErrNotFound) {
+		t.Fatalf("expected recommend.ErrNotFound for missing seed, got %v", err)
+	}
+
+	// 4. Empty-query Search with sort: popular_all, newest, numeric:pages:desc + Offset + FacetCounts.
+	popAllSearch, err := rec.Search(ctx, scope, recommend.SearchQuery{
+		System:          "contentkit",
+		Sort:            recommend.SortPopularAll,
+		Language:        "en",
+		Limit:           1,
+		Offset:          0,
+		FacetsRequested: []string{"rating"},
+	})
+	if err != nil {
+		t.Fatalf("Search(sort=popular_all): %v", err)
+	}
+	if popAllSearch.Model != ModelSearch || popAllSearch.Total != 7 || !popAllSearch.HasMore || popAllSearch.Items[0].ID != idOldChampion.String() {
+		t.Fatalf("Search(sort=popular_all) = %+v", popAllSearch)
+	}
+
+	numBrowse, err := rec.Search(ctx, scope, recommend.SearchQuery{
+		System:          "contentkit",
+		Sort:            "numeric:pages:desc",
+		Limit:           2,
+		Offset:          1,
+		FacetsRequested: []string{"rating", "kind"},
+	})
+	if err != nil {
+		t.Fatalf("Search(sort=numeric:pages:desc): %v", err)
+	}
+	if numBrowse.Total != 7 || !numBrowse.HasMore || len(numBrowse.Items) != 2 || numBrowse.Items[0].ID != idCoEngaged.String() {
+		t.Fatalf("Search(sort=numeric:pages:desc, offset=1) = %+v (want idCoEngaged at offset 1 after 300-page idOldChampion)", numBrowse)
+	}
+	if spyCat.browseCalls.Load() == 0 {
+		t.Fatal("expected DiscoveryStore.Browse to be invoked for SQL-sorted empty-query Search")
 	}
 }

@@ -504,6 +504,12 @@ func (b *httpBackend) Search(ctx context.Context, query recommend.SearchQuery) (
 	return out, err
 }
 
+func (b *httpBackend) Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error) {
+	var out recommend.SimilarResult
+	err := b.do(ctx, http.MethodPost, "/v1/similar", true, nil, query, &out)
+	return out, err
+}
+
 func (b *httpBackend) RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error) {
 	var body any
 	if len(events) == 1 {

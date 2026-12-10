@@ -364,4 +364,18 @@ func TestPGroongaSearch(t *testing.T) {
 				i, tierHits[i].Score, i-1, tierHits[i-1].Score)
 		}
 	}
+
+	// 8. Empty-query Browse + FacetCounts + Offset pagination under PGroonga schema.
+	br, err := st.Browse(ctx, "pgr-site", catalog.BrowseQuery{
+		Sort:            "title",
+		Limit:           3,
+		Offset:          0,
+		FacetsRequested: []string{"language", "kind"},
+	})
+	if err != nil {
+		t.Fatalf("Browse on PGroonga store: %v", err)
+	}
+	if br.Total < 5 || len(br.Items) != 3 || len(br.FacetCounts["kind"]) == 0 {
+		t.Fatalf("Browse on PGroonga store unexpected: total=%d len=%d facets=%+v", br.Total, len(br.Items), br.FacetCounts)
+	}
 }

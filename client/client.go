@@ -180,6 +180,7 @@ type Backend interface {
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
+	Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error)
 
 	RecordDeliverabilityEvents(ctx context.Context, events []DeliverabilityEvent) (DeliverabilityIngestResult, error)
 	ListSuppressions(ctx context.Context, opts ListSuppressionsOptions) ([]Suppression, error)
@@ -649,6 +650,19 @@ func (c *Client) Search(ctx context.Context, query recommend.SearchQuery) (recom
 	res, err := c.backend.Search(ctx, query)
 	if err != nil {
 		return recommend.SearchResult{}, err
+	}
+	if res.Items == nil {
+		res.Items = []recommend.RankedItem{}
+	}
+	return res, nil
+}
+
+// Similar returns active catalog items similar to the seed item identified by
+// (query.System, query.Type, query.ID) via POST /v1/similar.
+func (c *Client) Similar(ctx context.Context, query recommend.SimilarQuery) (recommend.SimilarResult, error) {
+	res, err := c.backend.Similar(ctx, query)
+	if err != nil {
+		return recommend.SimilarResult{}, err
 	}
 	if res.Items == nil {
 		res.Items = []recommend.RankedItem{}

@@ -72,6 +72,7 @@ export {
   type DiscoveryClientOptions,
   type DiscoveryRequestOptions,
   type DiscoveryResult,
+  type FacetCount,
   type FacetEq,
   type FacetIn,
   type Filter,
@@ -83,4 +84,7 @@ export {
   type RecommendResult,
   type SearchQuery,
   type SearchResult,
+  type SimilarQuery,
+  type SimilarResult,
+  type Sort,
 } from "../discovery.js"

@@ -393,7 +393,7 @@ func toRankedItems(cands []scoredCandidate, limit int) []RankedItem {
 	return out
 }
 
-func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind string, window time.Duration, now time.Time) (map[itemKey]float64, error) {
+func (b *Baseline) loadPopularityScoresRange(ctx context.Context, scope, system, kind string, since, before time.Time, decay bool, now time.Time) (map[itemKey]float64, error) {
 	scores := make(map[itemKey]float64)
 	if b.behavior == nil {
 		return scores, nil
@@ -401,7 +401,8 @@ func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind
 	events, err := b.behavior.ListSubjectEvents(ctx, scope, behavior.ListOptions{
 		SubjectSystem: system,
 		SubjectType:   kind,
-		Since:         now.Add(-window),
+		Since:         since,
+		Before:        before,
 		Limit:         maxScopeRankingEvents,
 	})
 	if err != nil {
@@ -411,7 +412,11 @@ func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind
 		if ev.Subject == nil {
 			continue
 		}
-		if w := b.weightForEvent(ev, now); w != 0 {
+		refNow := now
+		if !decay {
+			refNow = ev.OccurredAt
+		}
+		if w := b.weightForEvent(ev, refNow); w != 0 {
 			scores[keyForSubject(ev.Subject)] += w
 		}
 	}
@@ -423,9 +428,13 @@ func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind
 	return scores, nil
 }
 
-// Rankings ranks active catalog items by weighted, age-decayed behavioral signals
-// within q.Window, falling back deterministically to newest active catalog items
-// when behavioral signals are sparse.
+func (b *Baseline) loadPopularityScores(ctx context.Context, scope, system, kind string, window time.Duration, now time.Time) (map[itemKey]float64, error) {
+	return b.loadPopularityScoresRange(ctx, scope, system, kind, now.Add(-window), time.Time{}, true, now)
+}
+
+// Rankings ranks active catalog items by weighted behavioral signals within
+// q.Window, an explicit calendar range [q.From, q.To), or AllTime, falling
+// back deterministically to newest active catalog items when signals are sparse.
 func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) (RankingsResult, error) {
 	if b.catalog == nil {
 		return RankingsResult{}, fmt.Errorf("%w: catalog store is required", ErrInvalid)
@@ -440,6 +449,250 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	}
 
 	now := b.now().UTC().Truncate(time.Microsecond)
+
+	var (
+		popScores map[itemKey]float64
+		popReason string
+	)
+	switch {
+	case q.AllTime:
+		popReason = "popular_all_time"
+		popScores, err = b.loadPopularityScoresRange(ctx, scope, q.System, q.Type, time.Time{}, time.Time{}, false, now)
+	case q.From != nil:
+		popReason = "popular_range"
+		var before time.Time
+		if q.To != nil {
+			before = *q.To
+		}
+		popScores, err = b.loadPopularityScoresRange(ctx, scope, q.System, q.Type, *q.From, before, false, now)
+	default:
+		popReason = windowReason(q.Window)
+		popScores, err = b.loadPopularityScores(ctx, scope, q.System, q.Type, q.Window, now)
+	}
+	if err != nil {
+		return RankingsResult{}, err
+	}
+
+	var seenKeys, hiddenKeys map[itemKey]struct{}
+	if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
+		seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type)
+		if err != nil {
+			return RankingsResult{}, err
+		}
+	}
+
+	var mergedExcl []string
+	if q.ExcludeSeen || q.ExcludeHidden {
+		var extra []map[itemKey]struct{}
+		if q.ExcludeSeen {
+			extra = append(extra, seenKeys)
+		}
+		if q.ExcludeHidden {
+			extra = append(extra, hiddenKeys)
+		}
+		mergedExcl = mergeExcludeIDs(q.ExcludeIDs, extra...)
+	} else {
+		mergedExcl = q.ExcludeIDs
+	}
+
+	// Fast SQL-backed path when catalog supports DiscoveryStore and no behavioral
+	// popularity scores exist (avoids scanning catalog into RAM).
+	if ds, ok := b.catalog.(catalog.DiscoveryStore); ok && len(popScores) == 0 {
+		br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         mergedExcl,
+			Filter:             q.Filter,
+			Sort:               SortNewest,
+			Limit:              q.Limit,
+			Offset:             q.Offset,
+			FacetsRequested:    q.FacetsRequested,
+		})
+		if berr != nil {
+			return RankingsResult{}, berr
+		}
+		cands := make([]scoredCandidate, len(br.Items))
+		for i, it := range br.Items {
+			cands[i] = scoredCandidate{item: it, score: 0, reason: "recent"}
+		}
+		ranked := toRankedItems(cands, q.Limit)
+		return RankingsResult{
+			RequestID:   newRequestID(),
+			Items:       ranked,
+			Total:       br.Total,
+			HasMore:     q.Offset+len(ranked) < br.Total,
+			FacetCounts: br.FacetCounts,
+			Model:       ModelBaselinePopularity,
+			GeneratedAt: now,
+		}, nil
+	}
+
+	// Bounded ID-hydration path when both DiscoveryStore and IDLookupStore exist.
+	if ds, hasDS := b.catalog.(catalog.DiscoveryStore); hasDS {
+		if idStore, hasID := b.catalog.(catalog.IDLookupStore); hasID {
+			total, facetCounts, cerr := ds.CountAndFacets(ctx, scope, catalog.BrowseQuery{
+				System:             q.System,
+				Type:               q.Type,
+				Tags:               q.Tags,
+				Creators:           q.Creators,
+				Language:           q.Language,
+				AllowedAccessTiers: q.AllowedAccessTiers,
+				Country:            q.Country,
+				ExcludeIDs:         mergedExcl,
+				Filter:             q.Filter,
+				FacetsRequested:    q.FacetsRequested,
+			})
+			if cerr != nil {
+				return RankingsResult{}, cerr
+			}
+			if total == 0 {
+				return RankingsResult{
+					RequestID:   newRequestID(),
+					Items:       []RankedItem{},
+					Total:       0,
+					HasMore:     false,
+					FacetCounts: facetCounts,
+					Model:       ModelBaselinePopularity,
+					GeneratedAt: now,
+				}, nil
+			}
+
+			excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
+			for _, id := range q.ExcludeIDs {
+				excludeIDs[id] = struct{}{}
+			}
+			var popIDs []string
+			seenPopID := make(map[string]struct{}, len(popScores))
+			for k, sc := range popScores {
+				if sc <= 0 {
+					continue
+				}
+				if _, ex := excludeIDs[k.id]; ex {
+					continue
+				}
+				if q.ExcludeSeen {
+					if _, s := seenKeys[k]; s {
+						continue
+					}
+				}
+				if q.ExcludeHidden {
+					if _, h := hiddenKeys[k]; h {
+						continue
+					}
+				}
+				if _, dup := seenPopID[k.id]; dup {
+					continue
+				}
+				seenPopID[k.id] = struct{}{}
+				popIDs = append(popIDs, k.id)
+			}
+
+			var warmCands []scoredCandidate
+			warmIDs := make([]string, 0, len(popIDs))
+			lf := catalog.ListFilter{
+				System:             q.System,
+				Type:               q.Type,
+				Tags:               q.Tags,
+				Creators:           q.Creators,
+				Language:           q.Language,
+				AllowedAccessTiers: q.AllowedAccessTiers,
+				Country:            q.Country,
+				Filter:             q.Filter,
+				ActiveOnly:         true,
+			}
+			for start := 0; start < len(popIDs); start += catalog.MaxListByIDs {
+				end := start + catalog.MaxListByIDs
+				if end > len(popIDs) {
+					end = len(popIDs)
+				}
+				chunk, lerr := idStore.ListByIDs(ctx, scope, popIDs[start:end], lf)
+				if lerr != nil {
+					return RankingsResult{}, lerr
+				}
+				for _, it := range chunk {
+					k := keyForItem(it)
+					sc := popScores[k]
+					if sc <= 0 {
+						continue
+					}
+					if q.ExcludeSeen {
+						if _, s := seenKeys[k]; s {
+							continue
+						}
+					}
+					if q.ExcludeHidden {
+						if _, h := hiddenKeys[k]; h {
+							continue
+						}
+					}
+					warmIDs = append(warmIDs, it.ID)
+					warmCands = append(warmCands, scoredCandidate{
+						item:   it,
+						score:  sc,
+						reason: popReason,
+					})
+				}
+			}
+			sortCandidates(warmCands)
+
+			var pageCands []scoredCandidate
+			if q.Offset < len(warmCands) {
+				end := q.Offset + q.Limit
+				if end > len(warmCands) {
+					end = len(warmCands)
+				}
+				pageCands = append(pageCands, warmCands[q.Offset:end]...)
+			}
+			if len(pageCands) < q.Limit && q.Offset+len(pageCands) < total {
+				need := q.Limit - len(pageCands)
+				bfOffset := 0
+				if q.Offset > len(warmCands) {
+					bfOffset = q.Offset - len(warmCands)
+				}
+				bfExcl := append(slices.Clone(mergedExcl), warmIDs...)
+				br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+					System:             q.System,
+					Type:               q.Type,
+					Tags:               q.Tags,
+					Creators:           q.Creators,
+					Language:           q.Language,
+					AllowedAccessTiers: q.AllowedAccessTiers,
+					Country:            q.Country,
+					ExcludeIDs:         bfExcl,
+					Filter:             q.Filter,
+					Sort:               SortNewest,
+					Limit:              need,
+					Offset:             bfOffset,
+				})
+				if berr != nil {
+					return RankingsResult{}, berr
+				}
+				for _, it := range br.Items {
+					pageCands = append(pageCands, scoredCandidate{
+						item:   it,
+						score:  0,
+						reason: "recent",
+					})
+				}
+			}
+			ranked := toRankedItems(pageCands, q.Limit)
+			return RankingsResult{
+				RequestID:   newRequestID(),
+				Items:       ranked,
+				Total:       total,
+				HasMore:     q.Offset+len(ranked) < total,
+				FacetCounts: facetCounts,
+				Model:       ModelBaselinePopularity,
+				GeneratedAt: now,
+			}, nil
+		}
+	}
+
 	page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
 		System:             q.System,
 		Type:               q.Type,
@@ -457,25 +710,11 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 	}
 	items := page.Items
 
-	popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, q.Window, now)
-	if err != nil {
-		return RankingsResult{}, err
-	}
-
-	var seenKeys, hiddenKeys map[itemKey]struct{}
-	if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
-		seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type)
-		if err != nil {
-			return RankingsResult{}, err
-		}
-	}
-
 	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
 	for _, id := range q.ExcludeIDs {
 		excludeIDs[id] = struct{}{}
 	}
 
-	popReason := windowReason(q.Window)
 	cands := make([]scoredCandidate, 0, len(items))
 	for _, it := range items {
 		k := keyForItem(it)
@@ -510,9 +749,18 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		})
 	}
 	sortCandidates(cands)
+	total := len(cands)
+	ranked := toRankedPage(cands, q.Offset, q.Limit)
+	var facetCounts map[string][]FacetCount
+	if len(q.FacetsRequested) > 0 {
+		facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+	}
 	return RankingsResult{
 		RequestID:   newRequestID(),
-		Items:       toRankedItems(cands, q.Limit),
+		Items:       ranked,
+		Total:       total,
+		HasMore:     q.Offset+len(ranked) < total,
+		FacetCounts: facetCounts,
 		Model:       ModelBaselinePopularity,
 		GeneratedAt: now,
 	}, nil
@@ -747,9 +995,42 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 		})
 	}
 	sortCandidates(cands)
+	total := len(cands)
+	var facetCounts map[string][]FacetCount
+	if ds, ok := b.catalog.(catalog.DiscoveryStore); ok {
+		var extra []map[itemKey]struct{}
+		if q.ExcludeSeen {
+			extra = append(extra, aff.seenKeys)
+		}
+		if q.ExcludeHidden {
+			extra = append(extra, aff.hiddenKeys)
+		}
+		mergedExcl := mergeExcludeIDs(q.ExcludeIDs, extra...)
+		if sqlTotal, sqlFacets, cerr := ds.CountAndFacets(ctx, scope, catalog.BrowseQuery{
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         mergedExcl,
+			Filter:             q.Filter,
+			FacetsRequested:    q.FacetsRequested,
+		}); cerr == nil {
+			total = sqlTotal
+			facetCounts = sqlFacets
+		}
+	} else if len(q.FacetsRequested) > 0 {
+		facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+	}
+	ranked := toRankedPage(cands, q.Offset, q.Limit)
 	return RecommendResult{
 		RequestID:   newRequestID(),
-		Items:       toRankedItems(cands, q.Limit),
+		Items:       ranked,
+		Total:       total,
+		HasMore:     q.Offset+len(ranked) < total,
+		FacetCounts: facetCounts,
 		Model:       ModelBaselineAffinity,
 		GeneratedAt: now,
 	}, nil
@@ -782,7 +1063,8 @@ func tokenize(s string) []string {
 }
 
 // Search scores active catalog items by keyword, tag, and creator relevance,
-// boosted by the caller's personal affinity when UserID or VisitorToken is set.
+// or browses filtered active catalog items when Query is empty, supporting
+// explicit sort orders, offset pagination, exact totals, and facet counts.
 func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (SearchResult, error) {
 	if b.catalog == nil {
 		return SearchResult{}, fmt.Errorf("%w: catalog store is required", ErrInvalid)
@@ -802,11 +1084,159 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		excludeIDs[id] = struct{}{}
 	}
 
+	// Empty-query browse mode.
+	if q.Query == "" {
+		if popWin, allTime, isPop := popularitySortWindow(q.Sort); isPop {
+			rkRes, rerr := b.Rankings(ctx, scope, RankingsQuery{
+				UserID:             q.UserID,
+				AnonymousID:        q.AnonymousID,
+				System:             q.System,
+				Type:               q.Type,
+				Window:             popWin,
+				AllTime:            allTime,
+				Tags:               q.Tags,
+				Creators:           q.Creators,
+				Language:           q.Language,
+				AllowedAccessTiers: q.AllowedAccessTiers,
+				Country:            q.Country,
+				ExcludeIDs:         q.ExcludeIDs,
+				ExcludeSeen:        q.ExcludeSeen,
+				ExcludeHidden:      q.ExcludeHidden,
+				Filter:             q.Filter,
+				Limit:              q.Limit,
+				Offset:             q.Offset,
+				FacetsRequested:    q.FacetsRequested,
+			})
+			if rerr != nil {
+				return SearchResult{}, rerr
+			}
+			return SearchResult{
+				RequestID:   rkRes.RequestID,
+				Items:       rkRes.Items,
+				Total:       rkRes.Total,
+				HasMore:     rkRes.HasMore,
+				FacetCounts: rkRes.FacetCounts,
+				Model:       ModelBaselineSearch,
+				GeneratedAt: now,
+			}, nil
+		}
+
+		var seenKeys, hiddenKeys map[itemKey]struct{}
+		if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
+			seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type)
+			if err != nil {
+				return SearchResult{}, err
+			}
+		}
+
+		if ds, ok := b.catalog.(catalog.DiscoveryStore); ok {
+			var extra []map[itemKey]struct{}
+			if q.ExcludeSeen {
+				extra = append(extra, seenKeys)
+			}
+			if q.ExcludeHidden {
+				extra = append(extra, hiddenKeys)
+			}
+			mergedExcl := mergeExcludeIDs(q.ExcludeIDs, extra...)
+			br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+				System:             q.System,
+				Type:               q.Type,
+				Tags:               q.Tags,
+				Creators:           q.Creators,
+				Language:           q.Language,
+				AllowedAccessTiers: q.AllowedAccessTiers,
+				Country:            q.Country,
+				ExcludeIDs:         mergedExcl,
+				Filter:             q.Filter,
+				Sort:               q.Sort,
+				RandomSeed:         q.RandomSeed,
+				Limit:              q.Limit,
+				Offset:             q.Offset,
+				FacetsRequested:    q.FacetsRequested,
+			})
+			if berr != nil {
+				return SearchResult{}, berr
+			}
+			reason := sortReason(q.Sort)
+			cands := make([]scoredCandidate, len(br.Items))
+			for i, it := range br.Items {
+				cands[i] = scoredCandidate{item: it, score: 1.0, reason: reason}
+			}
+			ranked := toRankedItems(cands, q.Limit)
+			return SearchResult{
+				RequestID:   newRequestID(),
+				Items:       ranked,
+				Total:       br.Total,
+				HasMore:     q.Offset+len(ranked) < br.Total,
+				FacetCounts: br.FacetCounts,
+				Model:       ModelBaselineSearch,
+				GeneratedAt: now,
+			}, nil
+		}
+
+		page, err := b.catalog.List(ctx, scope, catalog.ListFilter{
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			Filter:             q.Filter,
+			ActiveOnly:         true,
+			Limit:              catalog.MaxListLimit,
+		})
+		if err != nil {
+			return SearchResult{}, err
+		}
+		reason := sortReason(q.Sort)
+		cands := make([]scoredCandidate, 0, len(page.Items))
+		for _, it := range page.Items {
+			k := keyForItem(it)
+			if _, excluded := excludeIDs[it.ID]; excluded {
+				continue
+			}
+			if q.ExcludeSeen {
+				if _, seen := seenKeys[k]; seen {
+					continue
+				}
+			}
+			if q.ExcludeHidden {
+				if _, hidden := hiddenKeys[k]; hidden {
+					continue
+				}
+			}
+			if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
+				continue
+			}
+			if q.Filter != nil && !q.Filter.Matches(it) {
+				continue
+			}
+			cands = append(cands, scoredCandidate{item: it, score: 1.0, reason: reason})
+		}
+		sortCandidatesByMode(cands, q.Sort, q.RandomSeed)
+		total := len(cands)
+		ranked := toRankedPage(cands, q.Offset, q.Limit)
+		var facetCounts map[string][]FacetCount
+		if len(q.FacetsRequested) > 0 {
+			facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+		}
+		return SearchResult{
+			RequestID:   newRequestID(),
+			Items:       ranked,
+			Total:       total,
+			HasMore:     q.Offset+len(ranked) < total,
+			FacetCounts: facetCounts,
+			Model:       ModelBaselineSearch,
+			GeneratedAt: now,
+		}, nil
+	}
+
 	// Prefer store-native indexed multi-language lexical/fuzzy search when
 	// available (e.g. *catalog/postgres.Store), preserving its tier scoring and
 	// fusing with popularity and personal affinity via RRF.
-	if ls, ok := b.catalog.(catalog.LexicalSearcher); ok && q.Query != "" {
-		candLimit := q.Limit * 4
+	if ls, ok := b.catalog.(catalog.LexicalSearcher); ok {
+		candLimit := max((q.Offset+q.Limit)*2, q.Limit*4)
 		if candLimit < 100 {
 			candLimit = 100
 		}
@@ -868,7 +1298,16 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 			}
 			filteredHits = kept
 		}
-		popScores, err := b.loadPopularityScores(ctx, scope, q.System, q.Type, DefaultRankingsWindow, now)
+
+		popWin, popAllTime, isPopSort := popularitySortWindow(q.Sort)
+		var popScores map[itemKey]float64
+		if isPopSort && popAllTime {
+			popScores, err = b.loadPopularityScoresRange(ctx, scope, q.System, q.Type, time.Time{}, time.Time{}, false, now)
+		} else if isPopSort {
+			popScores, err = b.loadPopularityScores(ctx, scope, q.System, q.Type, popWin, now)
+		} else {
+			popScores, err = b.loadPopularityScores(ctx, scope, q.System, q.Type, DefaultRankingsWindow, now)
+		}
 		if err != nil {
 			return SearchResult{}, err
 		}
@@ -906,11 +1345,15 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 		cands := make([]scoredCandidate, 0, len(filteredHits))
 		for i, h := range filteredHits {
 			score := h.Score
-			if r, ok := affRank[i]; ok {
-				score += 0.05 * (rrfK / (rrfK + float64(r)))
-			}
-			if r, ok := popRank[i]; ok {
-				score += 0.02 * (rrfK / (rrfK + float64(r)))
+			if isPopSort {
+				score = sigs[i].pop
+			} else {
+				if r, ok := affRank[i]; ok {
+					score += 0.05 * (rrfK / (rrfK + float64(r)))
+				}
+				if r, ok := popRank[i]; ok {
+					score += 0.02 * (rrfK / (rrfK + float64(r)))
+				}
 			}
 			reason := h.Reason
 			if reason == "" {
@@ -922,10 +1365,19 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 				reason: reason,
 			})
 		}
-		sortCandidates(cands)
+		sortCandidatesByMode(cands, q.Sort, q.RandomSeed)
+		total := len(cands)
+		ranked := toRankedPage(cands, q.Offset, q.Limit)
+		var facetCounts map[string][]FacetCount
+		if len(q.FacetsRequested) > 0 {
+			facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+		}
 		return SearchResult{
 			RequestID:   newRequestID(),
-			Items:       toRankedItems(cands, q.Limit),
+			Items:       ranked,
+			Total:       total,
+			HasMore:     q.Offset+len(ranked) < total,
+			FacetCounts: facetCounts,
 			Model:       ModelBaselineSearch,
 			GeneratedAt: now,
 		}, nil
@@ -955,6 +1407,19 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 	aff, err := b.buildActorAffinity(ctx, scope, q.UserID, q.AnonymousID, q.System, q.Type, index, now)
 	if err != nil {
 		return SearchResult{}, err
+	}
+
+	popWin, popAllTime, isPopSort := popularitySortWindow(q.Sort)
+	var popScores map[itemKey]float64
+	if isPopSort {
+		if popAllTime {
+			popScores, err = b.loadPopularityScoresRange(ctx, scope, q.System, q.Type, time.Time{}, time.Time{}, false, now)
+		} else {
+			popScores, err = b.loadPopularityScores(ctx, scope, q.System, q.Type, popWin, now)
+		}
+		if err != nil {
+			return SearchResult{}, err
+		}
 	}
 
 	queryLower := strings.ToLower(q.Query)
@@ -1030,18 +1495,33 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 			continue
 		}
 
-		tagScore, creatorScore := scoreAffinity(it, aff)
-		boost := 0.35 * math.Log1p(tagScore+creatorScore)
+		score := kwScore
+		if isPopSort {
+			score = popScores[k]
+		} else {
+			tagScore, creatorScore := scoreAffinity(it, aff)
+			boost := 0.35 * math.Log1p(tagScore+creatorScore)
+			score = kwScore + boost
+		}
 		cands = append(cands, scoredCandidate{
 			item:   it,
-			score:  kwScore + boost,
+			score:  score,
 			reason: "keyword_match",
 		})
 	}
-	sortCandidates(cands)
+	sortCandidatesByMode(cands, q.Sort, q.RandomSeed)
+	total := len(cands)
+	ranked := toRankedPage(cands, q.Offset, q.Limit)
+	var facetCounts map[string][]FacetCount
+	if len(q.FacetsRequested) > 0 {
+		facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+	}
 	return SearchResult{
 		RequestID:   newRequestID(),
-		Items:       toRankedItems(cands, q.Limit),
+		Items:       ranked,
+		Total:       total,
+		HasMore:     q.Offset+len(ranked) < total,
+		FacetCounts: facetCounts,
 		Model:       ModelBaselineSearch,
 		GeneratedAt: now,
 	}, nil
