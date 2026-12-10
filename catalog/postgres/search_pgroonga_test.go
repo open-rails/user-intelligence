@@ -101,8 +101,8 @@ func TestPGroongaSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadSearchCapabilities: %v", err)
 	}
-	if caps.pgroongaSchema == "" || caps.pgtrgmSchema == "" {
-		t.Fatalf("expected both pgroonga and pg_trgm capabilities, got %+v", caps)
+	if caps.pgroongaSchema == "" || !caps.pgroongaUseCondition || caps.pgtrgmSchema == "" {
+		t.Fatalf("expected pgroonga (+ pgroonga_condition) and pg_trgm capabilities, got %+v", caps)
 	}
 
 	// Verify ui_search_normalize folds Latin diacritics without corrupting Japanese dakuten.
@@ -270,30 +270,6 @@ func TestPGroongaSearch(t *testing.T) {
 		t.Fatalf("SearchLexical(なると): %v", err)
 	}
 	if _, ok := hasID(kanaHits, "kana_naruto"); !ok {
-		var terms []string
-		_ = pool.QueryRow(ctx, `SELECT search_terms FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE id = 'kana_naruto'`).Scan(&terms)
-		var c1, c2, c3, c4 int
-		_ = pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE search_terms &@~ 'なると'`).Scan(&c1)
-		_ = pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE search_terms &@~ pgroonga_condition(query => 'なると', index_name => $1)`, schema+`.catalog_items_search_terms_pgroonga_idx`).Scan(&c2)
-		_ = pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE search_terms &@~ pgroonga_condition(query => 'なると', schema_name => $1, index_name => 'catalog_items_search_terms_pgroonga_idx')`, schema).Scan(&c3)
-		tx, _ := pool.Begin(ctx)
-		if tx != nil {
-			_, _ = tx.Exec(ctx, `SET LOCAL enable_seqscan = off`)
-			_ = tx.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE search_terms &@~ '"なると"'`).Scan(&c4)
-			var plan []string
-			rows, _ := tx.Query(ctx, `EXPLAIN SELECT id FROM `+pgx.Identifier{schema}.Sanitize()+`.catalog_items WHERE search_terms &@~ '"なると"'`)
-			if rows != nil {
-				for rows.Next() {
-					var line string
-					_ = rows.Scan(&line)
-					plan = append(plan, line)
-				}
-				rows.Close()
-			}
-			_ = tx.Rollback(ctx)
-			t.Logf("diag: idx=%s caps=%+v terms=%v c1(raw)=%d c2(qual_idx)=%d c3(schema+idx)=%d c4(noseqscan)=%d plan=%v",
-				searchTermsIdxDef, caps, terms, c1, c2, c3, c4, plan)
-		}
 		t.Fatalf("expected Hiragana query なると to match Katakana item kana_naruto, got %+v", kanaHits)
 	}
 

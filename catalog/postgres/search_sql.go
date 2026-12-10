@@ -83,7 +83,7 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 					SELECT 1 FROM pg_indexes
 					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
 				)
-		`, pgroongaRawSchema, s.schema).Scan(&hasCond, &hasIdx); err != nil {
+		`, pgroongaRawSchema, s.rawSchema).Scan(&hasCond, &hasIdx); err != nil {
 			return searchCapabilities{}, fmt.Errorf("catalog: probe pgroonga condition: %w", err)
 		}
 		caps.pgroongaUseCondition = hasCond && hasIdx
@@ -301,7 +301,7 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 			pgQArg := arg(pgQ)
 			pgExpr := pgQArg
 			if caps.pgroongaUseCondition {
-				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, schema_name => ` + arg(s.schema) + `, index_name => 'catalog_items_search_terms_pgroonga_idx')`
+				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, schema_name => ` + arg(s.rawSchema) + `, index_name => 'catalog_items_search_terms_pgroonga_idx')`
 			}
 			routes = append(routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
 				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+

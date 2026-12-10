@@ -28,10 +28,11 @@ type Config struct {
 
 // Store persists and queries lightweight catalog items across scopes in one PostgreSQL schema.
 type Store struct {
-	pool   *pgxpool.Pool
-	schema string
-	items  string
-	now    func() time.Time
+	pool      *pgxpool.Pool
+	schema    string
+	rawSchema string
+	items     string
+	now       func() time.Time
 
 	capsMu      sync.RWMutex
 	capsChecked bool
@@ -60,10 +61,11 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		now = time.Now
 	}
 	return &Store{
-		pool:   pool,
-		schema: schema,
-		items:  schema + `.catalog_items`,
-		now:    now,
+		pool:      pool,
+		schema:    schema,
+		rawSchema: cfg.Schema,
+		items:     schema + `.catalog_items`,
+		now:       now,
 	}, nil
 }
 
