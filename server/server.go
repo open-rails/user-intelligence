@@ -107,9 +107,13 @@ type Config struct {
 	Schema string
 	// Keys lists the scope-bound API keys authorized to call the server.
 	Keys []APIKey
+	// QueryTokenIssuers optionally lists scope-bound asymmetric JWS/JWKS issuers
+	// (ML-DSA-65 / EdDSA / ES256 / RS256, typ "discovery+jwt") permitted on
+	// /v1/search, /v1/recommend, and /v1/rankings only.
+	QueryTokenIssuers []querytoken.IssuerConfig
 	// QueryTokenKeys optionally lists scope-bound HMAC-SHA256 signing keys for
-	// frontend query tokens (uiqt_...) permitted on /v1/search, /v1/recommend,
-	// and /v1/rankings only.
+	// legacy frontend query tokens (uiqt_...) permitted on /v1/search,
+	// /v1/recommend, and /v1/rankings only.
 	QueryTokenKeys []querytoken.SigningKey
 
 	// Optional explicit store wiring (for custom implementations or unit tests).
@@ -192,8 +196,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	var queryVerifier *querytoken.Verifier
-	if len(cfg.QueryTokenKeys) > 0 {
-		queryVerifier, err = querytoken.NewVerifier(cfg.QueryTokenKeys...)
+	if len(cfg.QueryTokenIssuers) > 0 || len(cfg.QueryTokenKeys) > 0 {
+		queryVerifier, err = querytoken.NewVerifierWithConfig(querytoken.VerifierConfig{
+			Issuers:  cfg.QueryTokenIssuers,
+			HMACKeys: cfg.QueryTokenKeys,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -492,18 +499,20 @@ type discoveryAuth struct {
 type discoveryHandler func(w http.ResponseWriter, r *http.Request, auth discoveryAuth)
 
 // guardDiscovery protects POST /v1/rankings, POST /v1/recommend, and
-// POST /v1/search ONLY. Signed frontend query tokens ("uiqt_...") are verified
-// with per-scope HMAC-SHA256 keys and endpoint allowlists; all other bearer
-// credentials fall back to RoleService / RoleAdmin API keys.
+// POST /v1/search ONLY. Signed frontend query tokens (asymmetric JWS
+// "discovery+jwt" or legacy HMAC "uiqt_...") are verified with scope-bound
+// keys/issuers and endpoint allowlists; all other bearer credentials fall back
+// to RoleService / RoleAdmin API keys (so AuthKit access tokens are rejected
+// with 401).
 func (s *Server) guardDiscovery(endpoint string, next discoveryHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok, hasTok := bearerToken(r)
-		if hasTok && strings.HasPrefix(tok, querytoken.Prefix) {
+		if hasTok && querytoken.IsQueryToken(tok) {
 			if s.queryVerifier == nil {
 				replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "query tokens are not configured")
 				return
 			}
-			claims, err := s.queryVerifier.Verify(tok)
+			claims, err := s.queryVerifier.VerifyContext(r.Context(), tok)
 			if err != nil {
 				msg := "invalid query token"
 				if errors.Is(err, querytoken.ErrExpired) {

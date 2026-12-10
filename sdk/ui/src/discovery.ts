@@ -116,7 +116,7 @@ export interface DiscoveryRequestOptions {
 export interface DiscoveryClientOptions {
   /** Base URL where User Intelligence or the host's mounted DiscoveryHandler is served. */
   baseUrl: string
-  /** Returns a short-lived signed query token ("uiqt_...") from the host backend. */
+  /** Returns a short-lived signed query token (asymmetric JWS "discovery+jwt" or legacy HMAC "uiqt_...") from the host backend. */
   getToken: () => string | Promise<string>
   /** Seconds before token `exp` to proactively refresh. Default: 30. */
   refreshBufferSeconds?: number
@@ -173,13 +173,26 @@ function decodeBase64UrlToString(b64url: string): string | undefined {
   return undefined
 }
 
-/** Extracts the non-secret `exp` claim (Unix seconds) from a `uiqt_<payload>.<sig>` token. */
-function parseQueryTokenExp(token: string): number | undefined {
-  if (!token.startsWith(QUERY_TOKEN_PREFIX)) return undefined
-  const rest = token.slice(QUERY_TOKEN_PREFIX.length)
-  const dot = rest.indexOf(".")
-  if (dot <= 0) return undefined
-  const decoded = decodeBase64UrlToString(rest.slice(0, dot))
+/**
+ * Extracts the non-secret `exp` claim (Unix seconds) from either:
+ * - a 3-part asymmetric JWS (`<header>.<payload>.<sig>`), or
+ * - a 2-part HMAC query token (`uiqt_<payload>.<sig>`).
+ */
+function decodeQueryTokenExp(token: string): number | undefined {
+  let payloadSegment: string
+  if (token.startsWith(QUERY_TOKEN_PREFIX)) {
+    const rest = token.slice(QUERY_TOKEN_PREFIX.length)
+    const dot = rest.indexOf(".")
+    if (dot <= 0) return undefined
+    payloadSegment = rest.slice(0, dot)
+  } else {
+    const parts = token.split(".")
+    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+      return undefined
+    }
+    payloadSegment = parts[1]
+  }
+  const decoded = decodeBase64UrlToString(payloadSegment)
   if (!decoded) return undefined
   try {
     const parsed = JSON.parse(decoded) as { exp?: unknown }
@@ -246,7 +259,7 @@ export function createDiscoveryClient(options: DiscoveryClientOptions): Discover
         throw new InboxError(0, "unauthenticated", "getToken returned an empty query token")
       }
       if (gen === generation) {
-        cached = { token, exp: parseQueryTokenExp(token) }
+        cached = { token, exp: decodeQueryTokenExp(token) }
       }
       return token
     })()

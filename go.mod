@@ -1,6 +1,6 @@
 module github.com/open-rails/user-intelligence
 
-go 1.26.6
+go 1.27.4
 
 // The UI package's installed dependencies are not part of the module.
 ignore ./sdk/ui/node_modules

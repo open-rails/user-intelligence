@@ -69,19 +69,21 @@ Stream behavioral events using `@openrails/user-intelligence-ui/events` in the b
 
 When ClickHouse (`activity/clickhouse`) is wired via `ActivityWriter`, high-volume content activity routes directly to ClickHouse (keeping PostgreSQL `behavior_events` lean for funnel/CRM events).
 
-### Step 4: Mint Signed Query Tokens (`uiqt_...`) with `forced_filters`
+### Step 4: Mint Asymmetric Query Tokens (`discovery+jwt`) with `forced_filters`
 
-Your host backend authenticates the viewer (session cookie / JWT), determines their server-side entitlements, and mints a short-lived HMAC-SHA256 signed query token (`DefaultTTL` = 15m, `MaxTTL` = 24h) using `querytoken.Signer`:
+Your host backend authenticates the viewer (session cookie / JWT), determines their server-side entitlements, and mints a short-lived **asymmetric JWS** query token (`typ: "discovery+jwt"`, `aud: "user-intelligence"`, `DefaultTTL` = 15m, `MaxTTL` = 24h) signed with `ML-DSA-65`, `EdDSA`, `ES256`, or `RS256` — **zero shared secrets**!
+
+#### Primary Pattern: AuthKit `keys.Source` + JWKS (`ML-DSA-65` by default)
+
+Hosts using AuthKit reuse their existing `keys.Source` directly via `adapters/authkit` (automatic rotation, zero extra secrets to distribute):
 
 ```go
-signer, err := querytoken.NewSigner(querytoken.SigningKey{
-	Scope:  "site-main",
-	Secret: []byte(os.Getenv("UI_QUERY_TOKEN_SECRET")), // >= 32 bytes
-	Name:   "2026-12-primary",
-})
+import authkitadapter "github.com/open-rails/user-intelligence/adapters/authkit"
+
+signer, err := authkitadapter.NewQueryTokenSigner("site-main", "https://auth.example.com", keySource)
 
 // Inside your host's GET/POST /api/v1/discovery-token endpoint:
-tok, err := signer.Sign(querytoken.Claims{
+tok, err := signer.Sign(ctx, querytoken.Claims{
 	UserID:           session.UserID,      // locked server-side
 	AnonymousID:      session.AnonymousID, // locked server-side
 	ForcedFilters:    policy,              // non-bypassable AND at top of query
@@ -92,14 +94,28 @@ tok, err := signer.Sign(querytoken.Claims{
 Mount discovery in **one line** on embedded hosts:
 
 ```go
-verifier, err := querytoken.NewVerifier(signingKeys...)
+verifier, err := authkitadapter.NewQueryTokenVerifier("site-main", "https://auth.example.com", keySource)
 mux.Handle("/api/v1/intelligence/", http.StripPrefix("/api/v1/intelligence", engine.DiscoveryHandler(verifier)))
 ```
 
-Or on standalone `user-intelligence-server`, configure `UI_QUERY_TOKEN_KEYS` (JSON array `[{"scope":"site-main","secret":"...","name":"v1"}]` or comma-separated `scope:secret`).
+Or on standalone `user-intelligence-server`, configure `UI_QUERY_TOKEN_ISSUERS` pointing at your AuthKit / OIDC JWKS endpoint (fetched with SSRF guards, 5m TTL cache, and rate-limited `kid`-miss refresh):
+
+```json
+[
+  {
+    "scope": "site-main",
+    "issuer": "https://auth.example.com",
+    "jwks_uri": "https://auth.example.com/.well-known/jwks.json"
+  }
+]
+```
+
+> **Optional HMAC fallback (`uiqt_...`):** External hosts without an asymmetric JWKS issuer can still configure `querytoken.NewSigner` / `querytoken.NewVerifier` (or `UI_QUERY_TOKEN_KEYS` JSON/CSV) with per-scope HMAC-SHA256 secrets (>= 32 bytes). Both formats can be verified side by side via `querytoken.NewVerifierWithConfig`.
 
 Security guarantees enforced server-side on every request:
 - Query tokens are accepted **only** on `POST /v1/search`, `POST /v1/recommend`, and `POST /v1/rankings` — never on catalog write, profile, event, poll, inbox, or outreach endpoints.
+- Explicit typing (`typ: "discovery+jwt"`) and audience pinning (`aud: "user-intelligence"`) ensure regular AuthKit session/access tokens (`typ: "at+jwt"` / `"JWT"`) are always rejected with `401`, even when signed by the same key.
+- Issuers are bound strictly to `(scope, issuer)` pairs so an issuer registered for `scope-a` can never mint valid tokens for `scope-b`.
 - `forced_filters` is composed via `catalog.ComposeForcedFilters(claims.ForcedFilters, req.Filter)` after validating the caller's filter against standard bounds, so a browser cannot clear, OR away, or bypass `forced_filters`.
 - Body `user_id`/`anonymous_id` and `X-UI-User-Id`/`X-UI-Anonymous-Id` headers are locked to the token's claims (`403 forbidden` on mismatch) and unconditionally overwritten from claims before execution.
 
@@ -152,15 +168,15 @@ Always pair browser calls with a graceful UI fallback (e.g., cached popular list
 
 ## Day-2 Operational Practices
 
-### 1. Zero-Downtime Dual-Key Rotation
+### 1. Zero-Downtime Key Rotation
 
-`querytoken.NewVerifier` accepts multiple `SigningKey` entries per scope and checks them in constant time:
+- **Asymmetric JWS/JWKS (recommended):** Rotate keys directly in AuthKit's `keys.Source` (keep the retired public key in `VerifyKeys` for at least `MaxTTL` + `MaxClockSkew`). `AsymmetricSigner` reads `SigningKeys()[0]` dynamically on every `Sign` call, embedded verifiers read `PublicKeys` live, and standalone verifiers refresh remote JWKS automatically on TTL expiry or rate-limited `kid` miss — zero restarts or secret coordination required.
+- **HMAC fallback (`uiqt_...`):** `querytoken.NewVerifier` accepts multiple `SigningKey` entries per scope and checks them in constant time:
+  1. **Add** the new key alongside the old key in `UI_QUERY_TOKEN_KEYS` (or `NewVerifier(oldKey, newKey)`) on all verifier instances and deploy.
+  2. **Switch** the host's `querytoken.Signer` to mint tokens with `newKey` and deploy.
+  3. **Wait** at least `MaxTTL` (or your configured token TTL + `MaxClockSkew`), then **remove** `oldKey` from the verifier config.
 
-1. **Add** the new key alongside the old key in `UI_QUERY_TOKEN_KEYS` (or `NewVerifier(oldKey, newKey)`) on all verifier instances and deploy.
-2. **Switch** the host's `querytoken.Signer` to mint tokens with `newKey` and deploy.
-3. **Wait** at least `MaxTTL` (or your configured token TTL + `MaxClockSkew`), then **remove** `oldKey` from the verifier config.
-
-Never reuse a signing secret across scopes; `Verifier` isolates keys strictly by `claims.Scope`.
+Never reuse signing credentials across scopes; `Verifier` isolates issuers by `(scope, issuer)` and HMAC keys strictly by `claims.Scope`.
 
 ### 2. Cursor-Expired Backfill Recovery
 
@@ -182,4 +198,4 @@ Record `search_performed` events (with `result_count` and normalized query) and 
 `catalog.Item.Card` is returned verbatim to browsers in discovery results and cached in memory:
 - Keep cards strictly **public** — never store PII, private URLs, signed media tokens, internal notes, or entitlement secrets in `Card`.
 - Enforce compact payloads (well below `catalog.MaxCardBytes` = 8 KiB; target < 512 bytes per item) so a 50-item rankings response stays under ~25 KiB uncompressed.
-- Keep `forced_filters` concise (small predicate trees) so minted `uiqt_` tokens stay well under `querytoken.MaxTokenBytes` (8 KiB) and HTTP header size limits.
+- Keep `forced_filters` concise (small predicate trees) so minted query tokens stay well under `querytoken.MaxTokenBytes` (16 KiB, sized for ML-DSA-87 signatures plus compact filters) and HTTP header size limits.
