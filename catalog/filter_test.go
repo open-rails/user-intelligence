@@ -126,6 +126,15 @@ func TestFilterBoundsAndValidationErrors(t *testing.T) {
 	if _, err := ValidateListFilter(ListFilter{Filter: composed}); err != nil {
 		t.Fatalf("ValidateListFilter on ComposeForcedFilters result: %v", err)
 	}
+	// Re-composing an already-composed depth-5 filter with a shallow predicate
+	// flattens top-level ANDs so depth stays <= MaxFilterDepth+1.
+	recomposed, err := ComposeForcedFilters(composed, &Filter{TagIn: []string{"sci-fi"}})
+	if err != nil {
+		t.Fatalf("ComposeForcedFilters(composed, TagIn): %v", err)
+	}
+	if _, err := ValidateListFilter(ListFilter{Filter: recomposed}); err != nil {
+		t.Fatalf("ValidateListFilter on recomposed filter: %v", err)
+	}
 	// Round-tripping depth-5 composed filter through untrusted JSON must still fail Normalize().
 	rawJSON, err := json.Marshal(composed)
 	if err != nil {

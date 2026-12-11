@@ -490,9 +490,9 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 		if q.ExcludeHidden {
 			extra = append(extra, hiddenKeys)
 		}
-		mergedExcl = mergeExcludeIDs(q.ExcludeIDs, extra...)
+		mergedExcl = clampBrowseExcludeIDs(mergeExcludeIDs(q.ExcludeIDs, extra...))
 	} else {
-		mergedExcl = q.ExcludeIDs
+		mergedExcl = clampBrowseExcludeIDs(q.ExcludeIDs)
 	}
 
 	// Fast SQL-backed path when catalog supports DiscoveryStore and no behavioral
@@ -654,7 +654,7 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 				if q.Offset > len(warmCands) {
 					bfOffset = q.Offset - len(warmCands)
 				}
-				bfExcl := append(slices.Clone(mergedExcl), warmIDs...)
+				bfExcl := clampBrowseExcludeIDs(q.ExcludeIDs, warmIDs, mergedExcl)
 				br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
 					System:             q.System,
 					Type:               q.Type,
@@ -1006,7 +1006,7 @@ func (b *Baseline) Recommend(ctx context.Context, scope string, q RecommendQuery
 		if q.ExcludeHidden {
 			extra = append(extra, aff.hiddenKeys)
 		}
-		mergedExcl := mergeExcludeIDs(q.ExcludeIDs, extra...)
+		mergedExcl := clampBrowseExcludeIDs(mergeExcludeIDs(q.ExcludeIDs, extra...))
 		if sqlTotal, sqlFacets, cerr := ds.CountAndFacets(ctx, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
@@ -1138,7 +1138,7 @@ func (b *Baseline) Search(ctx context.Context, scope string, q SearchQuery) (Sea
 			if q.ExcludeHidden {
 				extra = append(extra, hiddenKeys)
 			}
-			mergedExcl := mergeExcludeIDs(q.ExcludeIDs, extra...)
+			mergedExcl := clampBrowseExcludeIDs(mergeExcludeIDs(q.ExcludeIDs, extra...))
 			br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
 				System:             q.System,
 				Type:               q.Type,

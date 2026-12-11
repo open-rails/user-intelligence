@@ -281,7 +281,7 @@ func (s *Store) Upsert(ctx context.Context, scope string, items ...catalog.Item)
 		}
 	}
 
-	query := `INSERT INTO ` + s.items + ` (
+	query := `INSERT INTO ` + s.items + ` AS t (
 	scope,system,kind,id,title,description,aliases,tags,creators,language,access_tiers,blocked_countries,facets,numeric_facets,card,published_at,active,metadata,updated_at
 ) VALUES ($1,$2,$3,$4,$5,$6,$7::text[],$8::text[],$9::text[],$10,$11::text[],$12::text[],$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18::jsonb,$19)
 ON CONFLICT (scope, system, kind, id) DO UPDATE SET
@@ -299,7 +299,38 @@ ON CONFLICT (scope, system, kind, id) DO UPDATE SET
 	published_at = EXCLUDED.published_at,
 	active = EXCLUDED.active,
 	metadata = EXCLUDED.metadata,
-	updated_at = EXCLUDED.updated_at`
+	updated_at = EXCLUDED.updated_at
+WHERE (
+	t.title,
+	t.description,
+	t.aliases,
+	t.tags,
+	t.creators,
+	t.language,
+	t.access_tiers,
+	t.blocked_countries,
+	t.facets,
+	t.numeric_facets,
+	t.card,
+	t.published_at,
+	t.active,
+	t.metadata
+) IS DISTINCT FROM (
+	EXCLUDED.title,
+	EXCLUDED.description,
+	EXCLUDED.aliases,
+	EXCLUDED.tags,
+	EXCLUDED.creators,
+	EXCLUDED.language,
+	EXCLUDED.access_tiers,
+	EXCLUDED.blocked_countries,
+	EXCLUDED.facets,
+	EXCLUDED.numeric_facets,
+	EXCLUDED.card,
+	EXCLUDED.published_at,
+	EXCLUDED.active,
+	EXCLUDED.metadata
+)`
 
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		batch := &pgx.Batch{}
@@ -387,7 +418,7 @@ func (s *Store) SetActive(ctx context.Context, scope string, active bool, refs .
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
 
-	query := `UPDATE ` + s.items + ` SET active=$5, updated_at=$6 WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`
+	query := `UPDATE ` + s.items + ` SET active=$5, updated_at=$6 WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4 AND active IS DISTINCT FROM $5`
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		batch := &pgx.Batch{}
 		for _, ref := range validRefs {
