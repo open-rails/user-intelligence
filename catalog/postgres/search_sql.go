@@ -25,9 +25,12 @@ const (
 )
 
 type searchCapabilities struct {
-	pgroongaSchema       string // sanitized SQL identifier when pgroonga is installed
-	pgroongaUseCondition bool   // true when pgroonga_condition() and search_terms PGroonga index both exist
-	pgtrgmSchema         string // sanitized SQL identifier when pg_trgm is installed
+	pgroongaSchema         string // sanitized SQL identifier when pgroonga is installed
+	pgroongaSearchTermsIdx bool   // true when catalog_items_search_terms_pgroonga_idx exists (gates Route 4 &@~)
+	pgroongaBodyIdx        bool   // true when catalog_items_body_pgroonga_idx exists (gates Route 3 PGroonga body path)
+	pgroongaUseCondition   bool   // true when pgroonga_condition() and search_terms PGroonga index both exist
+	pgtrgmSchema           string // sanitized SQL identifier when pg_trgm is installed
+	pgtrgmBodyIdx          bool   // true when catalog_items_body_trgm_idx exists (gates Route 6 <<%)
 }
 
 func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities, error) {
@@ -71,23 +74,38 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 		return searchCapabilities{}, fmt.Errorf("catalog: read search extensions: %w", err)
 	}
 
-	if pgroongaRawSchema != "" {
-		var hasCond, hasIdx bool
+	if pgroongaRawSchema != "" || caps.pgtrgmSchema != "" {
+		var hasCond, hasSearchTermsIdx, hasBodyPGroongaIdx, hasBodyTrgmIdx bool
 		if err := s.readPool.QueryRow(ctx, `
 			SELECT
-				EXISTS (
+				CASE WHEN $1 <> '' THEN EXISTS (
 					SELECT 1 FROM pg_proc p
 					JOIN pg_namespace n ON n.oid = p.pronamespace
 					WHERE n.nspname = $1 AND p.proname = 'pgroonga_condition'
-				),
+				) ELSE false END,
 				EXISTS (
 					SELECT 1 FROM pg_indexes
 					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
+				),
+				EXISTS (
+					SELECT 1 FROM pg_indexes
+					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_pgroonga_idx'
+				),
+				EXISTS (
+					SELECT 1 FROM pg_indexes
+					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_trgm_idx'
 				)
-		`, pgroongaRawSchema, s.rawSchema).Scan(&hasCond, &hasIdx); err != nil {
-			return searchCapabilities{}, fmt.Errorf("catalog: probe pgroonga condition: %w", err)
+		`, pgroongaRawSchema, s.rawSchema).Scan(&hasCond, &hasSearchTermsIdx, &hasBodyPGroongaIdx, &hasBodyTrgmIdx); err != nil {
+			return searchCapabilities{}, fmt.Errorf("catalog: probe search indexes: %w", err)
 		}
-		caps.pgroongaUseCondition = hasCond && hasIdx
+		if pgroongaRawSchema != "" {
+			caps.pgroongaSearchTermsIdx = hasSearchTermsIdx
+			caps.pgroongaBodyIdx = hasBodyPGroongaIdx
+			caps.pgroongaUseCondition = hasCond && hasSearchTermsIdx
+		}
+		if caps.pgtrgmSchema != "" {
+			caps.pgtrgmBodyIdx = hasBodyTrgmIdx
+		}
 	}
 
 	s.capsMu.Lock()
@@ -292,7 +310,7 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		tokens = tokens[:catalog.MaxSearchTokens]
 	}
 
-	useTrgm := caps.pgtrgmSchema != "" && hasTrgmEligibleToken(tokens)
+	useTrgm := caps.pgtrgmSchema != "" && caps.pgtrgmBodyIdx && hasTrgmEligibleToken(tokens)
 
 	baseArgs := []any{scope}
 	baseArg := func(v any) string {
@@ -477,7 +495,7 @@ JOIN ` + s.items + ` c
 	// upstream PGroonga 4.1.0 sequential-search bug where GRN_TEXT_SET overwrites
 	// schemaName before indexName) so PGroonga applies NormalizerNFKC150
 	// ("unify_kana", true) even when PostgreSQL chooses a sequential scan.
-	if caps.pgroongaSchema != "" {
+	if caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx {
 		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
 			pgQArg := p1Arg(pgQ)
 			pgExpr := pgQArg
@@ -526,14 +544,14 @@ JOIN ` + s.items + ` c
 		}
 	}
 
-	needSub := topTierCount < q.Limit && (caps.pgroongaSchema == "" || len(candidates) < q.Limit)
+	needSub := topTierCount < q.Limit && (!caps.pgroongaSearchTermsIdx || len(candidates) < q.Limit)
 	if needSub {
 		// Phase 2a: Substring match (PGroonga body_text, CJK body_text, >=3-rune body_text, or short non-CJK names_text).
 		p2Args := append([]any(nil), baseArgs...)
 		containsArg := "$" + strconv.Itoa(len(p2Args)+1)
 		p2Args = append(p2Args, "%"+escapeLikePattern(normQ)+"%")
 		subCol := "names_text"
-		if caps.pgroongaSchema != "" || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
+		if caps.pgroongaBodyIdx || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
 			subCol = "body_text"
 		}
 		subRoute := `(SELECT system, kind, id, 3::int AS route, 1.0::double precision AS raw_score FROM ` + s.items +

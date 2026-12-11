@@ -583,7 +583,7 @@ func (r *Recommender) rankingsBounded(
 	}
 
 	excludeSet := toSet(q.ExcludeIDs)
-	mergedExclIDs := mergeUUIDExclusions(q.ExcludeIDs, q.ExcludeSeen, exclSeen, q.ExcludeHidden, exclHidden)
+	mergedExclIDs := clampBrowseExcludeIDs(mergeUUIDExclusions(q.ExcludeIDs, q.ExcludeSeen, exclSeen, q.ExcludeHidden, exclHidden))
 
 	// Sort warm ClickHouse rows by raw score DESC, opens DESC for bounded chunked hydration.
 	type popEntry struct {
@@ -767,7 +767,7 @@ func (r *Recommender) rankingsBounded(
 		if q.Offset > len(warmCands) {
 			bfOffset = q.Offset - len(warmCands)
 		}
-		bfExcl := append(slices.Clone(mergedExclIDs), warmIDs...)
+		bfExcl := clampBrowseExcludeIDs(q.ExcludeIDs, warmIDs, mergedExclIDs)
 		bfItems, berr := r.browseItems(ctx, ds, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
@@ -989,7 +989,7 @@ func (r *Recommender) recommendBounded(
 	aff := buildClickHouseAffinity(outcomes, byUUID, valTable, r.segment)
 
 	mergedExclIDs := mergeUUIDExclusions(q.ExcludeIDs, q.ExcludeSeen, exclSeen, q.ExcludeHidden, exclHidden)
-	mergedExclIDs = appendUUIDSet(mergedExclIDs, aff.negative)
+	mergedExclIDs = clampBrowseExcludeIDs(appendUUIDSet(mergedExclIDs, aff.negative))
 
 	ds, hasDS := r.catalog.(catalog.DiscoveryStore)
 	var total int
@@ -1267,7 +1267,7 @@ func (r *Recommender) recommendBounded(
 		if q.Offset > len(cands) {
 			bfOffset = q.Offset - len(cands)
 		}
-		bfExcl := append(slices.Clone(mergedExclIDs), scoredIDs...)
+		bfExcl := clampBrowseExcludeIDs(q.ExcludeIDs, scoredIDs, mergedExclIDs)
 		if bfItems, berr := r.browseItems(ctx, ds, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
@@ -1384,7 +1384,7 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 		}
 
 		if ds, ok := r.catalog.(catalog.DiscoveryStore); ok {
-			mergedExcl := mergeUUIDExclusions(q.ExcludeIDs, q.ExcludeSeen, exclSeen, q.ExcludeHidden, exclHidden)
+			mergedExcl := clampBrowseExcludeIDs(mergeUUIDExclusions(q.ExcludeIDs, q.ExcludeSeen, exclSeen, q.ExcludeHidden, exclHidden))
 			br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
 				System:             q.System,
 				Type:               q.Type,
@@ -1895,6 +1895,38 @@ func (r *Recommender) loadOutcomesWithExclusions(
 		From:           from,
 		To:             to,
 	}, wantSeen, wantHidden, MaxExcludedContentIDs)
+}
+
+func clampBrowseExcludeIDs(groups ...[]string) []string {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	if total == 0 {
+		return nil
+	}
+	capHint := total
+	if capHint > catalog.MaxBrowseExcludeIDs {
+		capHint = catalog.MaxBrowseExcludeIDs
+	}
+	seen := make(map[string]struct{}, capHint)
+	out := make([]string, 0, capHint)
+	for _, g := range groups {
+		for _, id := range g {
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			if len(out) >= catalog.MaxBrowseExcludeIDs {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 func (r *Recommender) browseItems(ctx context.Context, ds catalog.DiscoveryStore, scope string, q catalog.BrowseQuery) ([]catalog.Item, error) {
