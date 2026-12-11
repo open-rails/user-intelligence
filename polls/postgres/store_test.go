@@ -859,9 +859,10 @@ func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
 	}
 	assertCountersMatchRawVotes(t, pool, s, "tenant-a", q.ID)
 
-	// Seed additional questions voted on by userIDs[1] so Postgres prefers the
-	// per-question (scope, question_id, user_id) index over the user-wide
-	// (scope, user_id) erasure index when looking up one question's vote.
+	// Seed additional questions voted on by userIDs[1] and anon-conc-0 so Postgres
+	// prefers the per-question (scope, question_id, user_id|visitor_hash) indexes
+	// over the voter-wide (scope, user_id|visitor_hash) erasure indexes when
+	// looking up one question's vote.
 	for i := 0; i < 40; i++ {
 		other, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
 			Scope:    "tenant-a",
@@ -873,11 +874,15 @@ func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
 			Scope: "tenant-a", QuestionID: other.ID, OptionIDs: []string{other.Options[0].ID}, UserID: userIDs[1],
 		})
 		check(t, err)
+		_, err = s.Vote(t.Context(), polls.VoteInput{
+			Scope: "tenant-a", QuestionID: other.ID, OptionIDs: []string{other.Options[0].ID}, AnonymousID: "anon-conc-0",
+		})
+		check(t, err)
 	}
 	_, err = pool.Exec(t.Context(), `ANALYZE `+s.votes)
 	check(t, err)
 
-	// Verify EXPLAIN plans use both per-question voter indexes on poll_votes.
+	// Verify EXPLAIN plans use both per-question voter indexes and the visitor erasure index on poll_votes.
 	anonHash := polls.HashVisitor("tenant-a", "anon-conc-0")
 	visPlan := explainPlan(t, pool,
 		`SELECT question_id::text, option_id::text FROM `+s.votes+` WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND visitor_hash=$3`,
@@ -885,6 +890,13 @@ func TestPollQueryPlansAndConcurrentMultiUserVoteAndErase(t *testing.T) {
 	)
 	if !strings.Contains(visPlan, "poll_votes_question_visitor_idx") {
 		t.Errorf("anonymous viewer choices plan missing poll_votes_question_visitor_idx:\n%s", visPlan)
+	}
+	visErasePlan := explainPlan(t, pool,
+		`SELECT question_id, option_id FROM `+s.votes+` WHERE scope=$1 AND visitor_hash = ANY($2::bytea[])`,
+		"tenant-a", [][]byte{anonHash},
+	)
+	if !strings.Contains(visErasePlan, "poll_votes_visitor_erasure_idx") {
+		t.Errorf("visitor erasure plan missing poll_votes_visitor_erasure_idx:\n%s", visErasePlan)
 	}
 	userPlan := explainPlan(t, pool,
 		`SELECT EXISTS(SELECT 1 FROM `+s.votes+` WHERE scope=$1 AND question_id=$2 AND user_id=$3)`,

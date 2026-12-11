@@ -975,3 +975,96 @@ func TestReadingStateUpsertResurrectionPaginationChangesMergeAndErasure(t *testi
 		t.Fatalf("expected 0 reading_state rows after GDPR erasure, got %d", remaining)
 	}
 }
+
+func TestApplyReadingStatesSetBasedMonotonicityAndIdempotency(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return now }})
+	check(t, err)
+
+	aliceUUID := uuid.MustParse(alice)
+	c1 := uuid.MustParse("aaaa1111-1111-4111-8111-111111111111")
+	c2 := uuid.MustParse("bbbb2222-2222-4222-8222-222222222222")
+	c3 := uuid.MustParse("cccc3333-3333-4333-8333-333333333333")
+
+	u32 := func(v uint32) *uint32 { return &v }
+	bptr := func(v bool) *bool { return &v }
+
+	day1 := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+
+	// 1. Mixed batch with duplicate (user_id, content_id) in the same slice +
+	// both implicit (Hidden == nil) and explicit (Hidden != nil) deltas.
+	check(t, s.ApplyReadingStates(t.Context(), "site-rs", []activity.ReadingStateDelta{
+		{UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v1", Day: day2, LastSeen: day2.Add(time.Hour), Outcome: activity.OutcomeNeutral, Furthest: 3, Position: u32(3)},
+		// Duplicate c1 in same batch merges earliest day, max outcome/furthest, latest position/version.
+		{UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", VersionID: "v2", Day: day1, LastSeen: day2.Add(2 * time.Hour), Outcome: activity.OutcomeGood, Furthest: 7, Position: u32(5)},
+		// Explicit hidden=true on c2.
+		{UserID: aliceUUID, ContentID: c2, ContentKind: "video", Hidden: bptr(true)},
+		// Implicit c3.
+		{UserID: aliceUUID, ContentID: c3, ContentKind: "gallery", Day: day1, LastSeen: day1.Add(time.Hour), Outcome: activity.OutcomeComplete, Furthest: 12, Position: u32(12)},
+	}))
+
+	// Exactly 3 distinct rows inserted -> sequence advanced by exactly 3 (single nextval per row).
+	chg1, err := s.ListReadingStateChanges(t.Context(), "site-rs", activity.ListReadingStateChangesOptions{UserID: alice, Limit: 10})
+	check(t, err)
+	if len(chg1.Changes) != 3 {
+		t.Fatalf("initial changes = %d, want 3", len(chg1.Changes))
+	}
+	for i := 1; i < len(chg1.Changes); i++ {
+		if chg1.Changes[i].ChangeSeq <= chg1.Changes[i-1].ChangeSeq {
+			t.Fatalf("change_seq not strictly monotonic: %+v", chg1.Changes)
+		}
+	}
+	maxSeq1 := chg1.Changes[len(chg1.Changes)-1].ChangeSeq
+	if maxSeq1 != 3 {
+		t.Fatalf("maxSeq after 3 inserts = %d, want 3 (no double nextval)", maxSeq1)
+	}
+
+	// 2. Re-applying c2 with Hidden=nil preserves hidden=true, and updates advance change_seq by 1 per row (NOT 2!).
+	now = now.Add(time.Minute)
+	check(t, s.ApplyReadingStates(t.Context(), "site-rs", []activity.ReadingStateDelta{
+		{UserID: aliceUUID, ContentID: c2, ContentKind: "video", Day: day2, LastSeen: now, Outcome: activity.OutcomeGood, Furthest: 20, Position: u32(20)},
+		// Idempotent re-apply of c1 with lower outcome/furthest keeps max values.
+		{UserID: aliceUUID, ContentID: c1, ContentKind: "gallery", Day: day2, LastSeen: day1, Outcome: activity.OutcomeNeutral, Furthest: 2},
+	}))
+
+	chg2, err := s.ListReadingStateChanges(t.Context(), "site-rs", activity.ListReadingStateChangesOptions{
+		UserID: alice,
+		Cursor: chg1.NextCursor,
+		Limit:  10,
+	})
+	check(t, err)
+	if len(chg2.Changes) != 2 {
+		t.Fatalf("changes after 2 updates = %d, want 2", len(chg2.Changes))
+	}
+	maxSeq2 := chg2.Changes[len(chg2.Changes)-1].ChangeSeq
+	if maxSeq2 != maxSeq1+2 {
+		t.Fatalf("maxSeq after 2 conflict updates = %d, want %d (single nextval per conflict row)", maxSeq2, maxSeq1+2)
+	}
+
+	// Verify merged fields preserved idempotently and hidden=true survived implicit update.
+	listed, err := s.ListReadingState(t.Context(), "site-rs", alice, activity.ListReadingStateOptions{Limit: 10})
+	check(t, err)
+	byID := map[string]activity.ReadingState{}
+	for _, it := range listed.Items {
+		byID[it.ContentID] = it
+	}
+	if got := byID[c1.String()]; got.Day != "2026-12-08" || got.VersionID != "v2" || got.Outcome != activity.OutcomeGood || got.Furthest != 7 || got.Position == nil || *got.Position != 5 || got.Hidden {
+		t.Fatalf("c1 idempotent merge mismatch: %+v", got)
+	}
+	if got := byID[c2.String()]; !got.Hidden || got.Outcome != activity.OutcomeGood || got.Furthest != 20 {
+		t.Fatalf("c2 hidden preservation mismatch: %+v", got)
+	}
+
+	// 3. Explicit Hidden=false clears hidden flag cleanly.
+	now = now.Add(time.Minute)
+	check(t, s.ApplyReadingStates(t.Context(), "site-rs", []activity.ReadingStateDelta{
+		{UserID: aliceUUID, ContentID: c2, Hidden: bptr(false)},
+	}))
+	afterUnhide, err := s.ListReadingState(t.Context(), "site-rs", alice, activity.ListReadingStateOptions{ContentIDs: []string{c2.String()}})
+	check(t, err)
+	if len(afterUnhide.Items) != 1 || afterUnhide.Items[0].Hidden {
+		t.Fatalf("expected c2 hidden=false after explicit unhide, got %+v", afterUnhide.Items)
+	}
+}

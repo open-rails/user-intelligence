@@ -872,3 +872,180 @@ func TestStoreDiscoveryBrowseListByIDsFacetInLargeAndCounts(t *testing.T) {
 		t.Fatalf("empty-query SearchLexical = %+v, want newest first", emptyHits)
 	}
 }
+
+func TestSearchNormalizeMatchesSQL(t *testing.T) {
+	ctx := t.Context()
+	st, pool, schema := testStore(t)
+	_ = st
+
+	cases := []string{
+		"",
+		"   \t\n\r  ",
+		"\u200B\u200C\u200D\uFEFF",
+		"Café Noir",
+		"cafe\u200B noir",
+		"Crème Brûlée Pokémon",
+		"  HELLO\t\nWORLD  ",
+		"ＡＢＣ １２３",
+		"ガラスの仮面",
+		"カラスの詩",
+		"がんばる",
+		"かんばる",
+		"進撃の巨人",
+		"별빛 모험",
+		"İstanbul",
+		"naïve façade résumé",
+		"hello\u00A0world\u3000test",
+		"Star+Wars (Episode-1) OR \"New\"",
+	}
+	for _, raw := range cases {
+		var sqlNorm string
+		if err := pool.QueryRow(ctx, `SELECT `+pgx.Identifier{schema}.Sanitize()+`.ui_search_normalize($1)`, raw).Scan(&sqlNorm); err != nil {
+			t.Fatalf("ui_search_normalize(%q): %v", raw, err)
+		}
+		goNorm := normalizeSearchQuery(raw)
+		if goNorm != sqlNorm {
+			t.Errorf("normalizeSearchQuery(%q) = %q, want SQL %q", raw, goNorm, sqlNorm)
+		}
+	}
+}
+
+func TestBrowseFacetsFoldedTotalNoCountAndBrowseItems(t *testing.T) {
+	ctx := t.Context()
+	st, _, _ := testStore(t)
+
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	items := []catalog.Item{
+		{System: "contentkit", Type: "gallery", ID: "b1", Title: "Alpha", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: ptrTime(base.Add(1 * time.Hour)), Active: true},
+		{System: "contentkit", Type: "gallery", ID: "b2", Title: "Beta", Tags: []string{"sci-fi", "noir"}, Language: "en", PublishedAt: ptrTime(base.Add(2 * time.Hour)), Active: true},
+		{System: "contentkit", Type: "video", ID: "b3", Title: "Gamma", Tags: []string{"noir"}, Language: "ja", PublishedAt: ptrTime(base.Add(3 * time.Hour)), Active: true},
+		{System: "contentkit", Type: "gallery", ID: "b4", Title: "Delta", Tags: []string{"romance"}, Language: "en", PublishedAt: ptrTime(base.Add(4 * time.Hour)), Active: true},
+		{System: "contentkit", Type: "gallery", ID: "b5-inactive", Title: "Hidden", Tags: []string{"sci-fi"}, Language: "en", PublishedAt: ptrTime(base.Add(5 * time.Hour)), Active: false},
+	}
+	if err := st.Upsert(ctx, "browse-site", items...); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// 1. Browse with facets computes exact Total + FacetCounts in one materialized CTE scan.
+	br, err := st.Browse(ctx, "browse-site", catalog.BrowseQuery{
+		System:          "contentkit",
+		Sort:            "newest",
+		Limit:           2,
+		Offset:          0,
+		FacetsRequested: []string{"tags", "kind", "language"},
+	})
+	if err != nil {
+		t.Fatalf("Browse with facets: %v", err)
+	}
+	if br.Total != 4 || !br.HasMore || len(br.Items) != 2 || br.Items[0].ID != "b4" || br.Items[1].ID != "b3" {
+		t.Fatalf("Browse with facets unexpected: total=%d hasMore=%v items=%+v", br.Total, br.HasMore, br.Items)
+	}
+	cfTotal, cfFacets, err := st.CountAndFacets(ctx, "browse-site", catalog.BrowseQuery{
+		System:          "contentkit",
+		FacetsRequested: []string{"tags", "kind", "language"},
+	})
+	if err != nil {
+		t.Fatalf("CountAndFacets: %v", err)
+	}
+	if cfTotal != br.Total || len(cfFacets["kind"]) != len(br.FacetCounts["kind"]) || len(cfFacets["tags"]) != len(br.FacetCounts["tags"]) {
+		t.Fatalf("CountAndFacets mismatch vs Browse: cf=(%d,%+v) br=(%d,%+v)", cfTotal, cfFacets, br.Total, br.FacetCounts)
+	}
+
+	// 2. Empty result set with facets returns Total=0 and initialized empty facet slices.
+	emptyBr, err := st.Browse(ctx, "browse-site", catalog.BrowseQuery{
+		System:          "contentkit",
+		Tags:            []string{"nonexistent"},
+		Limit:           10,
+		FacetsRequested: []string{"tags", "kind"},
+	})
+	if err != nil {
+		t.Fatalf("Browse empty with facets: %v", err)
+	}
+	if emptyBr.Total != 0 || emptyBr.HasMore || len(emptyBr.Items) != 0 || emptyBr.FacetCounts["tags"] == nil || len(emptyBr.FacetCounts["tags"]) != 0 {
+		t.Fatalf("empty Browse with facets unexpected: %+v", emptyBr)
+	}
+
+	// 3. NoCount skips COUNT(*) and computes HasMore via LIMIT+1.
+	nc1, err := st.Browse(ctx, "browse-site", catalog.BrowseQuery{
+		System:  "contentkit",
+		Sort:    "newest",
+		Limit:   2,
+		Offset:  0,
+		NoCount: true,
+	})
+	if err != nil {
+		t.Fatalf("Browse NoCount page 1: %v", err)
+	}
+	if nc1.Total != 0 || !nc1.HasMore || len(nc1.Items) != 2 || nc1.Items[0].ID != "b4" || nc1.Items[1].ID != "b3" {
+		t.Fatalf("NoCount page 1 unexpected: %+v", nc1)
+	}
+	nc2, err := st.Browse(ctx, "browse-site", catalog.BrowseQuery{
+		System:  "contentkit",
+		Sort:    "newest",
+		Limit:   2,
+		Offset:  2,
+		NoCount: true,
+	})
+	if err != nil {
+		t.Fatalf("Browse NoCount page 2: %v", err)
+	}
+	if nc2.Total != 0 || nc2.HasMore || len(nc2.Items) != 2 || nc2.Items[0].ID != "b2" || nc2.Items[1].ID != "b1" {
+		t.Fatalf("NoCount page 2 unexpected: %+v", nc2)
+	}
+
+	// 4. BrowseItems returns exact ordered page without COUNT(*).
+	bi, err := st.BrowseItems(ctx, "browse-site", catalog.BrowseQuery{
+		System: "contentkit",
+		Sort:   "title",
+		Limit:  3,
+	})
+	if err != nil {
+		t.Fatalf("BrowseItems: %v", err)
+	}
+	if len(bi) != 3 || bi[0].ID != "b1" || bi[1].ID != "b2" || bi[2].ID != "b4" {
+		t.Fatalf("BrowseItems unexpected: %+v", bi)
+	}
+}
+
+func TestSearchLexicalShortCircuitsAndPreservesFallbackRanking(t *testing.T) {
+	ctx := t.Context()
+	_, pool, _ := testStore(t)
+	if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
+		t.Skipf("pg_trgm unavailable: %v", err)
+	}
+	trgmStore, _, _ := testStore(t)
+	t1 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	if err := trgmStore.Upsert(ctx, "sc-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "exact", Title: "Starlight", PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "prefix1", Title: "Starlight Chronicles", PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "prefix2", Title: "Starlight Express", PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "sub", Title: "UltraStarlight", PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "fuzzy", Title: "Starlght Drift", PublishedAt: &t1, Active: true},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// 1. Limit=2 satisfied by exact + prefix: top-tier short-circuits substring and fuzzy cleanly.
+	top2, err := trgmStore.SearchLexical(ctx, "sc-site", catalog.LexicalSearchQuery{Query: "starlight", Limit: 2})
+	if err != nil {
+		t.Fatalf("SearchLexical limit=2: %v", err)
+	}
+	if len(top2) != 2 || top2[0].Item.ID != "exact" || top2[0].Reason != "exact_title" || top2[1].Reason != "prefix_match" {
+		t.Fatalf("limit=2 unexpected: %+v", top2)
+	}
+
+	// 2. Limit=10 has <10 exact/prefix hits: substring ("UltraStarlight") and fuzzy ("Starlght Drift") both surface in strict tier order.
+	all, err := trgmStore.SearchLexical(ctx, "sc-site", catalog.LexicalSearchQuery{Query: "starlight", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchLexical limit=10: %v", err)
+	}
+	if len(all) != 5 {
+		t.Fatalf("limit=10 got %d hits, want 5: %+v", len(all), all)
+	}
+	if all[0].Item.ID != "exact" || all[3].Item.ID != "sub" || all[3].Reason != "substring_match" || all[4].Item.ID != "fuzzy" || all[4].Reason != "fuzzy_match" {
+		t.Fatalf("limit=10 tier order unexpected: %+v", all)
+	}
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }

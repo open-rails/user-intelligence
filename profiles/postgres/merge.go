@@ -298,14 +298,14 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	proactive_send_times = EXCLUDED.proactive_send_times,
 	updated_at = $19
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$20"),
+RETURNING `+profileSelectCols,
 		scope, tgtUID, traitsJSON,
 		mergedBilling.Status, mergedBilling.PlanKey, mergedBilling.Active, mergedBilling.UpdatedAt,
 		mergedConsent.EmailMarketing, mergedConsent.SMSMarketing, mergedConsent.DiscordDM, mergedConsent.ProactiveOutreach, topicsJSON,
 		mergedConsent.ConsentedAt, mergedConsent.ConsentSource, mergedTZ,
 		mergedLastProactive, len(mergedSendTimes), mergedSendTimes,
-		now, cutoff,
-	))
+		now,
+	), cutoff)
 	if err != nil {
 		return profiles.Profile{}, false, fmt.Errorf("profiles: upsert merged target: %w", err)
 	}

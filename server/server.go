@@ -54,6 +54,17 @@ type ProfileTimezoneStore interface {
 	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
 }
 
+// ProfileUpserter is an optional interface implemented by ProfileStore backends
+// (including *profiles/postgres.Store) that atomically upsert traits, billing,
+// consent, and timezone in a single database round trip.
+type ProfileUpserter interface {
+	Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error)
+}
+
+type userVisitorLinkSetter interface {
+	SetUserVisitorLinkLister(fn func(ctx context.Context, scope, userID string) ([]activity.Link, error))
+}
+
 // BehaviorStore is the persistence interface for /v1/events, /v1/identify,
 // and /v1/profiles/{user_id}/summary routes.
 // *behavior/postgres.Store implements BehaviorStore directly.
@@ -300,6 +311,13 @@ func New(cfg Config) (*Server, error) {
 	if s.activityEvents == nil {
 		if eq, ok := s.activityEraser.(activity.EventQueryStore); ok {
 			s.activityEvents = eq
+		}
+	}
+	if s.intelligence != nil && s.behavior != nil {
+		if setter, ok := s.intelligence.(userVisitorLinkSetter); ok {
+			if byUser, ok := s.behavior.(activity.UserVisitorLinkLister); ok && byUser != nil {
+				setter.SetUserVisitorLinkLister(byUser.ListVisitorLinksByUser)
+			}
 		}
 	}
 	if s.activityForget == nil {
@@ -760,6 +778,21 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request, key
 	}
 	var req upsertProfileRequest
 	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+
+	if upserter, ok := s.profiles.(ProfileUpserter); ok {
+		p, err := upserter.Upsert(r.Context(), key.scope, userID, profiles.UpsertInput{
+			Traits:   req.Traits,
+			Billing:  req.Billing,
+			Consent:  req.Consent,
+			Timezone: req.Timezone,
+		})
+		if err != nil {
+			s.failProfiles(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
 		return
 	}
 
@@ -1321,6 +1354,15 @@ func (s *Server) listVisitorLinks(ctx context.Context, scope string) ([]activity
 	return nil, nil
 }
 
+func (s *Server) listVisitorLinksForUser(ctx context.Context, scope, userID string) ([]activity.Link, error) {
+	if uid := strings.TrimSpace(userID); uid != "" {
+		if byUser, ok := s.behavior.(activity.UserVisitorLinkLister); ok && byUser != nil {
+			return byUser.ListVisitorLinksByUser(ctx, scope, uid)
+		}
+	}
+	return s.listVisitorLinks(ctx, scope)
+}
+
 func (s *Server) handleGetEventSchema(w http.ResponseWriter, r *http.Request, key compiledKey) {
 	if s.eventRegistry == nil {
 		s.handleNotConfigured("event_schema")(w, r, key)
@@ -1448,7 +1490,7 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, key co
 	)
 	if s.activityEvents != nil {
 		var links []activity.Link
-		links, err = s.listVisitorLinks(r.Context(), key.scope)
+		links, err = s.listVisitorLinksForUser(r.Context(), key.scope, opts.UserID)
 		if err != nil {
 			s.failBehavior(w, r, err)
 			return
@@ -1501,7 +1543,7 @@ func (s *Server) handleProfileSummary(w http.ResponseWriter, r *http.Request, ke
 	}
 
 	if s.activityEvents != nil {
-		links, lerr := s.listVisitorLinks(r.Context(), key.scope)
+		links, lerr := s.listVisitorLinksForUser(r.Context(), key.scope, userID)
 		if lerr != nil {
 			s.failBehavior(w, r, lerr)
 			return

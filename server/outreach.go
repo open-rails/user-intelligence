@@ -214,7 +214,7 @@ func (s *Server) handleGetOutreachContext(w http.ResponseWriter, r *http.Request
 	}
 	recentEvents := []behavior.Event{}
 	if s.activityEvents != nil {
-		links, lerr := s.listVisitorLinks(ctx, key.scope)
+		links, lerr := s.listVisitorLinksForUser(ctx, key.scope, uid)
 		if lerr != nil {
 			s.failBehavior(w, r, lerr)
 			return

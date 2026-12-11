@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/user-intelligence/catalog"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -171,6 +172,51 @@ func validateLexicalSearchQuery(q catalog.LexicalSearchQuery) (catalog.LexicalSe
 	return q, nil
 }
 
+// normalizeSearchQuery mirrors the PostgreSQL ui_search_normalize(text) SQL
+// function in Go to eliminate a dedicated normalization round trip per search:
+// strips zero-width characters (U+200B/200C/200D/FEFF), NFKD decomposes,
+// strips Latin combining diacritics U+0300..U+036F (preserving Japanese
+// dakuten U+3099 and handakuten U+309A), NFC recomposes, lowercases, and
+// collapses whitespace runs to single spaces.
+func normalizeSearchQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var stripped strings.Builder
+	stripped.Grow(len(raw))
+	for _, r := range raw {
+		switch r {
+		case '\u200B', '\u200C', '\u200D', '\uFEFF':
+			continue
+		}
+		stripped.WriteRune(r)
+	}
+	nfkd := norm.NFKD.String(stripped.String())
+	var noDiacritics strings.Builder
+	noDiacritics.Grow(len(nfkd))
+	for _, r := range nfkd {
+		if r >= 0x0300 && r <= 0x036F {
+			continue
+		}
+		noDiacritics.WriteRune(r)
+	}
+	nfc := norm.NFC.String(noDiacritics.String())
+	return strings.Join(strings.Fields(strings.ToLower(nfc)), " ")
+}
+
+type lexicalItemKey struct {
+	system string
+	kind   string
+	id     string
+}
+
+type lexicalCandidate struct {
+	item      catalog.Item
+	normTitle string
+	namesText string
+	sig       lexicalSignals
+}
+
 // SearchLexical executes a bounded, read-only, multi-route indexed lexical and
 // fuzzy search over active catalog items in scope, returning candidates with
 // deterministic non-overlapping tier scores.
@@ -184,7 +230,7 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		return nil, err
 	}
 	if q.Query == "" {
-		res, berr := s.Browse(ctx, scope, catalog.BrowseQuery{
+		items, berr := s.BrowseItems(ctx, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
 			Tags:               q.Tags,
@@ -200,8 +246,8 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		if berr != nil {
 			return nil, berr
 		}
-		hits := make([]catalog.LexicalSearchHit, len(res.Items))
-		for i, it := range res.Items {
+		hits := make([]catalog.LexicalSearchHit, len(items))
+		for i, it := range items {
 			hits[i] = catalog.LexicalSearchHit{
 				Item:   it,
 				Score:  1.0,
@@ -209,6 +255,11 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 			}
 		}
 		return hits, nil
+	}
+
+	normQ := normalizeSearchQuery(q.Query)
+	if normQ == "" {
+		return []catalog.LexicalSearchHit{}, nil
 	}
 
 	caps, err := s.loadSearchCapabilities(ctx)
@@ -236,59 +287,46 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		return nil, fmt.Errorf("catalog: set search timeout: %w", err)
 	}
 
-	var normQ string
-	if err := tx.QueryRow(ctx, "SELECT "+s.schema+".ui_search_normalize($1)", q.Query).Scan(&normQ); err != nil {
-		return nil, fmt.Errorf("catalog: normalize search query: %w", err)
-	}
-	if normQ == "" {
-		return []catalog.LexicalSearchHit{}, nil
-	}
-
 	tokens := strings.Fields(normQ)
 	if len(tokens) > catalog.MaxSearchTokens {
 		tokens = tokens[:catalog.MaxSearchTokens]
 	}
 
 	useTrgm := caps.pgtrgmSchema != "" && hasTrgmEligibleToken(tokens)
-	if useTrgm {
-		if _, err := tx.Exec(ctx, "SET LOCAL pg_trgm.strict_word_similarity_threshold = "+trgmStrictWordSimThreshold); err != nil {
-			return nil, fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
-		}
-	}
 
-	args := []any{scope}
-	arg := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
+	baseArgs := []any{scope}
+	baseArg := func(v any) string {
+		baseArgs = append(baseArgs, v)
+		return "$" + strconv.Itoa(len(baseArgs))
 	}
 
 	baseWhere := `scope = $1 AND active = true`
 	if q.System != "" {
-		baseWhere += ` AND system = ` + arg(q.System)
+		baseWhere += ` AND system = ` + baseArg(q.System)
 	}
 	if q.Type != "" {
-		baseWhere += ` AND kind = ` + arg(q.Type)
+		baseWhere += ` AND kind = ` + baseArg(q.Type)
 	}
 	if len(q.Tags) > 0 {
-		baseWhere += ` AND tags @> ` + arg(q.Tags) + `::text[]`
+		baseWhere += ` AND tags @> ` + baseArg(q.Tags) + `::text[]`
 	}
 	if len(q.Creators) > 0 {
-		baseWhere += ` AND creators && ` + arg(q.Creators) + `::text[]`
+		baseWhere += ` AND creators && ` + baseArg(q.Creators) + `::text[]`
 	}
 	if q.Language != "" {
-		baseWhere += ` AND language = ` + arg(q.Language)
+		baseWhere += ` AND language = ` + baseArg(q.Language)
 	}
 	if len(q.AllowedAccessTiers) > 0 {
-		baseWhere += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(q.AllowedAccessTiers) + `::text[])`
+		baseWhere += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + baseArg(q.AllowedAccessTiers) + `::text[])`
 	}
 	if q.Country != "" {
-		baseWhere += ` AND NOT (` + arg(q.Country) + ` = ANY(blocked_countries))`
+		baseWhere += ` AND NOT (` + baseArg(q.Country) + ` = ANY(blocked_countries))`
 	}
 	if len(q.ExcludeIDs) > 0 {
-		baseWhere += ` AND NOT (id = ANY(` + arg(q.ExcludeIDs) + `::text[]))`
+		baseWhere += ` AND NOT (id = ANY(` + baseArg(q.ExcludeIDs) + `::text[]))`
 	}
 	if q.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(q.Filter, arg)
+		filterSQL, ferr := compileFilterSQL(q.Filter, baseArg)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -302,72 +340,14 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 	if perRoute > maxPerRouteCandidates {
 		perRoute = maxPerRouteCandidates
 	}
-	perRouteArg := arg(perRoute)
+	perRouteArg := baseArg(perRoute)
 
-	normQArg := arg(normQ)
-	prefixArg := arg(escapeLikePattern(normQ) + "%")
-	containsArg := arg("%" + escapeLikePattern(normQ) + "%")
-
-	var routes []string
-
-	// Route 1: Exact normalized term match (GIN on search_terms).
-	routes = append(routes, `(SELECT system, kind, id, 1::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
-		` WHERE `+baseWhere+` AND search_terms @> ARRAY[`+normQArg+`::text]`+
-		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-
-	// Route 2: Normalized title prefix match (B-tree text_pattern_ops on norm_title).
-	routes = append(routes, `(SELECT system, kind, id, 2::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
-		` WHERE `+baseWhere+` AND norm_title LIKE `+prefixArg+` ESCAPE E'\\'`+
-		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-
-	// Route 4 (optional): PGroonga prefix/term search on search_terms.
-	// When pgroonga_condition() and the search_terms index both exist, pass the
-	// schema-qualified index_name explicitly (omitting schema_name to avoid an
-	// upstream PGroonga 4.1.0 sequential-search bug where GRN_TEXT_SET overwrites
-	// schemaName before indexName) so PGroonga applies NormalizerNFKC150
-	// ("unify_kana", true) even when PostgreSQL chooses a sequential scan.
-	if caps.pgroongaSchema != "" {
-		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
-			pgQArg := arg(pgQ)
-			pgExpr := pgQArg
-			if caps.pgroongaUseCondition {
-				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, index_name => ` + arg(s.schema+`.catalog_items_search_terms_pgroonga_idx`) + `)`
-			}
-			routes = append(routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
-				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+
-				` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+	candidates := make(map[lexicalItemKey]*lexicalCandidate)
+	runRoutes := func(routes []string, args []any) error {
+		if len(routes) == 0 {
+			return nil
 		}
-	}
-
-	// Route 3: Substring match (PGroonga body_text, CJK body_text, >=3-rune body_text, or short non-CJK names_text).
-	subCol := "names_text"
-	if caps.pgroongaSchema != "" || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
-		subCol = "body_text"
-	}
-	routes = append(routes, `(SELECT system, kind, id, 3::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
-		` WHERE `+baseWhere+` AND `+subCol+` LIKE `+containsArg+` ESCAPE E'\\'`+
-		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-
-	// Route 5: Weighted FTS (GIN on search_weighted_tsv).
-	if prefixTSQ := buildASCIIPrefixTSQuery(tokens); prefixTSQ != "" {
-		tsqArg := arg(prefixTSQ)
-		routes = append(routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, to_tsquery('simple', `+tsqArg+`))::double precision AS raw_score FROM `+s.items+
-			` WHERE `+baseWhere+` AND search_weighted_tsv @@ to_tsquery('simple', `+tsqArg+`)`+
-			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-	} else {
-		routes = append(routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, websearch_to_tsquery('simple', `+normQArg+`))::double precision AS raw_score FROM `+s.items+
-			` WHERE `+baseWhere+` AND search_weighted_tsv @@ websearch_to_tsquery('simple', `+normQArg+`)`+
-			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-	}
-
-	// Route 6 (optional): Typo-safe fuzzy match via pg_trgm strict_word_similarity.
-	if useTrgm {
-		routes = append(routes, `(SELECT system, kind, id, 6::int AS route, `+caps.pgtrgmSchema+`.strict_word_similarity(`+normQArg+`, body_text)::double precision AS raw_score FROM `+s.items+
-			` WHERE `+baseWhere+` AND `+normQArg+` OPERATOR(`+caps.pgtrgmSchema+`.<<%) body_text`+
-			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
-	}
-
-	fullSQL := `WITH matched AS (` + strings.Join(routes, ` UNION ALL `) + `),
+		fullSQL := `WITH matched AS (` + strings.Join(routes, ` UNION ALL `) + `),
 agg AS (
 	SELECT
 		system,
@@ -391,79 +371,216 @@ FROM agg a
 JOIN ` + s.items + ` c
   ON c.scope = $1 AND c.system = a.system AND c.kind = a.kind AND c.id = a.id`
 
-	rows, err := tx.Query(ctx, fullSQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: lexical search: %w", err)
+		rows, err := tx.Query(ctx, fullSQL, args...)
+		if err != nil {
+			return fmt.Errorf("catalog: lexical search: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				normTitle   string
+				namesText   string
+				hitExact    bool
+				hitPrefix   bool
+				hitSub      bool
+				hitPGroonga bool
+				pgroongaRaw float64
+				hitFTS      bool
+				ftsRaw      float64
+				hitTrgm     bool
+				trgmRaw     float64
+			)
+			it, err := scanItemWithExtra(rows,
+				&normTitle,
+				&namesText,
+				&hitExact,
+				&hitPrefix,
+				&hitSub,
+				&hitPGroonga,
+				&pgroongaRaw,
+				&hitFTS,
+				&ftsRaw,
+				&hitTrgm,
+				&trgmRaw,
+			)
+			if err != nil {
+				return fmt.Errorf("catalog: scan search hit: %w", err)
+			}
+			k := lexicalItemKey{system: it.System, kind: it.Type, id: it.ID}
+			if existing, ok := candidates[k]; ok {
+				existing.sig.hitExact = existing.sig.hitExact || hitExact
+				existing.sig.hitPrefix = existing.sig.hitPrefix || hitPrefix
+				existing.sig.hitSub = existing.sig.hitSub || hitSub
+				existing.sig.hitPGroonga = existing.sig.hitPGroonga || hitPGroonga
+				if pgroongaRaw > existing.sig.pgroongaRaw {
+					existing.sig.pgroongaRaw = pgroongaRaw
+				}
+				existing.sig.hitFTS = existing.sig.hitFTS || hitFTS
+				if ftsRaw > existing.sig.ftsRaw {
+					existing.sig.ftsRaw = ftsRaw
+				}
+				existing.sig.hitTrgm = existing.sig.hitTrgm || hitTrgm
+				if trgmRaw > existing.sig.trgmRaw {
+					existing.sig.trgmRaw = trgmRaw
+				}
+				continue
+			}
+			candidates[k] = &lexicalCandidate{
+				item:      it,
+				normTitle: normTitle,
+				namesText: namesText,
+				sig: lexicalSignals{
+					hitExact:    hitExact,
+					hitPrefix:   hitPrefix,
+					hitSub:      hitSub,
+					hitPGroonga: hitPGroonga,
+					pgroongaRaw: pgroongaRaw,
+					hitFTS:      hitFTS,
+					ftsRaw:      ftsRaw,
+					hitTrgm:     hitTrgm,
+					trgmRaw:     trgmRaw,
+				},
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("catalog: iterate search hits: %w", err)
+		}
+		return nil
 	}
-	defer rows.Close()
+
+	// Phase 1: Fast indexed routes only (GIN search_terms, B-tree norm_title
+	// prefix, optional PGroonga search_terms, GIN search_weighted_tsv).
+	p1Args := append([]any(nil), baseArgs...)
+	p1Arg := func(v any) string {
+		p1Args = append(p1Args, v)
+		return "$" + strconv.Itoa(len(p1Args))
+	}
+	normQArg := p1Arg(normQ)
+	prefixArg := p1Arg(escapeLikePattern(normQ) + "%")
+
+	var p1Routes []string
+
+	// Route 1: Exact normalized term match (GIN on search_terms).
+	p1Routes = append(p1Routes, `(SELECT system, kind, id, 1::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
+		` WHERE `+baseWhere+` AND search_terms @> ARRAY[`+normQArg+`::text]`+
+		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+
+	// Route 2: Normalized title prefix match (B-tree text_pattern_ops on norm_title).
+	p1Routes = append(p1Routes, `(SELECT system, kind, id, 2::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
+		` WHERE `+baseWhere+` AND norm_title LIKE `+prefixArg+` ESCAPE E'\\'`+
+		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+
+	// Route 4 (optional): PGroonga prefix/term search on search_terms.
+	// When pgroonga_condition() and the search_terms index both exist, pass the
+	// schema-qualified index_name explicitly (omitting schema_name to avoid an
+	// upstream PGroonga 4.1.0 sequential-search bug where GRN_TEXT_SET overwrites
+	// schemaName before indexName) so PGroonga applies NormalizerNFKC150
+	// ("unify_kana", true) even when PostgreSQL chooses a sequential scan.
+	if caps.pgroongaSchema != "" {
+		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
+			pgQArg := p1Arg(pgQ)
+			pgExpr := pgQArg
+			if caps.pgroongaUseCondition {
+				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, index_name => ` + p1Arg(s.schema+`.catalog_items_search_terms_pgroonga_idx`) + `)`
+			}
+			p1Routes = append(p1Routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
+				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+
+				` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+		}
+	}
+
+	// Route 5: Weighted FTS (GIN on search_weighted_tsv).
+	if prefixTSQ := buildASCIIPrefixTSQuery(tokens); prefixTSQ != "" {
+		tsqArg := p1Arg(prefixTSQ)
+		p1Routes = append(p1Routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, to_tsquery('simple', `+tsqArg+`))::double precision AS raw_score FROM `+s.items+
+			` WHERE `+baseWhere+` AND search_weighted_tsv @@ to_tsquery('simple', `+tsqArg+`)`+
+			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+	} else {
+		p1Routes = append(p1Routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, websearch_to_tsquery('simple', `+normQArg+`))::double precision AS raw_score FROM `+s.items+
+			` WHERE `+baseWhere+` AND search_weighted_tsv @@ websearch_to_tsquery('simple', `+normQArg+`)`+
+			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
+	}
+
+	if err := runRoutes(p1Routes, p1Args); err != nil {
+		return nil, err
+	}
 
 	preferredLang := q.PreferredLanguage
 	if preferredLang == "" {
 		preferredLang = q.Language
 	}
 
-	var hits []catalog.LexicalSearchHit
-	for rows.Next() {
-		var (
-			normTitle   string
-			namesText   string
-			hitExact    bool
-			hitPrefix   bool
-			hitSub      bool
-			hitPGroonga bool
-			pgroongaRaw float64
-			hitFTS      bool
-			ftsRaw      float64
-			hitTrgm     bool
-			trgmRaw     float64
-		)
-		it, err := scanItemWithExtra(rows,
-			&normTitle,
-			&namesText,
-			&hitExact,
-			&hitPrefix,
-			&hitSub,
-			&hitPGroonga,
-			&pgroongaRaw,
-			&hitFTS,
-			&ftsRaw,
-			&hitTrgm,
-			&trgmRaw,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan search hit: %w", err)
+	// Short-circuit expensive substring (LIKE '%...%') and fuzzy (pg_trgm <<%)
+	// fallbacks when Phase 1 already satisfied Limit with higher-tier hits:
+	//   - Exact title/alias and prefix hits (score >= 0.84) strictly outrank
+	//     both substring_match (<= 0.815) and fuzzy_match (<= 0.495).
+	//   - When PGroonga is installed, Route 4 (TokenBigram on search_terms)
+	//     already covers title/alias substrings in Phase 1, so >= Limit Phase 1
+	//     hits eliminate both Route 3 and Route 6.
+	topTierCount := 0
+	for _, cand := range candidates {
+		score, _ := scoreLexicalCandidate(normQ, tokens, cand.normTitle, cand.namesText, cand.sig, preferredLang, cand.item.Language)
+		if score >= 0.84 {
+			topTierCount++
 		}
+	}
 
+	needSub := topTierCount < q.Limit && (caps.pgroongaSchema == "" || len(candidates) < q.Limit)
+	if needSub {
+		// Phase 2a: Substring match (PGroonga body_text, CJK body_text, >=3-rune body_text, or short non-CJK names_text).
+		p2Args := append([]any(nil), baseArgs...)
+		containsArg := "$" + strconv.Itoa(len(p2Args)+1)
+		p2Args = append(p2Args, "%"+escapeLikePattern(normQ)+"%")
+		subCol := "names_text"
+		if caps.pgroongaSchema != "" || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
+			subCol = "body_text"
+		}
+		subRoute := `(SELECT system, kind, id, 3::int AS route, 1.0::double precision AS raw_score FROM ` + s.items +
+			` WHERE ` + baseWhere + ` AND ` + subCol + ` LIKE ` + containsArg + ` ESCAPE E'\\'` +
+			` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT ` + perRouteArg + `)`
+		if err := runRoutes([]string{subRoute}, p2Args); err != nil {
+			return nil, err
+		}
+	}
+
+	// Phase 2b: Typo-safe fuzzy match via pg_trgm strict_word_similarity.
+	// Fuzzy hits score <= 0.495 and can never outrank any Phase 1/2a hit (>= 0.55),
+	// so skip both SET LOCAL and the pg_trgm scan once we already have Limit hits.
+	if useTrgm && len(candidates) < q.Limit {
+		if _, err := tx.Exec(ctx, "SET LOCAL pg_trgm.strict_word_similarity_threshold = "+trgmStrictWordSimThreshold); err != nil {
+			return nil, fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
+		}
+		trgmArgs := append([]any(nil), baseArgs...)
+		trgmNormArg := "$" + strconv.Itoa(len(trgmArgs)+1)
+		trgmArgs = append(trgmArgs, normQ)
+		trgmRoute := `(SELECT system, kind, id, 6::int AS route, ` + caps.pgtrgmSchema + `.strict_word_similarity(` + trgmNormArg + `, body_text)::double precision AS raw_score FROM ` + s.items +
+			` WHERE ` + baseWhere + ` AND ` + trgmNormArg + ` OPERATOR(` + caps.pgtrgmSchema + `.<<%) body_text` +
+			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT ` + perRouteArg + `)`
+		if err := runRoutes([]string{trgmRoute}, trgmArgs); err != nil {
+			return nil, err
+		}
+	}
+
+	hits := make([]catalog.LexicalSearchHit, 0, len(candidates))
+	for _, cand := range candidates {
 		score, reason := scoreLexicalCandidate(
 			normQ,
 			tokens,
-			normTitle,
-			namesText,
-			lexicalSignals{
-				hitExact:    hitExact,
-				hitPrefix:   hitPrefix,
-				hitSub:      hitSub,
-				hitPGroonga: hitPGroonga,
-				pgroongaRaw: pgroongaRaw,
-				hitFTS:      hitFTS,
-				ftsRaw:      ftsRaw,
-				hitTrgm:     hitTrgm,
-				trgmRaw:     trgmRaw,
-			},
+			cand.normTitle,
+			cand.namesText,
+			cand.sig,
 			preferredLang,
-			it.Language,
+			cand.item.Language,
 		)
 		if score <= 0 {
 			continue
 		}
 		hits = append(hits, catalog.LexicalSearchHit{
-			Item:   it,
+			Item:   cand.item,
 			Score:  roundLexicalScore(score),
 			Reason: reason,
 		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate search hits: %w", err)
 	}
 
 	sort.Slice(hits, func(i, j int) bool {

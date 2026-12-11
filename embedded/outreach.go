@@ -235,7 +235,7 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 	}
 	recentEvents := []behavior.Event{}
 	if b.engine.activityEvents != nil {
-		links, lerr := b.listVisitorLinks(ctx)
+		links, lerr := b.listVisitorLinksForUser(ctx, uid)
 		if lerr != nil {
 			return client.OutreachContext{}, lerr
 		}

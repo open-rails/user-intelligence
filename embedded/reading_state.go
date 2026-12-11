@@ -181,7 +181,7 @@ func (b *scopedBackend) resolveUserSubjects(ctx context.Context, userID string) 
 		return nil, nil
 	}
 	subjects := []uuid.UUID{acct}
-	links, err := b.listVisitorLinks(ctx)
+	links, err := b.listVisitorLinksForUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}

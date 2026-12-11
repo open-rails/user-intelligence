@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -87,29 +88,107 @@ func truncateUTF8(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:end])
 }
 
-// ApplyReadingStates upserts collapsed reading_state deltas in a single
-// batched PostgreSQL transaction. When a delta arrives for a previously
-// soft-deleted row (deleted_at IS NOT NULL), it resurrects cleanly with fresh
-// outcome/furthest/position/hidden/day/version_id rather than inheriting stale
-// deleted progress; otherwise it merges earliest day, latest last_seen, max
-// outcome/furthest, latest position/version_id, explicit hidden toggle, and
-// bumps change_seq.
-func (s *Store) ApplyReadingStates(ctx context.Context, scope string, deltas []activity.ReadingStateDelta) error {
-	scope, err := behavior.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	if len(deltas) == 0 {
-		return nil
-	}
+type readingStateKey struct {
+	userID    uuid.UUID
+	contentID uuid.UUID
+}
 
-	now := s.now().UTC().Truncate(time.Microsecond)
+// collapseReadingStateDeltas deduplicates deltas sharing (user_id, content_id)
+// in arrival order so a set-based INSERT ... ON CONFLICT DO UPDATE never hits
+// PostgreSQL error 21000 ("cannot affect row a second time").
+func collapseReadingStateDeltas(deltas []activity.ReadingStateDelta) []activity.ReadingStateDelta {
+	idxByKey := make(map[readingStateKey]int, len(deltas))
+	out := make([]activity.ReadingStateDelta, 0, len(deltas))
+	for _, d := range deltas {
+		if d.UserID == uuid.Nil || d.ContentID == uuid.Nil {
+			continue
+		}
+		k := readingStateKey{userID: d.UserID, contentID: d.ContentID}
+		if idx, dup := idxByKey[k]; dup {
+			cur := &out[idx]
+			if kind := truncateUTF8(d.ContentKind, activity.MaxContentKindBytes); kind != "" {
+				cur.ContentKind = kind
+			}
+			if vid := truncateUTF8(d.VersionID, activity.MaxVersionIDBytes); vid != "" {
+				cur.VersionID = vid
+			}
+			if !d.Day.IsZero() && (cur.Day.IsZero() || d.Day.Before(cur.Day)) {
+				cur.Day = d.Day
+			}
+			if !d.LastSeen.IsZero() && (cur.LastSeen.IsZero() || d.LastSeen.After(cur.LastSeen)) {
+				cur.LastSeen = d.LastSeen
+			}
+			if d.Outcome > cur.Outcome {
+				cur.Outcome = d.Outcome
+			}
+			if d.Furthest > cur.Furthest {
+				cur.Furthest = d.Furthest
+			}
+			if d.Position != nil {
+				v := *d.Position
+				cur.Position = &v
+			}
+			if d.Hidden != nil {
+				v := *d.Hidden
+				cur.Hidden = &v
+			}
+			continue
+		}
+		cp := d
+		cp.ContentKind = truncateUTF8(d.ContentKind, activity.MaxContentKindBytes)
+		cp.VersionID = truncateUTF8(d.VersionID, activity.MaxVersionIDBytes)
+		if d.Position != nil {
+			v := *d.Position
+			cp.Position = &v
+		}
+		if d.Hidden != nil {
+			v := *d.Hidden
+			cp.Hidden = &v
+		}
+		idxByKey[k] = len(out)
+		out = append(out, cp)
+	}
+	return out
+}
+
+func sortReadingStateDeltas(deltas []activity.ReadingStateDelta) {
+	sort.Slice(deltas, func(i, j int) bool {
+		ui, uj := deltas[i].UserID.String(), deltas[j].UserID.String()
+		if ui != uj {
+			return ui < uj
+		}
+		return deltas[i].ContentID.String() < deltas[j].ContentID.String()
+	})
+}
+
+func (s *Store) buildReadingStateUnnestSQL(explicitHidden bool) string {
 	nextSeq := s.readingStateNextSeqExpr()
-	upsertSQL := `INSERT INTO ` + s.readingState + ` AS r (
+	var (
+		hiddenSelect string
+		unnestArgs   string
+		unnestCols   string
+		nowParam     string
+		hiddenUpdate string
+	)
+	if explicitHidden {
+		hiddenSelect = `u.hidden`
+		unnestArgs = `$2::uuid[],$3::text[],$4::text[],$5::text[],$6::text[]::date[],$7::timestamptz[],$8::smallint[],$9::integer[],$10::integer[],$11::boolean[]`
+		unnestCols = `user_id,content_id,content_kind,version_id,day,last_seen,outcome,furthest,position,hidden`
+		nowParam = `$12::timestamptz`
+		hiddenUpdate = `EXCLUDED.hidden`
+	} else {
+		hiddenSelect = `false`
+		unnestArgs = `$2::uuid[],$3::text[],$4::text[],$5::text[],$6::text[]::date[],$7::timestamptz[],$8::smallint[],$9::integer[],$10::integer[]`
+		unnestCols = `user_id,content_id,content_kind,version_id,day,last_seen,outcome,furthest,position`
+		nowParam = `$11::timestamptz`
+		hiddenUpdate = `CASE WHEN r.deleted_at IS NOT NULL THEN false ELSE r.hidden END`
+	}
+	return `INSERT INTO ` + s.readingState + ` AS r (
 	scope,user_id,content_id,content_kind,version_id,day,last_seen,outcome,furthest,position,hidden,deleted_at,updated_at,change_seq
-) VALUES (
-	$1,$2::uuid,$3,$4,$5,$6::date,$7::timestamptz,$8::smallint,$9::integer,$10::integer,COALESCE($11::boolean, false),NULL,$12::timestamptz,` + nextSeq + `
 )
+SELECT
+	$1,u.user_id,u.content_id,u.content_kind,u.version_id,u.day,u.last_seen,u.outcome,u.furthest,u.position,` + hiddenSelect + `,NULL,` + nowParam + `,` + nextSeq + `
+FROM unnest(` + unnestArgs + `) AS u(` + unnestCols + `)
 ON CONFLICT (scope, user_id, content_id) DO UPDATE SET
 	deleted_at = NULL,
 	content_kind = CASE
@@ -147,66 +226,110 @@ ON CONFLICT (scope, user_id, content_id) DO UPDATE SET
 		WHEN EXCLUDED.position IS NOT NULL THEN EXCLUDED.position
 		ELSE r.position
 	END,
-	hidden = CASE
-		WHEN $11::boolean IS NOT NULL THEN $11::boolean
-		WHEN r.deleted_at IS NOT NULL THEN false
-		ELSE r.hidden
-	END,
+	hidden = ` + hiddenUpdate + `,
 	updated_at = EXCLUDED.updated_at,
-	change_seq = ` + nextSeq
+	change_seq = EXCLUDED.change_seq`
+}
+
+func readingStateUnnestArgs(scope string, deltas []activity.ReadingStateDelta, explicitHidden bool, now time.Time) []any {
+	n := len(deltas)
+	userIDs := make([]string, n)
+	contentIDs := make([]string, n)
+	contentKinds := make([]string, n)
+	versionIDs := make([]string, n)
+	days := make([]*string, n)
+	lastSeens := make([]*time.Time, n)
+	outcomes := make([]int16, n)
+	furthests := make([]int32, n)
+	positions := make([]*int32, n)
+	var hiddens []bool
+	if explicitHidden {
+		hiddens = make([]bool, n)
+	}
+	for i, d := range deltas {
+		userIDs[i] = d.UserID.String()
+		contentIDs[i] = d.ContentID.String()
+		contentKinds[i] = d.ContentKind
+		versionIDs[i] = d.VersionID
+		if !d.Day.IsZero() {
+			dayStr := d.Day.UTC().Format(time.DateOnly)
+			days[i] = &dayStr
+		}
+		if !d.LastSeen.IsZero() {
+			ts := d.LastSeen.UTC().Truncate(time.Microsecond)
+			lastSeens[i] = &ts
+		}
+		outcomes[i] = d.Outcome
+		furthests[i] = clampInt32(d.Furthest)
+		if d.Position != nil {
+			p := clampInt32(*d.Position)
+			positions[i] = &p
+		}
+		if explicitHidden {
+			hiddens[i] = *d.Hidden
+		}
+	}
+	if explicitHidden {
+		return []any{scope, userIDs, contentIDs, contentKinds, versionIDs, days, lastSeens, outcomes, furthests, positions, hiddens, now}
+	}
+	return []any{scope, userIDs, contentIDs, contentKinds, versionIDs, days, lastSeens, outcomes, furthests, positions, now}
+}
+
+// ApplyReadingStates upserts collapsed reading_state deltas using set-based
+// INSERT ... SELECT FROM unnest(...) ON CONFLICT DO UPDATE (single nextval per
+// row). When a delta arrives for a previously soft-deleted row (deleted_at IS
+// NOT NULL), it resurrects cleanly with fresh outcome/furthest/position/hidden/
+// day/version_id rather than inheriting stale deleted progress; otherwise it
+// merges earliest day, latest last_seen, max outcome/furthest, latest
+// position/version_id, explicit hidden toggle, and bumps change_seq.
+func (s *Store) ApplyReadingStates(ctx context.Context, scope string, deltas []activity.ReadingStateDelta) error {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	if len(deltas) == 0 {
+		return nil
+	}
+
+	collapsed := collapseReadingStateDeltas(deltas)
+	if len(collapsed) == 0 {
+		return nil
+	}
+
+	var implicit, explicit []activity.ReadingStateDelta
+	for _, d := range collapsed {
+		if d.Hidden != nil {
+			explicit = append(explicit, d)
+		} else {
+			implicit = append(implicit, d)
+		}
+	}
+	sortReadingStateDeltas(implicit)
+	sortReadingStateDeltas(explicit)
+
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	// Fast path: 100% implicit (progress/open) or 100% explicit (hide/unhide)
+	// executes as a single auto-committed set-based SQL statement.
+	if len(implicit) > 0 && len(explicit) == 0 {
+		if _, err := s.pool.Exec(ctx, s.buildReadingStateUnnestSQL(false), readingStateUnnestArgs(scope, implicit, false, now)...); err != nil {
+			return fmt.Errorf("behavior: apply reading state: %w", err)
+		}
+		return nil
+	}
+	if len(explicit) > 0 && len(implicit) == 0 {
+		if _, err := s.pool.Exec(ctx, s.buildReadingStateUnnestSQL(true), readingStateUnnestArgs(scope, explicit, true, now)...); err != nil {
+			return fmt.Errorf("behavior: apply reading state: %w", err)
+		}
+		return nil
+	}
 
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		batch := &pgx.Batch{}
-		queued := 0
-		for _, d := range deltas {
-			if d.UserID == uuid.Nil || d.ContentID == uuid.Nil {
-				continue
-			}
-			var dayArg any
-			if !d.Day.IsZero() {
-				dayArg = d.Day.UTC().Format(time.DateOnly)
-			}
-			var lastSeenArg any
-			if !d.LastSeen.IsZero() {
-				lastSeenArg = d.LastSeen.UTC().Truncate(time.Microsecond)
-			}
-			var posArg any
-			if d.Position != nil {
-				posArg = clampInt32(*d.Position)
-			}
-			var hiddenArg any
-			if d.Hidden != nil {
-				hiddenArg = *d.Hidden
-			}
-			batch.Queue(
-				upsertSQL,
-				scope,
-				d.UserID.String(),
-				d.ContentID.String(),
-				truncateUTF8(d.ContentKind, activity.MaxContentKindBytes),
-				truncateUTF8(d.VersionID, activity.MaxVersionIDBytes),
-				dayArg,
-				lastSeenArg,
-				d.Outcome,
-				clampInt32(d.Furthest),
-				posArg,
-				hiddenArg,
-				now,
-			)
-			queued++
+		if _, err := tx.Exec(ctx, s.buildReadingStateUnnestSQL(false), readingStateUnnestArgs(scope, implicit, false, now)...); err != nil {
+			return fmt.Errorf("behavior: apply reading state: %w", err)
 		}
-		if queued == 0 {
-			return nil
-		}
-		br := tx.SendBatch(ctx, batch)
-		for i := 0; i < queued; i++ {
-			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
-				return fmt.Errorf("behavior: apply reading state %d: %w", i, err)
-			}
-		}
-		if err := br.Close(); err != nil {
-			return fmt.Errorf("behavior: close reading state batch: %w", err)
+		if _, err := tx.Exec(ctx, s.buildReadingStateUnnestSQL(true), readingStateUnnestArgs(scope, explicit, true, now)...); err != nil {
+			return fmt.Errorf("behavior: apply reading state (explicit hidden): %w", err)
 		}
 		return nil
 	})

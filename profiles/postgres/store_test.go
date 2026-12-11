@@ -258,3 +258,88 @@ func TestEraseUserTxClearsAndFencesFutureWrites(t *testing.T) {
 		t.Fatalf("nil tx: got %v, want ErrInvalid", err)
 	}
 }
+
+func TestStoreUpsertSingleStatementAtomicity(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	consentHookCalls := 0
+	s, err := New(pool, Config{
+		Schema: schema,
+		Now:    func() time.Time { return now },
+		OnConsentTx: func(_ context.Context, _ pgx.Tx, scope, userID string, c profiles.Consent) error {
+			consentHookCalls++
+			if scope != "tenant-u" || userID != alice || !c.EmailMarketing {
+				t.Errorf("unexpected OnConsentTx args: scope=%q user=%q consent=%+v", scope, userID, c)
+			}
+			return nil
+		},
+	})
+	check(t, err)
+
+	tz := "America/New_York"
+	p, err := s.Upsert(t.Context(), "tenant-u", alice, profiles.UpsertInput{
+		Traits: map[string]any{"locale": "en", "tier": "pro"},
+		Billing: &profiles.Billing{
+			Status:  "active",
+			PlanKey: "pro_annual",
+			Active:  true,
+		},
+		Consent: &profiles.Consent{
+			EmailMarketing:    true,
+			ProactiveOutreach: true,
+			Topics:            map[string]bool{"digest": true},
+			ConsentSource:     "signup",
+		},
+		Timezone: &tz,
+	})
+	check(t, err)
+	if consentHookCalls != 1 {
+		t.Fatalf("OnConsentTx calls = %d, want 1", consentHookCalls)
+	}
+	if p.Traits["locale"] != "en" || p.Traits["tier"] != "pro" ||
+		!p.Billing.Active || p.Billing.PlanKey != "pro_annual" ||
+		!p.Consent.EmailMarketing || !p.Consent.ProactiveOutreach || !p.Consent.Topics["digest"] ||
+		p.Timezone != "America/New_York" {
+		t.Fatalf("Upsert full profile mismatch: %+v", p)
+	}
+
+	// Partial Upsert (billing only) preserves existing traits, consent, and timezone without firing OnConsentTx.
+	p2, err := s.Upsert(t.Context(), "tenant-u", alice, profiles.UpsertInput{
+		Billing: &profiles.Billing{Status: "past_due", PlanKey: "pro_annual", Active: false},
+	})
+	check(t, err)
+	if consentHookCalls != 1 {
+		t.Fatalf("partial Upsert without consent unexpectedly fired OnConsentTx (%d)", consentHookCalls)
+	}
+	if p2.Billing.Status != "past_due" || p2.Billing.Active || p2.Traits["locale"] != "en" || !p2.Consent.EmailMarketing || p2.Timezone != "America/New_York" {
+		t.Fatalf("partial Upsert lost untouched fields: %+v", p2)
+	}
+
+	// Oversized merged traits rolls back the entire combined upsert atomically (billing stays past_due).
+	huge := strings.Repeat("x", profiles.MaxTraitsBytes-64)
+	_, err = s.Upsert(t.Context(), "tenant-u", alice, profiles.UpsertInput{
+		Traits: map[string]any{"big1": huge[:4000], "big2": huge[4000:], "big3": strings.Repeat("y", 200)},
+		Billing: &profiles.Billing{
+			Status: "should_rollback",
+			Active: true,
+		},
+	})
+	if !errors.Is(err, profiles.ErrInvalid) {
+		t.Fatalf("oversized Upsert got %v, want ErrInvalid", err)
+	}
+	afterRollback, err := s.Get(t.Context(), "tenant-u", alice)
+	check(t, err)
+	if afterRollback.Billing.Status != "past_due" || afterRollback.Billing.Active {
+		t.Fatalf("oversized Upsert did not roll back billing: %+v", afterRollback.Billing)
+	}
+
+	// Erased user rejects Upsert with ErrErased.
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseUserTx(t.Context(), tx, "tenant-u", alice)
+	}))
+	if _, err := s.Upsert(t.Context(), "tenant-u", alice, profiles.UpsertInput{
+		Traits: map[string]any{"a": 1},
+	}); !errors.Is(err, profiles.ErrErased) {
+		t.Fatalf("Upsert after erase got %v, want ErrErased", err)
+	}
+}

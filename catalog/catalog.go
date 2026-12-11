@@ -222,12 +222,17 @@ type BrowseQuery struct {
 	Limit              int
 	Offset             int
 	FacetsRequested    []string
+	// NoCount skips the exact filtered COUNT(*) scan when callers only need the
+	// requested page and HasMore (fetched via LIMIT+1). When NoCount is true and
+	// FacetsRequested is empty, Total is left 0.
+	NoCount bool
 }
 
 // BrowseResult is the response from DiscoveryStore.Browse.
 type BrowseResult struct {
 	Items       []Item
 	Total       int
+	HasMore     bool
 	FacetCounts map[string][]FacetCount
 }
 

@@ -48,6 +48,17 @@ func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.Profil
 	if err != nil {
 		return profiles.Profile{}, err
 	}
+	if upserter, ok := b.engine.profiles.(ProfileUpserter); ok {
+		in := profiles.UpsertInput{
+			Traits:  profile.Traits,
+			Billing: profile.Billing,
+			Consent: profile.Consent,
+		}
+		if tz := strings.TrimSpace(profile.Timezone); tz != "" {
+			in.Timezone = &tz
+		}
+		return upserter.Upsert(ctx, b.scope, userID, in)
+	}
 	var p profiles.Profile
 	if profile.Traits != nil || (profile.Billing == nil && profile.Consent == nil && strings.TrimSpace(profile.Timezone) == "") {
 		p, err = b.engine.profiles.UpsertTraits(ctx, b.scope, userID, profile.Traits)
@@ -174,6 +185,15 @@ func (b *scopedBackend) listVisitorLinks(ctx context.Context) ([]activity.Link, 
 		return lister.ListVisitorLinks(ctx, b.scope, time.Time{})
 	}
 	return nil, nil
+}
+
+func (b *scopedBackend) listVisitorLinksForUser(ctx context.Context, userID string) ([]activity.Link, error) {
+	if uid := strings.TrimSpace(userID); uid != "" {
+		if byUser, ok := b.engine.behavior.(activity.UserVisitorLinkLister); ok && byUser != nil {
+			return byUser.ListVisitorLinksByUser(ctx, b.scope, uid)
+		}
+	}
+	return b.listVisitorLinks(ctx)
 }
 
 func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (client.EventBatchResult, error) {
@@ -322,7 +342,7 @@ func (b *scopedBackend) Identify(ctx context.Context, anonymousID, userID string
 
 func (b *scopedBackend) ListEvents(ctx context.Context, opts behavior.ListEventsOptions) (behavior.EventPage, error) {
 	if b.engine.activityEvents != nil {
-		links, err := b.listVisitorLinks(ctx)
+		links, err := b.listVisitorLinksForUser(ctx, opts.UserID)
 		if err != nil {
 			return behavior.EventPage{Items: []behavior.Event{}}, err
 		}
@@ -387,7 +407,7 @@ func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts 
 	system := strings.TrimSpace(opts.SubjectSystem)
 
 	if b.engine.activityEvents != nil {
-		links, err := b.listVisitorLinks(ctx)
+		links, err := b.listVisitorLinksForUser(ctx, uid)
 		if err != nil {
 			return behavior.UserSummary{}, err
 		}

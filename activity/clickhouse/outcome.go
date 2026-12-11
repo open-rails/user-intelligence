@@ -29,13 +29,22 @@ const zeroUUID = "toUUID('00000000-0000-0000-0000-000000000000')"
 // independently via separate argMaxIf states and resolves priority cleanly:
 // hidden > favorite > dislike > like.
 func (st *Store) outcomeSQL(bySite bool, where string) string {
-	return st.outcomeSQLWithExprs(bySite, where, "?", "?", "?", "?", "?")
+	return st.outcomeSQLWithExprs(bySite, false, where, "?", "?", "?", "?", "?")
 }
 
-func (st *Store) outcomeSQLWithExprs(bySite bool, where, secondTimeExpr, pageTimeExpr, completeFracExpr, bounceActiveExpr, goodFracExpr string) string {
+func (st *Store) outcomeSQLWithExprs(bySite, withHideMeta bool, where, secondTimeExpr, pageTimeExpr, completeFracExpr, bounceActiveExpr, goodFracExpr string) string {
 	site, siteCols := "", ""
 	if bySite {
 		site, siteCols = ", a.domain AS domain, a.language AS language", ", domain, language"
+	}
+	hideOuter, hideInner := "", ""
+	if withHideMeta {
+		hideOuter = `, has_hide, last_hide_ts, last_hide_on, max_ts`
+		hideInner = `,
+  toBool(countIf(a.action = 'hide') > 0) AS has_hide,
+  maxIf(a.ts, a.action = 'hide') AS last_hide_ts,
+  toBool(argMaxIf(a.value, a.ts, a.action = 'hide') = 1) AS last_hide_on,
+  max(a.ts) AS max_ts`
 	}
 	return `SELECT person, day, content_id, content_kind` + siteCols + `, first_at, last_at, opened, has_progress, active_ms, furthest, position, length, unit,
  multiIf(last_hide.1 = 1, 'hidden', last_fav = 1, 'favorite', last_react.1 = -1, 'dislike', last_react.1 = 1, 'like', '') AS reaction,
@@ -45,7 +54,7 @@ func (st *Store) outcomeSQLWithExprs(bySite bool, where, secondTimeExpr, pageTim
   paced AND length > 0 AND if(unit = 'second', furthest >= length * ` + completeFracExpr + `, furthest >= length), 'complete',
   reaction = '' AND active_ms < ` + bounceActiveExpr + ` AND (unit = 'second' OR furthest <= 1), 'bounce',
   paced AND length > 0 AND furthest >= length * ` + goodFracExpr + `, 'good',
-  'neutral') AS class
+  'neutral') AS class` + hideOuter + `
 FROM (SELECT if(l.account = ` + zeroUUID + `, a.subject, l.account) AS person, toDate(a.ts) AS day, a.content_id AS content_id,
   any(a.content_kind) AS content_kind` + site + `,
   minIf(a.ts, a.action IN ('open', 'progress')) AS first_at, maxIf(a.ts, a.action IN ('open', 'progress')) AS last_at,
@@ -56,7 +65,7 @@ FROM (SELECT if(l.account = ` + zeroUUID + `, a.subject, l.account) AS person, t
   anyIf(a.unit, a.action = 'progress') AS unit,
   argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'reaction') AS last_react,
   argMaxIf(a.value, a.ts, a.action = 'favorite') AS last_fav,
-  argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'hide') AS last_hide
+  argMaxIf(tuple(a.value, toString(a.reason)), a.ts, a.action = 'hide') AS last_hide` + hideInner + `
  FROM ` + st.db + `.activity AS a LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
  WHERE a.tenant = ? AND a.action IN ('open', 'progress', 'reaction', 'favorite', 'hide') AND a.content_id != ` + zeroUUID + `
   AND ` + st.notErased("a.subject") + ` AND ` + where + `
@@ -80,9 +89,13 @@ func kindThresholdExpr(kinds []string, byKind map[string]activity.Thresholds, ba
 }
 
 func (st *Store) outcomeSQLWithKinds(bySite bool, where, scope string, base activity.Thresholds, byKind map[string]activity.Thresholds) (string, []any) {
+	return st.outcomeSQLWithKindsMeta(bySite, false, where, scope, base, byKind)
+}
+
+func (st *Store) outcomeSQLWithKindsMeta(bySite, withHideMeta bool, where, scope string, base activity.Thresholds, byKind map[string]activity.Thresholds) (string, []any) {
 	base = base.WithDefaults()
 	if len(byKind) == 0 {
-		return st.outcomeSQL(bySite, where), outcomeArgs(base, scope)
+		return st.outcomeSQLWithExprs(bySite, withHideMeta, where, "?", "?", "?", "?", "?"), outcomeArgs(base, scope)
 	}
 	kinds := make([]string, 0, len(byKind))
 	for k := range byKind {
@@ -91,7 +104,7 @@ func (st *Store) outcomeSQLWithKinds(bySite bool, where, scope string, base acti
 		}
 	}
 	if len(kinds) == 0 {
-		return st.outcomeSQL(bySite, where), outcomeArgs(base, scope)
+		return st.outcomeSQLWithExprs(bySite, withHideMeta, where, "?", "?", "?", "?", "?"), outcomeArgs(base, scope)
 	}
 	slices.Sort(kinds)
 
@@ -109,7 +122,7 @@ func (st *Store) outcomeSQLWithKinds(bySite bool, where, scope string, base acti
 	args = append(args, goodArgs...)
 	args = append(args, scope, scope)
 
-	return st.outcomeSQLWithExprs(bySite, where, secExpr, pageExpr, compExpr, bounceExpr, goodExpr), args
+	return st.outcomeSQLWithExprs(bySite, withHideMeta, where, secExpr, pageExpr, compExpr, bounceExpr, goodExpr), args
 }
 
 // outcomeArgs are outcomeSQL's leading binds: the thresholds, then the tenant
@@ -218,6 +231,130 @@ func (st *Store) OutcomesWithQuery(ctx context.Context, q activity.OutcomesQuery
 		out = append(out, o)
 	}
 	return out, rows.Err()
+}
+
+// outcomesWithExclusions executes one ClickHouse scan over activity returning
+// both person × content × day outcomes and exact cross-day seen/hidden
+// exclusion sets (resolving cross-day hide -> unhide identically to
+// SubjectExclusions).
+func (st *Store) outcomesWithExclusions(
+	ctx context.Context,
+	q activity.OutcomesQuery,
+	wantSeen, wantHidden bool,
+	limit int,
+) (outcomes []activity.Outcome, seen map[uuid.UUID]struct{}, hidden map[uuid.UUID]struct{}, err error) {
+	if len(q.Subjects) == 0 {
+		return nil, nil, nil, nil
+	}
+	if !wantSeen && !wantHidden {
+		out, oerr := st.OutcomesWithQuery(ctx, q)
+		return out, nil, nil, oerr
+	}
+	if limit <= 0 || limit > MaxExcludedContentIDs {
+		limit = MaxExcludedContentIDs
+	}
+
+	ctx, err = withLinks(ctx, q.Links, q.Subjects)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sqlQuery, args := st.outcomeSQLWithKindsMeta(false, true, "a.ts >= ? AND a.ts < ? AND a.subject IN (SELECT subject FROM ui_subjects)", q.Scope, q.Thresholds, q.KindThresholds)
+	rows, err := st.conn.Query(ctx, sqlQuery, append(args, q.From.UTC(), q.To.UTC())...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("clickhouse: outcomes with exclusions: %w", err)
+	}
+	defer rows.Close()
+
+	type exclState struct {
+		seen        bool
+		hasHide     bool
+		lastHideTS  time.Time
+		lastHideOn  bool
+		maxTS       time.Time
+	}
+	states := make(map[uuid.UUID]*exclState)
+
+	for rows.Next() {
+		var o activity.Outcome
+		var opened, paced bool
+		var hasHide, lastHideOn bool
+		var lastHideTS, maxTS time.Time
+		if err := rows.Scan(
+			&o.Person, &o.Day, &o.ContentID, &o.ContentKind, &o.FirstAt, &o.LastAt,
+			&opened, &o.HasProgress, &o.ActiveMS, &o.Furthest, &o.Position, &o.Length,
+			&o.Unit, &o.Reaction, &o.Reason, &paced, &o.Class,
+			&hasHide, &lastHideTS, &lastHideOn, &maxTS,
+		); err != nil {
+			return nil, nil, nil, fmt.Errorf("clickhouse: outcomes with exclusions scan: %w", err)
+		}
+		if !opened && !o.HasProgress {
+			o.FirstAt, o.LastAt = time.Time{}, time.Time{}
+		}
+		outcomes = append(outcomes, o)
+
+		stEntry := states[o.ContentID]
+		if stEntry == nil {
+			stEntry = &exclState{}
+			states[o.ContentID] = stEntry
+		}
+		if opened || o.HasProgress {
+			stEntry.seen = true
+		}
+		if hasHide && (!stEntry.hasHide || lastHideTS.After(stEntry.lastHideTS)) {
+			stEntry.hasHide = true
+			stEntry.lastHideTS = lastHideTS
+			stEntry.lastHideOn = lastHideOn
+		}
+		if maxTS.After(stEntry.maxTS) {
+			stEntry.maxTS = maxTS
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	type exclItem struct {
+		cid    uuid.UUID
+		seen   bool
+		hidden bool
+		maxTS  time.Time
+	}
+	matched := make([]exclItem, 0, len(states))
+	for cid, s := range states {
+		isSeen := wantSeen && s.seen
+		isHidden := wantHidden && s.hasHide && s.lastHideOn
+		if !isSeen && !isHidden {
+			continue
+		}
+		matched = append(matched, exclItem{cid: cid, seen: isSeen, hidden: isHidden, maxTS: s.maxTS})
+	}
+	if len(matched) > limit {
+		slices.SortFunc(matched, func(a, b exclItem) int {
+			if a.maxTS.After(b.maxTS) {
+				return -1
+			}
+			if a.maxTS.Before(b.maxTS) {
+				return 1
+			}
+			return strings.Compare(a.cid.String(), b.cid.String())
+		})
+		matched = matched[:limit]
+	}
+	if wantSeen {
+		seen = make(map[uuid.UUID]struct{}, len(matched))
+	}
+	if wantHidden {
+		hidden = make(map[uuid.UUID]struct{}, len(matched))
+	}
+	for _, m := range matched {
+		if m.seen {
+			seen[m.cid] = struct{}{}
+		}
+		if m.hidden {
+			hidden[m.cid] = struct{}{}
+		}
+	}
+	return outcomes, seen, hidden, nil
 }
 
 // Timeline returns every row of subjects in [from, to), per person in time
