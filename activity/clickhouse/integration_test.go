@@ -1680,7 +1680,8 @@ func TestIntegration_DiscoveryCompletenessAllTimeRangeSimilarAndBoundedHydration
 	}
 
 	// 3. Similar on inactive seed blends ClickHouse co-engagement (co_readers=3 >= 2) with metadata similarity,
-	// enforces Filter (rating=all_ages excludes idCoFiltered), and enforces ExcludeSeen + ExcludeHidden!
+	// enforces Filter (rating=all_ages excludes idCoFiltered), excludes already-constrained FacetEq keys
+	// (rating=all_ages must NOT drag in unrelated idOldChampion/idRecentHot), and enforces ExcludeSeen + ExcludeHidden!
 	simRes, err := rec.Similar(ctx, scope, recommend.SimilarQuery{
 		System:          "contentkit",
 		Type:            "gallery",
@@ -1695,7 +1696,7 @@ func TestIntegration_DiscoveryCompletenessAllTimeRangeSimilarAndBoundedHydration
 	if err != nil {
 		t.Fatalf("Similar: %v", err)
 	}
-	if simRes.Model != ModelSimilar || simRes.Total != 4 || simRes.HasMore {
+	if simRes.Model != ModelSimilar || simRes.Total != 2 || simRes.HasMore {
 		t.Fatalf("Similar envelope unexpected: %+v", simRes)
 	}
 	var sawCoEngaged, sawMetaOnly bool
@@ -1708,14 +1709,14 @@ func TestIntegration_DiscoveryCompletenessAllTimeRangeSimilarAndBoundedHydration
 			}
 		case idMetaOnly.String():
 			sawMetaOnly = true
-		case idCoFiltered.String(), idCoHidden.String(), idCoSeen.String(), idSeedInactive.String():
-			t.Fatalf("unexpected excluded/filtered item in Similar: %s", it.ID)
+		case idCoFiltered.String(), idCoHidden.String(), idCoSeen.String(), idSeedInactive.String(), idOldChampion.String(), idRecentHot.String():
+			t.Fatalf("unexpected excluded/filtered/unrelated item in Similar: %s", it.ID)
 		}
 	}
 	if !sawCoEngaged || !sawMetaOnly {
 		t.Fatalf("expected both idCoEngaged and idMetaOnly in Similar, got %+v", simRes.Items)
 	}
-	// Top 2 must be idMetaOnly & idCoEngaged (above facet_similar-only items).
+	// Top 2 must be idMetaOnly & idCoEngaged.
 	top2 := map[string]bool{simRes.Items[0].ID: true, simRes.Items[1].ID: true}
 	if !top2[idCoEngaged.String()] || !top2[idMetaOnly.String()] {
 		t.Fatalf("expected idMetaOnly and idCoEngaged in top 2, got %+v", simRes.Items)
