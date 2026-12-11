@@ -361,19 +361,28 @@ func (o *Outbox) LiftSuppressionTx(ctx context.Context, tx pgx.Tx, scope, channe
 // outreach sends when Config.Profiles is wired) by missing channel opt-in
 // consent. Returns (true, reason, nil) when blocked.
 func (o *Outbox) IsSuppressed(ctx context.Context, scope, channel, classification string, sensitive bool, userID, address string) (bool, string, error) {
+	suppressed, reason, _, _, err := o.isSuppressedWithProfile(ctx, scope, channel, classification, sensitive, userID, address)
+	return suppressed, reason, err
+}
+
+// isSuppressedWithProfile performs the same evaluation as IsSuppressed and also
+// returns the already-loaded customer profile (if fetched for consent checks)
+// so deliver() can reuse it for outreach/quiet-hours guardrails without a
+// second Profiles.Get round trip.
+func (o *Outbox) isSuppressedWithProfile(ctx context.Context, scope, channel, classification string, sensitive bool, userID, address string) (bool, string, profiles.Profile, bool, error) {
 	scope = strings.TrimSpace(scope)
 	if !validScope(scope) {
-		return false, "", fmt.Errorf("%w: invalid scope", ErrInvalid)
+		return false, "", profiles.Profile{}, false, fmt.Errorf("%w: invalid scope", ErrInvalid)
 	}
 	channel = strings.TrimSpace(channel)
 	if !ValidChannel(channel) {
-		return false, "", fmt.Errorf("%w: invalid channel %q", ErrInvalid, channel)
+		return false, "", profiles.Profile{}, false, fmt.Errorf("%w: invalid channel %q", ErrInvalid, channel)
 	}
 	if classification = strings.TrimSpace(classification); classification == "" {
 		classification = ClassificationTransactional
 	}
 	if !ValidClassification(classification) {
-		return false, "", fmt.Errorf("%w: invalid classification %q", ErrInvalid, classification)
+		return false, "", profiles.Profile{}, false, fmt.Errorf("%w: invalid classification %q", ErrInvalid, classification)
 	}
 
 	uid := canonicalUserID(userID)
@@ -408,51 +417,52 @@ END, created_at DESC`,
 			args...,
 		)
 		if err != nil {
-			return false, "", fmt.Errorf("outbox: check suppressions: %w", err)
+			return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: check suppressions: %w", err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var reason string
 			if err := rows.Scan(&reason); err != nil {
-				return false, "", fmt.Errorf("outbox: scan suppression: %w", err)
+				return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: scan suppression: %w", err)
 			}
 			if SuppressionBlocks(classification, sensitive, reason) {
-				return true, reason, nil
+				return true, reason, profiles.Profile{}, false, nil
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return false, "", fmt.Errorf("outbox: iterate suppressions: %w", err)
+			return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: iterate suppressions: %w", err)
 		}
 	}
 
 	if (classification == ClassificationMarketing || classification == ClassificationOutreach) && o.cfg.Profiles != nil && uid != "" {
 		p, err := o.cfg.Profiles.Get(ctx, scope, uid)
 		if errors.Is(err, profiles.ErrNotFound) {
-			return true, profiles.ReasonNotOptedIn, nil
+			return true, profiles.ReasonNotOptedIn, profiles.Profile{}, false, nil
 		}
 		if err != nil {
-			return false, "", fmt.Errorf("outbox: read profile consent: %w", err)
+			return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: read profile consent: %w", err)
 		}
 		if p.ErasedAt != nil {
-			return true, profiles.ReasonErased, nil
+			return true, profiles.ReasonErased, p, true, nil
 		}
 		switch channel {
 		case ChannelEmail:
 			if !p.Consent.EmailMarketing {
-				return true, profiles.ReasonChannelNotOptedIn, nil
+				return true, profiles.ReasonChannelNotOptedIn, p, true, nil
 			}
 		case ChannelSMS:
 			if !p.Consent.SMSMarketing {
-				return true, profiles.ReasonChannelNotOptedIn, nil
+				return true, profiles.ReasonChannelNotOptedIn, p, true, nil
 			}
 		case ChannelDiscordDM:
 			if !p.Consent.DiscordDM {
-				return true, profiles.ReasonChannelNotOptedIn, nil
+				return true, profiles.ReasonChannelNotOptedIn, p, true, nil
 			}
 		}
+		return false, "", p, true, nil
 	}
 
-	return false, "", nil
+	return false, "", profiles.Profile{}, false, nil
 }
 
 // ListSuppressions returns suppression ledger rows for scope ordered newest first.

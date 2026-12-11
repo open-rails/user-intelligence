@@ -61,6 +61,30 @@ type ProfileTimezoneStore interface {
 	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
 }
 
+// ProfileUpserter is an optional interface implemented by ProfileStore backends
+// (including *profiles/postgres.Store) that atomically upsert traits, billing,
+// consent, and timezone in a single database round trip.
+type ProfileUpserter interface {
+	Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error)
+}
+
+type userVisitorLinkSetter interface {
+	SetUserVisitorLinkLister(fn func(ctx context.Context, scope, userID string) ([]activity.Link, error))
+}
+
+func wireRecommenderUserLinks(rec recommend.Engine, beh any) {
+	if rec == nil || beh == nil {
+		return
+	}
+	setter, ok := rec.(userVisitorLinkSetter)
+	if !ok {
+		return
+	}
+	if byUser, ok := beh.(activity.UserVisitorLinkLister); ok && byUser != nil {
+		setter.SetUserVisitorLinkLister(byUser.ListVisitorLinksByUser)
+	}
+}
+
 // BehaviorStore is the persistence interface for behavioral events.
 // *behavior/postgres.Store implements BehaviorStore directly.
 type BehaviorStore interface {
@@ -448,6 +472,8 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	rec := cfg.Recommender
 	if rec == nil {
 		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now), recommend.WithEventSchema(evSchema))
+	} else {
+		wireRecommenderUserLinks(rec, behPG)
 	}
 
 	rs := cfg.ReadingState
@@ -582,6 +608,8 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 			br = r
 		}
 		e.recommend = recommend.NewBaseline(e.catalog, br, recommend.WithNow(e.now), recommend.WithEventSchema(e.eventSchema))
+	} else {
+		wireRecommenderUserLinks(e.recommend, e.behavior)
 	}
 	if p, ok := e.behavior.(pruner); ok {
 		e.pruners = append(e.pruners, p)

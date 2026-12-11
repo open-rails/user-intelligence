@@ -877,7 +877,8 @@ func TestSubjectExclusionsQueryAndFallbackOnError(t *testing.T) {
 	})
 	failConn := &mockConn{
 		queryFn: func(_ context.Context, query string, _ ...any) (driver.Rows, error) {
-			if strings.Contains(query, "argMaxIf(value, ts, action = 'hide')") {
+			if strings.Contains(query, "argMaxIf(value, ts, action = 'hide')") ||
+				strings.Contains(query, "argMaxIf(a.value, a.ts, a.action = 'hide')") {
 				return nil, errors.New("clickhouse timeout")
 			}
 			return &mockRows{}, nil
@@ -1113,5 +1114,147 @@ func TestOutcomeSQLPaceGuardIndependentReactionsAndForgetSQL(t *testing.T) {
 		if !strings.Contains(fq, want) {
 			t.Fatalf("Forget SQL missing %q:\n%s", want, fq)
 		}
+	}
+}
+
+type spyLinkStore struct {
+	allCalls  int
+	userCalls int
+	links     []activity.Link
+}
+
+func (s *spyLinkStore) ListVisitorLinks(_ context.Context, _ string, _ time.Time) ([]activity.Link, error) {
+	s.allCalls++
+	return s.links, nil
+}
+
+func (s *spyLinkStore) ListVisitorLinksByUser(_ context.Context, _ string, _ string) ([]activity.Link, error) {
+	s.userCalls++
+	return s.links, nil
+}
+
+type spyBrowseItemsCatalog struct {
+	memCatalog
+	listKindsCalls   int
+	browseCalls      int
+	browseItemsCalls int
+}
+
+func (s *spyBrowseItemsCatalog) ListByIDs(_ context.Context, _ string, _ []string, _ catalog.ListFilter) ([]catalog.Item, error) {
+	return nil, nil
+}
+
+func (s *spyBrowseItemsCatalog) ListKinds(_ context.Context, _, _ string) ([]string, error) {
+	s.listKindsCalls++
+	return []string{"gallery", "video"}, nil
+}
+
+func (s *spyBrowseItemsCatalog) Browse(_ context.Context, _ string, _ catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	s.browseCalls++
+	return catalog.BrowseResult{Items: []catalog.Item{}}, nil
+}
+
+func (s *spyBrowseItemsCatalog) CountAndFacets(_ context.Context, _ string, _ catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return 0, nil, nil
+}
+
+func (s *spyBrowseItemsCatalog) BrowseItems(_ context.Context, _ string, _ catalog.BrowseQuery) ([]catalog.Item, error) {
+	s.browseItemsCalls++
+	return []catalog.Item{{System: "contentkit", Type: "gallery", ID: "g-1", Title: "One", Active: true}}, nil
+}
+
+func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	userID := uuid.NewString()
+	acct := activity.SubjectUUID("site-a", userID, nil)
+	anon := uuid.New()
+
+	// 1. WithRecommenderLinkStore auto-detects ListVisitorLinksByUser and never calls ListVisitorLinks.
+	ls := &spyLinkStore{links: []activity.Link{{Anonymous: anon, Account: acct}}}
+	rec := NewRecommender(nil, &memCatalog{}, nil,
+		WithRecommenderNow(func() time.Time { return now }),
+		WithRecommenderLinkStore(ls),
+	)
+	subjs, links, err := rec.resolveActorSubjects(ctx, "site-a", userID, "")
+	if err != nil {
+		t.Fatalf("resolveActorSubjects: %v", err)
+	}
+	if ls.allCalls != 0 || ls.userCalls != 1 || len(subjs) != 2 || len(links) != 1 {
+		t.Fatalf("WithRecommenderLinkStore: all=%d user=%d subjs=%d links=%d", ls.allCalls, ls.userCalls, len(subjs), len(links))
+	}
+
+	// 2. SetUserVisitorLinkLister auto-wires per-user links when only WithRecommenderLinks was configured.
+	ls2 := &spyLinkStore{links: []activity.Link{{Anonymous: anon, Account: acct}}}
+	rec2 := NewRecommender(nil, &memCatalog{}, nil,
+		WithRecommenderNow(func() time.Time { return now }),
+		WithRecommenderLinks(ls2.ListVisitorLinks),
+	)
+	rec2.SetUserVisitorLinkLister(ls2.ListVisitorLinksByUser)
+	if _, _, err := rec2.resolveActorSubjects(ctx, "site-a", userID, ""); err != nil {
+		t.Fatalf("resolveActorSubjects(setter): %v", err)
+	}
+	if ls2.allCalls != 0 || ls2.userCalls != 1 {
+		t.Fatalf("SetUserVisitorLinkLister: all=%d user=%d, want 0 and 1", ls2.allCalls, ls2.userCalls)
+	}
+
+	// 3. ListKinds singleflight 2m cache hits within TTL and refreshes after expiry.
+	spyCat := &spyBrowseItemsCatalog{}
+	popQueries := 0
+	popConn := &mockConn{
+		queryFn: func(_ context.Context, _ string, _ ...any) (driver.Rows, error) {
+			popQueries++
+			return &mockRows{}, nil
+		},
+	}
+	st, err := NewStore(popConn, "analytics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec3 := NewRecommender(func() *Store { return st }, spyCat, nil,
+		WithRecommenderNow(func() time.Time { return now }),
+	)
+	k1, err := rec3.cachedListKinds(ctx, spyCat, "site-a", "contentkit", now)
+	if err != nil || len(k1) != 2 {
+		t.Fatalf("cachedListKinds 1: %v %v", k1, err)
+	}
+	k2, err := rec3.cachedListKinds(ctx, spyCat, "site-a", "contentkit", now.Add(time.Minute))
+	if err != nil || len(k2) != 2 || spyCat.listKindsCalls != 1 {
+		t.Fatalf("cachedListKinds 2 (cache hit): calls=%d err=%v", spyCat.listKindsCalls, err)
+	}
+	_, err = rec3.cachedListKinds(ctx, spyCat, "site-a", "contentkit", now.Add(3*time.Minute))
+	if err != nil || spyCat.listKindsCalls != 2 {
+		t.Fatalf("cachedListKinds 3 (after TTL): calls=%d err=%v", spyCat.listKindsCalls, err)
+	}
+
+	// 4. Popularity 2m cache hits within TTL and refreshes after expiry.
+	popQ := activity.PopularityQuery{
+		Domain:   "d.test",
+		Language: "en",
+		AllTime:  true,
+		Quality:  map[string]map[string]float64{"gallery": {"complete": 1.0}},
+		Strong:   0.5,
+	}
+	if _, err := rec3.cachedPopularity(ctx, st, "site-a", popQ, now); err != nil {
+		t.Fatalf("cachedPopularity 1: %v", err)
+	}
+	if _, err := rec3.cachedPopularity(ctx, st, "site-a", popQ, now.Add(time.Minute)); err != nil {
+		t.Fatalf("cachedPopularity 2: %v", err)
+	}
+	if popQueries != 1 {
+		t.Fatalf("Popularity cache hit expected 1 CH query, got %d", popQueries)
+	}
+	if _, err := rec3.cachedPopularity(ctx, st, "site-a", popQ, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("cachedPopularity 3: %v", err)
+	}
+	if popQueries != 2 {
+		t.Fatalf("Popularity after TTL expected 2 CH queries, got %d", popQueries)
+	}
+
+	// 5. browseItems prefers BrowseItems over Browse (skipping COUNT(*)).
+	items, err := rec3.browseItems(ctx, spyCat, "site-a", catalog.BrowseQuery{Limit: 10})
+	if err != nil || len(items) != 1 || spyCat.browseItemsCalls != 1 || spyCat.browseCalls != 0 {
+		t.Fatalf("browseItems: len=%d browseItemsCalls=%d browseCalls=%d err=%v", len(items), spyCat.browseItemsCalls, spyCat.browseCalls, err)
 	}
 }

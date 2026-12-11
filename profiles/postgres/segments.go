@@ -67,7 +67,7 @@ func (s *Store) QuerySegments(ctx context.Context, scope string, q profiles.Segm
 	now := s.now().UTC().Truncate(time.Microsecond)
 	cutoff30d := now.Add(-profiles.ProactiveWindow)
 
-	args := []any{scope, cutoff30d}
+	args := []any{scope}
 	arg := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
@@ -116,7 +116,7 @@ func (s *Store) QuerySegments(ctx context.Context, scope string, q profiles.Segm
 		where += ` AND (p.last_proactive_at IS NULL OR p.last_proactive_at <= ` + arg(coolCutoff) + `::timestamptz)`
 	}
 	if q.MaxProactive30d != nil {
-		where += ` AND coalesce((SELECT count(*)::int FROM unnest(p.proactive_send_times) AS ts WHERE ts >= $2::timestamptz), 0) <= ` + arg(*q.MaxProactive30d)
+		where += ` AND coalesce((SELECT count(*)::int FROM unnest(p.proactive_send_times) AS ts WHERE ts >= ` + arg(cutoff30d) + `::timestamptz), 0) <= ` + arg(*q.MaxProactive30d)
 	}
 	if q.HasEvent != nil {
 		if s.eventResolver != nil {
@@ -168,7 +168,7 @@ func (s *Store) QuerySegments(ctx context.Context, scope string, q profiles.Segm
 	}
 
 	limitArg := arg(q.Limit + 1)
-	sqlQuery := `SELECT ` + profileSelectCols("$2") + `
+	sqlQuery := `SELECT ` + profileSelectCols + `
 FROM ` + s.profiles + ` p
 WHERE ` + where + `
 ORDER BY p.user_id ASC
@@ -182,7 +182,7 @@ LIMIT ` + limitArg
 
 	items := make([]profiles.Profile, 0, min(q.Limit, 64))
 	for rows.Next() {
-		p, err := scanProfile(rows)
+		p, err := scanProfile(rows, cutoff30d)
 		if err != nil {
 			return profiles.SegmentPage{}, fmt.Errorf("profiles: scan segment profile: %w", err)
 		}

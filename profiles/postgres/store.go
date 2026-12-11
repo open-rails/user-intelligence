@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -90,13 +91,12 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	}, nil
 }
 
-func profileSelectCols(cutoffParam string) string {
-	return `scope,user_id::text,traits,billing_status,billing_plan_key,billing_active,billing_updated_at,consent_email_marketing,consent_sms_marketing,consent_discord_dm,consent_proactive_outreach,consent_topics,consented_at,consent_source,timezone,coalesce(merged_into_user_id::text,''),last_proactive_at,coalesce((SELECT count(*)::int FROM unnest(proactive_send_times) AS ts WHERE ts >= ` + cutoffParam + `::timestamptz),0),created_at,updated_at,erased_at`
-}
+const profileSelectCols = `scope,user_id::text,traits,billing_status,billing_plan_key,billing_active,billing_updated_at,consent_email_marketing,consent_sms_marketing,consent_discord_dm,consent_proactive_outreach,consent_topics,consented_at,consent_source,timezone,coalesce(merged_into_user_id::text,''),last_proactive_at,proactive_send_times,created_at,updated_at,erased_at`
 
-func scanProfile(row pgx.Row) (profiles.Profile, error) {
+func scanProfile(row pgx.Row, proactiveCutoff time.Time) (profiles.Profile, error) {
 	var p profiles.Profile
 	var traitsRaw, topicsRaw []byte
+	var sendTimes []time.Time
 	err := row.Scan(
 		&p.Scope,
 		&p.UserID,
@@ -115,13 +115,18 @@ func scanProfile(row pgx.Row) (profiles.Profile, error) {
 		&p.Timezone,
 		&p.MergedIntoUserID,
 		&p.LastProactiveAt,
-		&p.ProactiveCount30d,
+		&sendTimes,
 		&p.CreatedAt,
 		&p.UpdatedAt,
 		&p.ErasedAt,
 	)
 	if err != nil {
 		return profiles.Profile{}, err
+	}
+	for _, ts := range sendTimes {
+		if !ts.Before(proactiveCutoff) {
+			p.ProactiveCount30d++
+		}
 	}
 	p.CreatedAt = p.CreatedAt.UTC()
 	p.UpdatedAt = p.UpdatedAt.UTC()
@@ -162,6 +167,185 @@ func scanProfile(row pgx.Row) (profiles.Profile, error) {
 	return p, nil
 }
 
+// Upsert atomically applies any combination of traits, billing, consent, and
+// timezone updates to a customer profile in one INSERT ... ON CONFLICT DO UPDATE
+// statement. Returns profiles.ErrErased if the user's profile was previously
+// erased.
+func (s *Store) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	scope, err := profiles.ValidateScope(scope)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	uid, err := profiles.ValidateUserID(userID)
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+
+	var patchJSON []byte
+	if in.Traits != nil {
+		clean, verr := profiles.ValidateTraits(in.Traits)
+		if verr != nil {
+			return profiles.Profile{}, verr
+		}
+		patchJSON = []byte("{}")
+		if len(clean) > 0 {
+			patchJSON, verr = json.Marshal(clean)
+			if verr != nil {
+				return profiles.Profile{}, fmt.Errorf("%w: marshal traits: %w", profiles.ErrInvalid, verr)
+			}
+		}
+	}
+
+	var billing profiles.Billing
+	if in.Billing != nil {
+		billing, err = profiles.ValidateBilling(*in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+
+	var consent profiles.Consent
+	var topicsJSON []byte
+	if in.Consent != nil {
+		consent, err = profiles.ValidateConsent(*in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+		topicsJSON = []byte("{}")
+		if len(consent.Topics) > 0 {
+			topicsJSON, err = json.Marshal(consent.Topics)
+			if err != nil {
+				return profiles.Profile{}, fmt.Errorf("%w: marshal consent topics: %w", profiles.ErrInvalid, err)
+			}
+		}
+	}
+
+	var cleanTZ string
+	if in.Timezone != nil {
+		cleanTZ, err = profiles.ValidateTimezone(*in.Timezone)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+
+	now := s.now().UTC().Truncate(time.Microsecond)
+	cutoff := now.Add(-profiles.ProactiveWindow)
+
+	args := []any{scope, uid, now}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+
+	cols := []string{"scope", "user_id", "created_at", "updated_at"}
+	vals := []string{"$1", "$2", "$3", "$3"}
+	updates := []string{"updated_at = $3"}
+
+	if in.Traits != nil {
+		pArg := arg(patchJSON)
+		cols = append(cols, "traits")
+		vals = append(vals, "jsonb_strip_nulls("+pArg+"::jsonb)")
+		updates = append(updates, "traits = jsonb_strip_nulls("+s.profiles+".traits || "+pArg+"::jsonb)")
+	}
+	if in.Billing != nil {
+		billingUpdatedAt := now
+		if billing.UpdatedAt != nil {
+			billingUpdatedAt = *billing.UpdatedAt
+		}
+		cols = append(cols, "billing_status", "billing_plan_key", "billing_active", "billing_updated_at")
+		vals = append(vals, arg(billing.Status), arg(billing.PlanKey), arg(billing.Active), arg(billingUpdatedAt))
+		updates = append(updates,
+			"billing_status = EXCLUDED.billing_status",
+			"billing_plan_key = EXCLUDED.billing_plan_key",
+			"billing_active = EXCLUDED.billing_active",
+			"billing_updated_at = EXCLUDED.billing_updated_at",
+		)
+	}
+	if in.Consent != nil {
+		consentedAt := now
+		if consent.ConsentedAt != nil {
+			consentedAt = *consent.ConsentedAt
+		}
+		cols = append(cols,
+			"consent_email_marketing", "consent_sms_marketing", "consent_discord_dm",
+			"consent_proactive_outreach", "consent_topics", "consented_at", "consent_source",
+		)
+		vals = append(vals,
+			arg(consent.EmailMarketing), arg(consent.SMSMarketing), arg(consent.DiscordDM),
+			arg(consent.ProactiveOutreach), arg(topicsJSON)+"::jsonb", arg(consentedAt), arg(consent.ConsentSource),
+		)
+		updates = append(updates,
+			"consent_email_marketing = EXCLUDED.consent_email_marketing",
+			"consent_sms_marketing = EXCLUDED.consent_sms_marketing",
+			"consent_discord_dm = EXCLUDED.consent_discord_dm",
+			"consent_proactive_outreach = EXCLUDED.consent_proactive_outreach",
+			"consent_topics = EXCLUDED.consent_topics",
+			"consented_at = EXCLUDED.consented_at",
+			"consent_source = EXCLUDED.consent_source",
+		)
+	}
+	if in.Timezone != nil {
+		cols = append(cols, "timezone")
+		vals = append(vals, arg(cleanTZ))
+		updates = append(updates, "timezone = EXCLUDED.timezone")
+	}
+
+	query := `INSERT INTO ` + s.profiles + ` (` + strings.Join(cols, `,`) + `)
+VALUES (` + strings.Join(vals, `,`) + `)
+ON CONFLICT (scope, user_id) DO UPDATE SET
+	` + strings.Join(updates, ",\n\t") + `
+WHERE ` + s.profiles + `.erased_at IS NULL
+RETURNING ` + profileSelectCols
+
+	execOne := func(row pgx.Row) (profiles.Profile, error) {
+		p, qerr := scanProfile(row, cutoff)
+		if errors.Is(qerr, pgx.ErrNoRows) {
+			return profiles.Profile{}, profiles.ErrErased
+		}
+		if qerr != nil {
+			var pgErr *pgconn.PgError
+			if in.Traits != nil && errors.As(qerr, &pgErr) && pgErr.Code == "23514" {
+				return profiles.Profile{}, fmt.Errorf("%w: merged traits exceed %d bytes", profiles.ErrInvalid, profiles.MaxTraitsBytes)
+			}
+			return profiles.Profile{}, fmt.Errorf("profiles: upsert: %w", qerr)
+		}
+		if in.Traits != nil && len(p.Traits) > 0 {
+			raw, mErr := json.Marshal(p.Traits)
+			if mErr != nil {
+				return profiles.Profile{}, fmt.Errorf("%w: marshal merged traits: %w", profiles.ErrInvalid, mErr)
+			}
+			if len(raw) > profiles.MaxTraitsBytes {
+				return profiles.Profile{}, fmt.Errorf("%w: merged traits exceed %d bytes", profiles.ErrInvalid, profiles.MaxTraitsBytes)
+			}
+		}
+		return p, nil
+	}
+
+	needTx := in.Traits != nil || (in.Consent != nil && s.onConsentTx != nil)
+	if !needTx {
+		return execOne(s.pool.QueryRow(ctx, query, args...))
+	}
+
+	var out profiles.Profile
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		p, qerr := execOne(tx.QueryRow(ctx, query, args...))
+		if qerr != nil {
+			return qerr
+		}
+		if in.Consent != nil && s.onConsentTx != nil {
+			if cerr := s.onConsentTx(ctx, tx, scope, uid, p.Consent); cerr != nil {
+				return cerr
+			}
+		}
+		out = p
+		return nil
+	})
+	if err != nil {
+		return profiles.Profile{}, err
+	}
+	return out, nil
+}
+
 // UpsertTraits merges validated non-PII traits into the customer's profile in
 // scope (setting a trait value to nil removes that key). Returns profiles.ErrErased
 // if the user's profile was previously erased.
@@ -198,9 +382,9 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	traits = jsonb_strip_nulls(`+s.profiles+`.traits || $3::jsonb),
 	updated_at = $4
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$5"),
-			scope, uid, patchJSON, now, cutoff,
-		))
+RETURNING `+profileSelectCols,
+			scope, uid, patchJSON, now,
+		), cutoff)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return profiles.ErrErased
 		}
@@ -263,9 +447,9 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	billing_updated_at = EXCLUDED.billing_updated_at,
 	updated_at = $7
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$8"),
-		scope, uid, b.Status, b.PlanKey, b.Active, billingUpdatedAt, now, cutoff,
-	))
+RETURNING `+profileSelectCols,
+		scope, uid, b.Status, b.PlanKey, b.Active, billingUpdatedAt, now,
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrErased
 	}
@@ -339,9 +523,9 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	consent_source = EXCLUDED.consent_source,
 	updated_at = $10
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$11"),
-		scope, uid, c.EmailMarketing, c.SMSMarketing, c.DiscordDM, c.ProactiveOutreach, topicsJSON, consentedAt, c.ConsentSource, now, cutoff,
-	))
+RETURNING `+profileSelectCols,
+		scope, uid, c.EmailMarketing, c.SMSMarketing, c.DiscordDM, c.ProactiveOutreach, topicsJSON, consentedAt, c.ConsentSource, now,
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrErased
 	}
@@ -443,9 +627,9 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	timezone = EXCLUDED.timezone,
 	updated_at = $4
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$5"),
-		scope, uid, cleanTZ, now, cutoff,
-	))
+RETURNING `+profileSelectCols,
+		scope, uid, cleanTZ, now,
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrErased
 	}
@@ -503,9 +687,9 @@ ON CONFLICT (scope, user_id) DO UPDATE SET
 	), 0),
 	updated_at = $4
 WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols("$5"),
+RETURNING `+profileSelectCols,
 		scope, uid, sentAt, now, cutoff,
-	))
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrErased
 	}
@@ -529,9 +713,9 @@ func (s *Store) Get(ctx context.Context, scope, userID string) (profiles.Profile
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
 
 	p, err := scanProfile(s.readPool.QueryRow(ctx,
-		`SELECT `+profileSelectCols("$3")+` FROM `+s.profiles+` WHERE scope=$1 AND user_id=$2`,
-		scope, uid, cutoff,
-	))
+		`SELECT `+profileSelectCols+` FROM `+s.profiles+` WHERE scope=$1 AND user_id=$2`,
+		scope, uid,
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrNotFound
 	}
@@ -558,9 +742,9 @@ func (s *Store) GetTx(ctx context.Context, tx pgx.Tx, scope, userID string) (pro
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
 
 	p, err := scanProfile(tx.QueryRow(ctx,
-		`SELECT `+profileSelectCols("$3")+` FROM `+s.profiles+` WHERE scope=$1 AND user_id=$2`,
-		scope, uid, cutoff,
-	))
+		`SELECT `+profileSelectCols+` FROM `+s.profiles+` WHERE scope=$1 AND user_id=$2`,
+		scope, uid,
+	), cutoff)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return profiles.Profile{}, profiles.ErrNotFound
 	}
@@ -599,8 +783,8 @@ func (s *Store) GetMany(ctx context.Context, scope string, userIDs []string) (ma
 
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
 	rows, err := s.readPool.Query(ctx,
-		`SELECT `+profileSelectCols("$3")+` FROM `+s.profiles+` WHERE scope=$1 AND user_id = ANY($2::uuid[])`,
-		scope, dedup, cutoff,
+		`SELECT `+profileSelectCols+` FROM `+s.profiles+` WHERE scope=$1 AND user_id = ANY($2::uuid[])`,
+		scope, dedup,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("profiles: get many: %w", err)
@@ -609,7 +793,7 @@ func (s *Store) GetMany(ctx context.Context, scope string, userIDs []string) (ma
 
 	out := make(map[string]profiles.Profile, len(dedup))
 	for rows.Next() {
-		p, err := scanProfile(rows)
+		p, err := scanProfile(rows, cutoff)
 		if err != nil {
 			return nil, fmt.Errorf("profiles: get many scan: %w", err)
 		}

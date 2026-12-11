@@ -161,8 +161,9 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 
 	// Re-check suppression ledger and channel opt-in right before invoking the
 	// external transport so late unsubscribes, bounces, or consent revocations
-	// settle cleanly without sending.
-	suppressed, supReason, supErr := o.IsSuppressed(ctx, c.scope, c.channel, c.classification, false, uid, c.address)
+	// settle cleanly without sending. Reuse the fetched profile below to avoid
+	// a second Profiles.Get round trip per delivery.
+	suppressed, supReason, prof, profileOK, supErr := o.isSuppressedWithProfile(ctx, c.scope, c.channel, c.classification, false, uid, c.address)
 	if supErr != nil {
 		return supErr
 	}
@@ -189,14 +190,13 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	// Send-time re-enforcement of outreach proactive/topic consent,
 	// abort_if_event, and quiet_hours to eliminate TOCTOU races across
 	// overnight quiet-hours holds or retry backoffs.
-	var (
-		userTZ    string
-		profileOK bool
-		prof      profiles.Profile
-	)
+	var userTZ string
+	if profileOK {
+		userTZ = prof.Timezone
+	}
 	needProfile := o.cfg.Profiles != nil && uid != "" &&
 		(c.classification == ClassificationOutreach || (policy != nil && policy.QuietHours != nil && c.classification != ClassificationTransactional))
-	if needProfile {
+	if needProfile && !profileOK {
 		p, perr := o.cfg.Profiles.Get(ctx, c.scope, uid)
 		switch {
 		case perr == nil:

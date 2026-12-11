@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,5 +670,83 @@ func TestPostgresExternalAbortEventsAndDefaultAttribution(t *testing.T) {
 	must(t, err)
 	if !summary.AttributionEnabled || attrCalls != 1 || summary.Totals.Converted != 1 || math.Abs(summary.Totals.AttributedRevenue["USD"]-29.0) > 1e-9 {
 		t.Fatalf("unexpected external Attribution summary: %+v calls=%d", summary, attrCalls)
+	}
+}
+
+type countingProfileReader struct {
+	inner outbox.ProfileReader
+	gets  atomic.Int64
+}
+
+func (c *countingProfileReader) Get(ctx context.Context, scope, userID string) (profiles.Profile, error) {
+	c.gets.Add(1)
+	return c.inner.Get(ctx, scope, userID)
+}
+
+func TestDeliverCallsProfilesGetOncePerMessage(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	must(t, profilespg.Migrate(ctx, pool, schema))
+
+	// Daytime in America/New_York (10:00 EST = 15:00 UTC) outside quiet hours 22:00-08:00.
+	clk := &clock{now: time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)}
+	profStore, err := profilespg.New(pool, profilespg.Config{Schema: schema, Now: clk.Now})
+	must(t, err)
+
+	uid := "33333333-3333-4333-8333-333333333333"
+	tz := "America/New_York"
+	_, err = profStore.Upsert(ctx, "site-once", uid, profiles.UpsertInput{
+		Consent: &profiles.Consent{
+			EmailMarketing:    true,
+			ProactiveOutreach: true,
+			Topics:            map[string]bool{"recommendations": true},
+		},
+		Timezone: &tz,
+	})
+	must(t, err)
+
+	spy := &countingProfileReader{inner: profStore}
+	emailSender := &recordingSender{}
+	o, err := outbox.New(outbox.Config{
+		Pool:     pool,
+		Schema:   schema,
+		Scope:    "site-once",
+		Email:    emailSender,
+		Profiles: spy,
+		Now:      clk.Now,
+	})
+	must(t, err)
+
+	res, err := o.Dispatch(ctx, "site-once", outbox.DispatchRequest{
+		ID:             "msg-single-get",
+		UserID:         uid,
+		Channel:        outbox.ChannelEmail,
+		Category:       "outreach.digest",
+		Classification: outbox.ClassificationOutreach,
+		Destination:    "once@example.com",
+		Title:          "Weekly picks",
+		Guardrails: &outbox.GuardrailPolicy{
+			Topic: "recommendations",
+			QuietHours: &outbox.QuietHours{
+				StartHour: 22,
+				EndHour:   8,
+				Action:    outbox.QuietHoursActionHold,
+			},
+		},
+	})
+	must(t, err)
+	if res.Decision != outbox.DecisionQueued {
+		t.Fatalf("expected queued, got %+v", res)
+	}
+
+	// Reset counter after Dispatch so we measure deliver() strictly.
+	spy.gets.Store(0)
+	n, err := o.Process(ctx)
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("Process = %d, want 1", n)
+	}
+	if got := spy.gets.Load(); got != 1 {
+		t.Fatalf("deliver() called Profiles.Get %d times, want exactly 1", got)
 	}
 }

@@ -75,6 +75,16 @@ type Profile struct {
 	ErasedAt          *time.Time     `json:"erased_at,omitempty"`
 }
 
+// UpsertInput specifies optional profile sections to atomically upsert in one
+// persistence round trip. Nil fields preserve existing stored values (or column
+// defaults on insert).
+type UpsertInput struct {
+	Traits   map[string]any
+	Billing  *Billing
+	Consent  *Consent
+	Timezone *string
+}
+
 // Guardrail refusal reasons returned by CanSendProactive and CanSendChannel.
 const (
 	ReasonErased             = "erased"

@@ -668,6 +668,7 @@ func (b *Baseline) Rankings(ctx context.Context, scope string, q RankingsQuery) 
 					Sort:               SortNewest,
 					Limit:              need,
 					Offset:             bfOffset,
+					NoCount:            true,
 				})
 				if berr != nil {
 					return RankingsResult{}, berr

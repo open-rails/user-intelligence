@@ -10,7 +10,9 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/recommend"
+	"golang.org/x/sync/singleflight"
 )
 
 // Model identifiers returned in Recommend / Rankings / Search / Similar result envelopes.
@@ -28,11 +31,13 @@ const (
 	ModelSearch     = "clickhouse-search-v1"
 	ModelSimilar    = "clickhouse-similar-v1"
 
-	defaultAffinityWindow   = 90 * 24 * time.Hour
-	defaultTrendingMax      = 7 * 24 * time.Hour
-	defaultPriorWindow      = 30 * 24 * time.Hour
-	defaultStrongThreshold  = 0.5
-	maxCatalogPages         = 10
+	defaultAffinityWindow  = 90 * 24 * time.Hour
+	defaultTrendingMax     = 7 * 24 * time.Hour
+	defaultPriorWindow     = 30 * 24 * time.Hour
+	defaultStrongThreshold = 0.5
+	defaultCacheTTL        = 2 * time.Minute
+	maxCacheEntries        = 256
+	maxCatalogPages        = 10
 )
 
 // GatedDaysProvider supplies paywall/tier-gated day spans for contents in scope
@@ -144,6 +149,37 @@ func WithRecommenderUserLinks(fn UserLinksProvider) RecommenderOption {
 	}
 }
 
+// WithRecommenderLinkStore auto-detects per-user ListVisitorLinksByUser (and
+// fallback ListVisitorLinks) from a behavior store (e.g. *behavior/postgres.Store)
+// so single-actor calls always hit the indexed (scope, user_id) lookup.
+func WithRecommenderLinkStore(store any) RecommenderOption {
+	return func(r *Recommender) {
+		if store == nil {
+			return
+		}
+		type userLinkLister interface {
+			ListVisitorLinksByUser(ctx context.Context, scope, userID string) ([]activity.Link, error)
+		}
+		type scopeLinkLister interface {
+			ListVisitorLinks(ctx context.Context, scope string, since time.Time) ([]activity.Link, error)
+		}
+		if ul, ok := store.(userLinkLister); ok && ul != nil {
+			r.userLinks = ul.ListVisitorLinksByUser
+		}
+		if sl, ok := store.(scopeLinkLister); ok && sl != nil && r.links == nil {
+			r.links = sl.ListVisitorLinks
+		}
+	}
+}
+
+// WithRecommenderCacheTTL overrides the singleflight cache TTL for ListKinds
+// and ClickHouse Popularity queries (default 2m). Pass <= 0 to disable caching.
+func WithRecommenderCacheTTL(d time.Duration) RecommenderOption {
+	return func(r *Recommender) {
+		r.cacheTTL = d
+	}
+}
+
 // WithRecommenderLogger overrides slog.Default() for fallback warnings.
 func WithRecommenderLogger(log *slog.Logger) RecommenderOption {
 	return func(r *Recommender) {
@@ -173,26 +209,72 @@ func WithRecommenderTrendingMax(d time.Duration) RecommenderOption {
 	}
 }
 
+type cachedKindsEntry struct {
+	kinds     []string
+	expiresAt time.Time
+}
+
+type cachedPopularityEntry struct {
+	rows      []activity.ContentPopularity
+	expiresAt time.Time
+}
+
+type browseItemsStore interface {
+	BrowseItems(ctx context.Context, scope string, q catalog.BrowseQuery) ([]catalog.Item, error)
+}
+
 // Recommender implements recommend.Engine over ClickHouse activity/rollups and
 // catalog.Store, falling back transparently to a fallback recommend.Engine
 // (recommend.Baseline by default) whenever ClickHouse is unavailable or cold.
 type Recommender struct {
-	store          func() *Store
-	catalog        catalog.Store
-	fallback       recommend.Engine
-	now            func() time.Time
+	store              func() *Store
+	catalog            catalog.Store
+	fallback           recommend.Engine
+	now                func() time.Time
 	domain             string
 	thresholds         activity.Thresholds
 	thresholdsProvider ThresholdsProvider
 	kindThresholds     map[string]activity.Thresholds
 	values             OutcomeValuesProvider
-	segment        func(contentKind string) string
-	gatedDays      GatedDaysProvider
-	links          LinksProvider
-	userLinks      UserLinksProvider
-	log            *slog.Logger
-	affinityWindow time.Duration
-	trendingMax    time.Duration
+	segment            func(contentKind string) string
+	gatedDays          GatedDaysProvider
+	links              LinksProvider
+	userLinksMu        sync.RWMutex
+	userLinks          UserLinksProvider
+	log                *slog.Logger
+	affinityWindow     time.Duration
+	trendingMax        time.Duration
+	cacheTTL           time.Duration
+
+	kindsMu    sync.RWMutex
+	kindsCache map[string]cachedKindsEntry
+	kindsSF    singleflight.Group
+
+	popMu    sync.RWMutex
+	popCache map[string]cachedPopularityEntry
+	popSF    singleflight.Group
+}
+
+// SetUserVisitorLinkLister wires a default per-user visitor-link lookup when
+// WithRecommenderUserLinks was not explicitly provided. embedded.New and
+// server.New invoke this automatically when the behavior store supports
+// indexed per-user lookups so single-actor calls never scan all scope links.
+func (r *Recommender) SetUserVisitorLinkLister(fn func(ctx context.Context, scope, userID string) ([]activity.Link, error)) {
+	if fn == nil {
+		return
+	}
+	r.userLinksMu.Lock()
+	if r.userLinks == nil {
+		r.userLinks = fn
+	}
+	r.userLinksMu.Unlock()
+}
+
+func (r *Recommender) getUserLinks() UserLinksProvider {
+	r.userLinksMu.RLock()
+	fn := r.userLinks
+	r.userLinksMu.RUnlock()
+	return fn
 }
 
 // Compile-time check that *Recommender implements recommend.Engine.
@@ -212,6 +294,9 @@ func NewRecommender(store func() *Store, catalogStore catalog.Store, fallback re
 		log:            slog.Default(),
 		affinityWindow: defaultAffinityWindow,
 		trendingMax:    defaultTrendingMax,
+		cacheTTL:       defaultCacheTTL,
+		kindsCache:     make(map[string]cachedKindsEntry),
+		popCache:       make(map[string]cachedPopularityEntry),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -325,7 +410,7 @@ func (r *Recommender) Rankings(ctx context.Context, scope string, q recommend.Ra
 		popQ.Windows = []time.Time{from}
 		popQ.Until = until
 	}
-	popRows, err := ch.Popularity(ctx, scope, popQ)
+	popRows, err := r.cachedPopularity(ctx, ch, scope, popQ, now)
 	if err != nil {
 		r.log.Warn("user-intelligence: ClickHouse popularity query failed; falling back", "scope", scope, "err", err)
 		return r.fallbackRankings(ctx, scope, q)
@@ -428,7 +513,7 @@ func (r *Recommender) rankingsBounded(
 		kinds = []string{q.Type}
 	} else {
 		var err error
-		kinds, err = idStore.ListKinds(ctx, scope, q.System)
+		kinds, err = r.cachedListKinds(ctx, idStore, scope, q.System, now)
 		if err != nil {
 			return recommend.RankingsResult{}, err
 		}
@@ -473,7 +558,7 @@ func (r *Recommender) rankingsBounded(
 		popQ.Windows = []time.Time{from}
 		popQ.Until = until
 	}
-	popRows, err := ch.Popularity(ctx, scope, popQ)
+	popRows, err := r.cachedPopularity(ctx, ch, scope, popQ, now)
 	if err != nil {
 		r.log.Warn("user-intelligence: ClickHouse popularity query failed; falling back", "scope", scope, "err", err)
 		return r.fallbackRankings(ctx, scope, q)
@@ -683,7 +768,7 @@ func (r *Recommender) rankingsBounded(
 			bfOffset = q.Offset - len(warmCands)
 		}
 		bfExcl := append(slices.Clone(mergedExclIDs), warmIDs...)
-		br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+		bfItems, berr := r.browseItems(ctx, ds, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
 			Tags:               q.Tags,
@@ -700,7 +785,7 @@ func (r *Recommender) rankingsBounded(
 		if berr != nil {
 			return recommend.RankingsResult{}, berr
 		}
-		for _, it := range br.Items {
+		for _, it := range bfItems {
 			pageCands = append(pageCands, scoredCandidate{
 				item:   it,
 				score:  0,
@@ -755,29 +840,13 @@ func (r *Recommender) Recommend(ctx context.Context, scope string, q recommend.R
 
 	from := utcDay(now.Add(-r.affinityWindow))
 	to := utcDay(now).AddDate(0, 0, 1)
-	outcomes, err := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
+	outcomes, exclSeen, exclHidden, err := r.loadOutcomesWithExclusions(ctx, ch, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden)
 	if err != nil {
 		r.log.Warn("user-intelligence: ClickHouse outcomes query failed; falling back", "scope", scope, "err", err)
 		return r.fallbackRecommend(ctx, scope, q)
 	}
 	if len(outcomes) == 0 {
 		return r.coldStartRecommend(ctx, scope, q, now)
-	}
-
-	var exclSeen, exclHidden map[uuid.UUID]struct{}
-	if q.ExcludeSeen && !q.ExcludeHidden {
-		exclSeen = make(map[uuid.UUID]struct{}, len(outcomes))
-		for _, o := range outcomes {
-			if !o.FirstAt.IsZero() || !o.LastAt.IsZero() || o.HasProgress || o.Class != "" {
-				exclSeen[o.ContentID] = struct{}{}
-			}
-		}
-	} else if q.ExcludeSeen || q.ExcludeHidden {
-		exclSeen, exclHidden, err = ch.SubjectExclusions(ctx, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden, MaxExcludedContentIDs)
-		if err != nil {
-			r.log.Warn("user-intelligence: ClickHouse exclusions query for recommend failed; falling back", "scope", scope, "err", err)
-			return r.fallbackRecommend(ctx, scope, q)
-		}
 	}
 
 	valTable, err := r.loadValues(ctx, scope)
@@ -1032,7 +1101,7 @@ func (r *Recommender) recommendBounded(
 	var kinds []string
 	if q.Type != "" {
 		kinds = []string{q.Type}
-	} else if ks, kerr := idStore.ListKinds(ctx, scope, q.System); kerr == nil {
+	} else if ks, kerr := r.cachedListKinds(ctx, idStore, scope, q.System, now); kerr == nil {
 		kinds = ks
 	}
 	popByContent := r.loadPopularityPriorForKinds(ctx, ch, scope, q.Language, kinds, valTable, now)
@@ -1081,7 +1150,7 @@ func (r *Recommender) recommendBounded(
 		newestCap = catalog.MaxListLimit
 	}
 	if hasDS {
-		if br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+		if newestItems, berr := r.browseItems(ctx, ds, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
 			Tags:               q.Tags,
@@ -1094,7 +1163,7 @@ func (r *Recommender) recommendBounded(
 			Sort:               recommend.SortNewest,
 			Limit:              newestCap,
 		}); berr == nil {
-			addCandidates(br.Items)
+			addCandidates(newestItems)
 		}
 	} else if page, lerr := r.catalog.List(ctx, scope, catalog.ListFilter{
 		System:             q.System,
@@ -1199,7 +1268,7 @@ func (r *Recommender) recommendBounded(
 			bfOffset = q.Offset - len(cands)
 		}
 		bfExcl := append(slices.Clone(mergedExclIDs), scoredIDs...)
-		if br, berr := ds.Browse(ctx, scope, catalog.BrowseQuery{
+		if bfItems, berr := r.browseItems(ctx, ds, scope, catalog.BrowseQuery{
 			System:             q.System,
 			Type:               q.Type,
 			Tags:               q.Tags,
@@ -1213,7 +1282,7 @@ func (r *Recommender) recommendBounded(
 			Limit:              need,
 			Offset:             bfOffset,
 		}); berr == nil {
-			for _, it := range br.Items {
+			for _, it := range bfItems {
 				pageCands = append(pageCands, scoredCandidate{
 					item:   it,
 					score:  0,
@@ -1485,13 +1554,13 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 			if len(subjects) > 0 {
 				from := utcDay(now.Add(-r.affinityWindow))
 				to := utcDay(now).AddDate(0, 0, 1)
+				outcomes, seenSet, hiddenSet, oerr := r.loadOutcomesWithExclusions(ctx, ch, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden)
+				if oerr != nil {
+					r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
+					return r.fallbackSearch(ctx, scope, q)
+				}
+				exclSeen, exclHidden = seenSet, hiddenSet
 				if q.ExcludeSeen || q.ExcludeHidden {
-					var eerr error
-					exclSeen, exclHidden, eerr = ch.SubjectExclusions(ctx, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden, MaxExcludedContentIDs)
-					if eerr != nil {
-						r.log.Warn("user-intelligence: ClickHouse exclusions query for search failed; falling back", "scope", scope, "err", eerr)
-						return r.fallbackSearch(ctx, scope, q)
-					}
 					keptHits := filteredHits[:0]
 					keptItems := hitItems[:0]
 					for i, h := range filteredHits {
@@ -1522,11 +1591,6 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 							GeneratedAt: now,
 						}, nil
 					}
-				}
-				outcomes, oerr := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
-				if oerr != nil {
-					r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
-					return r.fallbackSearch(ctx, scope, q)
 				}
 				if len(outcomes) > 0 {
 					var byUUID map[uuid.UUID]catalog.Item
@@ -1672,19 +1736,12 @@ func (r *Recommender) Search(ctx context.Context, scope string, q recommend.Sear
 		if len(subjects) > 0 {
 			from := utcDay(now.Add(-r.affinityWindow))
 			to := utcDay(now).AddDate(0, 0, 1)
-			if q.ExcludeSeen || q.ExcludeHidden {
-				var eerr error
-				exclSeen, exclHidden, eerr = ch.SubjectExclusions(ctx, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden, MaxExcludedContentIDs)
-				if eerr != nil {
-					r.log.Warn("user-intelligence: ClickHouse exclusions query for search failed; falling back", "scope", scope, "err", eerr)
-					return r.fallbackSearch(ctx, scope, q)
-				}
-			}
-			outcomes, oerr := r.loadOutcomes(ctx, ch, scope, subjects, links, from, to)
+			outcomes, seenSet, hiddenSet, oerr := r.loadOutcomesWithExclusions(ctx, ch, scope, subjects, links, from, to, q.ExcludeSeen, q.ExcludeHidden)
 			if oerr != nil {
 				r.log.Warn("user-intelligence: ClickHouse outcomes query for search failed; falling back", "scope", scope, "err", oerr)
 				return r.fallbackSearch(ctx, scope, q)
 			}
+			exclSeen, exclHidden = seenSet, hiddenSet
 			if len(outcomes) > 0 {
 				valTable, verr := r.loadValues(ctx, scope)
 				if verr != nil {
@@ -1808,15 +1865,28 @@ func (r *Recommender) loadValues(ctx context.Context, scope string) (activity.Ta
 }
 
 func (r *Recommender) loadOutcomes(ctx context.Context, ch *Store, scope string, subjects []uuid.UUID, links []activity.Link, from, to time.Time) ([]activity.Outcome, error) {
+	out, _, _, err := r.loadOutcomesWithExclusions(ctx, ch, scope, subjects, links, from, to, false, false)
+	return out, err
+}
+
+func (r *Recommender) loadOutcomesWithExclusions(
+	ctx context.Context,
+	ch *Store,
+	scope string,
+	subjects []uuid.UUID,
+	links []activity.Link,
+	from, to time.Time,
+	wantSeen, wantHidden bool,
+) ([]activity.Outcome, map[uuid.UUID]struct{}, map[uuid.UUID]struct{}, error) {
 	t := r.thresholds
 	if r.thresholdsProvider != nil {
 		var err error
 		t, err = r.thresholdsProvider(ctx, scope)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
-	return ch.OutcomesWithQuery(ctx, activity.OutcomesQuery{
+	return ch.outcomesWithExclusions(ctx, activity.OutcomesQuery{
 		Scope:          scope,
 		Thresholds:     t,
 		KindThresholds: r.kindThresholds,
@@ -1824,7 +1894,176 @@ func (r *Recommender) loadOutcomes(ctx context.Context, ch *Store, scope string,
 		Links:          links,
 		From:           from,
 		To:             to,
+	}, wantSeen, wantHidden, MaxExcludedContentIDs)
+}
+
+func (r *Recommender) browseItems(ctx context.Context, ds catalog.DiscoveryStore, scope string, q catalog.BrowseQuery) ([]catalog.Item, error) {
+	if bs, ok := r.catalog.(browseItemsStore); ok {
+		return bs.BrowseItems(ctx, scope, q)
+	}
+	br, err := ds.Browse(ctx, scope, q)
+	if err != nil {
+		return nil, err
+	}
+	return br.Items, nil
+}
+
+func (r *Recommender) cachedListKinds(ctx context.Context, idStore catalog.IDLookupStore, scope, system string, now time.Time) ([]string, error) {
+	if r.cacheTTL <= 0 {
+		return idStore.ListKinds(ctx, scope, system)
+	}
+	key := scope + "\x00" + system
+	r.kindsMu.RLock()
+	if ent, ok := r.kindsCache[key]; ok && now.Before(ent.expiresAt) {
+		out := slices.Clone(ent.kinds)
+		r.kindsMu.RUnlock()
+		return out, nil
+	}
+	r.kindsMu.RUnlock()
+
+	v, err, _ := r.kindsSF.Do(key, func() (any, error) {
+		r.kindsMu.RLock()
+		if ent, ok := r.kindsCache[key]; ok && now.Before(ent.expiresAt) {
+			out := slices.Clone(ent.kinds)
+			r.kindsMu.RUnlock()
+			return out, nil
+		}
+		r.kindsMu.RUnlock()
+
+		ks, kerr := idStore.ListKinds(ctx, scope, system)
+		if kerr != nil {
+			return nil, kerr
+		}
+		stored := slices.Clone(ks)
+		r.kindsMu.Lock()
+		if len(r.kindsCache) >= maxCacheEntries {
+			for ck, cv := range r.kindsCache {
+				if !now.Before(cv.expiresAt) {
+					delete(r.kindsCache, ck)
+				}
+			}
+			if len(r.kindsCache) >= maxCacheEntries {
+				clear(r.kindsCache)
+			}
+		}
+		r.kindsCache[key] = cachedKindsEntry{kinds: stored, expiresAt: now.Add(r.cacheTTL)}
+		r.kindsMu.Unlock()
+		return slices.Clone(stored), nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]string), nil
+}
+
+func popularityCacheKey(scope string, q activity.PopularityQuery) string {
+	var b strings.Builder
+	b.Grow(128)
+	b.WriteString(scope)
+	b.WriteByte(0)
+	b.WriteString(q.Domain)
+	b.WriteByte(0)
+	b.WriteString(q.Language)
+	b.WriteByte(0)
+	if q.AllTime {
+		b.WriteString("all")
+	} else {
+		for i, w := range q.Windows {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(w.UTC().Format(time.DateOnly))
+		}
+	}
+	b.WriteByte(0)
+	if !q.Until.IsZero() {
+		b.WriteString(q.Until.UTC().Format(time.DateOnly))
+	}
+	b.WriteByte(0)
+	b.WriteString(strconv.FormatFloat(q.Strong, 'g', -1, 64))
+	b.WriteByte(0)
+	kinds := make([]string, 0, len(q.Quality))
+	for k := range q.Quality {
+		kinds = append(kinds, k)
+	}
+	sort.Strings(kinds)
+	for _, k := range kinds {
+		b.WriteString(k)
+		b.WriteByte('=')
+		outcomes := make([]string, 0, len(q.Quality[k]))
+		for o := range q.Quality[k] {
+			outcomes = append(outcomes, o)
+		}
+		sort.Strings(outcomes)
+		for _, o := range outcomes {
+			b.WriteString(o)
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatFloat(q.Quality[k][o], 'g', -1, 64))
+			b.WriteByte(',')
+		}
+		b.WriteByte(';')
+	}
+	if len(q.Gated) > 0 {
+		b.WriteByte(0)
+		for _, g := range q.Gated {
+			b.WriteString(g.ContentID)
+			b.WriteByte(':')
+			b.WriteString(g.From.UTC().Format(time.DateOnly))
+			b.WriteByte('-')
+			b.WriteString(g.Until.UTC().Format(time.DateOnly))
+			b.WriteByte(':')
+			b.WriteString(strings.Join(g.Tiers, ","))
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
+}
+
+func (r *Recommender) cachedPopularity(ctx context.Context, ch *Store, scope string, q activity.PopularityQuery, now time.Time) ([]activity.ContentPopularity, error) {
+	if r.cacheTTL <= 0 {
+		return ch.Popularity(ctx, scope, q)
+	}
+	key := popularityCacheKey(scope, q)
+	r.popMu.RLock()
+	if ent, ok := r.popCache[key]; ok && now.Before(ent.expiresAt) {
+		rows := ent.rows
+		r.popMu.RUnlock()
+		return rows, nil
+	}
+	r.popMu.RUnlock()
+
+	v, err, _ := r.popSF.Do(key, func() (any, error) {
+		r.popMu.RLock()
+		if ent, ok := r.popCache[key]; ok && now.Before(ent.expiresAt) {
+			rows := ent.rows
+			r.popMu.RUnlock()
+			return rows, nil
+		}
+		r.popMu.RUnlock()
+
+		rows, perr := ch.Popularity(ctx, scope, q)
+		if perr != nil {
+			return nil, perr
+		}
+		r.popMu.Lock()
+		if len(r.popCache) >= maxCacheEntries {
+			for ck, cv := range r.popCache {
+				if !now.Before(cv.expiresAt) {
+					delete(r.popCache, ck)
+				}
+			}
+			if len(r.popCache) >= maxCacheEntries {
+				clear(r.popCache)
+			}
+		}
+		r.popCache[key] = cachedPopularityEntry{rows: rows, expiresAt: now.Add(r.cacheTTL)}
+		r.popMu.Unlock()
+		return rows, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]activity.ContentPopularity), nil
 }
 
 func (r *Recommender) windowBounds(window time.Duration, now time.Time) (from, until time.Time, trending bool) {
@@ -1892,8 +2131,8 @@ func (r *Recommender) resolveActorSubjects(ctx context.Context, scope, userID, a
 		if anon != uuid.Nil && anon != acct {
 			links = append(links, activity.Link{Anonymous: anon, Account: acct})
 		}
-		if r.userLinks != nil {
-			userLinks, err := r.userLinks(ctx, scope, userID)
+		if userLinksFn := r.getUserLinks(); userLinksFn != nil {
+			userLinks, err := userLinksFn(ctx, scope, userID)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1996,7 +2235,7 @@ func (r *Recommender) queryPopularityMap(ctx context.Context, ch *Store, scope, 
 		popQ.Windows = []time.Time{from}
 		popQ.Until = until
 	}
-	rows, err := ch.Popularity(ctx, scope, popQ)
+	rows, err := r.cachedPopularity(ctx, ch, scope, popQ, now)
 	if err != nil {
 		return nil
 	}
