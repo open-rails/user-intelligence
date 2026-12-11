@@ -43,6 +43,14 @@ export interface PollQuestion {
 export interface PollListOptions {
   language?: string
   subject?: PollSubject
+  /** Include closed/past polls alongside currently open polls. */
+  includeClosed?: boolean
+  /** Restrict results to polls whose live_at falls in the given UTC month ("YYYY-MM"). */
+  month?: string
+  /** Maximum number of polls to return (1-100). */
+  limit?: number
+  /** Keyset pagination cursor from a previous page. */
+  cursor?: string
   /** Overrides getAnonymousId() for this request. */
   anonymousId?: string
 }
@@ -53,7 +61,7 @@ export interface PollsClientOptions extends BaseClientOptions {
 }
 
 export interface PollsClient {
-  /** Lists active live poll questions, optionally filtered by language or subject. */
+  /** Lists poll questions, optionally filtered by language, subject, month, or closed status. */
   listQuestions(options?: PollListOptions, signal?: AbortSignal): Promise<PollQuestion[]>
   /** Loads one poll question with option counts and viewer_choices. */
   getQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
@@ -153,6 +161,10 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
         query.set("subject_type", listOpts.subject.type)
         query.set("subject_id", listOpts.subject.id)
       }
+      if (listOpts.includeClosed) query.set("include_closed", "true")
+      if (listOpts.month) query.set("month", listOpts.month)
+      if (listOpts.limit !== undefined) query.set("limit", String(listOpts.limit))
+      if (listOpts.cursor) query.set("cursor", listOpts.cursor)
       const data = await request<ListQuestionsResponse>("GET", "/questions", {
         signal,
         query,

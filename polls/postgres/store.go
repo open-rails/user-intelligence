@@ -300,7 +300,11 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		limit = polls.DefaultListLimit
 	}
 
-	fp := polls.QuestionFilterFingerprint(lang, subj, opts.IncludeClosed, opts.IncludeInactive)
+	monthStart, monthEnd, monthCanonical, err := polls.ParseMonth(opts.Month)
+	if err != nil {
+		return page, err
+	}
+	fp := polls.QuestionFilterFingerprintForOptions(lang, subj, opts.IncludeClosed, opts.IncludeInactive, monthCanonical)
 	var cur *polls.QuestionCursor
 	if rawCur := opts.Cursor; rawCur != "" {
 		c, cerr := polls.DecodeQuestionCursor(rawCur, scope, fp)
@@ -318,10 +322,21 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 	}
 	where := `scope=$1 AND deleted_at IS NULL`
 	if !opts.IncludeInactive {
-		where += ` AND is_active=true AND live_at<=` + arg(now)
+		where += ` AND live_at<=` + arg(now)
+		if opts.IncludeClosed {
+			// Match customer GetQuestion visibility: include active and closed
+			// polls (closes_at IS NOT NULL) while hiding unpublished drafts
+			// (is_active=false AND closes_at IS NULL).
+			where += ` AND (is_active=true OR closes_at IS NOT NULL)`
+		} else {
+			where += ` AND is_active=true`
+		}
 	}
 	if !opts.IncludeClosed {
 		where += ` AND (closes_at IS NULL OR closes_at>` + arg(now) + `)`
+	}
+	if monthCanonical != "" {
+		where += ` AND live_at>=` + arg(monthStart) + ` AND live_at<` + arg(monthEnd)
 	}
 	if lang != "" {
 		where += ` AND language=` + arg(lang)

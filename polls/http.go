@@ -185,14 +185,30 @@ func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
+	var includeClosed bool
+	if raw := strings.TrimSpace(q.Get("include_closed")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_closed must be true or false")
+			return
+		}
+		includeClosed = v
+	}
+	_, _, month, err := ParseMonth(q.Get("month"))
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "month must be YYYY-MM")
+		return
+	}
 
 	page, err := h.store.ListQuestions(r.Context(), ListQuestionsOptions{
-		Scope:    v.Scope,
-		Language: q.Get("language"),
-		Subject:  subj,
-		Viewer:   viewerRefFromRequest(v, anonymousIDFromRequest(r)),
-		Limit:    limit,
-		Cursor:   strings.TrimSpace(q.Get("cursor")),
+		Scope:         v.Scope,
+		Language:      q.Get("language"),
+		Subject:       subj,
+		Viewer:        viewerRefFromRequest(v, anonymousIDFromRequest(r)),
+		IncludeClosed: includeClosed,
+		Month:         month,
+		Limit:         limit,
+		Cursor:        strings.TrimSpace(q.Get("cursor")),
 	})
 	if err != nil {
 		h.fail(w, r, err)
