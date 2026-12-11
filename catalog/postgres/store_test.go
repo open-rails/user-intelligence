@@ -8,10 +8,12 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/catalog"
 )
@@ -1302,3 +1304,395 @@ func TestStoreMigration0006IndexesAndSearchCapabilityGuard(t *testing.T) {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+type testQueryCounterTracer struct {
+	count atomic.Int64
+}
+
+func (q *testQueryCounterTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	q.count.Add(1)
+	return ctx
+}
+
+func (q *testQueryCounterTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+}
+
+func (q *testQueryCounterTracer) Count() int64 {
+	return q.count.Load()
+}
+
+func openTracedPrimaryAndReadPools(t *testing.T, url string) (*pgxpool.Pool, *pgxpool.Pool, *testQueryCounterTracer, *testQueryCounterTracer) {
+	t.Helper()
+	primaryTracer := &testQueryCounterTracer{}
+	primaryCfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("parse primary pool config: %v", err)
+	}
+	primaryCfg.ConnConfig.Tracer = primaryTracer
+	primaryPool, err := pgxpool.NewWithConfig(t.Context(), primaryCfg)
+	if err != nil {
+		t.Fatalf("open primary pool: %v", err)
+	}
+	t.Cleanup(primaryPool.Close)
+
+	readTracer := &testQueryCounterTracer{}
+	readCfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatalf("parse read pool config: %v", err)
+	}
+	if readCfg.ConnConfig.RuntimeParams == nil {
+		readCfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	readCfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	readCfg.ConnConfig.Tracer = readTracer
+	readPool, err := pgxpool.NewWithConfig(t.Context(), readCfg)
+	if err != nil {
+		t.Fatalf("open read pool: %v", err)
+	}
+	t.Cleanup(readPool.Close)
+
+	return primaryPool, readPool, primaryTracer, readTracer
+}
+
+func TestIsPGroongaError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "production PGrnLookupWithSize string error",
+			err:  errors.New("ERROR: pgroonga: PGrnLookupWithSize: object isn't found: <Sources92859>"),
+			want: true,
+		},
+		{
+			name: "wrapped pgconn PgError with PGrnLookupWithSize",
+			err: fmt.Errorf("catalog: lexical search: %w", &pgconn.PgError{
+				Severity: "ERROR",
+				Code:     "XX000",
+				Message:  "pgroonga: PGrnLookupWithSize: object isn't found: <Sources92859>",
+			}),
+			want: true,
+		},
+		{
+			name: "pgconn PgError with PGrn only in message",
+			err: &pgconn.PgError{
+				Severity: "ERROR",
+				Code:     "XX000",
+				Message:  "PGrnOpenDatabase failed",
+			},
+			want: true,
+		},
+		{
+			name: "pgconn PgError with pgroonga in detail",
+			err: &pgconn.PgError{
+				Severity: "ERROR",
+				Code:     "XX000",
+				Message:  "internal error",
+				Detail:   "PGroonga WAL missing",
+			},
+			want: true,
+		},
+		{
+			name: "generic pgroonga error",
+			err:  errors.New("pgroonga: failed to open index"),
+			want: true,
+		},
+		{
+			name: "statement timeout pgconn error",
+			err: &pgconn.PgError{
+				Severity: "ERROR",
+				Code:     "57014",
+				Message:  "canceling statement due to statement timeout",
+			},
+			want: false,
+		},
+		{
+			name: "context deadline exceeded",
+			err:  context.DeadlineExceeded,
+			want: false,
+		},
+		{
+			name: "pgx no rows",
+			err:  pgx.ErrNoRows,
+			want: false,
+		},
+		{
+			name: "unrelated postgres error",
+			err:  errors.New(`relation "crm.catalog_items" does not exist`),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPGroongaError(tc.err); got != tc.want {
+				t.Fatalf("isPGroongaError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPGroongaReplicaNeedsPrimaryFromWAL(t *testing.T) {
+	tests := []struct {
+		name       string
+		inRecovery bool
+		walRM      string
+		enableWAL  string
+		want       bool
+	}{
+		{"standby both off", true, "off", "off", true},
+		{"standby both empty", true, "", "", true},
+		{"standby walRM on", true, "on", "off", false},
+		{"standby enableWAL on", true, "off", "on", false},
+		{"standby walRM uppercase ON", true, " ON ", "off", false},
+		{"primary both off", false, "off", "off", false},
+		{"primary both empty", false, "", "", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pgroongaReplicaNeedsPrimaryFromWAL(tc.inRecovery, tc.walRM, tc.enableWAL); got != tc.want {
+				t.Fatalf("pgroongaReplicaNeedsPrimaryFromWAL(%v, %q, %q) = %v, want %v",
+					tc.inRecovery, tc.walRM, tc.enableWAL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStorePGroongaReadReplicaFallback(t *testing.T) {
+	url := os.Getenv("USER_INTELLIGENCE_TEST_URL")
+	if url == "" {
+		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL catalog tests")
+	}
+	ctx := t.Context()
+	primaryPool, readPool, primaryTracer, readTracer := openTracedPrimaryAndReadPools(t, url)
+
+	schema := "crm_cat_rr_" + strings.ToLower(rand.Text())
+	t.Cleanup(func() {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryPool.Exec(dropCtx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := Migrate(ctx, primaryPool, schema); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	seedStore, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+	if err != nil {
+		t.Fatalf("New seedStore: %v", err)
+	}
+	pub := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if err := seedStore.Upsert(ctx, "rr-site",
+		catalog.Item{
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "gal_star",
+			Title:       "Starlight Chronicle",
+			Description: "Galactic voyage",
+			Tags:        []string{"scifi"},
+			Language:    "en",
+			PublishedAt: &pub,
+			Active:      true,
+		},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	assertOnReadPool := func(t *testing.T, name string, fn func() error) {
+		t.Helper()
+		pBefore := primaryTracer.Count()
+		rBefore := readTracer.Count()
+		if err := fn(); err != nil {
+			t.Fatalf("%s failed: %v", name, err)
+		}
+		if pDelta := primaryTracer.Count() - pBefore; pDelta != 0 {
+			t.Fatalf("%s: expected 0 primary queries, got %d", name, pDelta)
+		}
+		if rDelta := readTracer.Count() - rBefore; rDelta <= 0 {
+			t.Fatalf("%s: expected readPool queries > 0, got %d", name, rDelta)
+		}
+	}
+
+	t.Run("forced primary routes SearchLexical to primary while keeping non-PGroonga reads on readPool", func(t *testing.T) {
+		st, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		// Warm capability cache before latching primary.
+		if _, err := st.loadSearchCapabilities(ctx); err != nil {
+			t.Fatalf("loadSearchCapabilities: %v", err)
+		}
+		st.pgroongaForcePrimary.Store(true)
+
+		pBefore := primaryTracer.Count()
+		rBefore := readTracer.Count()
+		hits, err := st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchLexical: %v", err)
+		}
+		if len(hits) != 1 || hits[0].Item.ID != "gal_star" {
+			t.Fatalf("unexpected SearchLexical hits: %+v", hits)
+		}
+		if primaryTracer.Count()-pBefore <= 0 || readTracer.Count()-rBefore != 0 {
+			t.Fatalf("expected SearchLexical on primary only: primaryDelta=%d readDelta=%d",
+				primaryTracer.Count()-pBefore, readTracer.Count()-rBefore)
+		}
+
+		// Non-PGroonga reads and empty-query SearchLexical MUST stay on readPool.
+		assertOnReadPool(t, "SearchLexical(empty)", func() error {
+			emptyHits, err := st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "", Limit: 10})
+			if err != nil {
+				return err
+			}
+			if len(emptyHits) != 1 {
+				t.Fatalf("expected 1 empty-query hit, got %d", len(emptyHits))
+			}
+			return nil
+		})
+		assertOnReadPool(t, "Browse", func() error {
+			res, err := st.Browse(ctx, "rr-site", catalog.BrowseQuery{Limit: 10, FacetsRequested: []string{"language"}})
+			if err != nil {
+				return err
+			}
+			if res.Total != 1 || len(res.Items) != 1 {
+				t.Fatalf("unexpected Browse result: %+v", res)
+			}
+			return nil
+		})
+		assertOnReadPool(t, "ListByIDs", func() error {
+			items, err := st.ListByIDs(ctx, "rr-site", []string{"gal_star"}, catalog.ListFilter{ActiveOnly: true})
+			if err != nil {
+				return err
+			}
+			if len(items) != 1 {
+				t.Fatalf("expected 1 item, got %d", len(items))
+			}
+			return nil
+		})
+		assertOnReadPool(t, "Get", func() error {
+			_, err := st.Get(ctx, "rr-site", "contentkit", "gallery", "gal_star")
+			return err
+		})
+		assertOnReadPool(t, "List", func() error {
+			_, err := st.List(ctx, "rr-site", catalog.ListFilter{ActiveOnly: true, Limit: 10})
+			return err
+		})
+		assertOnReadPool(t, "ListKinds", func() error {
+			_, err := st.ListKinds(ctx, "rr-site", "contentkit")
+			return err
+		})
+	})
+
+	t.Run("runtime PGroonga error on readPool latches primary and retries once", func(t *testing.T) {
+		st, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := st.loadSearchCapabilities(ctx); err != nil {
+			t.Fatalf("loadSearchCapabilities: %v", err)
+		}
+
+		var readAttempts, primaryAttempts atomic.Int64
+		st.searchLexicalOnPoolFn = func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error) {
+			if pool == readPool {
+				readAttempts.Add(1)
+				return nil, fmt.Errorf("catalog: lexical search: %w", &pgconn.PgError{
+					Severity: "ERROR",
+					Code:     "XX000",
+					Message:  "pgroonga: PGrnLookupWithSize: object isn't found: <Sources92859>",
+				})
+			}
+			primaryAttempts.Add(1)
+			return st.searchLexicalOnPool(ctx, pool, scope, q, normQ, caps)
+		}
+
+		// First call hits readPool, fails with PGroonga error, flips latch, retries once on primaryPool.
+		pBefore := primaryTracer.Count()
+		hits, err := st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchLexical fallback failed: %v", err)
+		}
+		if len(hits) != 1 || hits[0].Item.ID != "gal_star" {
+			t.Fatalf("unexpected fallback hits: %+v", hits)
+		}
+		if !st.pgroongaForcePrimary.Load() {
+			t.Fatalf("expected pgroongaForcePrimary latch to be true after PGroonga replica error")
+		}
+		if readAttempts.Load() != 1 || primaryAttempts.Load() != 1 {
+			t.Fatalf("expected 1 read attempt and 1 primary retry, got read=%d primary=%d",
+				readAttempts.Load(), primaryAttempts.Load())
+		}
+		if primaryTracer.Count()-pBefore <= 0 {
+			t.Fatalf("expected primary pool to execute retry query")
+		}
+
+		// Subsequent call goes straight to primaryPool without touching readPool.
+		rBefore := readTracer.Count()
+		hits2, err := st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err != nil {
+			t.Fatalf("second SearchLexical failed: %v", err)
+		}
+		if len(hits2) != 1 || hits2[0].Item.ID != "gal_star" {
+			t.Fatalf("unexpected second hits: %+v", hits2)
+		}
+		if readAttempts.Load() != 1 || primaryAttempts.Load() != 2 || readTracer.Count()-rBefore != 0 {
+			t.Fatalf("expected latched call to bypass readPool: readAttempts=%d primaryAttempts=%d readDelta=%d",
+				readAttempts.Load(), primaryAttempts.Load(), readTracer.Count()-rBefore)
+		}
+
+		// Browse and ListByIDs still use readPool after latch.
+		assertOnReadPool(t, "Browse after latch", func() error {
+			_, err := st.Browse(ctx, "rr-site", catalog.BrowseQuery{Limit: 10})
+			return err
+		})
+		assertOnReadPool(t, "ListByIDs after latch", func() error {
+			_, err := st.ListByIDs(ctx, "rr-site", []string{"gal_star"}, catalog.ListFilter{ActiveOnly: true})
+			return err
+		})
+	})
+
+	t.Run("non-PGroonga error on readPool does not latch or retry on primary", func(t *testing.T) {
+		st, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := st.loadSearchCapabilities(ctx); err != nil {
+			t.Fatalf("loadSearchCapabilities: %v", err)
+		}
+
+		var readAttempts, primaryAttempts atomic.Int64
+		timeoutErr := fmt.Errorf("catalog: lexical search: %w", &pgconn.PgError{
+			Severity: "ERROR",
+			Code:     "57014",
+			Message:  "canceling statement due to statement timeout",
+		})
+		st.searchLexicalOnPoolFn = func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error) {
+			if pool == readPool {
+				readAttempts.Add(1)
+				return nil, timeoutErr
+			}
+			primaryAttempts.Add(1)
+			return st.searchLexicalOnPool(ctx, pool, scope, q, normQ, caps)
+		}
+
+		_, err = st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err == nil {
+			t.Fatalf("expected statement timeout error to propagate")
+		}
+		if st.pgroongaForcePrimary.Load() {
+			t.Fatalf("non-PGroonga error must not flip pgroongaForcePrimary")
+		}
+		if readAttempts.Load() != 1 || primaryAttempts.Load() != 0 {
+			t.Fatalf("expected 1 read attempt and 0 primary attempts, got read=%d primary=%d",
+				readAttempts.Load(), primaryAttempts.Load())
+		}
+	})
+}

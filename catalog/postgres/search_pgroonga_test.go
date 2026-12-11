@@ -3,12 +3,15 @@ package postgres
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/catalog"
 )
@@ -421,6 +424,135 @@ func TestPGroongaSearch(t *testing.T) {
 		}
 		if _, ok := hasID(hits, "tier_exact_title"); !ok {
 			t.Fatalf("expected tier_exact_title via non-PGroonga routes, got %+v", hits)
+		}
+	})
+
+	// 10. Read-replica routing with PGroonga: proactive probe, primary routing
+	// when pgroongaUsePrimary is true, and runtime self-healing fallback.
+	t.Run("read-replica PGroonga primary fallback", func(t *testing.T) {
+		primaryPool, readPool, primaryTracer, readTracer := openTracedPrimaryAndReadPools(t, url)
+
+		// Healthy readPool (non-recovery server with working PGroonga index) passes probe and serves SearchLexical on readPool.
+		healthyStore, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New healthyStore: %v", err)
+		}
+		healthyCaps, err := healthyStore.loadSearchCapabilities(ctx)
+		if err != nil {
+			t.Fatalf("loadSearchCapabilities healthyStore: %v", err)
+		}
+		if healthyCaps.pgroongaUsePrimary {
+			t.Fatalf("expected healthy PGroonga readPool to keep pgroongaUsePrimary=false, got %+v", healthyCaps)
+		}
+		pBefore := primaryTracer.Count()
+		rBefore := readTracer.Count()
+		hits, err := healthyStore.SearchLexical(ctx, "pgr-site", catalog.LexicalSearchQuery{Query: "なると", Limit: 10})
+		if err != nil {
+			t.Fatalf("healthyStore SearchLexical: %v", err)
+		}
+		if _, ok := hasID(hits, "kana_naruto"); !ok {
+			t.Fatalf("expected kana_naruto from healthy PGroonga readPool, got %+v", hits)
+		}
+		if primaryTracer.Count()-pBefore != 0 || readTracer.Count()-rBefore <= 0 {
+			t.Fatalf("expected healthy PGroonga SearchLexical on readPool only: primaryDelta=%d readDelta=%d",
+				primaryTracer.Count()-pBefore, readTracer.Count()-rBefore)
+		}
+
+		// When pgroongaUsePrimary is true (e.g., replica without PGroonga WAL),
+		// SearchLexical routes to primary while Browse/ListByIDs stay on readPool.
+		primaryRoutedStore, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New primaryRoutedStore: %v", err)
+		}
+		routedCaps := healthyCaps
+		routedCaps.pgroongaUsePrimary = true
+		primaryRoutedStore.capsMu.Lock()
+		primaryRoutedStore.caps = routedCaps
+		primaryRoutedStore.capsChecked = true
+		primaryRoutedStore.capsMu.Unlock()
+
+		pBefore = primaryTracer.Count()
+		rBefore = readTracer.Count()
+		hits, err = primaryRoutedStore.SearchLexical(ctx, "pgr-site", catalog.LexicalSearchQuery{Query: "なると", Limit: 10})
+		if err != nil {
+			t.Fatalf("primaryRoutedStore SearchLexical: %v", err)
+		}
+		if _, ok := hasID(hits, "kana_naruto"); !ok {
+			t.Fatalf("expected kana_naruto from primaryPool, got %+v", hits)
+		}
+		if primaryTracer.Count()-pBefore <= 0 || readTracer.Count()-rBefore != 0 {
+			t.Fatalf("expected SearchLexical on primaryPool only when pgroongaUsePrimary=true: primaryDelta=%d readDelta=%d",
+				primaryTracer.Count()-pBefore, readTracer.Count()-rBefore)
+		}
+
+		pBefore = primaryTracer.Count()
+		rBefore = readTracer.Count()
+		br, err := primaryRoutedStore.Browse(ctx, "pgr-site", catalog.BrowseQuery{Limit: 3})
+		if err != nil || len(br.Items) != 3 {
+			t.Fatalf("primaryRoutedStore Browse failed: res=%+v err=%v", br, err)
+		}
+		if primaryTracer.Count()-pBefore != 0 || readTracer.Count()-rBefore <= 0 {
+			t.Fatalf("expected Browse on readPool only: primaryDelta=%d readDelta=%d",
+				primaryTracer.Count()-pBefore, readTracer.Count()-rBefore)
+		}
+
+		pBefore = primaryTracer.Count()
+		rBefore = readTracer.Count()
+		byIDs, err := primaryRoutedStore.ListByIDs(ctx, "pgr-site", []string{"kana_naruto"}, catalog.ListFilter{ActiveOnly: true})
+		if err != nil || len(byIDs) != 1 {
+			t.Fatalf("primaryRoutedStore ListByIDs failed: items=%+v err=%v", byIDs, err)
+		}
+		if primaryTracer.Count()-pBefore != 0 || readTracer.Count()-rBefore <= 0 {
+			t.Fatalf("expected ListByIDs on readPool only: primaryDelta=%d readDelta=%d",
+				primaryTracer.Count()-pBefore, readTracer.Count()-rBefore)
+		}
+
+		// Runtime self-healing fallback: simulated PGroonga lookup failure on readPool
+		// flips pgroongaForcePrimary and retries once on primaryPool with real PGroonga query.
+		fallbackStore, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New fallbackStore: %v", err)
+		}
+		if _, err := fallbackStore.loadSearchCapabilities(ctx); err != nil {
+			t.Fatalf("loadSearchCapabilities fallbackStore: %v", err)
+		}
+		var readCalls, primaryCalls atomic.Int64
+		fallbackStore.searchLexicalOnPoolFn = func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error) {
+			if pool == readPool {
+				readCalls.Add(1)
+				return nil, fmt.Errorf("catalog: lexical search: %w", &pgconn.PgError{
+					Severity: "ERROR",
+					Code:     "XX000",
+					Message:  "pgroonga: PGrnLookupWithSize: object isn't found: <Sources92859>",
+				})
+			}
+			primaryCalls.Add(1)
+			return fallbackStore.searchLexicalOnPool(ctx, pool, scope, q, normQ, caps)
+		}
+
+		hits, err = fallbackStore.SearchLexical(ctx, "pgr-site", catalog.LexicalSearchQuery{Query: "なると", Limit: 10})
+		if err != nil {
+			t.Fatalf("fallbackStore SearchLexical failed: %v", err)
+		}
+		if _, ok := hasID(hits, "kana_naruto"); !ok {
+			t.Fatalf("expected kana_naruto via primary retry, got %+v", hits)
+		}
+		if !fallbackStore.pgroongaForcePrimary.Load() || readCalls.Load() != 1 || primaryCalls.Load() != 1 {
+			t.Fatalf("unexpected fallback state: latched=%v readCalls=%d primaryCalls=%d",
+				fallbackStore.pgroongaForcePrimary.Load(), readCalls.Load(), primaryCalls.Load())
+		}
+
+		// Next SearchLexical goes directly to primaryPool without hitting readPool.
+		hits, err = fallbackStore.SearchLexical(ctx, "pgr-site", catalog.LexicalSearchQuery{Query: "がんばる", Limit: 10})
+		if err != nil {
+			t.Fatalf("fallbackStore second SearchLexical failed: %v", err)
+		}
+		if _, ok := hasID(hits, "dakuten_ga"); !ok {
+			t.Fatalf("expected dakuten_ga via latched primary, got %+v", hits)
+		}
+		if readCalls.Load() != 1 || primaryCalls.Load() != 2 {
+			t.Fatalf("expected latched search to skip readPool: readCalls=%d primaryCalls=%d",
+				readCalls.Load(), primaryCalls.Load())
 		}
 	})
 }
