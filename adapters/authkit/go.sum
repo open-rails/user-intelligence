@@ -75,8 +75,8 @@ github.com/open-rails/helpers v1.28.0 h1:wzwSQU6veopxgXP/j6xxBk61tazdoX96L2BHLU9
 github.com/open-rails/helpers v1.28.0/go.mod h1:G61bW1m3jkFdkMFkZJHI5lJtq+35w17J7/6Y+JENylQ=
 github.com/open-rails/migratekit v1.13.0 h1:9IYOZpvbszlWewiXTdD4MjuJ5beDwjdecw72xomUUog=
 github.com/open-rails/migratekit v1.13.0/go.mod h1:ONDMUycRcwAB+eKlPvho6mnNAZf9gf9+yqwCKDRuO9g=
-github.com/open-rails/user-intelligence v0.15.0 h1:S7Q0/sEnuOyyGYm87gFwvNDRL4TezcBsROrcVpzQhkY=
-github.com/open-rails/user-intelligence v0.15.0/go.mod h1:kln7VsNl1r0rKrlh07UbsNC6dsKVOf6nNVVgQ0E3QTk=
+github.com/open-rails/user-intelligence v0.16.0 h1:QVvmxcanRwtN0pARr5HPlOqeFw3W2wi99Izno8qoW1M=
+github.com/open-rails/user-intelligence v0.16.0/go.mod h1:kln7VsNl1r0rKrlh07UbsNC6dsKVOf6nNVVgQ0E3QTk=
 github.com/philhofer/fwd v1.2.0 h1:e6DnBTl7vGY+Gz322/ASL4Gyp1FspeMvx1RNDoToZuM=
 github.com/philhofer/fwd v1.2.0/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
