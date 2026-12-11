@@ -148,8 +148,11 @@ type ListQuestionsOptions struct {
 	Viewer          ViewerRef
 	IncludeClosed   bool
 	IncludeInactive bool
-	Limit           int
-	Cursor          string
+	// Month optionally restricts results to polls whose live_at falls within
+	// the given UTC calendar month ("YYYY-MM").
+	Month  string
+	Limit  int
+	Cursor string
 }
 
 // QuestionPage is one newest-first cursor-paginated page of poll questions.
@@ -303,10 +306,41 @@ func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
 	return "", nil, nil
 }
 
+// ParseMonth validates an optional "YYYY-MM" UTC calendar month filter and
+// returns its half-open [start, end) UTC window and canonical string.
+// Empty/whitespace input returns zero times and empty string with nil error.
+func ParseMonth(raw string) (start, end time.Time, canonical string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, time.Time{}, "", nil
+	}
+	if len(s) != 7 || s[4] != '-' {
+		return time.Time{}, time.Time{}, "", fmt.Errorf("%w: month must be YYYY-MM", ErrInvalid)
+	}
+	t, perr := time.Parse("2006-01", s)
+	if perr != nil {
+		return time.Time{}, time.Time{}, "", fmt.Errorf("%w: month must be YYYY-MM", ErrInvalid)
+	}
+	start = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+	end = start.AddDate(0, 1, 0)
+	return start, end, start.Format("2006-01"), nil
+}
+
 // QuestionFilterFingerprint returns a deterministic SHA-256 fingerprint for
 // ListQuestions filter parameters so cursors cannot cross filters.
 func QuestionFilterFingerprint(language string, subject *Subject, includeClosed, includeInactive bool) string {
 	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// QuestionFilterFingerprintForOptions returns a deterministic SHA-256
+// fingerprint including an optional canonical month filter. When month is
+// empty it matches QuestionFilterFingerprint for cursor compatibility.
+func QuestionFilterFingerprintForOptions(language string, subject *Subject, includeClosed, includeInactive bool, month string) string {
+	if month == "" {
+		return QuestionFilterFingerprint(language, subject, includeClosed, includeInactive)
+	}
+	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive, month})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 

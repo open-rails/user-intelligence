@@ -123,6 +123,26 @@ func TestHandlerListAndGetQuestions(t *testing.T) {
 		t.Fatalf("partial subject: status=%d body=%s", rr.Code, rr.Body.String())
 	}
 
+	// include_closed and month query parameters are forwarded to the store.
+	rr = getReq(h, "/questions?language=en&include_closed=true&month=2026-09")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions with include_closed & month: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	gotArchiveOpts := st.listOpts[len(st.listOpts)-1]
+	if !gotArchiveOpts.IncludeClosed || gotArchiveOpts.IncludeInactive || gotArchiveOpts.Month != "2026-09" {
+		t.Fatalf("unexpected archive list opts: %+v", gotArchiveOpts)
+	}
+
+	// Invalid include_closed or month returns 400.
+	rr = getReq(h, "/questions?include_closed=maybe")
+	if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+		t.Fatalf("invalid include_closed: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = getReq(h, "/questions?month=2026-13")
+	if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+		t.Fatalf("invalid month: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
 	// Authenticated GET /questions/{id} prefers UserID over anonymous_id query param.
 	currentUser = testUserA
 	rr = getReq(h, "/questions/"+testQID+"?anonymous_id=ignored-vis")

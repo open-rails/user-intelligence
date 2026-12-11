@@ -178,3 +178,35 @@ func TestComputeVoterShareAndIsOpen(t *testing.T) {
 		t.Fatal("expired question reported open")
 	}
 }
+
+func TestParseMonthAndFilterFingerprint(t *testing.T) {
+	start, end, canonical, err := ParseMonth("")
+	if err != nil || !start.IsZero() || !end.IsZero() || canonical != "" {
+		t.Fatalf("empty month: start=%v end=%v canonical=%q err=%v", start, end, canonical, err)
+	}
+
+	start, end, canonical, err = ParseMonth("2026-09")
+	if err != nil {
+		t.Fatalf("valid month 2026-09 failed: %v", err)
+	}
+	wantStart := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	wantEnd := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) || canonical != "2026-09" {
+		t.Fatalf("2026-09: got start=%v end=%v canonical=%q", start, end, canonical)
+	}
+
+	for _, bad := range []string{"2026-9", "2026-00", "2026-13", "26-09", "2026/09", "2026-09-01", "not-a-month"} {
+		if _, _, _, err := ParseMonth(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ParseMonth(%q): got err=%v, want ErrInvalid", bad, err)
+		}
+	}
+
+	fpNoMonth := QuestionFilterFingerprint("en", nil, true, false)
+	if got := QuestionFilterFingerprintForOptions("en", nil, true, false, ""); got != fpNoMonth {
+		t.Fatalf("empty month fingerprint mismatch: got %q want %q", got, fpNoMonth)
+	}
+	fpWithMonth := QuestionFilterFingerprintForOptions("en", nil, true, false, "2026-09")
+	if fpWithMonth == fpNoMonth {
+		t.Fatal("month filter did not change cursor fingerprint")
+	}
+}
