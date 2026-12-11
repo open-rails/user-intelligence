@@ -46,8 +46,8 @@ github.com/open-rails/helpers v1.28.0 h1:wzwSQU6veopxgXP/j6xxBk61tazdoX96L2BHLU9
 github.com/open-rails/helpers v1.28.0/go.mod h1:G61bW1m3jkFdkMFkZJHI5lJtq+35w17J7/6Y+JENylQ=
 github.com/open-rails/migratekit v1.13.0 h1:9IYOZpvbszlWewiXTdD4MjuJ5beDwjdecw72xomUUog=
 github.com/open-rails/migratekit v1.13.0/go.mod h1:ONDMUycRcwAB+eKlPvho6mnNAZf9gf9+yqwCKDRuO9g=
-github.com/open-rails/user-intelligence v0.12.0 h1:AWvtYPNNdgR9FjIvoKmD5j/5vwKc6vBbLpl/PRt5JVg=
-github.com/open-rails/user-intelligence v0.12.0/go.mod h1:kln7VsNl1r0rKrlh07UbsNC6dsKVOf6nNVVgQ0E3QTk=
+github.com/open-rails/user-intelligence v0.15.0 h1:S7Q0/sEnuOyyGYm87gFwvNDRL4TezcBsROrcVpzQhkY=
+github.com/open-rails/user-intelligence v0.15.0/go.mod h1:kln7VsNl1r0rKrlh07UbsNC6dsKVOf6nNVVgQ0E3QTk=
 github.com/paulmach/orb v0.11.1 h1:3koVegMC4X/WeiXYz9iswopaTwMem53NzTJuTF20JzU=
 github.com/paulmach/orb v0.11.1/go.mod h1:5mULz1xQfs3bmQm63QEJA6lNGujuRafwA5S/EnuLaLU=
 github.com/paulmach/protoscan v0.2.1/go.mod h1:SpcSwydNLrxUGSDvXvO0P7g7AuhJ7lcKfDlhJCDw2gY=
