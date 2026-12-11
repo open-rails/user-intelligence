@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,9 +40,13 @@ type Store struct {
 	items     string
 	now       func() time.Time
 
-	capsMu      sync.RWMutex
-	capsChecked bool
-	caps        searchCapabilities
+	capsMu               sync.RWMutex
+	capsChecked          bool
+	caps                 searchCapabilities
+	pgroongaForcePrimary atomic.Bool
+
+	// searchLexicalOnPoolFn overrides searchLexicalOnPool in whitebox tests.
+	searchLexicalOnPoolFn func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error)
 }
 
 // Compile-time checks that *Store satisfies catalog.Store,

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -12,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/catalog"
 	"golang.org/x/text/unicode/norm"
 )
@@ -29,8 +32,122 @@ type searchCapabilities struct {
 	pgroongaSearchTermsIdx bool   // true when catalog_items_search_terms_pgroonga_idx exists (gates Route 4 &@~)
 	pgroongaBodyIdx        bool   // true when catalog_items_body_pgroonga_idx exists (gates Route 3 PGroonga body path)
 	pgroongaUseCondition   bool   // true when pgroonga_condition() and search_terms PGroonga index both exist
+	pgroongaUsePrimary     bool   // true when readPool cannot serve PGroonga index lookups and SearchLexical must route to primary
 	pgtrgmSchema           string // sanitized SQL identifier when pg_trgm is installed
 	pgtrgmBodyIdx          bool   // true when catalog_items_body_trgm_idx exists (gates Route 6 <<%)
+}
+
+func pgroongaReplicaNeedsPrimaryFromWAL(inRecovery bool, walRM, enableWAL string) bool {
+	if !inRecovery {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(walRM), "on") &&
+		!strings.EqualFold(strings.TrimSpace(enableWAL), "on")
+}
+
+func isPGroongaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if containsPGroongaMarker(pgErr.Message) ||
+			containsPGroongaMarker(pgErr.Detail) ||
+			containsPGroongaMarker(pgErr.Hint) ||
+			containsPGroongaMarker(pgErr.Where) {
+			return true
+		}
+	}
+	return containsPGroongaMarker(err.Error())
+}
+
+func containsPGroongaMarker(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "pgroonga") || strings.Contains(lower, "pgrn")
+}
+
+func searchStatementTimeoutMS(ctx context.Context) (int, error) {
+	timeoutMS := defaultSearchStatementTimeoutMS
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(deadline).Milliseconds())
+		if rem <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		if rem < timeoutMS {
+			timeoutMS = rem
+		}
+	}
+	return timeoutMS, nil
+}
+
+func (s *Store) probePGroongaReplica(ctx context.Context, caps searchCapabilities) (bool, error) {
+	if s.readPool == nil || s.readPool == s.pool {
+		return false, nil
+	}
+	if !caps.pgroongaSearchTermsIdx && !caps.pgroongaBodyIdx {
+		return false, nil
+	}
+
+	var inRecovery bool
+	var walRM, enableWAL string
+	if err := s.readPool.QueryRow(ctx, `
+		SELECT
+			pg_is_in_recovery(),
+			COALESCE(current_setting('pgroonga.enable_wal_resource_manager', true), ''),
+			COALESCE(current_setting('pgroonga.enable_wal', true), '')
+	`).Scan(&inRecovery, &walRM, &enableWAL); err != nil {
+		if isPGroongaError(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("catalog: probe pgroonga replica wal settings: %w", err)
+	}
+	if pgroongaReplicaNeedsPrimaryFromWAL(inRecovery, walRM, enableWAL) {
+		return true, nil
+	}
+
+	// Even when WAL settings report enabled, indexes created before WAL
+	// replication was turned on can still be missing Groonga object files on
+	// the replica. Run a bounded read-only smoke probe on s.readPool.
+	tx, err := s.readPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return false, fmt.Errorf("catalog: begin pgroonga replica probe tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	timeoutMS, err := searchStatementTimeoutMS(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.Itoa(timeoutMS)); err != nil {
+		return false, fmt.Errorf("catalog: set pgroonga replica probe timeout: %w", err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+		return false, fmt.Errorf("catalog: set pgroonga replica probe plan: %w", err)
+	}
+
+	var probeSQL string
+	var probeArgs []any
+	if caps.pgroongaSearchTermsIdx {
+		if caps.pgroongaUseCondition {
+			probeSQL = `SELECT 1 FROM ` + s.items + ` WHERE search_terms OPERATOR(` + caps.pgroongaSchema + `.&@~) ` +
+				caps.pgroongaSchema + `.pgroonga_condition(query => $1, index_name => $2) LIMIT 1`
+			probeArgs = []any{"a", s.schema + `.catalog_items_search_terms_pgroonga_idx`}
+		} else {
+			probeSQL = `SELECT 1 FROM ` + s.items + ` WHERE search_terms OPERATOR(` + caps.pgroongaSchema + `.&@~) 'a' LIMIT 1`
+		}
+	} else {
+		probeSQL = `SELECT 1 FROM ` + s.items + ` WHERE body_text LIKE 'a' LIMIT 1`
+	}
+
+	var dummy int
+	err = tx.QueryRow(ctx, probeSQL, probeArgs...).Scan(&dummy)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if isPGroongaError(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("catalog: probe pgroonga replica index: %w", err)
+	}
+	return false, nil
 }
 
 func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities, error) {
@@ -106,6 +223,15 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 		if caps.pgtrgmSchema != "" {
 			caps.pgtrgmBodyIdx = hasBodyTrgmIdx
 		}
+	}
+
+	if s.readPool != nil && s.readPool != s.pool && (caps.pgroongaSearchTermsIdx || caps.pgroongaBodyIdx) {
+		usePrimary, err := s.probePGroongaReplica(ctx, caps)
+		if err != nil {
+			// Never cache transient errors.
+			return searchCapabilities{}, err
+		}
+		caps.pgroongaUsePrimary = usePrimary
 	}
 
 	s.capsMu.Lock()
@@ -285,21 +411,42 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		return nil, err
 	}
 
-	tx, err := s.readPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	usesPGroonga := (caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx) || caps.pgroongaBodyIdx
+	targetPool := s.readPool
+	if s.pgroongaForcePrimary.Load() || (usesPGroonga && caps.pgroongaUsePrimary) {
+		targetPool = s.pool
+	}
+
+	execSearch := s.searchLexicalOnPool
+	if s.searchLexicalOnPoolFn != nil {
+		execSearch = s.searchLexicalOnPoolFn
+	}
+
+	hits, err := execSearch(ctx, targetPool, scope, q, normQ, caps)
+	if err != nil && targetPool != s.pool && isPGroongaError(err) {
+		s.pgroongaForcePrimary.Store(true)
+		return execSearch(ctx, s.pool, scope, q, normQ, caps)
+	}
+	return hits, err
+}
+
+func (s *Store) searchLexicalOnPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) ([]catalog.LexicalSearchHit, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("catalog: begin search tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	timeoutMS := defaultSearchStatementTimeoutMS
-	if deadline, ok := ctx.Deadline(); ok {
-		rem := int(time.Until(deadline).Milliseconds())
-		if rem <= 0 {
-			return nil, context.DeadlineExceeded
-		}
-		if rem < timeoutMS {
-			timeoutMS = rem
-		}
+	timeoutMS, err := searchStatementTimeoutMS(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.Itoa(timeoutMS)); err != nil {
 		return nil, fmt.Errorf("catalog: set search timeout: %w", err)
