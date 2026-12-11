@@ -1048,4 +1048,257 @@ func TestSearchLexicalShortCircuitsAndPreservesFallbackRanking(t *testing.T) {
 	}
 }
 
+func TestStoreUpsertAndSetActiveNoOpGuard(t *testing.T) {
+	ctx := t.Context()
+	_, pool, schema := testStore(t)
+
+	clock := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	st, err := New(pool, Config{
+		Schema: schema,
+		Now:    func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	pub := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	itemWithPub := catalog.Item{
+		System:           "contentkit",
+		Type:             "gallery",
+		ID:               "noop_pub",
+		Title:            "Static Title",
+		Description:      "Static description",
+		Aliases:          []string{"Alt Name"},
+		Tags:             []string{"sci-fi", "space"},
+		Creators:         []string{"rin"},
+		Language:         "en",
+		AccessTiers:      []string{"plus"},
+		BlockedCountries: []string{"DE"},
+		Facets:           map[string][]string{"rating": {"all_ages"}, "series": {"s1"}},
+		NumericFacets:    map[string]float64{"pages": 42},
+		Card:             map[string]any{"thumb": "https://example.com/1.webp"},
+		PublishedAt:      &pub,
+		Active:           true,
+		Metadata:         map[string]any{"v": float64(1)},
+	}
+	itemNilPub := catalog.Item{
+		System: "contentkit",
+		Type:   "gallery",
+		ID:     "noop_nil_pub",
+		Title:  "Draft Title",
+		Active: true,
+	}
+
+	if err := st.Upsert(ctx, "noop-site", itemWithPub, itemNilPub); err != nil {
+		t.Fatalf("initial Upsert: %v", err)
+	}
+
+	readTupleMeta := func(id string) (ctid string, xmin string, updatedAt time.Time) {
+		t.Helper()
+		q := `SELECT ctid::text, xmin::text, updated_at FROM ` + pgx.Identifier{schema}.Sanitize() + `.catalog_items WHERE scope=$1 AND system='contentkit' AND kind='gallery' AND id=$2`
+		if err := pool.QueryRow(ctx, q, "noop-site", id).Scan(&ctid, &xmin, &updatedAt); err != nil {
+			t.Fatalf("readTupleMeta(%s): %v", id, err)
+		}
+		return ctid, xmin, updatedAt.UTC()
+	}
+
+	ctid1, xmin1, upd1 := readTupleMeta("noop_pub")
+	ctidNil1, xminNil1, updNil1 := readTupleMeta("noop_nil_pub")
+	if !upd1.Equal(clock) || !updNil1.Equal(clock) {
+		t.Fatalf("initial updated_at mismatch: pub=%v nil=%v want=%v", upd1, updNil1, clock)
+	}
+
+	// Re-upserting identical rows at a later clock MUST be a complete no-op
+	// (no heap rewrite: ctid, xmin, and updated_at stay unchanged; note Postgres
+	// records a lock-only XID in xmax before evaluating ON CONFLICT WHERE).
+	clock = clock.Add(5 * time.Minute)
+	if err := st.Upsert(ctx, "noop-site", itemWithPub, itemNilPub); err != nil {
+		t.Fatalf("identical Upsert: %v", err)
+	}
+	ctid2, xmin2, upd2 := readTupleMeta("noop_pub")
+	ctidNil2, xminNil2, updNil2 := readTupleMeta("noop_nil_pub")
+	if ctid2 != ctid1 || xmin2 != xmin1 || !upd2.Equal(upd1) {
+		t.Fatalf("identical Upsert rewrote noop_pub: before=(%s,%s,%v) after=(%s,%s,%v)", ctid1, xmin1, upd1, ctid2, xmin2, upd2)
+	}
+	if ctidNil2 != ctidNil1 || xminNil2 != xminNil1 || !updNil2.Equal(updNil1) {
+		t.Fatalf("identical Upsert rewrote noop_nil_pub: before=(%s,%s,%v) after=(%s,%s,%v)", ctidNil1, xminNil1, updNil1, ctidNil2, xminNil2, updNil2)
+	}
+
+	// Changing any mutable field (including NULL -> non-NULL PublishedAt) MUST update.
+	clock = clock.Add(5 * time.Minute)
+	itemWithPub.Title = "Updated Title"
+	itemNilPub.PublishedAt = &pub
+	if err := st.Upsert(ctx, "noop-site", itemWithPub, itemNilPub); err != nil {
+		t.Fatalf("changed Upsert: %v", err)
+	}
+	ctid3, xmin3, upd3 := readTupleMeta("noop_pub")
+	ctidNil3, xminNil3, updNil3 := readTupleMeta("noop_nil_pub")
+	if ctid3 == ctid1 || xmin3 == xmin1 || !upd3.Equal(clock) {
+		t.Fatalf("changed Upsert did not rewrite noop_pub: before=(%s,%s,%v) after=(%s,%s,%v) want=%v", ctid1, xmin1, upd1, ctid3, xmin3, upd3, clock)
+	}
+	if ctidNil3 == ctidNil1 || xminNil3 == xminNil1 || !updNil3.Equal(clock) {
+		t.Fatalf("changed Upsert did not rewrite noop_nil_pub: before=(%s,%s,%v) after=(%s,%s,%v) want=%v", ctidNil1, xminNil1, updNil1, ctidNil3, xminNil3, updNil3, clock)
+	}
+	gotPub, err := st.Get(ctx, "noop-site", "contentkit", "gallery", "noop_pub")
+	if err != nil || gotPub.Title != "Updated Title" {
+		t.Fatalf("Get after update: item=%+v err=%v", gotPub, err)
+	}
+
+	// SetActive no-op guard: setting active=true on already-active item must not rewrite row.
+	ctidBeforeSet, _, updBeforeSet := readTupleMeta("noop_pub")
+	clock = clock.Add(5 * time.Minute)
+	ref := catalog.DeleteRef{System: "contentkit", Type: "gallery", ID: "noop_pub"}
+	if err := st.SetActive(ctx, "noop-site", true, ref); err != nil {
+		t.Fatalf("SetActive(true) no-op: %v", err)
+	}
+	ctidAfterNoOp, _, updAfterNoOp := readTupleMeta("noop_pub")
+	if ctidAfterNoOp != ctidBeforeSet || !updAfterNoOp.Equal(updBeforeSet) {
+		t.Fatalf("SetActive(true) rewrote already-active row: before=(%s,%v) after=(%s,%v)", ctidBeforeSet, updBeforeSet, ctidAfterNoOp, updAfterNoOp)
+	}
+
+	// SetActive(false) changes state and bumps updated_at.
+	clock = clock.Add(5 * time.Minute)
+	if err := st.SetActive(ctx, "noop-site", false, ref); err != nil {
+		t.Fatalf("SetActive(false): %v", err)
+	}
+	_, _, updAfterDisable := readTupleMeta("noop_pub")
+	if !updAfterDisable.Equal(clock) {
+		t.Fatalf("SetActive(false) did not bump updated_at: got=%v want=%v", updAfterDisable, clock)
+	}
+}
+
+func TestStoreMigration0006IndexesAndSearchCapabilityGuard(t *testing.T) {
+	ctx := t.Context()
+	st, pool, schema := testStore(t)
+
+	indexExists := func(name string) bool {
+		t.Helper()
+		var exists bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_indexes
+				WHERE schemaname = $1 AND tablename = 'catalog_items' AND indexname = $2
+			)
+		`, schema, name).Scan(&exists); err != nil {
+			t.Fatalf("check index %s: %v", name, err)
+		}
+		return exists
+	}
+
+	for _, wantIdx := range []string{
+		"catalog_items_scope_id_idx",
+		"catalog_items_scope_published_asc_active_idx",
+		"catalog_items_scope_norm_title_active_idx",
+	} {
+		if !indexExists(wantIdx) {
+			t.Fatalf("expected migration 0006 index %s to exist in schema %s", wantIdx, schema)
+		}
+	}
+	for _, droppedIdx := range []string{
+		"catalog_items_search_tsv_gin_idx",
+		"catalog_items_blocked_countries_gin_idx",
+		"catalog_items_access_tiers_gin_idx",
+	} {
+		if indexExists(droppedIdx) {
+			t.Fatalf("expected migration 0006 to drop dead GIN index %s in schema %s", droppedIdx, schema)
+		}
+	}
+
+	// Verify ListByIDs with ActiveOnly: false, single-KindIn Browse, sort=oldest/title,
+	// and single-facet projection all work end-to-end.
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.Upsert(ctx, "idx-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_old", Title: "Zebra", Language: "en", PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_new", Title: "Alpha", Language: "ja", PublishedAt: &t2, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_inactive", Title: "Hidden", Language: "en", PublishedAt: &t1, Active: false},
+		catalog.Item{System: "contentkit", Type: "video", ID: "v_1", Title: "Video", Language: "en", PublishedAt: &t2, Active: true},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	allByIDs, err := st.ListByIDs(ctx, "idx-site", []string{"g_old", "g_inactive"}, catalog.ListFilter{ActiveOnly: false})
+	if err != nil {
+		t.Fatalf("ListByIDs(ActiveOnly=false): %v", err)
+	}
+	if len(allByIDs) != 2 {
+		t.Fatalf("ListByIDs(ActiveOnly=false) got %d items, want 2", len(allByIDs))
+	}
+
+	oldest, err := st.Browse(ctx, "idx-site", catalog.BrowseQuery{
+		Filter:          &catalog.Filter{KindIn: []string{"gallery"}},
+		Sort:            "oldest",
+		Limit:           10,
+		FacetsRequested: []string{"language"},
+	})
+	if err != nil {
+		t.Fatalf("Browse oldest + single KindIn + language facet: %v", err)
+	}
+	if oldest.Total != 2 || len(oldest.Items) != 2 || oldest.Items[0].ID != "g_old" || oldest.Items[1].ID != "g_new" {
+		t.Fatalf("Browse oldest unexpected: %+v", oldest)
+	}
+	if len(oldest.FacetCounts["language"]) != 2 {
+		t.Fatalf("Browse single-column facet counts unexpected: %+v", oldest.FacetCounts)
+	}
+
+	byTitle, err := st.Browse(ctx, "idx-site", catalog.BrowseQuery{
+		Filter: &catalog.Filter{KindIn: []string{"gallery"}},
+		Sort:   "title",
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Browse title: %v", err)
+	}
+	if len(byTitle.Items) != 2 || byTitle.Items[0].ID != "g_new" || byTitle.Items[1].ID != "g_old" {
+		t.Fatalf("Browse title unexpected: %+v", byTitle)
+	}
+
+	// Verify loadSearchCapabilities gates Route 6 (pg_trgm <<%) on index existence,
+	// not just pg_extension presence.
+	t.Run("missing pg_trgm index disables Route 6", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
+			t.Skipf("pg_trgm unavailable: %v", err)
+		}
+		trgmStore, trgmPool, trgmSchema := testStore(t)
+		if err := trgmStore.Upsert(ctx, "guard-site", catalog.Item{
+			System: "contentkit", Type: "gallery", ID: "cyber_1", Title: "Cyberpunk Odyssey", Active: true,
+		}); err != nil {
+			t.Fatalf("Upsert: %v", err)
+		}
+
+		// With index present, capabilities report pgtrgmBodyIdx=true.
+		capsWith, err := trgmStore.loadSearchCapabilities(ctx)
+		if err != nil {
+			t.Fatalf("loadSearchCapabilities with index: %v", err)
+		}
+		if capsWith.pgtrgmSchema == "" || !capsWith.pgtrgmBodyIdx {
+			t.Fatalf("expected pgtrgmSchema and pgtrgmBodyIdx=true, got %+v", capsWith)
+		}
+
+		// Drop the index and inspect with a fresh Store instance (uncached caps).
+		if _, err := trgmPool.Exec(ctx, `DROP INDEX `+pgx.Identifier{trgmSchema}.Sanitize()+`.catalog_items_body_trgm_idx`); err != nil {
+			t.Fatalf("DROP INDEX catalog_items_body_trgm_idx: %v", err)
+		}
+		freshStore, err := New(trgmPool, Config{Schema: trgmSchema})
+		if err != nil {
+			t.Fatalf("New freshStore: %v", err)
+		}
+		capsWithout, err := freshStore.loadSearchCapabilities(ctx)
+		if err != nil {
+			t.Fatalf("loadSearchCapabilities without index: %v", err)
+		}
+		if capsWithout.pgtrgmSchema == "" || capsWithout.pgtrgmBodyIdx {
+			t.Fatalf("expected pgtrgmSchema!='' and pgtrgmBodyIdx=false when index dropped, got %+v", capsWithout)
+		}
+		// Typo query must NOT fall back to unindexed <<% scan.
+		typoHits, err := freshStore.SearchLexical(ctx, "guard-site", catalog.LexicalSearchQuery{Query: "cyberpnk", Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchLexical without trgm index: %v", err)
+		}
+		if len(typoHits) != 0 {
+			t.Fatalf("expected 0 fuzzy hits when catalog_items_body_trgm_idx is missing, got %+v", typoHits)
+		}
+	})
+}
+
 func ptrTime(t time.Time) *time.Time { return &t }

@@ -98,6 +98,9 @@ func compileFilterSQL(f *catalog.Filter, arg func(any) string) (string, error) {
 			" ELSE FALSE END)", nil
 
 	case len(f.KindIn) > 0:
+		if len(f.KindIn) == 1 {
+			return "(kind = " + arg(f.KindIn[0]) + ")", nil
+		}
 		return "(kind = ANY(" + arg(f.KindIn) + "::text[]))", nil
 
 	case len(f.TagIn) > 0:

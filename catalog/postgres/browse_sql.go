@@ -211,6 +211,47 @@ func (s *Store) beginReadOnlyDiscoveryTx(ctx context.Context) (pgx.Tx, error) {
 
 const syntheticTotalFacetKey = "__total__"
 
+// baseColumnsForFacets returns the minimal projection needed by the
+// materialized base CTE in queryFacetCountsAndTotalTx so unrequested wide
+// columns (tags, creators, facets) are never detoasted across the catalog.
+func baseColumnsForFacets(facetsRequested []string) string {
+	var needKind, needLang, needTags, needCreators, needFacets bool
+	for _, k := range facetsRequested {
+		switch k {
+		case "kind":
+			needKind = true
+		case "language":
+			needLang = true
+		case "tags":
+			needTags = true
+		case "creators":
+			needCreators = true
+		default:
+			needFacets = true
+		}
+	}
+	cols := make([]string, 0, 5)
+	if needKind {
+		cols = append(cols, "kind")
+	}
+	if needLang {
+		cols = append(cols, "language")
+	}
+	if needTags {
+		cols = append(cols, "tags")
+	}
+	if needCreators {
+		cols = append(cols, "creators")
+	}
+	if needFacets {
+		cols = append(cols, "facets")
+	}
+	if len(cols) == 0 {
+		return "1"
+	}
+	return strings.Join(cols, ", ")
+}
+
 func (s *Store) queryFacetCountsAndTotalTx(ctx context.Context, tx pgx.Tx, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
 	if len(q.FacetsRequested) == 0 {
 		return 0, nil, nil
@@ -251,7 +292,8 @@ func (s *Store) queryFacetCountsAndTotalTx(ctx context.Context, tx pgx.Tx, scope
 	}
 	maxBucketsArg := args.add(catalog.MaxFacetCountBuckets)
 
-	sql := `WITH base AS MATERIALIZED (SELECT kind, language, tags, creators, facets FROM ` + s.items + ` WHERE ` + where + `),
+	baseCols := baseColumnsForFacets(q.FacetsRequested)
+	sql := `WITH base AS MATERIALIZED (SELECT ` + baseCols + ` FROM ` + s.items + ` WHERE ` + where + `),
 unioned AS (` + strings.Join(branches, ` UNION ALL `) + `),
 ranked AS (
 	SELECT facet_key, val, cnt,

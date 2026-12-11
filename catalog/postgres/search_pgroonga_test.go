@@ -101,8 +101,8 @@ func TestPGroongaSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadSearchCapabilities: %v", err)
 	}
-	if caps.pgroongaSchema == "" || !caps.pgroongaUseCondition || caps.pgtrgmSchema == "" {
-		t.Fatalf("expected pgroonga (+ pgroonga_condition) and pg_trgm capabilities, got %+v", caps)
+	if caps.pgroongaSchema == "" || !caps.pgroongaSearchTermsIdx || !caps.pgroongaBodyIdx || !caps.pgroongaUseCondition || caps.pgtrgmSchema == "" || !caps.pgtrgmBodyIdx {
+		t.Fatalf("expected pgroonga (+ search_terms/body indexes + pgroonga_condition) and pg_trgm (+ body index) capabilities, got %+v", caps)
 	}
 
 	// Verify ui_search_normalize folds Latin diacritics without corrupting Japanese dakuten.
@@ -378,4 +378,49 @@ func TestPGroongaSearch(t *testing.T) {
 	if br.Total < 5 || len(br.Items) != 3 || len(br.FacetCounts["kind"]) == 0 {
 		t.Fatalf("Browse on PGroonga store unexpected: total=%d len=%d facets=%+v", br.Total, len(br.Items), br.FacetCounts)
 	}
+
+	// 9. Dropping PGroonga / pg_trgm indexes gates Routes 3(body), 4(&@~), and 6(<<%) safely.
+	t.Run("missing PGroonga indexes gate routes safely", func(t *testing.T) {
+		guardSchema := "crm_pgr_guard_" + strings.ToLower(rand.Text())
+		t.Cleanup(func() {
+			dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = pool.Exec(dropCtx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{guardSchema}.Sanitize()+` CASCADE`)
+		})
+		if err := Migrate(ctx, pool, guardSchema); err != nil {
+			t.Fatalf("Migrate guardSchema: %v", err)
+		}
+		qSchema := pgx.Identifier{guardSchema}.Sanitize()
+		for _, idx := range []string{
+			"catalog_items_search_terms_pgroonga_idx",
+			"catalog_items_body_pgroonga_idx",
+			"catalog_items_body_trgm_idx",
+		} {
+			if _, err := pool.Exec(ctx, `DROP INDEX `+qSchema+`.`+idx); err != nil {
+				t.Fatalf("DROP INDEX %s: %v", idx, err)
+			}
+		}
+		guardStore, err := New(pool, Config{Schema: guardSchema})
+		if err != nil {
+			t.Fatalf("New guardStore: %v", err)
+		}
+		if err := guardStore.Upsert(ctx, "guard-site", items...); err != nil {
+			t.Fatalf("Upsert guardStore: %v", err)
+		}
+		gcaps, err := guardStore.loadSearchCapabilities(ctx)
+		if err != nil {
+			t.Fatalf("loadSearchCapabilities guardStore: %v", err)
+		}
+		if gcaps.pgroongaSchema == "" || gcaps.pgroongaSearchTermsIdx || gcaps.pgroongaBodyIdx || gcaps.pgroongaUseCondition || gcaps.pgtrgmSchema == "" || gcaps.pgtrgmBodyIdx {
+			t.Fatalf("expected all 3 index-gated flags false when indexes dropped, got %+v", gcaps)
+		}
+		// Standard GIN/B-tree/FTS routes still serve exact/prefix queries cleanly.
+		hits, err := guardStore.SearchLexical(ctx, "guard-site", catalog.LexicalSearchQuery{Query: "constellation", Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchLexical without PGroonga indexes: %v", err)
+		}
+		if _, ok := hasID(hits, "tier_exact_title"); !ok {
+			t.Fatalf("expected tier_exact_title via non-PGroonga routes, got %+v", hits)
+		}
+	})
 }

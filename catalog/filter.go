@@ -109,7 +109,18 @@ func ComposeForcedFilters(forced, user *Filter) (*Filter, error) {
 	if normUser == nil {
 		return normForced, nil
 	}
-	composed := &Filter{And: []*Filter{normForced, normUser}}
+	var children []*Filter
+	if len(normForced.And) > 0 {
+		children = append(children, normForced.And...)
+	} else {
+		children = append(children, normForced)
+	}
+	if len(normUser.And) > 0 {
+		children = append(children, normUser.And...)
+	} else {
+		children = append(children, normUser)
+	}
+	composed := &Filter{And: children}
 	out, err := composed.normalizeWithBounds(MaxFilterDepth+1, 2*MaxFilterPredicates, 2*MaxFilterJSONBytes)
 	if err != nil {
 		return nil, err

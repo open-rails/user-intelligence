@@ -16,7 +16,10 @@ import (
 	"github.com/open-rails/user-intelligence/catalog"
 )
 
-const ModelBaselineSimilar = "baseline-similar-v1"
+const (
+	ModelBaselineSimilar         = "baseline-similar-v1"
+	similarCandidateFetchTimeout = 2 * time.Second
+)
 
 func popularitySortWindow(sortMode string) (window time.Duration, allTime bool, ok bool) {
 	switch sortMode {
@@ -233,6 +236,135 @@ func mergeExcludeIDs(base []string, extra ...map[itemKey]struct{}) []string {
 	return out
 }
 
+func clampBrowseExcludeIDs(groups ...[]string) []string {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	if total == 0 {
+		return nil
+	}
+	capHint := total
+	if capHint > catalog.MaxBrowseExcludeIDs {
+		capHint = catalog.MaxBrowseExcludeIDs
+	}
+	seen := make(map[string]struct{}, capHint)
+	out := make([]string, 0, capHint)
+	for _, g := range groups {
+		for _, id := range g {
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			if len(out) >= catalog.MaxBrowseExcludeIDs {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// excludedSimilarFacetKeys returns facet keys that provide zero selectivity for
+// similar-candidate OR queries: always "system", plus any facet key already
+// constrained to a single value by top-level AND/FacetEq (or single-value
+// FacetIn) predicates in f (such as forced tenant filters).
+func excludedSimilarFacetKeys(f *catalog.Filter) map[string]struct{} {
+	excl := map[string]struct{}{
+		"system": {},
+	}
+	var walk func(node *catalog.Filter)
+	walk = func(node *catalog.Filter) {
+		if node == nil {
+			return
+		}
+		if node.FacetEq != nil && node.FacetEq.Key != "" {
+			excl[node.FacetEq.Key] = struct{}{}
+			return
+		}
+		if node.FacetIn != nil && node.FacetIn.Key != "" && len(node.FacetIn.Values) == 1 {
+			excl[node.FacetIn.Key] = struct{}{}
+			return
+		}
+		for _, child := range node.And {
+			walk(child)
+		}
+	}
+	walk(f)
+	return excl
+}
+
+func filterDepth(f *catalog.Filter) int {
+	if f == nil {
+		return 0
+	}
+	switch {
+	case len(f.And) > 0:
+		best := 0
+		for _, c := range f.And {
+			if d := filterDepth(c); d > best {
+				best = d
+			}
+		}
+		return best + 1
+	case len(f.Or) > 0:
+		best := 0
+		for _, c := range f.Or {
+			if d := filterDepth(c); d > best {
+				best = d
+			}
+		}
+		return best + 1
+	case f.Not != nil:
+		return filterDepth(f.Not) + 1
+	default:
+		return 1
+	}
+}
+
+// composeSimilarFilter combines base (which may already be a composed forced +
+// user filter at depth MaxFilterDepth+1) with a shallow candidate predicate
+// without nesting an unnecessary extra AND layer that would trip depth limits.
+func composeSimilarFilter(base, extra *catalog.Filter) (*catalog.Filter, error) {
+	if base == nil {
+		return extra, nil
+	}
+	if extra == nil {
+		return base, nil
+	}
+	var children []*catalog.Filter
+	if len(base.And) > 0 {
+		children = append(children, base.And...)
+	} else {
+		children = append(children, base)
+	}
+	if len(extra.And) > 0 {
+		children = append(children, extra.And...)
+	} else {
+		children = append(children, extra)
+	}
+	if norm, err := (&catalog.Filter{And: children}).Normalize(); err == nil {
+		return norm, nil
+	}
+	var deep, shallow []*catalog.Filter
+	for _, c := range children {
+		if filterDepth(c) >= catalog.MaxFilterDepth {
+			deep = append(deep, c)
+		} else {
+			shallow = append(shallow, c)
+		}
+	}
+	if len(deep) == 1 && len(shallow) > 0 {
+		if composed, err := catalog.ComposeForcedFilters(deep[0], catalog.AndFilters(shallow...)); err == nil {
+			return composed, nil
+		}
+	}
+	return catalog.ComposeForcedFilters(base, extra)
+}
+
 func cosineStringOverlap(a, b []string) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
@@ -340,9 +472,12 @@ func ScoreContentSimilarity(seed, cand catalog.Item, pop float64) (float64, stri
 // tags, or facets with seed when store supports indexed lookups, falling back
 // to store.List for simple in-memory stores.
 func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope string, seed catalog.Item, q SimilarQuery) ([]catalog.Item, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, similarCandidateFetchTimeout)
+	defer cancel()
+
 	_, hasIDLookup := store.(catalog.IDLookupStore)
 	if !hasIDLookup {
-		page, err := store.List(ctx, scope, catalog.ListFilter{
+		page, err := store.List(fetchCtx, scope, catalog.ListFilter{
 			System:             q.System,
 			Tags:               q.Tags,
 			Creators:           q.Creators,
@@ -373,17 +508,9 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 	}
 
 	baseFilter := func(extraFilter *catalog.Filter, creators []string, limit int) (catalog.ListFilter, error) {
-		merged := q.Filter
-		if extraFilter != nil {
-			var err error
-			if q.Filter != nil {
-				merged, err = catalog.ComposeForcedFilters(q.Filter, extraFilter)
-				if err != nil {
-					return catalog.ListFilter{}, err
-				}
-			} else {
-				merged = extraFilter
-			}
+		merged, err := composeSimilarFilter(q.Filter, extraFilter)
+		if err != nil {
+			return catalog.ListFilter{}, err
 		}
 		return catalog.ListFilter{
 			System:             q.System,
@@ -409,7 +536,7 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 		}
 		lf, err := baseFilter(creatorFilter, creatorsArg, 200)
 		if err == nil {
-			if page, lerr := store.List(ctx, scope, lf); lerr == nil {
+			if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
 				addItems(page.Items)
 			}
 		}
@@ -423,16 +550,22 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 		}
 		lf, err := baseFilter(&catalog.Filter{TagIn: tags}, q.Creators, 300)
 		if err == nil {
-			if page, lerr := store.List(ctx, scope, lf); lerr == nil {
+			if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
 				addItems(page.Items)
 			}
 		}
 	}
 
 	// 3. Facet overlap candidates (uses GIN jsonb_path_ops index on facets).
+	// Exclude constant/low-selectivity keys ("system" and keys already fixed by
+	// FacetEq in q.Filter) so an OR branch never matches 100% of the catalog.
 	if len(seed.Facets) > 0 {
+		excludedKeys := excludedSimilarFacetKeys(q.Filter)
 		facetKeys := make([]string, 0, len(seed.Facets))
 		for k := range seed.Facets {
+			if _, skip := excludedKeys[k]; skip {
+				continue
+			}
 			facetKeys = append(facetKeys, k)
 		}
 		slices.Sort(facetKeys)
@@ -459,7 +592,7 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 			}
 			lf, err := baseFilter(fNode, q.Creators, 200)
 			if err == nil {
-				if page, lerr := store.List(ctx, scope, lf); lerr == nil {
+				if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
 					addItems(page.Items)
 				}
 			}
