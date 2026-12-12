@@ -23,9 +23,20 @@ const (
 	defaultSearchStatementTimeoutMS = 2000
 	trgmStrictWordSimThreshold      = "0.35"
 	maxLexicalExcludeIDs            = 500
-	maxPerRouteCandidates           = 500
+	maxPerRouteCandidates           = 400
 	minPerRouteCandidates           = 100
 )
+
+func perRouteCandidateLimit(limit int) int {
+	perRoute := limit * 2
+	if perRoute < minPerRouteCandidates {
+		return minPerRouteCandidates
+	}
+	if perRoute > maxPerRouteCandidates {
+		return maxPerRouteCandidates
+	}
+	return perRoute
+}
 
 type searchCapabilities struct {
 	pgroongaSchema         string // sanitized SQL identifier when pgroonga is installed
@@ -498,14 +509,7 @@ func (s *Store) searchLexicalOnPool(
 		baseWhere += ` AND ` + filterSQL
 	}
 
-	perRoute := q.Limit * 4
-	if perRoute < minPerRouteCandidates {
-		perRoute = minPerRouteCandidates
-	}
-	if perRoute > maxPerRouteCandidates {
-		perRoute = maxPerRouteCandidates
-	}
-	perRouteArg := baseArg(perRoute)
+	perRouteArg := baseArg(perRouteCandidateLimit(q.Limit))
 
 	candidates := make(map[lexicalItemKey]*lexicalCandidate)
 	runRoutes := func(routes []string, args []any) error {

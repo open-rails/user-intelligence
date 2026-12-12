@@ -1696,3 +1696,49 @@ func TestStorePGroongaReadReplicaFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestPerRouteCandidateLimit(t *testing.T) {
+	tests := []struct {
+		limit int
+		want  int
+	}{
+		{0, 100},
+		{8, 100},
+		{50, 100},
+		{100, 200},
+		{150, 300},
+		{200, 400},
+		{500, 400},
+	}
+	for _, tc := range tests {
+		if got := perRouteCandidateLimit(tc.limit); got != tc.want {
+			t.Fatalf("perRouteCandidateLimit(%d) = %d, want %d", tc.limit, got, tc.want)
+		}
+	}
+}
+
+func TestStoreMigration0007ExtendedStatistics(t *testing.T) {
+	ctx := t.Context()
+	st, pool, schema := testStore(t)
+
+	if st.rawSchema != schema {
+		t.Fatalf("store rawSchema = %q, want %q", st.rawSchema, schema)
+	}
+
+	var kinds []string
+	err := pool.QueryRow(ctx, `
+		SELECT se.stxkind::text[]
+		FROM pg_statistic_ext se
+		JOIN pg_namespace n ON n.oid = se.stxnamespace
+		WHERE n.nspname = $1
+		  AND se.stxname = 'catalog_items_scope_system_kind_active_stats'
+	`, st.rawSchema).Scan(&kinds)
+	if err != nil {
+		t.Fatalf("expected catalog_items_scope_system_kind_active_stats in pg_statistic_ext for schema %q: %v", st.rawSchema, err)
+	}
+	for _, wantKind := range []string{"d", "f", "m"} {
+		if !slices.Contains(kinds, wantKind) {
+			t.Fatalf("extended stats stxkind = %v, missing %q", kinds, wantKind)
+		}
+	}
+}
