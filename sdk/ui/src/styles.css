@@ -632,6 +632,44 @@
   color: var(--uii-muted-foreground);
 }
 
+:where(.uii) .uii-analytics-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+:where(.uii) .uii-analytics-query {
+  font-weight: 500;
+  word-break: break-word;
+}
+
+:where(.uii) .uii-analytics-day {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+:where(.uii) .uii-analytics-bar-cell {
+  width: 45%;
+  min-width: 7rem;
+  vertical-align: middle;
+}
+
+:where(.uii) .uii-analytics-bar {
+  height: 0.5rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--uii-muted);
+}
+
+:where(.uii) .uii-analytics-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--uii-primary);
+  transition: width 200ms ease;
+}
+
 :where(.uii) h3,
 :where(.uii) h4 {
   margin: 0;

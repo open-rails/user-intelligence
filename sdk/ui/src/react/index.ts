@@ -1,6 +1,11 @@
 export { useNotificationInbox, useNotificationUnread, type NotificationInboxOptions } from "./inbox.js"
 export { useEventTracker, type UseEventTrackerOptions } from "./events.js"
-export { useEmailAnalytics } from "./analytics.js"
+export {
+  useEmailAnalytics,
+  useSearchAndEventsAnalytics,
+  type SearchAndEventsSnapshot,
+  type UseSearchAndEventsAnalyticsOptions,
+} from "./analytics.js"
 export { Poll, type PollLabels, type PollProps } from "../components/poll.js"
 export {
   PollsAdmin,
@@ -18,3 +23,8 @@ export {
   type EmailAnalyticsDashboardProps,
   type EmailAnalyticsLabels,
 } from "../components/email-analytics.js"
+export {
+  SearchAndEventsDashboard,
+  type SearchAndEventsDashboardProps,
+  type SearchAndEventsLabels,
+} from "../components/search-and-events.js"

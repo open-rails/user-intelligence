@@ -5,7 +5,7 @@ import type {
   EmailAnalyticsClient,
   EmailAnalyticsRange,
   EmailCategoryAnalytics,
-} from "../analytics.js"
+} from "../analytics-client.js"
 import type { InboxError } from "../client/errors.js"
 import { useEmailAnalytics } from "../react/analytics.js"
 import { RefreshIcon, relativeTime } from "./shared.js"

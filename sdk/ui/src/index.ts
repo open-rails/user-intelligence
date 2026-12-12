@@ -7,6 +7,11 @@ export {
   type EmailAnalyticsLabels,
 } from "./components/email-analytics.js"
 export {
+  SearchAndEventsDashboard,
+  type SearchAndEventsDashboardProps,
+  type SearchAndEventsLabels,
+} from "./components/search-and-events.js"
+export {
   PollsAdmin,
   type PollAdminStatus,
   type PollsAdminLabels,

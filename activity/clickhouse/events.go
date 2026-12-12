@@ -16,8 +16,11 @@ import (
 	"github.com/open-rails/user-intelligence/journey"
 )
 
-// Compile-time check that *Store implements activity.EventQueryStore.
-var _ activity.EventQueryStore = (*Store)(nil)
+// Compile-time checks that *Store implements activity.EventQueryStore and behavior.AnalyticsStore.
+var (
+	_ activity.EventQueryStore = (*Store)(nil)
+	_ behavior.AnalyticsStore  = (*Store)(nil)
+)
 
 var fallbackEventIDNamespace = uuid.MustParse("c3d5e7f9-1a2b-4c3d-8e4f-5a6b7c8d9e0f")
 
@@ -918,6 +921,84 @@ SELECT
 	}
 	rows.Close()
 
+	topQuerySQL := fmt.Sprintf(`WITH searches AS (
+ SELECT
+  if(a.event_id != '', a.event_id, concat(toString(a.subject), ':', toString(toUnixTimestamp64Milli(a.ts)), ':', toString(a.request_id))) AS search_id,
+  a.request_id AS request_id,
+  a.ts AS search_ts,
+  lower(trimBoth(a.query)) AS q,
+  toUInt8(%s) AS is_zero
+ FROM %s.activity AS a
+ WHERE %s
+  AND lower(trimBoth(a.query)) != ''
+),
+per_search_clicks AS (
+ SELECT
+  s.search_id AS search_id,
+  count() AS click_count
+ FROM searches AS s
+ INNER JOIN %s.activity AS c
+  ON c.request_id = s.request_id
+ WHERE %s
+ GROUP BY s.search_id
+)
+SELECT
+ s.q AS top_q,
+ count() AS cnt,
+ countIf(s.is_zero = 1) AS zero_result_count,
+ toUInt64(sum(ifNull(p.click_count, 0))) AS attributed_clicks,
+ countIf(ifNull(p.click_count, 0) > 0) AS clicked_searches,
+ max(s.search_ts) AS last_seen_at
+FROM searches AS s
+LEFT JOIN per_search_clicks AS p ON p.search_id = s.search_id
+GROUP BY s.q
+ORDER BY cnt DESC, last_seen_at DESC, top_q ASC
+LIMIT %d`,
+		zeroResultExpr,
+		st.db,
+		strings.Join(searchWhere, " AND "),
+		st.db,
+		strings.Join(clickWhere, " AND "),
+		limit,
+	)
+
+	tqRows, err := st.conn.Query(ctx, topQuerySQL, summaryArgs...)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries: %w", err)
+	}
+	topQueries := []behavior.TopSearchQuery{}
+	for tqRows.Next() {
+		var (
+			qStr       string
+			cnt        uint64
+			zeroCnt    uint64
+			attrClicks uint64
+			clickedCnt uint64
+			lastAt     time.Time
+		)
+		if err := tqRows.Scan(&qStr, &cnt, &zeroCnt, &attrClicks, &clickedCnt, &lastAt); err != nil {
+			tqRows.Close()
+			return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries scan: %w", err)
+		}
+		var qCTR float64
+		if cnt > 0 {
+			qCTR = float64(clickedCnt) / float64(cnt)
+		}
+		topQueries = append(topQueries, behavior.TopSearchQuery{
+			Query:            qStr,
+			Count:            int64(cnt),
+			ZeroResultCount:  int64(zeroCnt),
+			AttributedClicks: int64(attrClicks),
+			ClickThroughRate: qCTR,
+			LastSeenAt:       lastAt.UTC(),
+		})
+	}
+	if err := tqRows.Err(); err != nil {
+		tqRows.Close()
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries rows: %w", err)
+	}
+	tqRows.Close()
+
 	noResSQL := fmt.Sprintf(`SELECT
  lower(trimBoth(a.query)) AS q,
  count() AS cnt,
@@ -974,6 +1055,207 @@ LIMIT %d`, st.db, strings.Join(searchWhere, " AND "), zeroResultExpr, limit)
 		ClickThroughRate:     ctr,
 		AverageClickPosition: avgClickPos,
 		MRR:                  mrr,
+		TopQueries:           topQueries,
 		TopNoResultQueries:   topNoResults,
+	}, nil
+}
+
+// EventUsage aggregates behavioral event volume, distinct subjects (signed-in
+// and anonymous), breakdown by event kind/action and surface, and daily UTC
+// buckets directly from ClickHouse activity.
+func (st *Store) EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return behavior.EventUsageSummary{}, err
+	}
+	if !opts.Since.IsZero() && !opts.Until.IsZero() && !opts.Since.Before(opts.Until) {
+		return behavior.EventUsageSummary{}, fmt.Errorf("%w: since must precede until", behavior.ErrInvalid)
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxEventUsageLimit {
+		return behavior.EventUsageSummary{}, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxEventUsageLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultEventUsageLimit
+	}
+
+	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 15, "max_memory_usage": 1 << 30}))
+
+	var sincePtr, untilPtr *time.Time
+	where := []string{
+		"a.tenant = ?",
+		st.notErased("a.subject"),
+	}
+	args := []any{scope, scope}
+	if !opts.Since.IsZero() {
+		t := opts.Since.UTC()
+		sincePtr = &t
+		where = append(where, "a.ts >= ?")
+		args = append(args, t)
+	}
+	if !opts.Until.IsZero() {
+		t := opts.Until.UTC()
+		untilPtr = &t
+		where = append(where, "a.ts < ?")
+		args = append(args, t)
+	}
+	whereClause := strings.Join(where, " AND ")
+
+	const isAnonExpr = `(JSONExtractBool(a.properties, '_meta', 'anon') = 1 OR a.access = 'anonymous')`
+
+	totalsSQL := fmt.Sprintf(`SELECT
+ count() AS total_events,
+ uniqExact(a.subject) AS unique_subjects,
+ uniqExactIf(a.subject, NOT %s) AS unique_users,
+ uniqExactIf(a.subject, %s) AS unique_anonymous
+FROM %s.activity AS a
+WHERE %s`, isAnonExpr, isAnonExpr, st.db, whereClause)
+
+	var (
+		totalEvents     uint64
+		uniqueSubjects  uint64
+		uniqueUsers     uint64
+		uniqueAnonymous uint64
+	)
+	tRows, err := st.conn.Query(ctx, totalsSQL, args...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals: %w", err)
+	}
+	if tRows.Next() {
+		if err := tRows.Scan(&totalEvents, &uniqueSubjects, &uniqueUsers, &uniqueAnonymous); err != nil {
+			tRows.Close()
+			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals scan: %w", err)
+		}
+	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals rows: %w", err)
+	}
+	tRows.Close()
+
+	byKindSQL := fmt.Sprintf(`SELECT
+ if(a.event != '', toString(a.event), toString(a.action)) AS ev_kind,
+ toString(a.action) AS ev_action,
+ count() AS cnt,
+ uniqExact(a.subject) AS unique_subjects
+FROM %s.activity AS a
+WHERE %s
+GROUP BY ev_kind, ev_action
+ORDER BY cnt DESC, ev_kind ASC, ev_action ASC
+LIMIT %d`, st.db, whereClause, limit)
+
+	kRows, err := st.conn.Query(ctx, byKindSQL, args...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind: %w", err)
+	}
+	byKind := []behavior.EventKindCount{}
+	for kRows.Next() {
+		var (
+			kindStr   string
+			actionStr string
+			cnt       uint64
+			uniqSubj  uint64
+		)
+		if err := kRows.Scan(&kindStr, &actionStr, &cnt, &uniqSubj); err != nil {
+			kRows.Close()
+			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind scan: %w", err)
+		}
+		byKind = append(byKind, behavior.EventKindCount{
+			Kind:           behavior.Kind(kindStr),
+			Action:         actionStr,
+			Count:          int64(cnt),
+			UniqueSubjects: int64(uniqSubj),
+		})
+	}
+	if err := kRows.Err(); err != nil {
+		kRows.Close()
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind rows: %w", err)
+	}
+	kRows.Close()
+
+	bySurfaceSQL := fmt.Sprintf(`SELECT
+ toString(a.surface) AS ev_surface,
+ count() AS cnt
+FROM %s.activity AS a
+WHERE %s
+GROUP BY ev_surface
+ORDER BY cnt DESC, ev_surface ASC
+LIMIT %d`, st.db, whereClause, limit)
+
+	sRows, err := st.conn.Query(ctx, bySurfaceSQL, args...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface: %w", err)
+	}
+	bySurface := []behavior.EventSurfaceCount{}
+	for sRows.Next() {
+		var (
+			surface string
+			cnt     uint64
+		)
+		if err := sRows.Scan(&surface, &cnt); err != nil {
+			sRows.Close()
+			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface scan: %w", err)
+		}
+		bySurface = append(bySurface, behavior.EventSurfaceCount{
+			Surface: surface,
+			Count:   int64(cnt),
+		})
+	}
+	if err := sRows.Err(); err != nil {
+		sRows.Close()
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface rows: %w", err)
+	}
+	sRows.Close()
+
+	dailySQL := fmt.Sprintf(`SELECT
+ toString(toDate(a.ts, 'UTC')) AS ev_day,
+ count() AS total_events,
+ uniqExact(a.subject) AS unique_subjects,
+ countIf(a.action = 'search' OR a.event = 'search_performed') AS searches
+FROM %s.activity AS a
+WHERE %s
+GROUP BY ev_day
+ORDER BY ev_day ASC`, st.db, whereClause)
+
+	dRows, err := st.conn.Query(ctx, dailySQL, args...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily: %w", err)
+	}
+	daily := []behavior.EventUsageBucket{}
+	for dRows.Next() {
+		var (
+			day      string
+			tot      uint64
+			uniqSubj uint64
+			searches uint64
+		)
+		if err := dRows.Scan(&day, &tot, &uniqSubj, &searches); err != nil {
+			dRows.Close()
+			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily scan: %w", err)
+		}
+		daily = append(daily, behavior.EventUsageBucket{
+			Day:            day,
+			TotalEvents:    int64(tot),
+			UniqueSubjects: int64(uniqSubj),
+			Searches:       int64(searches),
+		})
+	}
+	if err := dRows.Err(); err != nil {
+		dRows.Close()
+		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily rows: %w", err)
+	}
+	dRows.Close()
+
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		Since:           sincePtr,
+		Until:           untilPtr,
+		TotalEvents:     int64(totalEvents),
+		UniqueSubjects:  int64(uniqueSubjects),
+		UniqueUsers:     int64(uniqueUsers),
+		UniqueAnonymous: int64(uniqueAnonymous),
+		ByKind:          byKind,
+		BySurface:       bySurface,
+		Daily:           daily,
 	}, nil
 }

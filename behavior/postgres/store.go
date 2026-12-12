@@ -41,6 +41,9 @@ type Config struct {
 	Now func() time.Time
 }
 
+// Compile-time check that *Store implements behavior.AnalyticsStore.
+var _ behavior.AnalyticsStore = (*Store)(nil)
+
 // Store persists and queries behavioral events across scopes in one PostgreSQL schema.
 type Store struct {
 	pool            *pgxpool.Pool
@@ -943,7 +946,8 @@ LIMIT ` + limitArg
 }
 
 // SearchAnalytics aggregates search volume, zero-result rate, click-through
-// rate, average click position, MRR, and top zero-result queries for scope.
+// rate, average click position, MRR, top queries, and top zero-result queries
+// for scope.
 func (s *Store) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
 	scope, err := behavior.ValidateScope(scope)
 	if err != nil {
@@ -954,6 +958,10 @@ func (s *Store) SearchAnalytics(ctx context.Context, scope string, opts behavior
 	}
 	if opts.Limit < 0 || opts.Limit > behavior.MaxSearchAnalyticsLimit {
 		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxSearchAnalyticsLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultSearchAnalyticsLimit
 	}
 
 	args := []any{scope}
@@ -1033,6 +1041,82 @@ SELECT
 		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("behavior: search analytics: %w", err)
 	}
 
+	topArgs := append(append([]any(nil), args...), limit)
+	topLimitPlaceholder := "$" + strconv.Itoa(len(topArgs))
+	topQuerySQL := `WITH searches AS (
+	SELECT
+		id,
+		request_id,
+		result_count,
+		occurred_at,
+		lower(trim(coalesce(properties->>'query', ''))) AS norm_query
+	FROM ` + s.events + `
+	WHERE ` + where + `
+),
+clicks AS (
+	SELECT
+		s.id AS search_id
+	FROM searches s
+	JOIN ` + s.events + ` c
+	  ON c.scope = $1
+	 AND s.request_id IS NOT NULL
+	 AND c.request_id = s.request_id
+	 AND c.kind <> 'search_performed'
+	 AND c.occurred_at >= s.occurred_at
+),
+per_search_clicks AS (
+	SELECT
+		search_id,
+		count(*)::bigint AS click_count
+	FROM clicks
+	GROUP BY search_id
+)
+SELECT
+	s.norm_query AS query,
+	count(*)::bigint AS cnt,
+	count(*) FILTER (WHERE s.result_count = 0)::bigint AS zero_result_count,
+	coalesce(sum(p.click_count), 0)::bigint AS attributed_clicks,
+	count(p.search_id)::bigint AS clicked_searches,
+	max(s.occurred_at) AS last_seen_at
+FROM searches s
+LEFT JOIN per_search_clicks p ON p.search_id = s.id
+WHERE s.norm_query <> ''
+GROUP BY s.norm_query
+ORDER BY cnt DESC, last_seen_at DESC, query ASC
+LIMIT ` + topLimitPlaceholder
+
+	topRows, err := s.readPool.Query(ctx, topQuerySQL, topArgs...)
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("behavior: search top queries: %w", err)
+	}
+	topQueries, err := pgx.CollectRows(topRows, func(row pgx.CollectableRow) (behavior.TopSearchQuery, error) {
+		var (
+			tq              behavior.TopSearchQuery
+			clickedForQuery int64
+		)
+		if err := row.Scan(
+			&tq.Query,
+			&tq.Count,
+			&tq.ZeroResultCount,
+			&tq.AttributedClicks,
+			&clickedForQuery,
+			&tq.LastSeenAt,
+		); err != nil {
+			return behavior.TopSearchQuery{}, err
+		}
+		if tq.Count > 0 {
+			tq.ClickThroughRate = float64(clickedForQuery) / float64(tq.Count)
+		}
+		tq.LastSeenAt = tq.LastSeenAt.UTC()
+		return tq, nil
+	})
+	if err != nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("behavior: search top queries scan: %w", err)
+	}
+	if topQueries == nil {
+		topQueries = []behavior.TopSearchQuery{}
+	}
+
 	topNoResults, err := s.SearchNoResults(ctx, scope, opts)
 	if err != nil {
 		return behavior.SearchAnalyticsSummary{}, err
@@ -1056,7 +1140,159 @@ SELECT
 		ClickThroughRate:     ctr,
 		AverageClickPosition: avgClickPos,
 		MRR:                  mrr,
+		TopQueries:           topQueries,
 		TopNoResultQueries:   topNoResults,
+	}, nil
+}
+
+// EventUsage aggregates behavioral event volume, unique subjects (signed-in and
+// anonymous), breakdown by event kind and surface, and daily UTC buckets for scope.
+func (s *Store) EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	scope, err := behavior.ValidateScope(scope)
+	if err != nil {
+		return behavior.EventUsageSummary{}, err
+	}
+	if !opts.Since.IsZero() && !opts.Until.IsZero() && !opts.Since.Before(opts.Until) {
+		return behavior.EventUsageSummary{}, fmt.Errorf("%w: since must precede until", behavior.ErrInvalid)
+	}
+	if opts.Limit < 0 || opts.Limit > behavior.MaxEventUsageLimit {
+		return behavior.EventUsageSummary{}, fmt.Errorf("%w: limit must be 0-%d", behavior.ErrInvalid, behavior.MaxEventUsageLimit)
+	}
+	limit := opts.Limit
+	if limit == 0 {
+		limit = behavior.DefaultEventUsageLimit
+	}
+
+	args := []any{scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	where := `scope=$1`
+	var sincePtr, untilPtr *time.Time
+	if !opts.Since.IsZero() {
+		t := opts.Since.UTC()
+		sincePtr = &t
+		where += ` AND occurred_at>=` + arg(t)
+	}
+	if !opts.Until.IsZero() {
+		t := opts.Until.UTC()
+		untilPtr = &t
+		where += ` AND occurred_at<` + arg(t)
+	}
+
+	const subjectExpr = `coalesce('u:' || user_id::text, 'v:' || encode(visitor_hash, 'hex'))`
+
+	var (
+		totalEvents     int64
+		uniqueSubjects  int64
+		uniqueUsers     int64
+		uniqueAnonymous int64
+	)
+	totalsSQL := `SELECT
+	count(*)::bigint AS total_events,
+	count(DISTINCT ` + subjectExpr + `)::bigint AS unique_subjects,
+	count(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::bigint AS unique_users,
+	count(DISTINCT visitor_hash) FILTER (WHERE user_id IS NULL AND visitor_hash IS NOT NULL)::bigint AS unique_anonymous
+FROM ` + s.events + `
+WHERE ` + where
+	if err := s.readPool.QueryRow(ctx, totalsSQL, args...).Scan(
+		&totalEvents,
+		&uniqueSubjects,
+		&uniqueUsers,
+		&uniqueAnonymous,
+	); err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage totals: %w", err)
+	}
+
+	limitArgs := append(append([]any(nil), args...), limit)
+	limitPlaceholder := "$" + strconv.Itoa(len(limitArgs))
+
+	byKindSQL := `SELECT
+	kind,
+	count(*)::bigint AS cnt,
+	count(DISTINCT ` + subjectExpr + `)::bigint AS unique_subjects
+FROM ` + s.events + `
+WHERE ` + where + `
+GROUP BY kind
+ORDER BY cnt DESC, kind ASC
+LIMIT ` + limitPlaceholder
+	kindRows, err := s.readPool.Query(ctx, byKindSQL, limitArgs...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage by kind: %w", err)
+	}
+	byKind, err := pgx.CollectRows(kindRows, func(row pgx.CollectableRow) (behavior.EventKindCount, error) {
+		var k behavior.EventKindCount
+		err := row.Scan(&k.Kind, &k.Count, &k.UniqueSubjects)
+		return k, err
+	})
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage by kind scan: %w", err)
+	}
+	if byKind == nil {
+		byKind = []behavior.EventKindCount{}
+	}
+
+	bySurfaceSQL := `SELECT
+	surface,
+	count(*)::bigint AS cnt
+FROM ` + s.events + `
+WHERE ` + where + `
+GROUP BY surface
+ORDER BY cnt DESC, surface ASC
+LIMIT ` + limitPlaceholder
+	surfaceRows, err := s.readPool.Query(ctx, bySurfaceSQL, limitArgs...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage by surface: %w", err)
+	}
+	bySurface, err := pgx.CollectRows(surfaceRows, func(row pgx.CollectableRow) (behavior.EventSurfaceCount, error) {
+		var sf behavior.EventSurfaceCount
+		err := row.Scan(&sf.Surface, &sf.Count)
+		return sf, err
+	})
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage by surface scan: %w", err)
+	}
+	if bySurface == nil {
+		bySurface = []behavior.EventSurfaceCount{}
+	}
+
+	dailySQL := `SELECT
+	to_char(date_trunc('day', occurred_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+	count(*)::bigint AS total_events,
+	count(DISTINCT ` + subjectExpr + `)::bigint AS unique_subjects,
+	count(*) FILTER (WHERE kind = 'search_performed')::bigint AS searches
+FROM ` + s.events + `
+WHERE ` + where + `
+GROUP BY 1
+ORDER BY 1 ASC`
+	dailyRows, err := s.readPool.Query(ctx, dailySQL, args...)
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage daily: %w", err)
+	}
+	daily, err := pgx.CollectRows(dailyRows, func(row pgx.CollectableRow) (behavior.EventUsageBucket, error) {
+		var b behavior.EventUsageBucket
+		err := row.Scan(&b.Day, &b.TotalEvents, &b.UniqueSubjects, &b.Searches)
+		return b, err
+	})
+	if err != nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("behavior: event usage daily scan: %w", err)
+	}
+	if daily == nil {
+		daily = []behavior.EventUsageBucket{}
+	}
+
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		Since:           sincePtr,
+		Until:           untilPtr,
+		TotalEvents:     totalEvents,
+		UniqueSubjects:  uniqueSubjects,
+		UniqueUsers:     uniqueUsers,
+		UniqueAnonymous: uniqueAnonymous,
+		ByKind:          byKind,
+		BySurface:       bySurface,
+		Daily:           daily,
 	}, nil
 }
 

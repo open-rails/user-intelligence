@@ -1,10 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { InboxError } from "@openrails/user-intelligence-ui/client"
+import {
+  InboxError,
+  createSearchAndEventsAnalyticsClient as createClientFromClientEntry,
+} from "@openrails/user-intelligence-ui/client"
 import {
   createEmailAnalyticsClient,
+  createSearchAndEventsAnalyticsClient,
   type DeliveryPage,
   type EmailAnalyticsSummary,
+  type EventUsageSummary,
+  type SearchAnalyticsSummary,
 } from "@openrails/user-intelligence-ui/analytics"
 
 interface RecordedCall {
@@ -254,4 +260,118 @@ test("createEmailAnalyticsClient lists cursor-paginated outreach deliveries", as
     "https://ui.example.com/v1/outreach/deliveries?user_id=4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f&channel=discord_dm&category=reengagement.weekly&status=sent&limit=25&cursor=cur_page_1"
   )
   assert.equal(calls[0]?.headers.get("Authorization"), "Bearer ui_adm_1")
+})
+
+test("createSearchAndEventsAnalyticsClient queries search and event-usage summaries, refresh, and errors", async () => {
+  assert.equal(typeof createClientFromClientEntry, "function")
+
+  const sampleSearch: SearchAnalyticsSummary = {
+    scope: "site-main",
+    since: "2026-12-04T00:00:00Z",
+    total_searches: 25,
+    zero_result_searches: 5,
+    zero_result_rate: 0.2,
+    attributed_clicks: 15,
+    click_through_rate: 0.52,
+    average_click_position: 1.75,
+    mrr: 0.44,
+    top_queries: [
+      {
+        query: "mecha",
+        count: 10,
+        zero_result_count: 0,
+        attributed_clicks: 9,
+        click_through_rate: 0.8,
+        last_seen_at: "2026-12-11T10:00:00Z",
+      },
+    ],
+    top_no_result_queries: [
+      {
+        query: "rare ova",
+        count: 3,
+        last_seen_at: "2026-12-11T09:30:00Z",
+      },
+    ],
+  }
+
+  const sampleEvents: EventUsageSummary = {
+    scope: "site-main",
+    since: "2026-12-04T00:00:00Z",
+    total_events: 140,
+    unique_subjects: 42,
+    unique_users: 28,
+    unique_anonymous: 14,
+    by_kind: [
+      { kind: "content_viewed", action: "open", count: 90, unique_subjects: 38 },
+      { kind: "search_performed", action: "search", count: 25, unique_subjects: 18 },
+    ],
+    by_surface: [
+      { surface: "web", count: 110 },
+      { surface: "search", count: 30 },
+    ],
+    daily: [
+      { day: "2026-12-10", total_events: 60, unique_subjects: 22, searches: 10 },
+      { day: "2026-12-11", total_events: 80, unique_subjects: 29, searches: 15 },
+    ],
+  }
+
+  const { calls, fetch: mockFetch } = makeMockFetch((call) => {
+    if (call.url.includes("/search/summary")) {
+      return Response.json(sampleSearch, { status: 200 })
+    }
+    return Response.json(sampleEvents, { status: 200 })
+  })
+
+  const client = createSearchAndEventsAnalyticsClient({
+    baseUrl: "/api/admin/search-analytics/",
+    getAccessToken: () => "staff-jwt",
+    headers: { "X-Tenant": "site-main" },
+    fetch: mockFetch,
+  })
+
+  let refreshes = 0
+  const unsub = client.subscribe(() => {
+    refreshes += 1
+  })
+  client.refresh()
+  assert.equal(refreshes, 1)
+  unsub()
+  client.refresh()
+  assert.equal(refreshes, 1)
+
+  const search = await client.getSearchSummary({ range: "7d", limit: 15 })
+  assert.equal(search.total_searches, 25)
+  assert.equal(search.top_queries[0]?.query, "mecha")
+  assert.equal(search.top_no_result_queries[0]?.query, "rare ova")
+  assert.equal(calls[0]?.url, "/api/admin/search-analytics/search/summary?range=7d&limit=15")
+  assert.equal(calls[0]?.headers.get("Authorization"), "Bearer staff-jwt")
+  assert.equal(calls[0]?.headers.get("X-Tenant"), "site-main")
+
+  const events = await client.getEventUsage({
+    since: "2026-12-01T00:00:00Z",
+    until: "2026-12-11T00:00:00Z",
+    limit: 50,
+  })
+  assert.equal(events.total_events, 140)
+  assert.equal(events.unique_subjects, 42)
+  assert.equal(events.daily.length, 2)
+  assert.equal(
+    calls[1]?.url,
+    "/api/admin/search-analytics/events/summary?since=2026-12-01T00%3A00%3A00Z&until=2026-12-11T00%3A00%3A00Z&limit=50"
+  )
+
+  const errClient = createClientFromClientEntry({
+    baseUrl: "/api/admin/search-analytics",
+    fetch: async () =>
+      Response.json({ error: { code: "forbidden", message: "operator access required" } }, { status: 403 }),
+  })
+  await assert.rejects(
+    () => errClient.getSearchSummary({ range: "24h" }),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 403)
+      assert.equal(err.code, "forbidden")
+      return true
+    }
+  )
 })

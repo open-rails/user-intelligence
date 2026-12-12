@@ -229,6 +229,17 @@ func main() {
 		return journey.Operator{Scope: scope}, nil
 	}
 	mux.Handle("/api/admin/journey/", http.StripPrefix("/api/admin/journey", journey.AdminHandler(journeyStore, identifyJourneyAdmin)))
+	identifyBehaviorAdmin := func(r *http.Request) (behavior.Operator, error) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || tok == "" {
+			return behavior.Operator{}, behavior.ErrUnauthenticated
+		}
+		if tok != "operator" {
+			return behavior.Operator{}, behavior.ErrForbidden
+		}
+		return behavior.Operator{Scope: scope}, nil
+	}
+	mux.Handle("/api/admin/search-analytics/", http.StripPrefix("/api/admin/search-analytics", behavior.AdminAnalyticsHandler(bstore, identifyBehaviorAdmin)))
 	identifyEvents := func(r *http.Request) (behavior.Viewer, error) {
 		if user, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && user != "" {
 			return behavior.Viewer{Scope: scope, UserID: user}, nil
@@ -382,23 +393,44 @@ func main() {
 			Event       string         `json:"event"`
 			UserID      string         `json:"user_id,omitempty"`
 			AnonymousID string         `json:"anonymous_id,omitempty"`
+			ItemID      string         `json:"item_id,omitempty"`
+			Surface     string         `json:"surface,omitempty"`
+			RequestID   string         `json:"request_id,omitempty"`
+			Position    *int           `json:"position,omitempty"`
+			ResultCount *int           `json:"result_count,omitempty"`
 			SignedIn    bool           `json:"signed_in,omitempty"`
 			Path        string         `json:"path,omitempty"`
 			ProductKey  string         `json:"product_key,omitempty"`
+			OccurredAt  string         `json:"occurred_at,omitempty"`
 			Properties  map[string]any `json:"properties,omitempty"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		var occurredAt time.Time
+		if req.OccurredAt != "" {
+			t, err := time.Parse(time.RFC3339Nano, req.OccurredAt)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			occurredAt = t.UTC()
+		}
 		if _, err := bstore.Record(r.Context(), behavior.EventInput{
 			Scope:       scope,
 			Event:       behavior.Kind(req.Event),
 			UserID:      req.UserID,
 			AnonymousID: req.AnonymousID,
+			ItemID:      req.ItemID,
+			Surface:     req.Surface,
+			RequestID:   req.RequestID,
+			Position:    req.Position,
+			ResultCount: req.ResultCount,
 			SignedIn:    req.SignedIn,
 			Path:        req.Path,
 			ProductKey:  req.ProductKey,
+			OccurredAt:  occurredAt,
 			Properties:  req.Properties,
 		}); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

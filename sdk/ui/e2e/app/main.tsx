@@ -10,12 +10,14 @@ import {
   NotificationBell,
   NotificationInbox,
   PollsAdmin,
+  SearchAndEventsDashboard,
   createDiscoveryClient,
   createEmailAnalyticsClient,
   createEventTracker,
   createFunnelsAdminClient,
   createInboxClient,
   createPollsAdminClient,
+  createSearchAndEventsAnalyticsClient,
   useEventTracker,
   useNotificationInbox,
   useNotificationUnread,
@@ -131,6 +133,14 @@ function App() {
       }),
     [current]
   )
+  const searchAndEventsClient = useMemo(
+    () =>
+      createSearchAndEventsAnalyticsClient({
+        baseUrl: "/api/admin/search-analytics",
+        headers: (): Record<string, string> => (current ? { Authorization: `Bearer ${current}` } : {}),
+      }),
+    [current]
+  )
   const eventsTracker = useMemo(
     () =>
       createEventTracker({
@@ -174,6 +184,11 @@ function App() {
             client={funnelsAdminClient}
             canEdit={current !== "viewer"}
           />
+        </div>
+      )}
+      {params.has("search-and-events") && (
+        <div data-testid="search-and-events">
+          <SearchAndEventsDashboard client={searchAndEventsClient} initialRange="30d" />
         </div>
       )}
       {params.has("notification-widgets") && (
