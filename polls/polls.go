@@ -39,6 +39,8 @@ var (
 	ErrInvalid = errors.New("polls: invalid input")
 	// ErrUnauthenticated is Identify's answer for a request without valid credentials.
 	ErrUnauthenticated = errors.New("polls: unauthenticated")
+	// ErrForbidden is Identify's answer for an authenticated caller lacking operator permissions.
+	ErrForbidden = errors.New("polls: forbidden")
 	// ErrNotFound indicates the poll question does not exist in scope.
 	ErrNotFound = errors.New("polls: question not found")
 	// ErrPollClosed indicates the poll is inactive, not yet live, or past closes_at.

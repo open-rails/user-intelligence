@@ -23,7 +23,7 @@ const MaxCreateQuestionBodyBytes = 64 << 10
 // AdminHandler serves the operator poll management routes relative to where the
 // host mounts it (http.StripPrefix):
 //
-//	GET  /questions            list questions (optional include_closed, include_inactive, language, subject_*, limit)
+//	GET  /questions            list questions (optional include_closed, include_inactive, language, month, subject_*, limit, cursor)
 //	POST /questions            create a poll question with 2-20 options (201 Created)
 //	GET  /questions/{id}       load any question including drafts/scheduled/closed
 //	POST /questions/{id}/close close a question immediately (200 OK)
@@ -112,12 +112,19 @@ func (h *adminHTTPHandler) listQuestions(w http.ResponseWriter, r *http.Request)
 		limit = n
 	}
 
+	_, _, month, err := ParseMonth(q.Get("month"))
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "month must be YYYY-MM")
+		return
+	}
+
 	page, err := h.adminStore.ListQuestions(r.Context(), ListQuestionsOptions{
 		Scope:           v.Scope,
 		Language:        q.Get("language"),
 		Subject:         subj,
 		IncludeClosed:   includeClosed,
 		IncludeInactive: includeInactive,
+		Month:           month,
 		Limit:           limit,
 		Cursor:          strings.TrimSpace(q.Get("cursor")),
 	})

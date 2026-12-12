@@ -1,7 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { InboxError } from "@openrails/user-intelligence-ui/client"
-import { createPollsClient, type PollQuestion } from "@openrails/user-intelligence-ui/polls"
+import {
+  createPollsAdminClient,
+  createPollsClient,
+  type PollQuestion,
+  type PollQuestionPage,
+} from "@openrails/user-intelligence-ui/polls"
 
 interface RecordedCall {
   url: string
@@ -187,6 +192,122 @@ test("createPollsClient surfaces structured poll errors and network errors as In
   const offlineClient = createPollsClient({ baseUrl: "/api/polls", fetch: failingFetch })
   await assert.rejects(
     () => offlineClient.getQuestion(sampleQuestion.id),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 0)
+      assert.equal(err.code, "network_error")
+      return true
+    }
+  )
+})
+
+test("createPollsAdminClient lists cursor pages, loads, creates drafts, closes, and supports refresh", async () => {
+  const samplePage: PollQuestionPage = {
+    items: [sampleQuestion],
+    next_cursor: "cur_page_2",
+    has_more: true,
+  }
+  const { calls, fetch: mockFetch } = makeMockFetch((call) => {
+    if (call.method === "GET" && call.url.includes("/questions?")) {
+      return Response.json(samplePage, { status: 200 })
+    }
+    if (call.method === "POST" && call.url.endsWith("/questions")) {
+      return Response.json({ ...sampleQuestion, is_active: false }, { status: 201 })
+    }
+    if (call.method === "POST" && call.url.endsWith("/close")) {
+      return Response.json({ ...sampleQuestion, is_active: false, closes_at: "2026-12-11T00:00:00Z" }, { status: 200 })
+    }
+    return Response.json(sampleQuestion, { status: 200 })
+  })
+
+  const client = createPollsAdminClient({
+    baseUrl: "/api/admin/user-polls/",
+    getAccessToken: () => "staff-jwt",
+    fetch: mockFetch,
+  })
+
+  let refreshes = 0
+  const unsub = client.subscribe(() => {
+    refreshes += 1
+  })
+  client.refresh()
+  assert.equal(refreshes, 1)
+  unsub()
+  client.refresh()
+  assert.equal(refreshes, 1)
+
+  const page = await client.listQuestions({
+    language: "en",
+    includeClosed: false,
+    includeInactive: false,
+    month: "2026-12",
+    limit: 25,
+    cursor: "cur_page_1",
+  })
+  assert.equal(page.items.length, 1)
+  assert.equal(page.has_more, true)
+  assert.equal(page.next_cursor, "cur_page_2")
+  assert.equal(
+    calls[0]?.url,
+    "/api/admin/user-polls/questions?include_closed=false&include_inactive=false&language=en&month=2026-12&limit=25&cursor=cur_page_1"
+  )
+  assert.equal(calls[0]?.headers.get("Authorization"), "Bearer staff-jwt")
+
+  const loaded = await client.getQuestion(sampleQuestion.id)
+  assert.equal(loaded.id, sampleQuestion.id)
+  assert.equal(calls[1]?.url, `/api/admin/user-polls/questions/${sampleQuestion.id}`)
+
+  const created = await client.createQuestion({
+    question: "Draft poll?",
+    language: "en",
+    max_choices: 2,
+    allow_vote_change: true,
+    is_active: false,
+    options: [{ label: "A" }, { label: "B" }],
+  })
+  assert.equal(created.is_active, false)
+  assert.equal(calls[2]?.method, "POST")
+  assert.equal(calls[2]?.headers.get("Content-Type"), "application/json")
+  assert.deepEqual(calls[2]?.body, {
+    question: "Draft poll?",
+    language: "en",
+    max_choices: 2,
+    allow_vote_change: true,
+    is_active: false,
+    options: [{ label: "A" }, { label: "B" }],
+  })
+
+  const closed = await client.closeQuestion(sampleQuestion.id)
+  assert.equal(closed.is_active, false)
+  assert.equal(closed.closes_at, "2026-12-11T00:00:00Z")
+  assert.equal(calls[3]?.method, "POST")
+  assert.equal(calls[3]?.url, `/api/admin/user-polls/questions/${sampleQuestion.id}/close`)
+})
+
+test("createPollsAdminClient maps HTTP and network failures to InboxError", async () => {
+  const forbiddenClient = createPollsAdminClient({
+    baseUrl: "/api/admin/user-polls",
+    fetch: async () => Response.json({ error: { code: "forbidden", message: "operator access required" } }, { status: 403 }),
+  })
+  await assert.rejects(
+    () => forbiddenClient.closeQuestion(sampleQuestion.id),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 403)
+      assert.equal(err.code, "forbidden")
+      assert.equal(err.message, "operator access required")
+      return true
+    }
+  )
+
+  const offlineClient = createPollsAdminClient({
+    baseUrl: "/api/admin/user-polls",
+    fetch: async () => {
+      throw new TypeError("Failed to fetch")
+    },
+  })
+  await assert.rejects(
+    () => offlineClient.listQuestions(),
     (err: unknown) => {
       assert.ok(err instanceof InboxError)
       assert.equal(err.status, 0)

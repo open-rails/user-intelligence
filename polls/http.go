@@ -44,6 +44,7 @@ const MaxVoteBodyBytes = 8 << 10
 // Error codes on the wire: {"error":{"code":…,"message":…}}.
 const (
 	CodeUnauthenticated = "unauthenticated"
+	CodeForbidden       = "forbidden"
 	CodeNotFound        = "not_found"
 	CodeInvalidRequest  = "invalid_request"
 	CodeInvalidOption   = "invalid_option"
@@ -123,6 +124,9 @@ func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Vie
 	switch {
 	case errors.Is(err, ErrUnauthenticated):
 		replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+		return v, false
+	case errors.Is(err, ErrForbidden):
+		replyError(w, http.StatusForbidden, CodeForbidden, "operator access required")
 		return v, false
 	case err != nil:
 		h.internal(w, r, "identify", err)

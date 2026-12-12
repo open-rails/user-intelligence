@@ -1,0 +1,291 @@
+package polls
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type stubAdminStore struct {
+	stubStore
+	createCalls []CreateQuestionInput
+	closeCalls  []struct {
+		scope, id string
+	}
+
+	createResult Question
+	createErr    error
+	closeResult  Question
+	closeErr     error
+}
+
+func (s *stubAdminStore) CreateQuestion(_ context.Context, in CreateQuestionInput) (Question, error) {
+	s.createCalls = append(s.createCalls, in)
+	if s.createErr != nil {
+		return Question{}, s.createErr
+	}
+	norm, err := ValidateCreateQuestion(in)
+	if err != nil {
+		return Question{}, err
+	}
+	if s.createResult.ID != "" {
+		return s.createResult, nil
+	}
+	opts := make([]Option, len(norm.Options))
+	for i, o := range norm.Options {
+		opts[i] = Option{ID: o.ID, QuestionID: testQID, Label: o.Label, ImageKey: o.ImageKey, Position: i}
+	}
+	return Question{
+		ID:              testQID,
+		Scope:           norm.Scope,
+		Question:        norm.Question,
+		Language:        norm.Language,
+		MaxChoices:      norm.MaxChoices,
+		AllowVoteChange: norm.AllowVoteChange,
+		IsActive:        *norm.IsActive,
+		LiveAt:          norm.LiveAt,
+		ClosesAt:        norm.ClosesAt,
+		Subject:         norm.Subject,
+		Options:         opts,
+		ViewerChoices:   []string{},
+	}, nil
+}
+
+func (s *stubAdminStore) CloseQuestion(_ context.Context, scope, questionID string) (Question, error) {
+	s.closeCalls = append(s.closeCalls, struct{ scope, id string }{scope, questionID})
+	if s.closeErr != nil {
+		return Question{}, s.closeErr
+	}
+	return s.closeResult, nil
+}
+
+func TestAdminHandlerListCreateGetClose(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	closedAt := now.Add(time.Minute)
+	draft := Question{
+		ID:            testQID,
+		Scope:         "site-main",
+		Question:      "Draft question?",
+		Language:      "en",
+		MaxChoices:    1,
+		IsActive:      false,
+		LiveAt:        now.Add(time.Hour),
+		Options:       []Option{},
+		ViewerChoices: []string{},
+	}
+	st := &stubAdminStore{
+		stubStore: stubStore{
+			listResult: QuestionPage{
+				Items:      []Question{draft},
+				NextCursor: "cur-2",
+				HasMore:    true,
+			},
+			getResult: draft,
+		},
+		closeResult: Question{
+			ID:            testQID,
+			Scope:         "site-main",
+			Question:      "Draft question?",
+			Language:      "en",
+			MaxChoices:    1,
+			IsActive:      false,
+			ClosesAt:      &closedAt,
+			Options:       []Option{},
+			ViewerChoices: []string{},
+		},
+	}
+
+	h := AdminHandler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-main"}, nil
+	}, WithNow(func() time.Time { return now }))
+
+	// Default GET /questions includes closed & inactive questions and forwards pagination/filters.
+	rr := getReq(h, "/questions?language=ja&month=2026-12&limit=25&cursor=cur-1&subject_system=contentkit&subject_type=post&subject_id=post_7")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	var page QuestionPage
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode page: %v", err)
+	}
+	if len(page.Items) != 1 || !page.HasMore || page.NextCursor != "cur-2" {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+	got := st.listOpts[0]
+	if got.Scope != "site-main" || !got.IncludeClosed || !got.IncludeInactive || got.Language != "ja" || got.Month != "2026-12" || got.Limit != 25 || got.Cursor != "cur-1" {
+		t.Fatalf("unexpected list opts: %+v", got)
+	}
+	if got.Subject == nil || got.Subject.System != "contentkit" || got.Subject.Type != "post" || got.Subject.ID != "post_7" {
+		t.Fatalf("unexpected subject: %+v", got.Subject)
+	}
+
+	// Explicit include_closed=false & include_inactive=false overrides defaults.
+	rr = getReq(h, "/questions?include_closed=false&include_inactive=false")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions active only: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	got = st.listOpts[1]
+	if got.IncludeClosed || got.IncludeInactive {
+		t.Fatalf("expected include_closed=false, include_inactive=false; got %+v", got)
+	}
+
+	// Nil items slice normalizes to empty JSON array [].
+	st.listResult = QuestionPage{}
+	rr = getReq(h, "/questions")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"items":[]`) {
+		t.Fatalf("empty list response = %d %s", rr.Code, rr.Body.String())
+	}
+
+	// POST /questions creates a poll and overrides any client-supplied scope.
+	rr = postJSON(h, "/questions", map[string]any{
+		"scope":             "spoofed-scope",
+		"question":          "Which themes next?",
+		"language":          "en",
+		"max_choices":       2,
+		"allow_vote_change": true,
+		"is_active":         false,
+		"options":           []map[string]string{{"label": "Dark"}, {"label": "Solarized"}},
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("POST /questions: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var created Question
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+	if created.Scope != "site-main" || created.IsActive || created.MaxChoices != 2 || !created.AllowVoteChange {
+		t.Fatalf("unexpected created poll: %+v", created)
+	}
+	if len(st.createCalls) != 1 || st.createCalls[0].Scope != "site-main" {
+		t.Fatalf("create call scope not forced to operator scope: %+v", st.createCalls)
+	}
+
+	// GET /questions/{id} returns drafts and scheduled polls (unlike public Handler).
+	rr = getReq(h, "/questions/"+testQID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions/{id}: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.getCalls) != 1 || st.getCalls[0].scope != "site-main" || st.getCalls[0].id != testQID {
+		t.Fatalf("unexpected getCalls: %+v", st.getCalls)
+	}
+
+	// POST /questions/{id}/close closes without requiring a body.
+	req := httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/close", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /questions/{id}/close: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var closed Question
+	if err := json.Unmarshal(rr.Body.Bytes(), &closed); err != nil {
+		t.Fatalf("decode closed: %v", err)
+	}
+	if closed.IsActive || closed.ClosesAt == nil {
+		t.Fatalf("unexpected closed poll: %+v", closed)
+	}
+	if len(st.closeCalls) != 1 || st.closeCalls[0].scope != "site-main" || st.closeCalls[0].id != testQID {
+		t.Fatalf("unexpected closeCalls: %+v", st.closeCalls)
+	}
+}
+
+func TestAdminHandlerAuthAndValidationErrors(t *testing.T) {
+	st := &stubAdminStore{}
+	var authErr error
+	h := AdminHandler(st, func(_ *http.Request) (Viewer, error) {
+		if authErr != nil {
+			return Viewer{}, authErr
+		}
+		return Viewer{Scope: "site-main"}, nil
+	})
+
+	// 401 Unauthenticated.
+	authErr = ErrUnauthenticated
+	rr := getReq(h, "/questions")
+	if rr.Code != http.StatusUnauthorized || decodeErrCode(t, rr) != CodeUnauthenticated {
+		t.Fatalf("unauthenticated: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 403 Forbidden.
+	authErr = ErrForbidden
+	rr = getReq(h, "/questions")
+	if rr.Code != http.StatusForbidden || decodeErrCode(t, rr) != CodeForbidden {
+		t.Fatalf("forbidden: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 500 Internal error on unexpected identify error.
+	authErr = errors.New("db down")
+	rr = getReq(h, "/questions")
+	if rr.Code != http.StatusInternalServerError || decodeErrCode(t, rr) != CodeInternal {
+		t.Fatalf("identify internal error: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	authErr = nil
+
+	// Query validation errors.
+	badQueries := []string{
+		"/questions?include_closed=maybe",
+		"/questions?include_inactive=nope",
+		"/questions?limit=0",
+		"/questions?limit=101",
+		"/questions?month=2026-13",
+		"/questions?subject_system=contentkit",
+	}
+	for _, path := range badQueries {
+		rr = getReq(h, path)
+		if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+			t.Errorf("%s: status=%d body=%s", path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Non-JSON content-type -> 415.
+	req := httptest.NewRequest(http.MethodPost, "/questions", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnsupportedMediaType || decodeErrCode(t, rr) != CodeUnsupported {
+		t.Fatalf("non-JSON: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Unknown JSON field -> 400.
+	rr = postJSON(h, "/questions", map[string]any{
+		"question": "Q?",
+		"options":  []map[string]string{{"label": "A"}, {"label": "B"}},
+		"extra":    true,
+	})
+	if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+		t.Fatalf("unknown field: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Oversized body -> 413.
+	big := bytes.Repeat([]byte("a"), MaxCreateQuestionBodyBytes+10)
+	req = httptest.NewRequest(http.MethodPost, "/questions", bytes.NewReader(big))
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge || decodeErrCode(t, rr) != CodeTooLarge {
+		t.Fatalf("oversized body: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Close not found -> 404.
+	st.closeErr = ErrNotFound
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/close", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound || decodeErrCode(t, rr) != CodeNotFound {
+		t.Fatalf("close not found: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Unknown route -> 404.
+	rr = getReq(h, "/unknown")
+	if rr.Code != http.StatusNotFound || decodeErrCode(t, rr) != CodeNotFound {
+		t.Fatalf("unknown route: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
