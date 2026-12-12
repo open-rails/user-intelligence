@@ -735,6 +735,7 @@ func (b *scopedBackend) UpsertCatalogItems(ctx context.Context, items []catalog.
 	if err := b.engine.catalog.Upsert(ctx, b.scope, validItems...); err != nil {
 		return empty, err
 	}
+	b.engine.invalidateDiscoveryCache(b.scope)
 	return client.BatchResult{
 		Accepted: len(validItems),
 		Rejected: rejected,
@@ -775,6 +776,7 @@ func (b *scopedBackend) DeleteCatalogItems(ctx context.Context, refs []catalog.D
 	if err := b.engine.catalog.Delete(ctx, b.scope, validRefs...); err != nil {
 		return empty, err
 	}
+	b.engine.invalidateDiscoveryCache(b.scope)
 	return client.BatchResult{
 		Accepted: len(validRefs),
 		Rejected: rejected,
@@ -819,6 +821,7 @@ func (b *scopedBackend) UnpublishCatalogItems(ctx context.Context, refs []catalo
 	} else if err := b.engine.catalog.Delete(ctx, b.scope, validRefs...); err != nil {
 		return empty, err
 	}
+	b.engine.invalidateDiscoveryCache(b.scope)
 	return client.BatchResult{
 		Accepted: len(validRefs),
 		Rejected: rejected,
@@ -833,7 +836,11 @@ func (b *scopedBackend) DeleteCatalogItem(ctx context.Context, ref catalog.Delet
 	if err != nil {
 		return err
 	}
-	return b.engine.catalog.Delete(ctx, b.scope, v)
+	if err := b.engine.catalog.Delete(ctx, b.scope, v); err != nil {
+		return err
+	}
+	b.engine.invalidateDiscoveryCache(b.scope)
+	return nil
 }
 
 func (b *scopedBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error {
@@ -845,9 +852,17 @@ func (b *scopedBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.De
 		return err
 	}
 	if lc, ok := b.engine.catalog.(catalog.LifecycleStore); ok {
-		return lc.SetActive(ctx, b.scope, false, v)
+		if err := lc.SetActive(ctx, b.scope, false, v); err != nil {
+			return err
+		}
+		b.engine.invalidateDiscoveryCache(b.scope)
+		return nil
 	}
-	return b.engine.catalog.Delete(ctx, b.scope, v)
+	if err := b.engine.catalog.Delete(ctx, b.scope, v); err != nil {
+		return err
+	}
+	b.engine.invalidateDiscoveryCache(b.scope)
+	return nil
 }
 
 func (b *scopedBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {

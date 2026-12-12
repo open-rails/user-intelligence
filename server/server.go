@@ -142,8 +142,9 @@ type Config struct {
 	// Optional explicit store wiring (for custom implementations or unit tests).
 	Profiles      ProfileStore
 	Behavior      BehaviorStore
-	Catalog       catalog.Store
-	Intelligence  recommend.Engine
+	Catalog        catalog.Store
+	Intelligence   recommend.Engine
+	DiscoveryCache recommend.CacheConfig
 	Feedback      FeedbackStore
 	JourneyFunnel JourneyFunnelStore
 	Polls         polls.Store
@@ -193,8 +194,9 @@ type Server struct {
 	queryVerifier *querytoken.Verifier
 	profiles      ProfileStore
 	behavior     BehaviorStore
-	catalog      catalog.Store
-	intelligence recommend.Engine
+	catalog        catalog.Store
+	intelligence   recommend.Engine
+	discoveryCache *recommend.CachedEngine
 	feedback     FeedbackStore
 	journeyFun   JourneyFunnelStore
 	polls        polls.Store
@@ -372,6 +374,18 @@ func New(cfg Config) (*Server, error) {
 			br = r
 		}
 		s.intelligence = recommend.NewBaseline(s.catalog, br, recommend.WithNow(s.now), recommend.WithEventSchema(s.eventSchema))
+	}
+	if s.intelligence != nil && !cfg.DiscoveryCache.Disabled {
+		if existing, ok := s.intelligence.(*recommend.CachedEngine); ok {
+			s.discoveryCache = existing
+		} else {
+			cacheCfg := cfg.DiscoveryCache
+			if cacheCfg.Now == nil {
+				cacheCfg.Now = s.now
+			}
+			s.discoveryCache = recommend.NewCached(s.intelligence, cacheCfg)
+			s.intelligence = s.discoveryCache
+		}
 	}
 
 	s.buildMux()
@@ -2406,6 +2420,7 @@ func (s *Server) handleUpsertCatalogItems(w http.ResponseWriter, r *http.Request
 		s.failCatalog(w, r, err)
 		return
 	}
+	s.invalidateDiscoveryCache(key.scope)
 	writeJSON(w, http.StatusOK, client.BatchResult{
 		Accepted: len(validItems),
 		Rejected: rejected,
@@ -2458,6 +2473,7 @@ func (s *Server) handleDeleteCatalogItems(w http.ResponseWriter, r *http.Request
 		s.failCatalog(w, r, err)
 		return
 	}
+	s.invalidateDiscoveryCache(key.scope)
 	writeJSON(w, http.StatusOK, client.BatchResult{
 		Accepted: len(validRefs),
 		Rejected: rejected,
@@ -2482,6 +2498,7 @@ func (s *Server) handleDeleteCatalogItem(w http.ResponseWriter, r *http.Request,
 		s.failCatalog(w, r, err)
 		return
 	}
+	s.invalidateDiscoveryCache(key.scope)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -2536,6 +2553,7 @@ func (s *Server) handleUnpublishCatalogItems(w http.ResponseWriter, r *http.Requ
 		s.failCatalog(w, r, err)
 		return
 	}
+	s.invalidateDiscoveryCache(key.scope)
 	writeJSON(w, http.StatusOK, client.BatchResult{
 		Accepted: len(validRefs),
 		Rejected: rejected,
@@ -2565,7 +2583,14 @@ func (s *Server) handleUnpublishCatalogItem(w http.ResponseWriter, r *http.Reque
 		s.failCatalog(w, r, err)
 		return
 	}
+	s.invalidateDiscoveryCache(key.scope)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) invalidateDiscoveryCache(scope string) {
+	if s != nil && s.discoveryCache != nil {
+		s.discoveryCache.InvalidateScope(scope)
+	}
 }
 
 func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {
