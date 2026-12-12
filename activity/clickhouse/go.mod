@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/migratekit v1.13.0
-	github.com/open-rails/user-intelligence v0.18.0
+	github.com/open-rails/user-intelligence v0.19.1
 	golang.org/x/sync v0.23.0
 )
 
