@@ -552,14 +552,11 @@ func (b *scopedBackend) SearchNoResults(ctx context.Context, opts behavior.Searc
 }
 
 func (b *scopedBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
-	if b.engine.activityEvents != nil {
-		return b.engine.activityEvents.SearchAnalytics(ctx, b.scope, opts)
-	}
-	sa, ok := b.engine.behavior.(SearchAnalyticsStore)
-	if !ok || sa == nil {
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
-	}
-	return sa.SearchAnalytics(ctx, b.scope, opts)
+	return b.engine.SearchAnalytics(ctx, b.scope, opts)
+}
+
+func (b *scopedBackend) EventUsage(ctx context.Context, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	return b.engine.EventUsage(ctx, b.scope, opts)
 }
 
 func (b *scopedBackend) RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error) {

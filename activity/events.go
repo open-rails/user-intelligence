@@ -77,6 +77,7 @@ type EventQueryStore interface {
 	Conversions(ctx context.Context, q ConversionsQuery) ([]ConversionRecord, error)
 	EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelParams, links []Link) (journey.EvaluatedFunnel, error)
 	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
+	EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error)
 }
 
 // EventMeta is the compact server-owned metadata envelope stored under the

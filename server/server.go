@@ -84,6 +84,12 @@ type SearchAnalyticsStore interface {
 	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
 }
 
+// EventUsageStore is the optional event-usage analytics interface satisfied by
+// *behavior/postgres.Store.
+type EventUsageStore interface {
+	EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error)
+}
+
 // FeedbackStore is the multi-scope persistence interface for /v1/feedback routes.
 type FeedbackStore interface {
 	Record(ctx context.Context, scope string, in feedback.Input) (feedback.Answer, error)
@@ -446,6 +452,7 @@ func (s *Server) buildMux() {
 	mux.Handle("POST /v1/identify", s.guard(s.handleIdentify, RoleService, RoleIngest))
 	mux.Handle("GET /v1/analytics/search/no-results", s.guard(s.handleSearchNoResults, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/analytics/search/summary", s.guard(s.handleSearchAnalytics, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/analytics/events/summary", s.guard(s.handleEventUsage, RoleService, RoleAdmin))
 
 	// Catalog metadata sync and server-to-server intelligence reads (rankings,
 	// recommend, search). Restricted to RoleService and RoleAdmin so host app
@@ -1753,6 +1760,9 @@ func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, k
 			s.failBehavior(w, r, err)
 			return
 		}
+		if summary.TopQueries == nil {
+			summary.TopQueries = []behavior.TopSearchQuery{}
+		}
 		if summary.TopNoResultQueries == nil {
 			summary.TopNoResultQueries = []behavior.NoResultQuery{}
 		}
@@ -1773,10 +1783,88 @@ func (s *Server) handleSearchAnalytics(w http.ResponseWriter, r *http.Request, k
 		s.failBehavior(w, r, err)
 		return
 	}
+	if summary.TopQueries == nil {
+		summary.TopQueries = []behavior.TopSearchQuery{}
+	}
 	if summary.TopNoResultQueries == nil {
 		summary.TopNoResultQueries = []behavior.NoResultQuery{}
 	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func parseEventUsageOptions(w http.ResponseWriter, r *http.Request) (behavior.EventUsageOptions, bool) {
+	q := r.URL.Query()
+	var opts behavior.EventUsageOptions
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be RFC3339")
+			return behavior.EventUsageOptions{}, false
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("until")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "until must be RFC3339")
+			return behavior.EventUsageOptions{}, false
+		}
+		opts.Until = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > behavior.MaxEventUsageLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-200")
+			return behavior.EventUsageOptions{}, false
+		}
+		opts.Limit = n
+	}
+	return opts, true
+}
+
+func (s *Server) handleEventUsage(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.activityEvents != nil {
+		opts, ok := parseEventUsageOptions(w, r)
+		if !ok {
+			return
+		}
+		summary, err := s.activityEvents.EventUsage(r.Context(), key.scope, opts)
+		if err != nil {
+			s.failBehavior(w, r, err)
+			return
+		}
+		normalizeEventUsageSummary(&summary)
+		writeJSON(w, http.StatusOK, summary)
+		return
+	}
+	eu, ok := s.behavior.(EventUsageStore)
+	if !ok || eu == nil {
+		s.handleNotConfigured("event_usage")(w, r, key)
+		return
+	}
+	opts, ok := parseEventUsageOptions(w, r)
+	if !ok {
+		return
+	}
+	summary, err := eu.EventUsage(r.Context(), key.scope, opts)
+	if err != nil {
+		s.failBehavior(w, r, err)
+		return
+	}
+	normalizeEventUsageSummary(&summary)
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func normalizeEventUsageSummary(summary *behavior.EventUsageSummary) {
+	if summary.ByKind == nil {
+		summary.ByKind = []behavior.EventKindCount{}
+	}
+	if summary.BySurface == nil {
+		summary.BySurface = []behavior.EventSurfaceCount{}
+	}
+	if summary.Daily == nil {
+		summary.Daily = []behavior.EventUsageBucket{}
+	}
 }
 
 func (s *Server) failBehavior(w http.ResponseWriter, r *http.Request, err error) {

@@ -371,6 +371,93 @@ func TestSearchNoResultsAndSearchAnalytics(t *testing.T) {
 	if len(summary.TopNoResultQueries) != 1 || summary.TopNoResultQueries[0].Query != "rare manga" {
 		t.Fatalf("unexpected TopNoResultQueries: %+v", summary.TopNoResultQueries)
 	}
+	// TopQueries ordered by count DESC, last_seen_at DESC, query ASC:
+	// 1. "rare manga" (count=2, zero=2, clicks=0, ctr=0)
+	// 2. "fantasy" (count=1, zero=0, clicks=1, ctr=1.0, last_seen=t0+1m)
+	// 3. "mecha" (count=1, zero=0, clicks=2, ctr=1.0, last_seen=t0)
+	if len(summary.TopQueries) != 3 {
+		t.Fatalf("len(TopQueries) = %d (%+v), want 3", len(summary.TopQueries), summary.TopQueries)
+	}
+	if summary.TopQueries[0].Query != "rare manga" || summary.TopQueries[0].Count != 2 ||
+		summary.TopQueries[0].ZeroResultCount != 2 || summary.TopQueries[0].AttributedClicks != 0 ||
+		summary.TopQueries[0].ClickThroughRate != 0 {
+		t.Fatalf("TopQueries[0] = %+v", summary.TopQueries[0])
+	}
+	if summary.TopQueries[1].Query != "fantasy" || summary.TopQueries[1].Count != 1 ||
+		summary.TopQueries[1].AttributedClicks != 1 || math.Abs(summary.TopQueries[1].ClickThroughRate-1.0) > 1e-9 {
+		t.Fatalf("TopQueries[1] = %+v", summary.TopQueries[1])
+	}
+	if summary.TopQueries[2].Query != "mecha" || summary.TopQueries[2].Count != 1 ||
+		summary.TopQueries[2].AttributedClicks != 2 || math.Abs(summary.TopQueries[2].ClickThroughRate-1.0) > 1e-9 {
+		t.Fatalf("TopQueries[2] = %+v", summary.TopQueries[2])
+	}
+
+	// Verify Limit bounds TopQueries.
+	limited, err := s.SearchAnalytics(t.Context(), "site-a", behavior.SearchAnalyticsOptions{
+		Since: t0,
+		Until: t0.Add(time.Hour),
+		Limit: 2,
+	})
+	check(t, err)
+	if len(limited.TopQueries) != 2 {
+		t.Fatalf("limited TopQueries = %+v, want len 2", limited.TopQueries)
+	}
+}
+
+func TestEventUsage(t *testing.T) {
+	pool, schema := database(t)
+	day1 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{Schema: schema, Now: func() time.Time { return day2.Add(time.Hour) }})
+	check(t, err)
+
+	_, err = s.RecordBatch(t.Context(), []behavior.EventInput{
+		// Day 1: alice (user) views + searches on web/search; anon A searches on search
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_1", Surface: "web", OccurredAt: day1},
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, UserID: alice, Surface: "search", ResultCount: behavior.Int(4), Properties: map[string]any{"query": "alpha"}, OccurredAt: day1.Add(time.Minute)},
+		{Scope: "site-a", Event: behavior.KindSearchPerformed, AnonymousID: vtokA, Surface: "search", ResultCount: behavior.Int(0), Properties: map[string]any{"query": "beta"}, OccurredAt: day1.Add(2 * time.Minute)},
+		// Day 2: bob (user) favorites + views on web; anon B views on mobile
+		{Scope: "site-a", Event: behavior.KindContentViewed, UserID: bob, ItemID: "item_2", Surface: "web", OccurredAt: day2},
+		{Scope: "site-a", Event: behavior.KindContentFavorited, UserID: bob, ItemID: "item_2", Surface: "web", OccurredAt: day2.Add(time.Minute)},
+		{Scope: "site-a", Event: behavior.KindContentViewed, AnonymousID: vtokB, ItemID: "item_3", Surface: "mobile", OccurredAt: day2.Add(2 * time.Minute)},
+		// Other scope noise must never leak.
+		{Scope: "site-b", Event: behavior.KindContentViewed, UserID: alice, ItemID: "item_x", Surface: "web", OccurredAt: day2},
+	})
+	check(t, err)
+
+	usage, err := s.EventUsage(t.Context(), "site-a", behavior.EventUsageOptions{
+		Since: day1.Add(-time.Hour),
+		Until: day2.Add(time.Hour),
+	})
+	check(t, err)
+	if usage.Scope != "site-a" || usage.TotalEvents != 6 ||
+		usage.UniqueSubjects != 4 || usage.UniqueUsers != 2 || usage.UniqueAnonymous != 2 {
+		t.Fatalf("unexpected EventUsage totals: %+v", usage)
+	}
+	if len(usage.ByKind) != 3 ||
+		usage.ByKind[0].Kind != behavior.KindContentViewed || usage.ByKind[0].Count != 3 || usage.ByKind[0].UniqueSubjects != 3 ||
+		usage.ByKind[1].Kind != behavior.KindSearchPerformed || usage.ByKind[1].Count != 2 || usage.ByKind[1].UniqueSubjects != 2 ||
+		usage.ByKind[2].Kind != behavior.KindContentFavorited || usage.ByKind[2].Count != 1 || usage.ByKind[2].UniqueSubjects != 1 {
+		t.Fatalf("unexpected ByKind: %+v", usage.ByKind)
+	}
+	if len(usage.BySurface) != 3 ||
+		usage.BySurface[0].Surface != "web" || usage.BySurface[0].Count != 3 ||
+		usage.BySurface[1].Surface != "search" || usage.BySurface[1].Count != 2 ||
+		usage.BySurface[2].Surface != "mobile" || usage.BySurface[2].Count != 1 {
+		t.Fatalf("unexpected BySurface: %+v", usage.BySurface)
+	}
+	if len(usage.Daily) != 2 ||
+		usage.Daily[0].Day != "2026-12-09" || usage.Daily[0].TotalEvents != 3 || usage.Daily[0].UniqueSubjects != 2 || usage.Daily[0].Searches != 2 ||
+		usage.Daily[1].Day != "2026-12-10" || usage.Daily[1].TotalEvents != 3 || usage.Daily[1].UniqueSubjects != 2 || usage.Daily[1].Searches != 0 {
+		t.Fatalf("unexpected Daily: %+v", usage.Daily)
+	}
+
+	// Empty window returns zero totals and empty non-nil slices.
+	empty, err := s.EventUsage(t.Context(), "site-empty", behavior.EventUsageOptions{})
+	check(t, err)
+	if empty.TotalEvents != 0 || empty.ByKind == nil || empty.BySurface == nil || empty.Daily == nil {
+		t.Fatalf("unexpected empty EventUsage: %+v", empty)
+	}
 }
 
 func TestEraseUserTxDeletesLinkedAndUnlinkedVisitorEvents(t *testing.T) {

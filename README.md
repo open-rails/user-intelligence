@@ -165,7 +165,7 @@ if err := webhook.Verify(endpointSecret, r.Header, rawBody, webhook.DefaultMaxSk
 
 ### Direct Package Wiring (Custom Embedded Hosts)
 
-Hosts that only want individual subsystems or custom HTTP handlers can apply all eight schema chains with `userintelligence.Migrate(ctx, pool, "crm")` and mount `inbox.Inbox.Handler`, `behavior.Handler`, `polls.Handler`, `polls.AdminHandler`, and `outbox.Outbox.AnalyticsHandler` directly on their own router.
+Hosts that only want individual subsystems or custom HTTP handlers can apply all eight schema chains with `userintelligence.Migrate(ctx, pool, "crm")` and mount `inbox.Inbox.Handler`, `behavior.Handler`, `polls.Handler`, `polls.AdminHandler`, `journey.AdminHandler`, and `outbox.Outbox.AnalyticsHandler` directly on their own router.
 
 ## Supported Outreach Channels, Consent Ledger & Mandatory Guardrails
 
@@ -254,7 +254,7 @@ Applied migrations never change; `userintelligence.Validate(ctx, pool, schema)` 
 
 `@openrails/user-intelligence-ui` (`sdk/ui`) provides browser clients, React hooks, and themeable components. It needs no auth library: each client takes a base URL and the host's authenticating `fetch`, `getAccessToken`, `apiKey`, or custom `headers`.
 
-Install with `npm install @openrails/user-intelligence-ui`; React components require React 19, while `/client`, `/events`, `/polls`, and `/analytics` have zero React dependencies. It shares the Go module's version: a `vX.Y.Z` tag on `master` publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
+Install with `npm install @openrails/user-intelligence-ui`; React components require React 19, while `/client`, `/events`, `/analytics`, and `/discovery` have zero React dependencies. It shares the Go module's version: a `vX.Y.Z` tag on `master` publishes it to npm as `X.Y.Z` ([RELEASING.md](RELEASING.md)).
 
 ### Unified Browser Event Tracker (`@openrails/user-intelligence-ui/events`)
 
@@ -315,12 +315,13 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 | Import | Contents |
 | --- | --- |
-| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `Poll`, English messages, and everything below. |
-| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useEventTracker`, `useEmailAnalytics`, `Poll`, `EmailAnalyticsDashboard`. |
-| `@openrails/user-intelligence-ui/client` | `createInboxClient`, `createEventTracker`, `createPollsClient`, `createEmailAnalyticsClient`, `InboxError` / `UserIntelligenceError`, and all wire types; no React. |
+| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, English messages, and everything below. |
+| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useEventTracker`, `useEmailAnalytics`, `useSearchAndEventsAnalytics`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`. |
+| `@openrails/user-intelligence-ui/client` | `createInboxClient`, `createEventTracker`, `createPollsClient`, `createPollsAdminClient`, `createEmailAnalyticsClient`, `createSearchAndEventsAnalyticsClient`, `createFunnelsAdminClient`, `createDiscoveryClient`, `InboxError` / `UserIntelligenceError`, and all wire types; no React. |
 | `@openrails/user-intelligence-ui/events` | `createEventTracker`, `DEFAULT_ANONYMOUS_ID_STORAGE_KEY`, `EventTracker`, `EventInput`, `EventBatchResult`, `BatchRejection`, `IdentifyResult`, and funnel helper types; no React. |
-| `@openrails/user-intelligence-ui/polls` | `createPollsClient` and poll wire types (`anonymous_id` / `X-Anonymous-Id`); no React. |
-| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` (`getSummary`, `listDeliveries`), `AnalyticsTotals` / `CategoryAnalytics` (including revenue & holdout lift fields), and `DeliveryPage` wire types; no React. |
+| `@openrails/user-intelligence-ui/polls` | `createPollsClient`, `createPollsAdminClient`, `Poll`, `PollsAdmin`, and poll wire types (`anonymous_id` / `X-Anonymous-Id`). |
+| `@openrails/user-intelligence-ui/funnels` | `createFunnelsAdminClient`, `FunnelsAdmin`, and journey funnel wire types. |
+| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` (`getSummary`, `listDeliveries`), `createSearchAndEventsAnalyticsClient` (`getSearchSummary`, `getEventUsage`), `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`, and search/event/outreach wire types. |
 | `@openrails/user-intelligence-ui/locales/{de,es,ja,ko,zh}` | Message bundles for `messages`. |
 | `@openrails/user-intelligence-ui/styles.css` | Scoped stylesheet under `.uii`; import once. |
 

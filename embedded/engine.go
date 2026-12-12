@@ -109,6 +109,12 @@ type SearchAnalyticsStore interface {
 	SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
 }
 
+// EventUsageStore is the optional event-usage analytics interface satisfied by
+// *behavior/postgres.Store.
+type EventUsageStore interface {
+	EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error)
+}
+
 // JourneyFunnelStore is the optional funnel evaluation interface.
 // *journey/postgres.Store implements JourneyFunnelStore directly.
 type JourneyFunnelStore interface {
@@ -615,6 +621,37 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 		e.pruners = append(e.pruners, p)
 	}
 	return e, nil
+}
+
+// Compile-time check that *Engine implements behavior.AnalyticsStore.
+var _ behavior.AnalyticsStore = (*Engine)(nil)
+
+// SearchAnalytics aggregates search volume, zero-result rate, CTR, MRR, top
+// queries, and top zero-result queries for scope, preferring ClickHouse
+// ActivityEvents when configured and falling back to PostgreSQL behavior.
+func (e *Engine) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
+	if e.activityEvents != nil {
+		return e.activityEvents.SearchAnalytics(ctx, scope, opts)
+	}
+	sa, ok := e.behavior.(SearchAnalyticsStore)
+	if !ok || sa == nil {
+		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("%w: search_analytics", ErrNotConfigured)
+	}
+	return sa.SearchAnalytics(ctx, scope, opts)
+}
+
+// EventUsage aggregates behavioral event volume, distinct subjects, event kind
+// and surface breakdowns, and daily UTC buckets for scope, preferring
+// ClickHouse ActivityEvents when configured and falling back to PostgreSQL behavior.
+func (e *Engine) EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	if e.activityEvents != nil {
+		return e.activityEvents.EventUsage(ctx, scope, opts)
+	}
+	eu, ok := e.behavior.(EventUsageStore)
+	if !ok || eu == nil {
+		return behavior.EventUsageSummary{}, fmt.Errorf("%w: event_usage", ErrNotConfigured)
+	}
+	return eu.EventUsage(ctx, scope, opts)
 }
 
 // Scope returns a cheap, concurrency-safe *client.Client bound to scope that

@@ -1313,6 +1313,41 @@ func TestIntegration_UnifiedEventsFunnelsSearchConversionsAndAudienceDaily(t *te
 		len(sa.TopNoResultQueries) != 1 || sa.TopNoResultQueries[0].Query != "nomatchquery" {
 		t.Fatalf("unexpected SearchAnalytics: %+v", sa)
 	}
+	if len(sa.TopQueries) != 3 {
+		t.Fatalf("unexpected TopQueries (want 3): %+v", sa.TopQueries)
+	}
+	topByQ := map[string]behavior.TopSearchQuery{}
+	for _, tq := range sa.TopQueries {
+		topByQ[tq.Query] = tq
+	}
+	if q := topByQ["golang"]; q.Count != 1 || q.ZeroResultCount != 0 || q.AttributedClicks != 1 || math.Abs(q.ClickThroughRate-1.0) > 1e-6 {
+		t.Fatalf("unexpected TopQueries[golang]: %+v", q)
+	}
+	if q := topByQ["clickhouse"]; q.Count != 1 || q.ZeroResultCount != 0 || q.AttributedClicks != 1 || math.Abs(q.ClickThroughRate-1.0) > 1e-6 {
+		t.Fatalf("unexpected TopQueries[clickhouse]: %+v", q)
+	}
+	if q := topByQ["nomatchquery"]; q.Count != 1 || q.ZeroResultCount != 1 || q.AttributedClicks != 0 || q.ClickThroughRate != 0 {
+		t.Fatalf("unexpected TopQueries[nomatchquery]: %+v", q)
+	}
+
+	// 8. EventUsage: aggregates non-erased events, unique subjects (users + anonymous), by_kind, by_surface, daily.
+	eu, err := st.EventUsage(ctx, scope, behavior.EventUsageOptions{
+		Since: day1,
+		Until: day2,
+	})
+	if err != nil {
+		t.Fatalf("EventUsage: %v", err)
+	}
+	if eu.Scope != scope || eu.TotalEvents == 0 || eu.UniqueSubjects == 0 || len(eu.ByKind) == 0 || len(eu.BySurface) == 0 || len(eu.Daily) == 0 {
+		t.Fatalf("unexpected EventUsage: %+v", eu)
+	}
+	var dailySearches int64
+	for _, b := range eu.Daily {
+		dailySearches += b.Searches
+	}
+	if dailySearches != 3 {
+		t.Fatalf("EventUsage daily searches = %d, want 3 (daily=%+v)", dailySearches, eu.Daily)
+	}
 }
 
 func TestIntegration_EmbeddedUnifiedZeroPostgresBehaviorWritesAndGDPR(t *testing.T) {
