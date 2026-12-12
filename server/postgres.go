@@ -40,7 +40,8 @@ type PostgresConfig struct {
 	QueryTokenIssuers []querytoken.IssuerConfig
 	QueryTokenKeys    []querytoken.SigningKey
 	AppID          string
-	Intelligence recommend.Engine
+	Intelligence   recommend.Engine
+	DiscoveryCache recommend.CacheConfig
 	Outbox            *outbox.Outbox
 	Inbox             *inbox.Inbox
 	EventSchema       *behavior.Schema
@@ -75,6 +76,7 @@ func NewPostgres(cfg PostgresConfig) (*Server, error) {
 		QueryTokenIssuers: cfg.QueryTokenIssuers,
 		QueryTokenKeys:    cfg.QueryTokenKeys,
 		Intelligence:   cfg.Intelligence,
+		DiscoveryCache: cfg.DiscoveryCache,
 		Outbox:            cfg.Outbox,
 		Inbox:             cfg.Inbox,
 		EventSchema:       cfg.EventSchema,
