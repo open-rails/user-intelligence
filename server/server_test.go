@@ -427,7 +427,59 @@ func (m *memBehaviorStore) SearchAnalytics(ctx context.Context, scope string, op
 		TotalSearches:      total,
 		ZeroResultSearches: zero,
 		ZeroResultRate:     zeroRate,
+		TopQueries:         []behavior.TopSearchQuery{},
 		TopNoResultQueries: top,
+	}, nil
+}
+
+func (m *memBehaviorStore) EventUsage(_ context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byKind := map[behavior.Kind]int64{}
+	bySurface := map[string]int64{}
+	subjects := map[string]struct{}{}
+	users := map[string]struct{}{}
+	anon := map[string]struct{}{}
+	var total int64
+	for _, ev := range m.events {
+		if ev.Scope != scope {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !ev.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		total++
+		byKind[ev.Event]++
+		bySurface[ev.Surface]++
+		if ev.UserID != "" {
+			subjects["u:"+ev.UserID] = struct{}{}
+			users[ev.UserID] = struct{}{}
+		} else if len(ev.VisitorHash) > 0 {
+			k := string(ev.VisitorHash)
+			subjects["v:"+k] = struct{}{}
+			anon[k] = struct{}{}
+		}
+	}
+	kinds := make([]behavior.EventKindCount, 0, len(byKind))
+	for k, c := range byKind {
+		kinds = append(kinds, behavior.EventKindCount{Kind: k, Count: c, UniqueSubjects: 1})
+	}
+	surfaces := make([]behavior.EventSurfaceCount, 0, len(bySurface))
+	for sf, c := range bySurface {
+		surfaces = append(surfaces, behavior.EventSurfaceCount{Surface: sf, Count: c})
+	}
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		TotalEvents:     total,
+		UniqueSubjects:  int64(len(subjects)),
+		UniqueUsers:     int64(len(users)),
+		UniqueAnonymous: int64(len(anon)),
+		ByKind:          kinds,
+		BySurface:       surfaces,
+		Daily:           []behavior.EventUsageBucket{},
 	}, nil
 }
 
@@ -1926,9 +1978,10 @@ func TestServerQueryTokenAuthNonBypassableForcedFiltersAndIdentityLocking(t *tes
 
 type stubEventQueryStore struct {
 	stubServerActivity
-	listCalls   int
-	funnelCalls int
-	searchCalls int
+	listCalls       int
+	funnelCalls     int
+	searchCalls     int
+	eventUsageCalls int
 }
 
 func (s *stubEventQueryStore) ListEvents(_ context.Context, scope string, opts behavior.ListEventsOptions, _ []activity.Link) (behavior.EventPage, error) {
@@ -1977,7 +2030,22 @@ func (s *stubEventQueryStore) SearchAnalytics(_ context.Context, scope string, _
 		TotalSearches:      4,
 		ZeroResultSearches: 1,
 		ZeroResultRate:     0.25,
+		TopQueries:         []behavior.TopSearchQuery{{Query: "starlight", Count: 3}},
 		TopNoResultQueries: []behavior.NoResultQuery{{Query: "missing", Count: 1}},
+	}, nil
+}
+
+func (s *stubEventQueryStore) EventUsage(_ context.Context, scope string, _ behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	s.eventUsageCalls++
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		TotalEvents:     12,
+		UniqueSubjects:  5,
+		UniqueUsers:     3,
+		UniqueAnonymous: 2,
+		ByKind:          []behavior.EventKindCount{{Kind: behavior.KindContentViewed, Action: "open", Count: 8, UniqueSubjects: 4}},
+		BySurface:       []behavior.EventSurfaceCount{{Surface: "web", Count: 12}},
+		Daily:           []behavior.EventUsageBucket{{Day: "2026-12-10", TotalEvents: 12, UniqueSubjects: 5, Searches: 4}},
 	}, nil
 }
 
@@ -2141,6 +2209,16 @@ func TestServerEventSchemaRoutesRoleIngestAndActivityEventsAutoDetect(t *testing
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || eq.searchCalls != 2 {
 		t.Fatalf("GET /v1/analytics/search/no-results = %d, searchCalls=%d", resp.StatusCode, eq.searchCalls)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/analytics/events/summary", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eq.eventUsageCalls != 1 {
+		t.Fatalf("GET /v1/analytics/events/summary = %d, eventUsageCalls=%d", resp.StatusCode, eq.eventUsageCalls)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/analytics/events/summary", testIngestKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest GET /v1/analytics/events/summary = %d, want 403", resp.StatusCode)
 	}
 	resp = doReq(t, http.MethodPost, ts.URL+"/v1/funnels/evaluate", testSvcKey, nil, map[string]any{
 		"window_seconds": 3600,

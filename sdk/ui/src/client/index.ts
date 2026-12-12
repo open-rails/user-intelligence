@@ -78,6 +78,7 @@ export {
 } from "../funnels-client.js"
 export {
   createEmailAnalyticsClient,
+  createSearchAndEventsAnalyticsClient,
   type AnalyticsTotals,
   type CategoryAnalytics,
   type DeliveryField,
@@ -95,7 +96,19 @@ export {
   type EmailAnalyticsTotals,
   type EmailCategoryAnalytics,
   type EmailFailureSummary,
-} from "../analytics.js"
+  type EventKindCount,
+  type EventSurfaceCount,
+  type EventUsageBucket,
+  type EventUsageQueryOptions,
+  type EventUsageSummary,
+  type NoResultQuery,
+  type SearchAnalyticsQueryOptions,
+  type SearchAnalyticsSummary,
+  type SearchAndEventsAnalyticsClient,
+  type SearchAndEventsAnalyticsClientOptions,
+  type SearchAndEventsRange,
+  type TopSearchQuery,
+} from "../analytics-client.js"
 export {
   createDiscoveryClient,
   type DiscoveryClient,

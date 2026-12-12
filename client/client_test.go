@@ -407,6 +407,7 @@ func (w *wireStore) SearchAnalytics(ctx context.Context, scope string, opts beha
 		TotalSearches:      total,
 		ZeroResultSearches: zero,
 		AttributedClicks:   clicks,
+		TopQueries:         []behavior.TopSearchQuery{},
 		TopNoResultQueries: top,
 	}
 	if total > 0 {
@@ -418,6 +419,57 @@ func (w *wireStore) SearchAnalytics(ctx context.Context, scope string, opts beha
 		sum.AverageClickPosition = posSum / float64(posCount)
 	}
 	return sum, nil
+}
+
+func (w *wireStore) EventUsage(_ context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	byKind := map[behavior.Kind]int64{}
+	bySurface := map[string]int64{}
+	subjects := map[string]struct{}{}
+	users := map[string]struct{}{}
+	anon := map[string]struct{}{}
+	var total int64
+	for _, ev := range w.behavior {
+		if ev.Scope != scope {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !ev.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		total++
+		byKind[ev.Event]++
+		bySurface[ev.Surface]++
+		if ev.UserID != "" {
+			subjects["u:"+ev.UserID] = struct{}{}
+			users[ev.UserID] = struct{}{}
+		} else if len(ev.VisitorHash) > 0 {
+			k := string(ev.VisitorHash)
+			subjects["v:"+k] = struct{}{}
+			anon[k] = struct{}{}
+		}
+	}
+	kinds := make([]behavior.EventKindCount, 0, len(byKind))
+	for k, c := range byKind {
+		kinds = append(kinds, behavior.EventKindCount{Kind: k, Count: c, UniqueSubjects: 1})
+	}
+	surfaces := make([]behavior.EventSurfaceCount, 0, len(bySurface))
+	for sf, c := range bySurface {
+		surfaces = append(surfaces, behavior.EventSurfaceCount{Surface: sf, Count: c})
+	}
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		TotalEvents:     total,
+		UniqueSubjects:  int64(len(subjects)),
+		UniqueUsers:     int64(len(users)),
+		UniqueAnonymous: int64(len(anon)),
+		ByKind:          kinds,
+		BySurface:       surfaces,
+		Daily:           []behavior.EventUsageBucket{},
+	}, nil
 }
 
 type wireCatalog struct{ w *wireStore }
@@ -696,6 +748,10 @@ func TestClientEndToEndWithServer(t *testing.T) {
 	searchStats, err := c.SearchAnalytics(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
 	if err != nil || searchStats.TotalSearches != 1 || searchStats.ZeroResultSearches != 1 || len(searchStats.TopNoResultQueries) != 1 {
 		t.Fatalf("SearchAnalytics: %+v, err=%v", searchStats, err)
+	}
+	eventUsage, err := c.EventUsage(ctx, behavior.EventUsageOptions{Limit: 10})
+	if err != nil || eventUsage.TotalEvents == 0 || eventUsage.UniqueSubjects == 0 {
+		t.Fatalf("EventUsage: %+v, err=%v", eventUsage, err)
 	}
 
 	// Catalog upsert / delete + Rankings / Recommend / Search.

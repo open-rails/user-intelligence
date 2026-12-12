@@ -161,6 +161,7 @@ type Backend interface {
 	ProfileSummary(ctx context.Context, userID string, opts ProfileSummaryOptions) (behavior.UserSummary, error)
 	SearchNoResults(ctx context.Context, opts behavior.SearchAnalyticsOptions) ([]behavior.NoResultQuery, error)
 	SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error)
+	EventUsage(ctx context.Context, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error)
 
 	RecordFeedback(ctx context.Context, req feedback.Input) (feedback.Answer, error)
 	ListFeedback(ctx context.Context, opts feedback.ListOptions) (feedback.Page, error)
@@ -408,14 +409,36 @@ func (c *Client) SearchNoResults(ctx context.Context, opts behavior.SearchAnalyt
 }
 
 // SearchAnalytics returns aggregated search volume, zero-result rate, CTR,
-// average click position, MRR, and top zero-result queries.
+// average click position, MRR, top queries, and top zero-result queries.
 func (c *Client) SearchAnalytics(ctx context.Context, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
 	out, err := c.backend.SearchAnalytics(ctx, opts)
 	if err != nil {
 		return behavior.SearchAnalyticsSummary{}, err
 	}
+	if out.TopQueries == nil {
+		out.TopQueries = []behavior.TopSearchQuery{}
+	}
 	if out.TopNoResultQueries == nil {
 		out.TopNoResultQueries = []behavior.NoResultQuery{}
+	}
+	return out, nil
+}
+
+// EventUsage returns aggregated behavioral event volume, distinct subjects,
+// breakdown by event kind and surface, and daily UTC buckets.
+func (c *Client) EventUsage(ctx context.Context, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	out, err := c.backend.EventUsage(ctx, opts)
+	if err != nil {
+		return behavior.EventUsageSummary{}, err
+	}
+	if out.ByKind == nil {
+		out.ByKind = []behavior.EventKindCount{}
+	}
+	if out.BySurface == nil {
+		out.BySurface = []behavior.EventSurfaceCount{}
+	}
+	if out.Daily == nil {
+		out.Daily = []behavior.EventUsageBucket{}
 	}
 	return out, nil
 }

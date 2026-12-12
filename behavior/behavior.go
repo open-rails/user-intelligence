@@ -91,6 +91,8 @@ const (
 	MaxSubjectEventListLimit     = 10000
 	DefaultSearchAnalyticsLimit  = 20
 	MaxSearchAnalyticsLimit      = 200
+	DefaultEventUsageLimit       = 50
+	MaxEventUsageLimit           = 200
 	DefaultPruneBatch            = 1000
 	MaxPruneBatch                = 1000
 
@@ -273,6 +275,17 @@ type SearchAnalyticsOptions struct {
 	Limit int // defaults to DefaultSearchAnalyticsLimit (20) if 0; max MaxSearchAnalyticsLimit (200)
 }
 
+// TopSearchQuery aggregates volume, zero-result count, attributed clicks, and
+// click-through rate for one normalized search query over a window.
+type TopSearchQuery struct {
+	Query            string    `json:"query"`
+	Count            int64     `json:"count"`
+	ZeroResultCount  int64     `json:"zero_result_count"`
+	AttributedClicks int64     `json:"attributed_clicks"`
+	ClickThroughRate float64   `json:"click_through_rate"`
+	LastSeenAt       time.Time `json:"last_seen_at"`
+}
+
 // NoResultQuery aggregates a normalized search query that returned zero results.
 type NoResultQuery struct {
 	Query      string    `json:"query"`
@@ -283,17 +296,62 @@ type NoResultQuery struct {
 // SearchAnalyticsSummary summarizes search volume, zero-result rate, and
 // click-through / ranking quality over a window.
 type SearchAnalyticsSummary struct {
-	Scope                string          `json:"scope"`
-	Since                *time.Time      `json:"since,omitempty"`
-	Until                *time.Time      `json:"until,omitempty"`
-	TotalSearches        int64           `json:"total_searches"`
-	ZeroResultSearches   int64           `json:"zero_result_searches"`
-	ZeroResultRate       float64         `json:"zero_result_rate"`
-	AttributedClicks     int64           `json:"attributed_clicks"`
-	ClickThroughRate     float64         `json:"click_through_rate"`
-	AverageClickPosition float64         `json:"average_click_position"`
-	MRR                  float64         `json:"mrr"`
-	TopNoResultQueries   []NoResultQuery `json:"top_no_result_queries"`
+	Scope                string           `json:"scope"`
+	Since                *time.Time       `json:"since,omitempty"`
+	Until                *time.Time       `json:"until,omitempty"`
+	TotalSearches        int64            `json:"total_searches"`
+	ZeroResultSearches   int64            `json:"zero_result_searches"`
+	ZeroResultRate       float64          `json:"zero_result_rate"`
+	AttributedClicks     int64            `json:"attributed_clicks"`
+	ClickThroughRate     float64          `json:"click_through_rate"`
+	AverageClickPosition float64          `json:"average_click_position"`
+	MRR                  float64          `json:"mrr"`
+	TopQueries           []TopSearchQuery `json:"top_queries"`
+	TopNoResultQueries   []NoResultQuery  `json:"top_no_result_queries"`
+}
+
+// EventUsageOptions filters event-usage analytics queries.
+type EventUsageOptions struct {
+	Since time.Time
+	Until time.Time
+	Limit int // defaults to DefaultEventUsageLimit (50) if 0; max MaxEventUsageLimit (200)
+}
+
+// EventKindCount aggregates volume and distinct subjects for one event kind/action.
+type EventKindCount struct {
+	Kind           Kind   `json:"kind"`
+	Action         string `json:"action,omitempty"`
+	Count          int64  `json:"count"`
+	UniqueSubjects int64  `json:"unique_subjects"`
+}
+
+// EventSurfaceCount aggregates event volume for one surface (e.g. "web", "search").
+type EventSurfaceCount struct {
+	Surface string `json:"surface"`
+	Count   int64  `json:"count"`
+}
+
+// EventUsageBucket aggregates daily behavioral event volume in UTC.
+type EventUsageBucket struct {
+	Day            string `json:"day"`
+	TotalEvents    int64  `json:"total_events"`
+	UniqueSubjects int64  `json:"unique_subjects"`
+	Searches       int64  `json:"searches"`
+}
+
+// EventUsageSummary summarizes behavioral event volume, distinct subjects,
+// breakdown by event kind and surface, and daily buckets over a window.
+type EventUsageSummary struct {
+	Scope           string              `json:"scope"`
+	Since           *time.Time          `json:"since,omitempty"`
+	Until           *time.Time          `json:"until,omitempty"`
+	TotalEvents     int64               `json:"total_events"`
+	UniqueSubjects  int64               `json:"unique_subjects"`
+	UniqueUsers     int64               `json:"unique_users"`
+	UniqueAnonymous int64               `json:"unique_anonymous"`
+	ByKind          []EventKindCount    `json:"by_kind"`
+	BySurface       []EventSurfaceCount `json:"by_surface"`
+	Daily           []EventUsageBucket  `json:"daily"`
 }
 
 // PruneOptions configures bounded retention pruning in Store.Prune.

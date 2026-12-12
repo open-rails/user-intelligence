@@ -62,6 +62,10 @@ func (s *spyActivityEvents) SearchAnalytics(_ context.Context, _ string, _ behav
 	return behavior.SearchAnalyticsSummary{}, nil
 }
 
+func (s *spyActivityEvents) EventUsage(_ context.Context, _ string, _ behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	return behavior.EventUsageSummary{}, nil
+}
+
 func (s *spyActivityEvents) EvaluateFunnel(_ context.Context, _ journey.EvaluateFunnelParams, _ []activity.Link) (journey.EvaluatedFunnel, error) {
 	return journey.EvaluatedFunnel{}, nil
 }

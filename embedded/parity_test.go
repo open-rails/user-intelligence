@@ -611,6 +611,7 @@ func (m *parityMemoryStore) SearchAnalytics(ctx context.Context, scope string, o
 		TotalSearches:      total,
 		ZeroResultSearches: zero,
 		AttributedClicks:   clicks,
+		TopQueries:         []behavior.TopSearchQuery{},
 		TopNoResultQueries: top,
 	}
 	if total > 0 {
@@ -622,6 +623,101 @@ func (m *parityMemoryStore) SearchAnalytics(ctx context.Context, scope string, o
 		sum.AverageClickPosition = posSum / float64(posCount)
 	}
 	return sum, nil
+}
+
+func (m *parityMemoryStore) EventUsage(_ context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byKind := map[behavior.Kind]*behavior.EventKindCount{}
+	kindSubjects := map[behavior.Kind]map[string]struct{}{}
+	bySurface := map[string]int64{}
+	byDay := map[string]*behavior.EventUsageBucket{}
+	daySubjects := map[string]map[string]struct{}{}
+	subjects := map[string]struct{}{}
+	users := map[string]struct{}{}
+	anon := map[string]struct{}{}
+	var total int64
+	for _, ev := range m.behavior {
+		if ev.Scope != scope {
+			continue
+		}
+		if !opts.Since.IsZero() && ev.OccurredAt.Before(opts.Since) {
+			continue
+		}
+		if !opts.Until.IsZero() && !ev.OccurredAt.Before(opts.Until) {
+			continue
+		}
+		total++
+		var subjKey string
+		if ev.UserID != "" {
+			subjKey = "u:" + ev.UserID
+			users[ev.UserID] = struct{}{}
+		} else {
+			subjKey = "v:" + string(ev.VisitorHash)
+			anon[string(ev.VisitorHash)] = struct{}{}
+		}
+		subjects[subjKey] = struct{}{}
+		kc := byKind[ev.Event]
+		if kc == nil {
+			kc = &behavior.EventKindCount{Kind: ev.Event}
+			byKind[ev.Event] = kc
+			kindSubjects[ev.Event] = map[string]struct{}{}
+		}
+		kc.Count++
+		kindSubjects[ev.Event][subjKey] = struct{}{}
+		bySurface[ev.Surface]++
+		day := ev.OccurredAt.UTC().Format("2006-01-02")
+		db := byDay[day]
+		if db == nil {
+			db = &behavior.EventUsageBucket{Day: day}
+			byDay[day] = db
+			daySubjects[day] = map[string]struct{}{}
+		}
+		db.TotalEvents++
+		daySubjects[day][subjKey] = struct{}{}
+		if ev.Event == behavior.KindSearchPerformed {
+			db.Searches++
+		}
+	}
+	kinds := make([]behavior.EventKindCount, 0, len(byKind))
+	for k, kc := range byKind {
+		kc.UniqueSubjects = int64(len(kindSubjects[k]))
+		kinds = append(kinds, *kc)
+	}
+	sort.Slice(kinds, func(i, j int) bool {
+		if kinds[i].Count != kinds[j].Count {
+			return kinds[i].Count > kinds[j].Count
+		}
+		return kinds[i].Kind < kinds[j].Kind
+	})
+	surfaces := make([]behavior.EventSurfaceCount, 0, len(bySurface))
+	for sf, cnt := range bySurface {
+		surfaces = append(surfaces, behavior.EventSurfaceCount{Surface: sf, Count: cnt})
+	}
+	sort.Slice(surfaces, func(i, j int) bool {
+		if surfaces[i].Count != surfaces[j].Count {
+			return surfaces[i].Count > surfaces[j].Count
+		}
+		return surfaces[i].Surface < surfaces[j].Surface
+	})
+	daily := make([]behavior.EventUsageBucket, 0, len(byDay))
+	for d, b := range byDay {
+		b.UniqueSubjects = int64(len(daySubjects[d]))
+		daily = append(daily, *b)
+	}
+	sort.Slice(daily, func(i, j int) bool {
+		return daily[i].Day < daily[j].Day
+	})
+	return behavior.EventUsageSummary{
+		Scope:           scope,
+		TotalEvents:     total,
+		UniqueSubjects:  int64(len(subjects)),
+		UniqueUsers:     int64(len(users)),
+		UniqueAnonymous: int64(len(anon)),
+		ByKind:          kinds,
+		BySurface:       surfaces,
+		Daily:           daily,
+	}, nil
 }
 
 func (m *parityMemoryStore) RunPruner(ctx context.Context, _ time.Duration) error {
@@ -1653,6 +1749,10 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 	searchSummary, err := c.SearchAnalytics(ctx, behavior.SearchAnalyticsOptions{Limit: 10})
 	if err != nil || searchSummary.TotalSearches != 2 || searchSummary.ZeroResultSearches != 1 || searchSummary.AttributedClicks != 1 {
 		t.Fatalf("SearchAnalytics: %+v, err=%v", searchSummary, err)
+	}
+	eventUsage, err := c.EventUsage(ctx, behavior.EventUsageOptions{Limit: 10})
+	if err != nil || eventUsage.TotalEvents == 0 || eventUsage.UniqueSubjects == 0 {
+		t.Fatalf("EventUsage: %+v, err=%v", eventUsage, err)
 	}
 
 	// 4. Rankings (g_fantasy_1 has checkout_completed+favorited = 8.0 > g_mecha_1 = 5.0).

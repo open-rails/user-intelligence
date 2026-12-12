@@ -315,13 +315,13 @@ const client = useMemo(() => createInboxClient({ baseUrl: "/api/inbox", fetch: a
 
 | Import | Contents |
 | --- | --- |
-| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, English messages, and everything below. |
-| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useEventTracker`, `useEmailAnalytics`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, `EmailAnalyticsDashboard`. |
-| `@openrails/user-intelligence-ui/client` | `createInboxClient`, `createEventTracker`, `createPollsClient`, `createPollsAdminClient`, `createEmailAnalyticsClient`, `createFunnelsAdminClient`, `createDiscoveryClient`, `InboxError` / `UserIntelligenceError`, and all wire types; no React. |
+| `@openrails/user-intelligence-ui` | `NotificationInbox`, `NotificationBell`, `FeedbackBox`, `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, English messages, and everything below. |
+| `@openrails/user-intelligence-ui/react` | `useNotificationInbox`, `useNotificationUnread`, `useEventTracker`, `useEmailAnalytics`, `useSearchAndEventsAnalytics`, `Poll`, `PollsAdmin`, `FunnelsAdmin`, `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`. |
+| `@openrails/user-intelligence-ui/client` | `createInboxClient`, `createEventTracker`, `createPollsClient`, `createPollsAdminClient`, `createEmailAnalyticsClient`, `createSearchAndEventsAnalyticsClient`, `createFunnelsAdminClient`, `createDiscoveryClient`, `InboxError` / `UserIntelligenceError`, and all wire types; no React. |
 | `@openrails/user-intelligence-ui/events` | `createEventTracker`, `DEFAULT_ANONYMOUS_ID_STORAGE_KEY`, `EventTracker`, `EventInput`, `EventBatchResult`, `BatchRejection`, `IdentifyResult`, and funnel helper types; no React. |
 | `@openrails/user-intelligence-ui/polls` | `createPollsClient`, `createPollsAdminClient`, `Poll`, `PollsAdmin`, and poll wire types (`anonymous_id` / `X-Anonymous-Id`). |
 | `@openrails/user-intelligence-ui/funnels` | `createFunnelsAdminClient`, `FunnelsAdmin`, and journey funnel wire types. |
-| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` (`getSummary`, `listDeliveries`), `AnalyticsTotals` / `CategoryAnalytics` (including revenue & holdout lift fields), and `DeliveryPage` wire types; no React. |
+| `@openrails/user-intelligence-ui/analytics` | `createEmailAnalyticsClient` (`getSummary`, `listDeliveries`), `createSearchAndEventsAnalyticsClient` (`getSearchSummary`, `getEventUsage`), `EmailAnalyticsDashboard`, `SearchAndEventsDashboard`, and search/event/outreach wire types. |
 | `@openrails/user-intelligence-ui/locales/{de,es,ja,ko,zh}` | Message bundles for `messages`. |
 | `@openrails/user-intelligence-ui/styles.css` | Scoped stylesheet under `.uii`; import once. |
 

@@ -414,6 +414,16 @@ func TestPostgresReadReplicaRouting(t *testing.T) {
 		}
 		return nil
 	})
+	assertReadOnly(t, "client.EventUsage", func() error {
+		eu, err := sc.EventUsage(ctx, behavior.EventUsageOptions{Limit: 10})
+		if err != nil {
+			return err
+		}
+		if eu.TotalEvents == 0 || eu.UniqueSubjects == 0 {
+			t.Fatalf("unexpected event usage: %+v", eu)
+		}
+		return nil
+	})
 	assertReadOnly(t, "client.ListReadingState", func() error {
 		page, err := sc.ListReadingState(ctx, userID, activity.ListReadingStateOptions{Limit: 10})
 		if err != nil {

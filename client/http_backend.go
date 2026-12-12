@@ -309,6 +309,30 @@ func (b *httpBackend) SearchAnalytics(ctx context.Context, opts behavior.SearchA
 	return out, err
 }
 
+func eventUsageQueryValues(opts behavior.EventUsageOptions) url.Values {
+	q := url.Values{}
+	if !opts.Since.IsZero() {
+		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if !opts.Until.IsZero() {
+		q.Set("until", opts.Until.UTC().Format(time.RFC3339Nano))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	return q
+}
+
+func (b *httpBackend) EventUsage(ctx context.Context, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
+	path := "/v1/analytics/events/summary"
+	if enc := eventUsageQueryValues(opts).Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out behavior.EventUsageSummary
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
+	return out, err
+}
+
 type feedbackRecordWire struct {
 	ID        string            `json:"id,omitempty"`
 	UserID    string            `json:"user_id,omitempty"`

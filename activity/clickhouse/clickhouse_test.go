@@ -1031,6 +1031,9 @@ func TestUnifiedEventQueriesSQLGeneration(t *testing.T) {
 	if _, err := st.SearchAnalytics(ctx, "site-a", behavior.SearchAnalyticsOptions{}); err != nil {
 		t.Fatalf("SearchAnalytics: %v", err)
 	}
+	if _, err := st.EventUsage(ctx, "site-a", behavior.EventUsageOptions{}); err != nil {
+		t.Fatalf("EventUsage: %v", err)
+	}
 
 	joined := strings.Join(captured, "\n---\n")
 	for _, want := range []string{
@@ -1042,6 +1045,9 @@ func TestUnifiedEventQueriesSQLGeneration(t *testing.T) {
 		"toStartOfDay(a.ts)",
 		"startsWith(JSONExtractString(a.properties, '_meta', 'path'), ?)",
 		"a.action = 'search'",
+		"zero_result_count",
+		"uniqExact(a.subject) AS unique_subjects",
+		"toString(toDate(a.ts, 'UTC')) AS ev_day",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected SQL fragment %q in:\n%s", want, joined)
