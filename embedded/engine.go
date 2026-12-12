@@ -149,6 +149,12 @@ type Config struct {
 	Now func() time.Time
 	// Recommender overrides the default recommend.NewBaseline intelligence engine.
 	Recommender recommend.Engine
+	// DiscoveryCache configures bounded short-TTL singleflight caching for
+	// anonymous/global discovery reads (Rankings, cold-start Recommend, Search,
+	// and Similar). Zero uses sensible production defaults (45s Rankings /
+	// cold-start Recommend / Similar, 30s Search, 2048 max entries); set
+	// Disabled: true or negative TTLs to disable caching.
+	DiscoveryCache recommend.CacheConfig
 	// EventSchema optionally supplies a default declarative *behavior.Schema
 	// template used for event validation, ClickHouse mapping, and Baseline
 	// recommendation scoring. Nil uses behavior.DefaultSchema().
@@ -266,6 +272,14 @@ func WithPruneInterval(d time.Duration) Option {
 	}
 }
 
+// WithDiscoveryCache configures the Engine's bounded short-TTL singleflight
+// cache for anonymous/global discovery reads.
+func WithDiscoveryCache(cfg recommend.CacheConfig) Option {
+	return func(e *Engine) {
+		e.discoveryCacheCfg = cfg
+	}
+}
+
 type pruner interface {
 	RunPruner(ctx context.Context, interval time.Duration) error
 }
@@ -286,6 +300,8 @@ type Engine struct {
 	polls      polls.Store
 	pollsAdmin polls.AdminStore
 	recommend  recommend.Engine
+	discoveryCacheCfg recommend.CacheConfig
+	discoveryCache    *recommend.CachedEngine
 	inbox          *inbox.Inbox
 	outbox         *outbox.Outbox
 	deliverability DeliverabilityStore
@@ -481,6 +497,19 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	} else {
 		wireRecommenderUserLinks(rec, behPG)
 	}
+	var discCache *recommend.CachedEngine
+	if !cfg.DiscoveryCache.Disabled {
+		if existing, ok := rec.(*recommend.CachedEngine); ok {
+			discCache = existing
+		} else {
+			cacheCfg := cfg.DiscoveryCache
+			if cacheCfg.Now == nil {
+				cacheCfg.Now = now
+			}
+			discCache = recommend.NewCached(rec, cacheCfg)
+			rec = discCache
+		}
+	}
 
 	rs := cfg.ReadingState
 	if rs == nil {
@@ -506,6 +535,8 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		polls:             pollsPG,
 		pollsAdmin:        pollsPG,
 		recommend:         rec,
+		discoveryCacheCfg: cfg.DiscoveryCache,
+		discoveryCache:    discCache,
 		inbox:             inb,
 		outbox:            out,
 		deliverability:    &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
@@ -617,6 +648,18 @@ func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 	} else {
 		wireRecommenderUserLinks(e.recommend, e.behavior)
 	}
+	if e.recommend != nil && !e.discoveryCacheCfg.Disabled {
+		if existing, ok := e.recommend.(*recommend.CachedEngine); ok {
+			e.discoveryCache = existing
+		} else {
+			cacheCfg := e.discoveryCacheCfg
+			if cacheCfg.Now == nil {
+				cacheCfg.Now = e.now
+			}
+			e.discoveryCache = recommend.NewCached(e.recommend, cacheCfg)
+			e.recommend = e.discoveryCache
+		}
+	}
 	if p, ok := e.behavior.(pruner); ok {
 		e.pruners = append(e.pruners, p)
 	}
@@ -683,6 +726,12 @@ func (e *Engine) ActivityEraser() activity.Eraser            { return e.activity
 func (e *Engine) ActivityEvents() activity.EventQueryStore      { return e.activityEvents }
 func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
 func (e *Engine) ReadingStateStore() activity.ReadingStateStore { return e.readingStateStore }
+
+func (e *Engine) invalidateDiscoveryCache(scope string) {
+	if e != nil && e.discoveryCache != nil {
+		e.discoveryCache.InvalidateScope(scope)
+	}
+}
 
 // Start launches the background retention pruner (behavior) and any configured
 // activity writer / reading_state extractor until Close is called or ctx is
