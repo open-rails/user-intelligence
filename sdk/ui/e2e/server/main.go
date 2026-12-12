@@ -32,9 +32,13 @@ import (
 	"github.com/open-rails/user-intelligence/feedback"
 	feedbackpg "github.com/open-rails/user-intelligence/feedback/postgres"
 	"github.com/open-rails/user-intelligence/inbox"
+	"github.com/open-rails/user-intelligence/journey"
+	journeypg "github.com/open-rails/user-intelligence/journey/postgres"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
+	"github.com/open-rails/user-intelligence/polls"
+	pollspg "github.com/open-rails/user-intelligence/polls/postgres"
 	"github.com/open-rails/user-intelligence/querytoken"
 )
 
@@ -109,6 +113,12 @@ func main() {
 	if err := catalogpg.Migrate(ctx, pool, schema); err != nil {
 		log.Panic(err)
 	}
+	if err := pollspg.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
+	if err := journeypg.Migrate(ctx, pool, schema); err != nil {
+		log.Panic(err)
+	}
 
 	emailSender := &fixtureEmailSender{}
 	trackingBase := "http://" + *addr + "/api/inbox"
@@ -129,6 +139,14 @@ func main() {
 		log.Fatal(err)
 	}
 	catStore, err := catalogpg.New(pool, catalogpg.Config{Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	pollsStore, err := pollspg.New(pool, pollspg.Config{Schema: schema})
+	if err != nil {
+		log.Fatal(err)
+	}
+	journeyStore, err := journeypg.New(pool, journeypg.Config{Schema: schema})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -186,6 +204,31 @@ func main() {
 		return outbox.Operator{Scope: scope}, nil
 	}
 	mux.Handle("/api/admin/email-analytics/", http.StripPrefix("/api/admin/email-analytics", in.EmailAnalyticsHandler(identifyOperator)))
+	identifyPollsAdmin := func(r *http.Request) (polls.Viewer, error) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || tok == "" {
+			return polls.Viewer{}, polls.ErrUnauthenticated
+		}
+		if tok != "operator" {
+			return polls.Viewer{}, polls.ErrForbidden
+		}
+		return polls.Viewer{Scope: scope}, nil
+	}
+	mux.Handle("/api/admin/user-polls/", http.StripPrefix("/api/admin/user-polls", polls.AdminHandler(pollsStore, identifyPollsAdmin)))
+	identifyJourneyAdmin := func(r *http.Request) (journey.Operator, error) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || tok == "" {
+			return journey.Operator{}, journey.ErrUnauthenticated
+		}
+		if tok == "viewer" {
+			return journey.Operator{Scope: scope, ReadOnly: true}, nil
+		}
+		if tok != "operator" {
+			return journey.Operator{}, journey.ErrForbidden
+		}
+		return journey.Operator{Scope: scope}, nil
+	}
+	mux.Handle("/api/admin/journey/", http.StripPrefix("/api/admin/journey", journey.AdminHandler(journeyStore, identifyJourneyAdmin)))
 	identifyEvents := func(r *http.Request) (behavior.Viewer, error) {
 		if user, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && user != "" {
 			return behavior.Viewer{Scope: scope, UserID: user}, nil
@@ -328,6 +371,35 @@ func main() {
 			UserID:         req.UserID,
 			IdempotencyKey: req.ExternalID,
 			Properties:     props,
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /__fixture/journey-event", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Event       string         `json:"event"`
+			UserID      string         `json:"user_id,omitempty"`
+			AnonymousID string         `json:"anonymous_id,omitempty"`
+			SignedIn    bool           `json:"signed_in,omitempty"`
+			Path        string         `json:"path,omitempty"`
+			ProductKey  string         `json:"product_key,omitempty"`
+			Properties  map[string]any `json:"properties,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, err := bstore.Record(r.Context(), behavior.EventInput{
+			Scope:       scope,
+			Event:       behavior.Kind(req.Event),
+			UserID:      req.UserID,
+			AnonymousID: req.AnonymousID,
+			SignedIn:    req.SignedIn,
+			Path:        req.Path,
+			ProductKey:  req.ProductKey,
+			Properties:  req.Properties,
 		}); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

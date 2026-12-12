@@ -24,6 +24,7 @@ export default defineConfig({
         react: src("react/index.ts"),
         events: src("events.ts"),
         polls: src("polls.ts"),
+        funnels: src("funnels.ts"),
         analytics: src("analytics.ts"),
         discovery: src("discovery.ts"),
         ...Object.fromEntries(LOCALES.map((l) => [`locales/${l}`, src(`locales/${l}.ts`)])),

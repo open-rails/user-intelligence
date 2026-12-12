@@ -13,6 +13,8 @@ import (
 	"github.com/open-rails/user-intelligence/journey"
 )
 
+var _ journey.AdminStore = (*Store)(nil)
+
 const funnelColumns = `id::text,scope,slug,name,description,window_seconds,steps,created_at,updated_at`
 
 func scanFunnel(row pgx.Row) (journey.FunnelDefinition, error) {

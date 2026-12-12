@@ -146,6 +146,8 @@ var (
 	ErrInvalid = errors.New("journey: invalid input")
 	// ErrUnauthenticated is Identify's answer for a request without valid credentials.
 	ErrUnauthenticated = errors.New("journey: unauthenticated")
+	// ErrForbidden is IdentifyOperator's answer for an authenticated caller lacking operator permissions.
+	ErrForbidden = errors.New("journey: forbidden")
 )
 
 // Attribution holds bounded, non-PII traffic attribution fields.

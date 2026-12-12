@@ -6,12 +6,16 @@ import "../../src/styles.css"
 import {
   EmailAnalyticsDashboard,
   FeedbackBox,
+  FunnelsAdmin,
   NotificationBell,
   NotificationInbox,
+  PollsAdmin,
   createDiscoveryClient,
   createEmailAnalyticsClient,
   createEventTracker,
+  createFunnelsAdminClient,
   createInboxClient,
+  createPollsAdminClient,
   useEventTracker,
   useNotificationInbox,
   useNotificationUnread,
@@ -111,6 +115,22 @@ function App() {
       }),
     [current]
   )
+  const pollsAdminClient = useMemo(
+    () =>
+      createPollsAdminClient({
+        baseUrl: "/api/admin/user-polls",
+        headers: (): Record<string, string> => (current ? { Authorization: `Bearer ${current}` } : {}),
+      }),
+    [current]
+  )
+  const funnelsAdminClient = useMemo(
+    () =>
+      createFunnelsAdminClient({
+        baseUrl: "/api/admin/journey",
+        headers: (): Record<string, string> => (current ? { Authorization: `Bearer ${current}` } : {}),
+      }),
+    [current]
+  )
   const eventsTracker = useMemo(
     () =>
       createEventTracker({
@@ -136,6 +156,24 @@ function App() {
       {params.has("email-analytics") && (
         <div data-testid="email-analytics">
           <EmailAnalyticsDashboard client={analyticsClient} initialRange="30d" />
+        </div>
+      )}
+      {params.has("polls-admin") && (
+        <div data-testid="polls-admin">
+          <PollsAdmin
+            client={pollsAdminClient}
+            languages={["en", "ja"]}
+            initialPageSize={Number(params.get("page-size")) || 2}
+            pageSizeOptions={[2, 10, 25]}
+          />
+        </div>
+      )}
+      {params.has("funnels-admin") && (
+        <div data-testid="funnels-admin">
+          <FunnelsAdmin
+            client={funnelsAdminClient}
+            canEdit={current !== "viewer"}
+          />
         </div>
       )}
       {params.has("notification-widgets") && (

@@ -6,6 +6,17 @@ export {
   type EmailAnalyticsDashboardProps,
   type EmailAnalyticsLabels,
 } from "./components/email-analytics.js"
+export {
+  PollsAdmin,
+  type PollAdminStatus,
+  type PollsAdminLabels,
+  type PollsAdminProps,
+} from "./components/polls-admin.js"
+export {
+  FunnelsAdmin,
+  type FunnelsAdminLabels,
+  type FunnelsAdminProps,
+} from "./components/funnels-admin.js"
 export type { NotificationInboxProps } from "./components/shared.js"
 export type { InboxAppearance, InboxTheme, InboxVariables } from "./appearance.js"
 export { en, type InboxMessages } from "./messages.js"

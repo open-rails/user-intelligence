@@ -38,8 +38,11 @@ type Store struct {
 	now       func() time.Time
 }
 
-// Compile-time check that *Store satisfies polls.Store.
-var _ polls.Store = (*Store)(nil)
+// Compile-time checks that *Store satisfies polls.Store and polls.AdminStore.
+var (
+	_ polls.Store      = (*Store)(nil)
+	_ polls.AdminStore = (*Store)(nil)
+)
 
 // New binds an existing pool; it neither migrates nor opens connections.
 func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {

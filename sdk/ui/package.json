@@ -46,6 +46,10 @@
       "types": "./dist/polls.d.ts",
       "import": "./dist/polls.js"
     },
+    "./funnels": {
+      "types": "./dist/funnels.d.ts",
+      "import": "./dist/funnels.js"
+    },
     "./analytics": {
       "types": "./dist/analytics.d.ts",
       "import": "./dist/analytics.js"
