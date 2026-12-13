@@ -37,6 +37,8 @@ const (
 	StatusSuppressed        = "suppressed"
 	StatusSuppressedHoldout = "suppressed_holdout"
 	StatusAborted           = "aborted"
+	StatusHeld              = "held"
+	StatusDiscarded         = "discarded"
 )
 
 // Suppression reasons persisted in the unified suppressions ledger.
@@ -602,7 +604,7 @@ func (o *Outbox) CancelQueuedTx(ctx context.Context, tx pgx.Tx, scope, channel, 
 	tag, err := tx.Exec(ctx,
 		`UPDATE `+o.table+`
 SET status='suppressed',due_at=NULL,error=$1,updated_at=$2
-WHERE scope=$3 AND channel=$4 AND status='queued' AND classification = ANY($5::text[]) AND `+target,
+WHERE scope=$3 AND channel=$4 AND status IN ('queued','held') AND classification = ANY($5::text[]) AND `+target,
 		args...,
 	)
 	if err != nil {

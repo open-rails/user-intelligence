@@ -190,6 +190,9 @@ type Backend interface {
 
 	DispatchOutreach(ctx context.Context, req DispatchOutreachRequest) (DispatchOutreachResult, error)
 	GetOutreachContext(ctx context.Context, userID string, opts OutreachContextOptions) (OutreachContext, error)
+	ListDeliveries(ctx context.Context, opts ListDeliveriesOptions) (DeliveryPage, error)
+	ReleaseDeliveries(ctx context.Context, req ReleaseDeliveriesRequest) (int64, error)
+	DiscardDeliveries(ctx context.Context, req DiscardDeliveriesRequest) (int64, error)
 	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
 	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
 

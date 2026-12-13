@@ -517,7 +517,7 @@ func (s *Server) buildMux() {
 		mux.Handle("/v1/inbox/", s.guard(s.handleNotConfigured("inbox"), RoleService))
 	}
 
-	// Outreach operator analytics & delivery history (/v1/outreach/summary, /v1/outreach/deliveries).
+	// Outreach operator analytics, delivery history, and held-queue lifecycle.
 	if s.outbox != nil {
 		oh := http.StripPrefix("/v1/outreach", s.outbox.AnalyticsHandler(outboxIdentify, outbox.WithAnalyticsLogger(s.log)))
 		outreachAnalytics := s.guard(func(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -525,10 +525,14 @@ func (s *Server) buildMux() {
 		}, RoleAdmin, RoleService)
 		mux.Handle("GET /v1/outreach/summary", outreachAnalytics)
 		mux.Handle("GET /v1/outreach/deliveries", outreachAnalytics)
+		mux.Handle("POST /v1/outreach/deliveries/release", outreachAnalytics)
+		mux.Handle("POST /v1/outreach/deliveries/discard", outreachAnalytics)
 	} else {
 		notConf := s.guard(s.handleNotConfigured("outreach"), RoleAdmin, RoleService)
 		mux.Handle("GET /v1/outreach/summary", notConf)
 		mux.Handle("GET /v1/outreach/deliveries", notConf)
+		mux.Handle("POST /v1/outreach/deliveries/release", notConf)
+		mux.Handle("POST /v1/outreach/deliveries/discard", notConf)
 	}
 
 	// Deliverability events and suppression ledger.
