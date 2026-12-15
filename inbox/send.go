@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -94,6 +96,12 @@ func (in *Inbox) checkRules(rules map[string]Rule) error {
 		if err := checkRuleKey(kind); err != nil {
 			return err
 		}
+		if r.LinkBaseURL != "" {
+			u, err := url.Parse(r.LinkBaseURL)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("kind %q: link base must be an absolute HTTP(S) URL without credentials, query or fragment", kind)
+			}
+		}
 		if r.Email || r.SMS {
 			needsContacts = true
 		}
@@ -132,6 +140,11 @@ func matchRule(rules map[string]Rule, kind string) (Rule, bool) {
 	}
 	r, ok := rules["*"]
 	return r, ok
+}
+
+func matchingDeliveryRule(rules map[string]Rule, kind, severity string) (Rule, bool) {
+	rule, ok := matchRule(rules, kind)
+	return rule, ok && (rule.Severity == "" || rule.Severity == severity)
 }
 
 func (in *Inbox) contactScope(origin notify.OriginScope) message.Scope {
@@ -224,7 +237,7 @@ type content struct {
 	Body     string          `json:"body"`
 	SMS      string          `json:"sms"`
 	Fields   []message.Field `json:"fields"`
-	Link     *message.Link   `json:"link"`
+	Link     json.RawMessage `json:"link"`
 	Locale   string          `json:"locale"`
 	Brand    string          `json:"brand"`
 	Livemode *bool           `json:"livemode"`
@@ -252,10 +265,11 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 				continue
 			}
 			origin := notify.OriginScope{System: m.Origin.System, Scope: m.Origin.Scope}
-			if _, ok := matchRule(in.rules[origin], m.Kind); !ok {
+			rule, ok := matchingDeliveryRule(in.rules[origin], m.Kind, m.Severity)
+			if !ok {
 				continue
 			}
-			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence})
+			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence}, rule.LinkBaseURL)
 			if err != nil || !live {
 				continue
 			}
@@ -324,6 +338,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			return err
 		}
 		type pending struct {
+			itemID        string
 			m             message.Message
 			smsBody       string
 			rule          Rule
@@ -336,17 +351,18 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 		for _, c := range changes {
 			n := c.Item
 			if c.Withdrawn {
+				sends = slices.DeleteFunc(sends, func(p pending) bool { return p.itemID == n.ID })
 				if err := scopedOutbox.CancelTx(ctx, tx, n.Recipient.ID, noticePrefix(n.ID)); err != nil {
 					return err
 				}
 				continue
 			}
 			origin := notify.OriginScope{System: n.Origin.System, Scope: n.Origin.Scope}
-			rule, ok := matchRule(in.rules[origin], n.Kind)
+			rule, ok := matchingDeliveryRule(in.rules[origin], n.Kind, n.Severity)
 			if !ok {
 				continue
 			}
-			m, smsBody, live, err := compose(n)
+			m, smsBody, live, err := compose(n, rule.LinkBaseURL)
 			if err != nil {
 				return err
 			}
@@ -357,6 +373,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 				continue
 			}
 			sends = append(sends, pending{
+				itemID:        n.ID,
 				m:             m,
 				smsBody:       smsBody,
 				rule:          rule,
@@ -495,17 +512,43 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 // its data's title, body, fields, link, locale and brand the words; live
 // unless its data says livemode false. Content no sender can send is the
 // batch's own fault (hnotify.ErrInvalid).
-func compose(n notify.Item) (_ message.Message, smsBody string, live bool, _ error) {
+func compose(n notify.Item, linkBaseURL string) (_ message.Message, smsBody string, live bool, _ error) {
 	var c content
 	if err := json.Unmarshal(n.Data, &c); err != nil {
 		return message.Message{}, "", false, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
+	link, err := deliveryLink(c.Link, linkBaseURL)
+	if err != nil {
+		return message.Message{}, "", false, fmt.Errorf("%w: a %s notice has an invalid link: %v", hnotify.ErrInvalid, n.Kind, err)
+	}
 	m := message.Message{ID: noticePrefix(n.ID) + strconv.FormatInt(n.ProducerSequence, 10), To: message.Recipient{UserID: n.Recipient.ID},
-		Category: n.Kind, Title: c.Title, Body: c.Body, Fields: c.Fields, Link: c.Link, Locale: c.Locale, Brand: c.Brand}
+		Category: n.Kind, Title: c.Title, Body: c.Body, Fields: c.Fields, Link: link, Locale: c.Locale, Brand: c.Brand}
 	probe := m
 	probe.To.Email = "probe@example.invalid"
 	if err := probe.Validate(); err != nil {
 		return m, "", false, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
 	return m, strings.TrimSpace(c.SMS), c.Livemode == nil || *c.Livemode, nil
+}
+
+func deliveryLink(raw json.RawMessage, baseURL string) (*message.Link, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[0] != '"' {
+		var link *message.Link
+		err := json.Unmarshal(raw, &link)
+		return link, err
+	}
+	var target string
+	if err := json.Unmarshal(raw, &target); err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") {
+		if baseURL == "" {
+			return nil, nil
+		}
+		target = strings.TrimRight(baseURL, "/") + target
+	}
+	return &message.Link{Label: "View details", URL: target}, nil
 }
