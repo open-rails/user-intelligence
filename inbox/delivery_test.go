@@ -226,6 +226,87 @@ func TestWithdrawnNoticeIsNotEmailed(t *testing.T) {
 	s.mails(1)
 }
 
+func TestIncidentEmailsOncePerActiveCycle(t *testing.T) {
+	const kind = "openrails.incident"
+	var lookups int
+	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, _ []string) (map[string]message.Recipient, error) {
+		lookups++
+		return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
+	})
+	s := sendingWith(t, contacts, inbox.Producer{
+		Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
+		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
+		Rules: map[string]inbox.Rule{kind: {Email: true, Severity: "critical", LinkBaseURL: "https://shop.example/en/admin/billing"}},
+	})
+	billing := s.publisher("site", "billing")
+	n := hnotify.Publication{RecipientID: alice, ID: "incident:1", Sequence: next(), Kind: kind,
+		CreatedAt: time.Now(), ActionRequested: true, Severity: "high",
+		Data: json.RawMessage(`{"title":"Billing incident","body":"Check the provider.","link":"/ops/incidents/in_1#merchant=merchant-1"}`)}
+	publish(t, billing, n)
+	items := s.list("alice", "").Items
+	if len(items) != 1 || items[0].Severity != "high" || lookups != 0 || s.send() != 0 {
+		t.Fatalf("high publication should only update the inbox: items=%+v, lookups=%d", items, lookups)
+	}
+
+	n.Sequence, n.Severity = next(), "critical"
+	s.deliver("billing", merchantSecret, time.Now(), posted(t, n)).want(t, http.StatusNoContent, "")
+	publish(t, billing, n)
+	items = s.list("alice", "").Items
+	if len(items) != 1 || items[0].Severity != "critical" || s.send() != 1 {
+		t.Fatalf("critical escalation should update one item and send one email: %+v", items)
+	}
+	if mail := s.mails(1)[0]; !strings.Contains(mail.Text, "https://shop.example/en/admin/billing/ops/incidents/in_1#merchant=merchant-1") {
+		t.Fatalf("critical email is missing the incident link: %s", mail.Text)
+	}
+	n.Sequence, n.Data = next(), json.RawMessage(`{"title":"Updated billing incident"}`)
+	publish(t, billing, n)
+	n.Sequence, n.Severity = next(), "high"
+	publish(t, billing, n)
+	n.Sequence, n.Severity = next(), "critical"
+	publish(t, billing, n)
+	if s.send() != 0 {
+		t.Fatal("a refresh or re-escalation of the active notice queued another email")
+	}
+
+	withdraw(t, billing, withdrawal(alice, n.ID))
+	publish(t, billing, n)
+	if items := s.list("alice", "").Items; len(items) != 0 || s.send() != 0 {
+		t.Fatalf("an earlier publication revived the withdrawn notice: %+v", items)
+	}
+	n.Sequence = next()
+	publish(t, billing, n)
+	if s.send() != 1 {
+		t.Fatal("the first critical publication of the next cycle did not queue an email")
+	}
+	s.mails(2)
+}
+
+func TestIncidentWithdrawnInEscalationBatchDoesNotEmail(t *testing.T) {
+	const kind = "openrails.incident"
+	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, _ []string) (map[string]message.Recipient, error) {
+		return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
+	})
+	s := sendingWith(t, contacts, inbox.Producer{
+		Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
+		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
+		Rules: map[string]inbox.Rule{kind: {Email: true, Severity: "critical"}},
+	})
+	billing := s.publisher("site", "billing")
+	n := hnotify.Publication{RecipientID: alice, ID: "incident:closed", Sequence: next(), Kind: kind,
+		CreatedAt: time.Now(), ActionRequested: true, Severity: "high", Data: json.RawMessage(`{"title":"Billing incident"}`)}
+	publish(t, billing, n)
+	n.Sequence, n.Severity = next(), "critical"
+	mutations, err := notify.Publications([]hnotify.Publication{n})
+	must(t, err)
+	withdrawals, err := notify.Withdrawals([]hnotify.Withdrawal{withdrawal(alice, n.ID)})
+	must(t, err)
+	mutations = append(mutations, withdrawals...)
+	s.deliver("billing", merchantSecret, time.Now(), batch(mutations...)).want(t, http.StatusNoContent, "")
+	if items := s.list("alice", "").Items; len(items) != 0 || s.send() != 0 {
+		t.Fatalf("the batch withdrew the incident, want no item or queued email: %+v", items)
+	}
+}
+
 // A notice its producer marks livemode false, as OpenRails marks a fact on a
 // test PSP, is an inbox entry but is never emailed or texted, in process or
 // over the webhook; one marked live, or unmarked, is sent as its rule says.
