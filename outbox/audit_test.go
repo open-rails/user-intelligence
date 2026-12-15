@@ -32,6 +32,12 @@ func TestClaimAndExpireQueryScopeIsolation(t *testing.T) {
 	if !strings.Contains(eq, "WHERE scope=$3 AND due_at IS NULL") {
 		t.Fatalf("scoped expireQuery missing scope predicate: %s", eq)
 	}
+	if strings.Contains(eq, "'held'") {
+		t.Fatalf("scoped expireQuery must never expire held rows: %s", eq)
+	}
+	if !strings.Contains(eq, "'discarded'") {
+		t.Fatalf("scoped expireQuery should expire discarded rows: %s", eq)
+	}
 	if len(eargs) != 3 || eargs[2] != "doujins" {
 		t.Fatalf("scoped expireQuery args = %#v, want 3rd arg = doujins", eargs)
 	}

@@ -46,19 +46,22 @@ type Config struct {
 	// that showed or withdrew a notice, such as to send it. Its error refuses
 	// the batch.
 	Changed func(ctx context.Context, tx pgx.Tx, changes []Change) error
+	// AlertOnSeverity identifies a publication that can alert once during an
+	// active cycle, including on an update. It runs under the recipient lock.
+	AlertOnSeverity func(origin notify.OriginScope, kind, severity string) bool
 	// OnMarketingTx, when set, runs inside SetMarketing / SetMarketingTx in
 	// the same transaction after marketing consent is updated.
 	OnMarketingTx func(ctx context.Context, tx pgx.Tx, userID string, optedIn bool) error
 }
 
-// Change is a notice a batch showed anew or withdrew. An update of a shown
-// notice is none: it never alerts again.
+// Change is a notice a batch showed anew, withdrew, or updated to its first
+// severity that alerts in this cycle.
 type Change struct {
 	// Item is the notice as stored: its ID, recipient, origin, kind, data and
 	// ProducerSequence. A withdrawal carries the identity alone.
 	Item notify.Item
 	// Withdrawn is a shown notice the batch withdrew. Otherwise the batch
-	// showed the notice: its first publication, or one after a withdrawal.
+	// showed the notice or updated it to its first alerting severity.
 	Withdrawn bool
 	// Marketing is whether the recipient opted in to marketing
 	// (Store.SetMarketing), read under the batch's lock.
@@ -79,6 +82,7 @@ type Store struct {
 	quietUpdates                   bool
 	prepare                        func(context.Context, []notify.Mutation) (context.Context, error)
 	changed                        func(context.Context, pgx.Tx, []Change) error
+	alertOnSeverity                func(notify.OriginScope, string, string) bool
 	onMarketingTx                  func(context.Context, pgx.Tx, string, bool) error
 	table, recipients, appErasures string
 	hasDiscord                     atomic.Bool
@@ -97,7 +101,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	if readPool == nil {
 		readPool = pool
 	}
-	return &Store{pool: pool, readPool: readPool, schemaName: cfg.Schema, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, onMarketingTx: cfg.OnMarketingTx,
+	return &Store{pool: pool, readPool: readPool, schemaName: cfg.Schema, scope: cfg.Scope, appID: cfg.AppID, directory: cfg.Directory, quietUpdates: cfg.QuietUpdates, prepare: cfg.Prepare, changed: cfg.Changed, alertOnSeverity: cfg.AlertOnSeverity, onMarketingTx: cfg.OnMarketingTx,
 		table: name + `.notifications`, recipients: name + `.notification_recipients`, appErasures: name + `.notification_app_erasures`}, nil
 }
 

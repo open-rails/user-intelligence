@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,6 +70,7 @@ type claimed struct {
 	rawGuardrails                                         []byte
 	content                                               content
 	attempts                                              int
+	prevDueAt                                             time.Time
 }
 
 func (o *Outbox) scopeFiltered() bool {
@@ -77,25 +79,27 @@ func (o *Outbox) scopeFiltered() bool {
 
 func (o *Outbox) claimQuery(now time.Time) (string, []any) {
 	if o.scopeFiltered() {
-		return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
-WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE scope=$5 AND due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url,guardrails`,
+		return `UPDATE ` + o.table + ` o SET status='sending',attempts=o.attempts+1,due_at=$2,updated_at=$1
+FROM (SELECT scope,id,due_at AS prev_due_at FROM ` + o.table + ` WHERE scope=$5 AND due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED) claimed
+WHERE o.scope=claimed.scope AND o.id=claimed.id
+RETURNING o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at`,
 			[]any{now, now.Add(lease), batch, o.channels, o.cfg.Scope}
 	}
-	return `UPDATE ` + o.table + ` SET status='sending',attempts=attempts+1,due_at=$2,updated_at=$1
-WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED)
-RETURNING scope,id::text,message_id,user_id,channel,category,classification,address,content,attempts,tracking_token,tracked_url,guardrails`,
+	return `UPDATE ` + o.table + ` o SET status='sending',attempts=o.attempts+1,due_at=$2,updated_at=$1
+FROM (SELECT scope,id,due_at AS prev_due_at FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED) claimed
+WHERE o.scope=claimed.scope AND o.id=claimed.id
+RETURNING o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at`,
 		[]any{now, now.Add(lease), batch, o.channels}
 }
 
 func (o *Outbox) expireQuery(cutoff time.Time) (string, []any) {
 	if o.scopeFiltered() {
 		return `DELETE FROM ` + o.table + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + `
-WHERE scope=$3 AND due_at IS NULL AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+WHERE scope=$3 AND due_at IS NULL AND status IN ('sent','failed','suppressed','suppressed_holdout','aborted','discarded') AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 			[]any{cutoff, expireBatch, o.cfg.Scope}
 	}
 	return `DELETE FROM ` + o.table + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + `
-WHERE due_at IS NULL AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+WHERE due_at IS NULL AND status IN ('sent','failed','suppressed','suppressed_holdout','aborted','discarded') AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		[]any{cutoff, expireBatch}
 }
 
@@ -116,7 +120,7 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 	}
 	sends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
 		var c claimed
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails)
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails, &c.prevDueAt)
 		return c, err
 	})
 	if err != nil {
@@ -262,6 +266,32 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 		}
 	}
 
+	if o.cfg.MaxQueueAge > 0 && !c.prevDueAt.IsZero() {
+		now := o.cfg.Now().UTC()
+		if now.Sub(c.prevDueAt.UTC()) > o.cfg.MaxQueueAge {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
+				c.scope, c.id, c.attempts, "aborted: max_queue_age", now)
+			return err
+		}
+	}
+
+	if o.cfg.TransactionalRateCap != nil && c.classification == ClassificationTransactional {
+		now := o.cfg.Now().UTC()
+		snoozeUntil, capped, rerr := o.transactionalRateCapSnooze(ctx, c.scope, c.channel, uid, c.address, now, *o.cfg.TransactionalRateCap)
+		if rerr != nil {
+			return rerr
+		}
+		if capped {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+			defer cancel()
+			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$4,attempts=GREATEST(attempts-1,0),updated_at=$5`+where,
+				c.scope, c.id, c.attempts, snoozeUntil, now)
+			return err
+		}
+	}
+
 	m := message.Message{Category: c.category, Title: c.content.Title, Body: c.content.Body, Fields: c.content.Fields,
 		Link: c.content.Link, Locale: o.resolveLocale(c.content.Locale, c.content.Brand), From: c.content.From, ReplyTo: c.content.ReplyTo, Brand: c.content.Brand,
 		Unsubscribe: c.content.Unsubscribe}
@@ -385,4 +415,50 @@ func backoff(attempts int) time.Duration {
 		d *= 2
 	}
 	return min(d, maxRetry)
+}
+
+func (o *Outbox) transactionalRateCapSnooze(ctx context.Context, scope, channel, uid, address string, now time.Time, cap FrequencyCap) (time.Time, bool, error) {
+	windowStart := now.Add(-cap.Window)
+	offset := cap.MaxSends - 1
+	var (
+		oldestBlocking time.Time
+		err            error
+	)
+	switch {
+	case uid != "":
+		err = o.cfg.Pool.QueryRow(ctx,
+			`SELECT sent_at FROM `+o.table+`
+WHERE scope=$1 AND user_id=$2 AND channel=$3 AND classification='transactional' AND status='sent' AND sent_at > $4
+ORDER BY sent_at DESC
+OFFSET $5 LIMIT 1`,
+			scope, uid, channel, windowStart, offset,
+		).Scan(&oldestBlocking)
+	case address != "":
+		addrExpr := `address=$2`
+		addrVal := address
+		if channel == ChannelEmail {
+			addrExpr = `lower(address)=$2`
+			addrVal = strings.ToLower(address)
+		}
+		err = o.cfg.Pool.QueryRow(ctx,
+			`SELECT sent_at FROM `+o.table+`
+WHERE scope=$1 AND `+addrExpr+` AND channel=$3 AND classification='transactional' AND status='sent' AND sent_at > $4
+ORDER BY sent_at DESC
+OFFSET $5 LIMIT 1`,
+			scope, addrVal, channel, windowStart, offset,
+		).Scan(&oldestBlocking)
+	default:
+		return time.Time{}, false, nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	nextAllowed := oldestBlocking.UTC().Add(cap.Window)
+	if !nextAllowed.After(now) {
+		nextAllowed = now.Add(time.Second)
+	}
+	return nextAllowed, true, nil
 }

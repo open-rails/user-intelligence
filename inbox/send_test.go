@@ -1,6 +1,7 @@
 package inbox
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -44,6 +45,48 @@ func TestMatchRulePrecedence(t *testing.T) {
 	}
 	if got, ok := matchRule(prefixOnly, "openrails.payment_method_failed"); !ok || !got.Email {
 		t.Errorf("matchRule(prefixOnly, openrails.payment_method_failed) = (%+v, %t), want match", got, ok)
+	}
+}
+
+func TestSeverityRuleFiltersContactPreparation(t *testing.T) {
+	origin := notify.OriginScope{System: "openrails", Scope: "merchant"}
+	const kind = "openrails.incident"
+	var lookedUp []string
+	in := &Inbox{
+		rules: map[notify.OriginScope]map[string]Rule{origin: {
+			"openrails.*": {Email: true},
+			kind:          {Email: true, Severity: "critical"},
+		}},
+		cfg: Config{Contacts: message.ContactsFunc(func(_ context.Context, _ message.Scope, ids []string) (map[string]message.Recipient, error) {
+			lookedUp = append(lookedUp, ids...)
+			return nil, nil
+		})},
+	}
+	var mutations []notify.Mutation
+	for _, severity := range []string{"", "high", "critical"} {
+		mutations = append(mutations, notify.Mutation{Input: notify.Input{
+			Origin: notify.Origin{System: origin.System, Scope: origin.Scope}, Kind: kind, Severity: severity,
+			Recipient: notify.Recipient{ID: severity}, Data: []byte(`{"title":"Billing incident"}`),
+		}})
+	}
+	if _, err := in.prepare()(t.Context(), mutations); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookedUp) != 1 || lookedUp[0] != "critical" {
+		t.Fatalf("contact lookups = %q, want only the critical recipient", lookedUp)
+	}
+}
+
+func TestComposeIncidentConsoleLink(t *testing.T) {
+	n := notify.Item{ID: "incident", Input: notify.Input{Kind: "openrails.incident", Recipient: notify.User(uuid.NewString()),
+		Data: []byte(`{"title":"Billing incident","body":"Check the provider.","link":"/ops/incidents?type=ledger.unbooked"}`)}}
+	m, _, live, err := compose(n, "https://shop.example/en/admin/billing")
+	if err != nil || !live || m.Link == nil || m.Link.URL != "https://shop.example/en/admin/billing/ops/incidents?type=ledger.unbooked" {
+		t.Fatalf("embedded notice composed as %+v, live=%t, error=%v", m, live, err)
+	}
+	m, _, live, err = compose(n, "")
+	if err != nil || !live || m.Link != nil {
+		t.Fatalf("notice without a console base composed as %+v, live=%t, error=%v", m, live, err)
 	}
 }
 

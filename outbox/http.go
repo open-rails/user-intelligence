@@ -1,9 +1,12 @@
 package outbox
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -173,11 +176,14 @@ func setTrackingHeaders(w http.ResponseWriter) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 }
 
-// AnalyticsHandler serves the operator-facing outreach delivery analytics and
-// history routes relative to where the host mounts it (http.StripPrefix):
+// AnalyticsHandler serves the operator-facing outreach delivery analytics,
+// history, and held-queue lifecycle routes relative to where the host mounts
+// it (http.StripPrefix):
 //
-//	GET /summary     ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
-//	GET /deliveries  ?user_id=&channel=&category=&status=&since=&before=&limit=&cursor=
+//	GET  /summary             ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
+//	GET  /deliveries          ?user_id=&channel=&category=&status=&since=&before=&limit=&cursor=
+//	POST /deliveries/release  {"ids":[...]} or {"all":true,"channel":...,"category":...,"user_id":...,"since":...,"before":...,"limit":...}
+//	POST /deliveries/discard  {"ids":[...],"reason":...}
 //
 // Mount this handler behind the host's staff/operator authentication via
 // identify; never expose it to regular end users.
@@ -198,6 +204,8 @@ func (o *Outbox) AnalyticsHandler(identify IdentifyOperator, opts ...AnalyticsHa
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /summary", h.summary)
 	mux.HandleFunc("GET /deliveries", h.deliveries)
+	mux.HandleFunc("POST /deliveries/release", h.releaseDeliveries)
+	mux.HandleFunc("POST /deliveries/discard", h.discardDeliveries)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyJSONError(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
@@ -317,6 +325,132 @@ func (h *analyticsHandler) deliveries(w http.ResponseWriter, r *http.Request) {
 		page.Items = []Record{}
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+type releaseDeliveriesRequest struct {
+	IDs      []string  `json:"ids,omitempty"`
+	All      bool      `json:"all,omitempty"`
+	Channel  string    `json:"channel,omitempty"`
+	Category string    `json:"category,omitempty"`
+	UserID   string    `json:"user_id,omitempty"`
+	Since    time.Time `json:"since,omitempty"`
+	Before   time.Time `json:"before,omitempty"`
+	Limit    int       `json:"limit,omitempty"`
+}
+
+type discardDeliveriesRequest struct {
+	IDs    []string `json:"ids"`
+	Reason string   `json:"reason,omitempty"`
+}
+
+const maxOperatorBodyBytes = 1 << 20
+
+func decodeOperatorJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || mediaType != "application/json" {
+			replyJSONError(w, http.StatusUnsupportedMediaType, CodeInvalidRequest, "Content-Type must be application/json")
+			return false
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxOperatorBodyBytes+1))
+	if err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "failed to read request body")
+		return false
+	}
+	if len(raw) > maxOperatorBodyBytes {
+		replyJSONError(w, http.StatusRequestEntityTooLarge, CodeInvalidRequest, "request body too large")
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "malformed JSON request body")
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "unexpected trailing JSON data")
+		return false
+	}
+	return true
+}
+
+func (h *analyticsHandler) releaseDeliveries(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	var req releaseDeliveriesRequest
+	if !decodeOperatorJSON(w, r, &req) {
+		return
+	}
+	hasFilters := strings.TrimSpace(req.Channel) != "" ||
+		strings.TrimSpace(req.Category) != "" ||
+		strings.TrimSpace(req.UserID) != "" ||
+		!req.Since.IsZero() ||
+		!req.Before.IsZero() ||
+		req.Limit != 0
+	if req.All && len(req.IDs) > 0 {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "ids and all cannot both be set")
+		return
+	}
+	if !req.All && len(req.IDs) == 0 {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "ids must be non-empty or all must be true")
+		return
+	}
+	if !req.All && hasFilters {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "filter fields require all=true")
+		return
+	}
+
+	var (
+		released int64
+		err      error
+	)
+	if req.All {
+		released, err = h.outbox.ReleaseAll(r.Context(), op.Scope, ReleaseFilter{
+			Channel:  req.Channel,
+			Category: req.Category,
+			UserID:   req.UserID,
+			Since:    req.Since,
+			Before:   req.Before,
+			Limit:    req.Limit,
+		})
+	} else {
+		released, err = h.outbox.Release(r.Context(), op.Scope, req.IDs)
+	}
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "release_deliveries", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"released": released})
+}
+
+func (h *analyticsHandler) discardDeliveries(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	var req discardDeliveriesRequest
+	if !decodeOperatorJSON(w, r, &req) {
+		return
+	}
+	discarded, err := h.outbox.Discard(r.Context(), op.Scope, req.IDs, req.Reason)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "discard_deliveries", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"discarded": discarded})
 }
 
 func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions, error) {

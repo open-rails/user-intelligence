@@ -23,6 +23,7 @@ import (
 const (
 	DecisionQueued            = "queued"
 	DecisionScheduled         = "scheduled"
+	DecisionHeld              = "held"
 	DecisionSentInbox         = "sent_inbox"
 	DecisionSuppressed        = "suppressed"
 	DecisionSuppressedHoldout = "suppressed_holdout"
@@ -453,6 +454,14 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		}, nil
 	}
 
+	mode, merr := o.effectiveDeliveryMode(ctx, scope)
+	if merr != nil {
+		return DispatchResult{}, merr
+	}
+	if mode == DeliveryModeHold {
+		return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusHeld, nil, "", expKey, guardrailsJSON)
+	}
+
 	res, err := o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusQueued, &dueAt, "", expKey, guardrailsJSON)
 	if err != nil {
 		return DispatchResult{}, err
@@ -569,14 +578,14 @@ func (o *Outbox) countRecentSends(ctx context.Context, scope, uid, channel strin
 		err = o.cfg.Pool.QueryRow(ctx,
 			`SELECT count(*)::bigint FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2 AND channel=$3 AND classification <> 'transactional'
-  AND ((status='sent' AND sent_at >= $4) OR (status IN ('queued','sending') AND created_at >= $4))`,
+  AND ((status='sent' AND sent_at >= $4) OR (status IN ('queued','sending','held') AND created_at >= $4))`,
 			scope, uid, channel, since.UTC(),
 		).Scan(&cnt)
 	} else {
 		err = o.cfg.Pool.QueryRow(ctx,
 			`SELECT count(*)::bigint FROM `+o.table+`
 WHERE scope=$1 AND user_id=$2 AND classification <> 'transactional'
-  AND ((status='sent' AND sent_at >= $3) OR (status IN ('queued','sending') AND created_at >= $3))`,
+  AND ((status='sent' AND sent_at >= $3) OR (status IN ('queued','sending','held') AND created_at >= $3))`,
 			scope, uid, since.UTC(),
 		).Scan(&cnt)
 	}
@@ -699,7 +708,7 @@ func (o *Outbox) insertDispatchedRow(
 		return DispatchResult{}, err
 	}
 	var trackingToken, trackedURL *string
-	if status == StatusQueued && o.tracker != nil && ch == ChannelEmail {
+	if (status == StatusQueued || status == StatusHeld) && o.tracker != nil && ch == ChannelEmail {
 		tok, terr := newRawTrackingToken()
 		if terr != nil {
 			return DispatchResult{}, terr
@@ -790,6 +799,8 @@ func statusToDecision(status string, dueAt *time.Time, now time.Time) string {
 			return DecisionScheduled
 		}
 		return DecisionQueued
+	case StatusHeld:
+		return DecisionHeld
 	case StatusSuppressedHoldout:
 		return DecisionSuppressedHoldout
 	case StatusSuppressed:

@@ -32,7 +32,7 @@ type Record struct {
 	Fields         []message.Field `json:"fields,omitempty"`
 	Link           *message.Link   `json:"link,omitempty"`
 	Locale         string          `json:"locale,omitempty"`
-	// Status is queued, sending, sent, failed, suppressed, suppressed_holdout, or aborted.
+	// Status is queued, sending, sent, failed, suppressed, suppressed_holdout, aborted, held, or discarded.
 	Status   string `json:"status"`
 	Attempts int    `json:"attempts"`
 	// Error is why the last attempt failed or was suppressed; empty after a send.
@@ -84,7 +84,7 @@ type deliveryCursor struct {
 
 func validDeliveryStatus(st string) bool {
 	switch st {
-	case StatusQueued, StatusSending, StatusSent, StatusFailed, StatusSuppressed, StatusSuppressedHoldout, StatusAborted:
+	case StatusQueued, StatusSending, StatusSent, StatusFailed, StatusSuppressed, StatusSuppressedHoldout, StatusAborted, StatusHeld, StatusDiscarded:
 		return true
 	default:
 		return false

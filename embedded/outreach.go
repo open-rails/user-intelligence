@@ -340,6 +340,117 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 	}, nil
 }
 
+func (b *scopedBackend) ListDeliveries(ctx context.Context, opts client.ListDeliveriesOptions) (client.DeliveryPage, error) {
+	if b.engine.outbox == nil {
+		return client.DeliveryPage{}, fmt.Errorf("%w: outreach", ErrNotConfigured)
+	}
+	scoped, err := b.engine.outbox.ForScope(b.scope)
+	if err != nil {
+		return client.DeliveryPage{}, err
+	}
+	page, err := scoped.ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:   opts.UserID,
+		Channel:  opts.Channel,
+		Category: opts.Category,
+		Status:   opts.Status,
+		Since:    opts.Since,
+		Before:   opts.Before,
+		Limit:    opts.Limit,
+		Cursor:   opts.Cursor,
+	})
+	if err != nil {
+		return client.DeliveryPage{}, err
+	}
+	items := make([]client.DeliveryRecord, len(page.Items))
+	for i, r := range page.Items {
+		rec := client.DeliveryRecord{
+			ID:             r.ID,
+			MessageID:      r.MessageID,
+			UserID:         r.UserID,
+			Channel:        r.Channel,
+			Category:       r.Category,
+			Classification: r.Classification,
+			Sensitive:      r.Sensitive,
+			Address:        r.Address,
+			Title:          r.Title,
+			Body:           r.Body,
+			Locale:         r.Locale,
+			Status:         r.Status,
+			Attempts:       r.Attempts,
+			Error:          r.Error,
+			SentAt:         r.SentAt,
+			OpenedAt:       r.OpenedAt,
+			OpenCount:      r.OpenCount,
+			ClickedAt:      r.ClickedAt,
+			ClickCount:     r.ClickCount,
+			CreatedAt:      r.CreatedAt,
+		}
+		if len(r.Fields) > 0 {
+			fields := make([]client.OutreachField, len(r.Fields))
+			for j, f := range r.Fields {
+				fields[j] = client.OutreachField{
+					Key:   f.Key,
+					Label: f.Label,
+					Value: f.Value,
+					Type:  string(f.Type),
+				}
+			}
+			rec.Fields = fields
+		}
+		if r.Link != nil {
+			rec.Link = &client.OutreachLink{
+				Label: r.Link.Label,
+				URL:   r.Link.URL,
+			}
+		}
+		items[i] = rec
+	}
+	return client.DeliveryPage{
+		Items:      items,
+		NextCursor: page.NextCursor,
+		HasMore:    page.HasMore,
+	}, nil
+}
+
+func (b *scopedBackend) ReleaseDeliveries(ctx context.Context, req client.ReleaseDeliveriesRequest) (int64, error) {
+	if b.engine.outbox == nil {
+		return 0, fmt.Errorf("%w: outreach", ErrNotConfigured)
+	}
+	hasFilters := strings.TrimSpace(req.Channel) != "" ||
+		strings.TrimSpace(req.Category) != "" ||
+		strings.TrimSpace(req.UserID) != "" ||
+		!req.Since.IsZero() ||
+		!req.Before.IsZero() ||
+		req.Limit != 0
+	if req.All && len(req.IDs) > 0 {
+		return 0, fmt.Errorf("%w: ids and all cannot both be set", outbox.ErrInvalid)
+	}
+	if !req.All && len(req.IDs) == 0 {
+		return 0, fmt.Errorf("%w: ids must be non-empty or all must be true", outbox.ErrInvalid)
+	}
+	if !req.All && hasFilters {
+		return 0, fmt.Errorf("%w: filter fields require all=true", outbox.ErrInvalid)
+	}
+	if req.All {
+		return b.engine.outbox.ReleaseAll(ctx, b.scope, outbox.ReleaseFilter{
+			Channel:  req.Channel,
+			Category: req.Category,
+			UserID:   req.UserID,
+			Since:    req.Since,
+			Before:   req.Before,
+			Limit:    req.Limit,
+		})
+	}
+	return b.engine.outbox.Release(ctx, b.scope, req.IDs)
+}
+
+func (b *scopedBackend) DiscardDeliveries(ctx context.Context, req client.DiscardDeliveriesRequest) (int64, error) {
+	if b.engine.outbox == nil {
+		return 0, fmt.Errorf("%w: outreach", ErrNotConfigured)
+	}
+	return b.engine.outbox.Discard(ctx, b.scope, req.IDs, req.Reason)
+}
+
 func (b *scopedBackend) MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error) {
 	srcUID, err := profiles.ValidateUserID(sourceUserID)
 	if err != nil {

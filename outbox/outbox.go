@@ -32,6 +32,22 @@ const (
 	ChannelSMS   = "sms"
 )
 
+// DeliveryMode controls whether newly persisted outbox messages are queued for
+// immediate delivery or held for operator review.
+type DeliveryMode string
+
+const (
+	// DeliveryModeLive queues messages with due_at=now and wakes the worker.
+	DeliveryModeLive DeliveryMode = "live"
+	// DeliveryModeHold persists messages as status='held' with due_at=NULL so
+	// the worker never sends them until an operator releases them.
+	DeliveryModeHold DeliveryMode = "hold"
+)
+
+// ErrDeliveryHeld is returned when a sensitive message cannot be sent because
+// the scope's effective delivery mode is DeliveryModeHold.
+var ErrDeliveryHeld = errors.New("outbox: delivery held")
+
 // Config is the host's outbox.
 type Config struct {
 	// Pool reaches the schema Migrate prepared.
@@ -125,6 +141,19 @@ type Config struct {
 	// Attribution optionally supplies default conversion events for Summary
 	// (such as from ClickHouse activity) when SummaryOptions.Attribution is nil.
 	Attribution AttributionQuery
+	// DeliveryMode controls the default delivery posture for newly queued
+	// messages: DeliveryModeLive (default when empty) or DeliveryModeHold.
+	DeliveryMode DeliveryMode
+	// DeliveryModeOf optionally resolves the delivery posture per scope. When
+	// non-nil and returning a non-empty mode, it overrides DeliveryMode.
+	DeliveryModeOf func(ctx context.Context, scope string) (DeliveryMode, error)
+	// TransactionalRateCap optionally limits transactional deliveries per
+	// recipient per channel over a rolling window. When exceeded, the worker
+	// snoozes due_at past the window instead of failing or dropping.
+	TransactionalRateCap *FrequencyCap
+	// MaxQueueAge optionally aborts queued messages whose due_at fell more than
+	// MaxQueueAge behind the worker clock. Zero disables age expiration.
+	MaxQueueAge time.Duration
 }
 
 // Outbox is a configured outbox, safe for concurrent use.
@@ -168,6 +197,22 @@ func New(cfg Config) (*Outbox, error) {
 	}
 	if cfg.Retain <= 0 {
 		cfg.Retain = 90 * 24 * time.Hour
+	}
+	if cfg.DeliveryMode == "" {
+		cfg.DeliveryMode = DeliveryModeLive
+	}
+	if cfg.DeliveryMode != DeliveryModeLive && cfg.DeliveryMode != DeliveryModeHold {
+		return nil, fmt.Errorf("%w: invalid DeliveryMode %q", ErrInvalid, cfg.DeliveryMode)
+	}
+	if cfg.TransactionalRateCap != nil {
+		vfc, err := ValidateFrequencyCap(*cfg.TransactionalRateCap)
+		if err != nil {
+			return nil, fmt.Errorf("outbox: TransactionalRateCap: %w", err)
+		}
+		cfg.TransactionalRateCap = &vfc
+	}
+	if cfg.MaxQueueAge < 0 {
+		return nil, fmt.Errorf("%w: MaxQueueAge must be >= 0", ErrInvalid)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -447,10 +492,31 @@ func stripInternalFields(fields []message.Field) []message.Field {
 // CheckHealth is this channel's sender's.
 func (c *channel) CheckHealth(ctx context.Context) error { return c.sender.CheckHealth(ctx) }
 
+func (o *Outbox) effectiveDeliveryMode(ctx context.Context, scope string) (DeliveryMode, error) {
+	if o.cfg.DeliveryModeOf != nil {
+		mode, err := o.cfg.DeliveryModeOf(ctx, scope)
+		if err != nil {
+			return "", fmt.Errorf("outbox: resolve delivery mode: %w", err)
+		}
+		if mode != "" {
+			if mode != DeliveryModeLive && mode != DeliveryModeHold {
+				return "", fmt.Errorf("%w: invalid delivery mode %q", ErrInvalid, mode)
+			}
+			return mode, nil
+		}
+	}
+	if o.cfg.DeliveryMode == "" {
+		return DeliveryModeLive, nil
+	}
+	return o.cfg.DeliveryMode, nil
+}
+
 func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string) error {
 	o := c.o
+	var held bool
 	err := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		id, data, err := o.insert(ctx, tx, c.name, m, addr, cls)
+		id, data, rowHeld, err := o.insert(ctx, tx, c.name, m, addr, cls)
+		held = rowHeld
 		if id == "" || err != nil || o.cfg.Notices == nil {
 			return err
 		}
@@ -469,7 +535,9 @@ func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string
 	if err != nil {
 		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
 	}
-	o.poke()
+	if !held {
+		o.poke()
+	}
 	return nil
 }
 
@@ -495,26 +563,35 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 	if err != nil {
 		return err
 	}
-	if _, _, err = o.insert(ctx, tx, channel, m, addr, cls); err != nil {
+	_, _, held, err := o.insert(ctx, tx, channel, m, addr, cls)
+	if err != nil {
 		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
 	}
-	o.poke()
+	if !held {
+		o.poke()
+	}
 	return nil
 }
 
-// insert queues an addressed message on channel and returns its row's ID and
-// content; an empty ID means it was queued before under its message ID.
-func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message, addr, cls string) (string, []byte, error) {
+// insert queues or holds an addressed message on channel and returns its row's
+// ID, content, and whether it was held; an empty ID means it was already
+// persisted under its message ID.
+func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message, addr, cls string) (string, []byte, bool, error) {
+	mode, err := o.effectiveDeliveryMode(ctx, o.cfg.Scope)
+	if err != nil {
+		return "", nil, false, err
+	}
+	held := mode == DeliveryModeHold
 	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: stripInternalFields(m.Fields), Link: m.Link, Locale: m.Locale, From: m.From,
 		ReplyTo: m.ReplyTo, Brand: m.Brand, ToName: m.To.Name, Unsubscribe: m.Unsubscribe})
 	if err != nil {
-		return "", nil, err
+		return "", nil, held, err
 	}
 	var trackingToken, trackedURL *string
 	if o.tracker != nil && channel == ChannelEmail {
 		tok, err := newRawTrackingToken()
 		if err != nil {
-			return "", nil, err
+			return "", nil, held, err
 		}
 		trackingToken = &tok
 		if m.Link != nil && isSafeRedirectURL(m.Link.URL) {
@@ -523,18 +600,26 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 		}
 	}
 	now := o.cfg.Now().UTC()
+	status := StatusQueued
+	var dueAt *time.Time
+	if held {
+		status = StatusHeld
+	} else {
+		t := now
+		dueAt = &t
+	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url)
-VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,'queued',0,$9,$9,$9,$10,$11) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, cls, addr, data, now, trackingToken, trackedURL).Scan(&id)
+VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,$9,0,$10,$11,$11,$12,$13) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, cls, addr, data, status, dueAt, now, trackingToken, trackedURL).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", data, nil
+		return "", data, held, nil
 	}
-	return id, data, err
+	return id, data, held, err
 }
 
-// CancelTx deletes, in the caller's transaction, a user's queued messages
-// whose ID starts with prefix. One being sent or already sent stays.
+// CancelTx deletes, in the caller's transaction, a user's queued or held
+// messages whose ID starts with prefix. One being sent or already sent stays.
 func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string) error {
 	if o.cfg.Scope == "" {
 		return errors.New("outbox: a scope is required")
@@ -542,7 +627,7 @@ func (o *Outbox) CancelTx(ctx context.Context, tx pgx.Tx, userID, prefix string)
 	if strings.TrimSpace(userID) == "" || prefix == "" {
 		return errors.New("outbox: a user and an ID prefix are required")
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status='queued' AND starts_with(message_id,$3)`,
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2 AND status IN ('queued','held') AND starts_with(message_id,$3)`,
 		o.cfg.Scope, canonicalUserID(userID), prefix)
 	return err
 }
@@ -561,9 +646,26 @@ func (o *Outbox) poke() {
 const recordTimeout = 2 * time.Second
 
 // sendNow sends a sensitive message and records the outcome without
-// address or content.
+// address or content. In DeliveryModeHold, sensitive messages are neither
+// delivered nor stored with secret content.
 func (c *channel) sendNow(ctx context.Context, m message.Message, addr, cls string) error {
 	uid := canonicalUserID(m.To.UserID)
+	mode, err := c.o.effectiveDeliveryMode(ctx, c.o.cfg.Scope)
+	if err != nil {
+		return err
+	}
+	if mode == DeliveryModeHold {
+		now := c.o.cfg.Now().UTC()
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		defer cancel()
+		_, rerr := c.o.cfg.Pool.Exec(rctx, `INSERT INTO `+c.o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,status,attempts,error,sent_at,created_at,updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,true,'discarded',0,$7,NULL,$8,$8) ON CONFLICT (scope,message_id,channel) DO NOTHING`,
+			c.o.cfg.Scope, text(m.ID), text(uid), c.name, m.Category, cls, text("delivery_mode_hold: sensitive message not sent"), now)
+		if rerr != nil {
+			c.o.log.WarnContext(ctx, "outbox: held sensitive refusal went unrecorded", "category", m.Category, "channel", c.name, "error", rerr)
+		}
+		return ErrDeliveryHeld
+	}
 	if c.name == ChannelDiscordDM {
 		if suppressed, reason, serr := c.o.IsSuppressed(ctx, c.o.cfg.Scope, c.name, cls, true, uid, addr); serr == nil && suppressed {
 			now := c.o.cfg.Now().UTC()
@@ -578,7 +680,7 @@ VALUES ($1,$2,$3,$4,$5,$6,true,'suppressed',0,$7,NULL,$8,$8) ON CONFLICT (scope,
 			return message.Refuse(reason)
 		}
 	}
-	err := c.sender.Send(ctx, m)
+	err = c.sender.Send(ctx, m)
 	now := c.o.cfg.Now().UTC()
 	status, sentAt, reason := StatusSent, &now, ""
 	if err != nil {

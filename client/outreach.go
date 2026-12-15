@@ -27,10 +27,24 @@ const (
 const (
 	DecisionQueued            = "queued"
 	DecisionScheduled         = "scheduled"
+	DecisionHeld              = "held"
 	DecisionSentInbox         = "sent_inbox"
 	DecisionSuppressed        = "suppressed"
 	DecisionSuppressedHoldout = "suppressed_holdout"
 	DecisionAborted           = "aborted"
+)
+
+// Outbox delivery statuses returned by ListDeliveries.
+const (
+	StatusQueued            = "queued"
+	StatusSending           = "sending"
+	StatusSent              = "sent"
+	StatusFailed            = "failed"
+	StatusSuppressed        = "suppressed"
+	StatusSuppressedHoldout = "suppressed_holdout"
+	StatusAborted           = "aborted"
+	StatusHeld              = "held"
+	StatusDiscarded         = "discarded"
 )
 
 // QuietHours holds or aborts non-transactional outreach during a recipient's
@@ -181,6 +195,70 @@ type MergeProfilesRequest struct {
 	TargetUserID string `json:"target_user_id"`
 }
 
+// DeliveryRecord is one delivery row returned by ListDeliveries.
+type DeliveryRecord struct {
+	ID             string          `json:"id"`
+	MessageID      string          `json:"message_id,omitempty"`
+	UserID         string          `json:"user_id,omitempty"`
+	Channel        string          `json:"channel"`
+	Category       string          `json:"category"`
+	Classification string          `json:"classification"`
+	Sensitive      bool            `json:"sensitive"`
+	Address        string          `json:"address,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Body           string          `json:"body,omitempty"`
+	Fields         []OutreachField `json:"fields,omitempty"`
+	Link           *OutreachLink   `json:"link,omitempty"`
+	Locale         string          `json:"locale,omitempty"`
+	Status         string          `json:"status"`
+	Attempts       int             `json:"attempts"`
+	Error          string          `json:"error,omitempty"`
+	SentAt         *time.Time      `json:"sent_at,omitempty"`
+	OpenedAt       *time.Time      `json:"opened_at,omitempty"`
+	OpenCount      int             `json:"open_count"`
+	ClickedAt      *time.Time      `json:"clicked_at,omitempty"`
+	ClickCount     int             `json:"click_count"`
+	CreatedAt      time.Time       `json:"created_at"`
+}
+
+// ListDeliveriesOptions filters Client.ListDeliveries.
+type ListDeliveriesOptions struct {
+	UserID   string
+	Channel  string
+	Category string
+	Status   string
+	Since    time.Time
+	Before   time.Time
+	Limit    int
+	Cursor   string
+}
+
+// DeliveryPage is one newest-first cursor-paginated page of deliveries.
+type DeliveryPage struct {
+	Items      []DeliveryRecord `json:"items"`
+	NextCursor string           `json:"next_cursor"`
+	HasMore    bool             `json:"has_more"`
+}
+
+// ReleaseDeliveriesRequest releases held deliveries by explicit IDs or by
+// scope-wide filter when All is true.
+type ReleaseDeliveriesRequest struct {
+	IDs      []string  `json:"ids,omitempty"`
+	All      bool      `json:"all,omitempty"`
+	Channel  string    `json:"channel,omitempty"`
+	Category string    `json:"category,omitempty"`
+	UserID   string    `json:"user_id,omitempty"`
+	Since    time.Time `json:"since,omitempty"`
+	Before   time.Time `json:"before,omitempty"`
+	Limit    int       `json:"limit,omitempty"`
+}
+
+// DiscardDeliveriesRequest discards held or queued deliveries by ID.
+type DiscardDeliveriesRequest struct {
+	IDs    []string `json:"ids"`
+	Reason string   `json:"reason,omitempty"`
+}
+
 // DispatchOutreach evaluates mandatory outreach guardrails and queues,
 // schedules, delivers to inbox, suppresses, holds out, or aborts a message.
 func (c *Client) DispatchOutreach(ctx context.Context, req DispatchOutreachRequest) (DispatchOutreachResult, error) {
@@ -212,6 +290,31 @@ func (c *Client) GetOutreachContext(ctx context.Context, userID string, opts Out
 		out.Recommendations = []recommend.RankedItem{}
 	}
 	return out, nil
+}
+
+// ListDeliveries returns a newest-first cursor-paginated page of outbox
+// deliveries via GET /v1/outreach/deliveries.
+func (c *Client) ListDeliveries(ctx context.Context, opts ListDeliveriesOptions) (DeliveryPage, error) {
+	page, err := c.backend.ListDeliveries(ctx, opts)
+	if err != nil {
+		return DeliveryPage{}, err
+	}
+	if page.Items == nil {
+		page.Items = []DeliveryRecord{}
+	}
+	return page, nil
+}
+
+// ReleaseDeliveries transitions held deliveries to queued via
+// POST /v1/outreach/deliveries/release and returns how many rows were released.
+func (c *Client) ReleaseDeliveries(ctx context.Context, req ReleaseDeliveriesRequest) (int64, error) {
+	return c.backend.ReleaseDeliveries(ctx, req)
+}
+
+// DiscardDeliveries transitions held or queued deliveries to discarded via
+// POST /v1/outreach/deliveries/discard and returns how many rows were discarded.
+func (c *Client) DiscardDeliveries(ctx context.Context, req DiscardDeliveriesRequest) (int64, error) {
+	return c.backend.DiscardDeliveries(ctx, req)
 }
 
 // MergeProfiles atomically merges sourceUserID into targetUserID across
@@ -265,6 +368,57 @@ func (b *httpBackend) GetOutreachContext(ctx context.Context, userID string, opt
 	var out OutreachContext
 	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
 	return out, err
+}
+
+func (b *httpBackend) ListDeliveries(ctx context.Context, opts ListDeliveriesOptions) (DeliveryPage, error) {
+	q := url.Values{}
+	if v := strings.TrimSpace(opts.UserID); v != "" {
+		q.Set("user_id", v)
+	}
+	if v := strings.TrimSpace(opts.Channel); v != "" {
+		q.Set("channel", v)
+	}
+	if v := strings.TrimSpace(opts.Category); v != "" {
+		q.Set("category", v)
+	}
+	if v := strings.TrimSpace(opts.Status); v != "" {
+		q.Set("status", v)
+	}
+	if !opts.Since.IsZero() {
+		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if !opts.Before.IsZero() {
+		q.Set("before", opts.Before.UTC().Format(time.RFC3339Nano))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if v := strings.TrimSpace(opts.Cursor); v != "" {
+		q.Set("cursor", v)
+	}
+	path := "/v1/outreach/deliveries"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out DeliveryPage
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
+	return out, err
+}
+
+func (b *httpBackend) ReleaseDeliveries(ctx context.Context, req ReleaseDeliveriesRequest) (int64, error) {
+	var out struct {
+		Released int64 `json:"released"`
+	}
+	err := b.do(ctx, http.MethodPost, "/v1/outreach/deliveries/release", true, nil, req, &out)
+	return out.Released, err
+}
+
+func (b *httpBackend) DiscardDeliveries(ctx context.Context, req DiscardDeliveriesRequest) (int64, error) {
+	var out struct {
+		Discarded int64 `json:"discarded"`
+	}
+	err := b.do(ctx, http.MethodPost, "/v1/outreach/deliveries/discard", true, nil, req, &out)
+	return out.Discarded, err
 }
 
 func (b *httpBackend) MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error) {

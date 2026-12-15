@@ -60,9 +60,10 @@ type Producer struct {
 	// Webhook admits its batches over HTTP (POST /notifications/{Name}),
 	// signed per Standard Webhooks. Nil means in-process only.
 	Webhook *Webhook
-	// Rules also sends its notices of a kind, by email, SMS or both, when a
+	// Rules also sends its notices of a kind by email, SMS or Discord DM when a
 	// publication shows one: first, or again after a withdrawal. An update
-	// sends nothing more, and a kind without a rule stays in the inbox. Keys
+	// can send on the first publication matching a severity filter. A kind
+	// without a rule stays in the inbox. Keys
 	// are kinds (lowercase dotted words such as "openrails.payment_method_failed"),
 	// prefix wildcards ("openrails.*"), or "*" for every kind from this
 	// producer. An exact match overrides a prefix wildcard, a longer prefix
@@ -86,6 +87,12 @@ type Producer struct {
 // Email, SMS, and DiscordDM are all false (off) by default.
 type Rule struct {
 	Email, SMS, DiscordDM bool
+	// Severity, when set, sends on the first publication with this exact
+	// severity in each cycle. A withdrawal ends the cycle.
+	Severity string
+	// LinkBaseURL prefixes path-only links supplied as strings. Without it,
+	// path-only links stay in the inbox and are omitted from outbound messages.
+	LinkBaseURL string
 	// Marketing sends it only to people who opted in for that channel, each
 	// email with a one-click unsubscribe (Config.Unsubscribe). Otherwise the
 	// kind is transactional, such as a receipt or a failed payment, and always
@@ -422,6 +429,10 @@ func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 	if in.cfg.Outbox != nil {
 		if len(in.rules) > 0 {
 			cfg.Prepare = in.prepare()
+			cfg.AlertOnSeverity = func(origin notify.OriginScope, kind, severity string) bool {
+				rule, ok := matchingDeliveryRule(in.rules[origin], kind, severity)
+				return ok && rule.Severity != ""
+			}
 		}
 		cfg.Changed = in.send(scope)
 		cfg.OnMarketingTx = func(ctx context.Context, tx pgx.Tx, userID string, optedIn bool) error {

@@ -221,9 +221,10 @@ func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) (*C
 	var previousHash []byte
 	var visibility notify.Visibility
 	var appID string
-	var withdrawn bool
-	err := tx.QueryRow(ctx, `SELECT id,producer_revision,producer_hash,visibility,app_id,withdrawn FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).
-		Scan(&id, &sequence, &previousHash, &visibility, &appID, &withdrawn)
+	var previousKind, previousSeverity string
+	var withdrawn, alerted bool
+	err := tx.QueryRow(ctx, `SELECT id,producer_revision,producer_hash,visibility,app_id,withdrawn,kind,severity,severity_alerted FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).
+		Scan(&id, &sequence, &previousHash, &visibility, &appID, &withdrawn, &previousKind, &previousSeverity, &alerted)
 	found := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
@@ -233,6 +234,8 @@ func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) (*C
 		return nil, err
 	}
 	shown := &Change{Item: notify.Item{Input: in.Input, ProducerSequence: in.Sequence}}
+	origin := notify.OriginScope{System: in.Origin.System, Scope: in.Origin.Scope}
+	alerts := !in.Withdrawn && s.alertOnSeverity != nil && s.alertOnSeverity(origin, in.Kind, in.Severity)
 	if !found {
 		createdAt, data := in.CreatedAt, in.Data
 		if in.Withdrawn {
@@ -241,9 +244,9 @@ func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) (*C
 		}
 		shown.Item.ID = rand.Text()
 		_, err = tx.Exec(ctx, `INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
-id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-			append(key, shown.Item.ID, in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Sequence, digest, in.Withdrawn)...)
+id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn,severity_alerted)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+			append(key, shown.Item.ID, in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Sequence, digest, in.Withdrawn, alerts)...)
 		if err != nil || in.Withdrawn {
 			return nil, err
 		}
@@ -264,7 +267,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
 	case in.Withdrawn:
 		// The tombstone keeps only the sequence fence, never the content.
 		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
-kind='',data='{}',severity='',source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
+kind='',data='{}',severity='',severity_alerted=false,source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
 updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Sequence, digest)...)
 		if err != nil || withdrawn {
 			return nil, err
@@ -278,12 +281,14 @@ updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, i
 	if s.quietUpdates {
 		readAt = `CASE WHEN withdrawn THEN NULL ELSE read_at END`
 	}
+	// A row written before severity tracking can already be at the alerting severity.
+	alerted = !withdrawn && (alerted || (s.alertOnSeverity != nil && s.alertOnSeverity(origin, previousKind, previousSeverity)))
 	_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,
 kind=$9,data=$10,created_at=$11,status=$12,severity=$13,action_requested=$14,source_subject=$15,
 read_at=`+readAt+`,dismissed_at=CASE WHEN withdrawn THEN NULL ELSE dismissed_at END,
-withdrawn=false,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
-		append(key, in.Sequence, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject)...)
-	if err != nil || !withdrawn {
+withdrawn=false,severity_alerted=$16,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
+		append(key, in.Sequence, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, alerted || alerts)...)
+	if err != nil || (!withdrawn && (!alerts || alerted)) {
 		return nil, err
 	}
 	return shown, nil
