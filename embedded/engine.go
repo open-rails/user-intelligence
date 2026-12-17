@@ -140,6 +140,9 @@ type Config struct {
 	// Schema is the PostgreSQL schema containing User Intelligence tables;
 	// defaults to userintelligence.DefaultSchema ("crm").
 	Schema string
+	// AppID is this deployment's application identifier passed to inbox.New
+	// when Deps.Inbox is nil.
+	AppID string
 	// SkipMigrations skips running DDL migrations at startup and instead
 	// performs a read-only schema validation via userintelligence.Validate.
 	SkipMigrations bool
@@ -354,7 +357,24 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 			return nil, fmt.Errorf("embedded: migrate schema: %w", err)
 		}
 	}
+	return newPostgresEngine(cfg, deps, Stores{})
+}
 
+// NewWithPool constructs a PostgreSQL-backed embedded Engine against an
+// already-migrated pool without running migrations or schema validation,
+// honoring any non-nil store overrides supplied in overrides.
+func NewWithPool(cfg Config, deps Deps, overrides Stores) (*Engine, error) {
+	if deps.Postgres == nil {
+		return nil, errors.New("embedded: Deps.Postgres pool is required")
+	}
+	return newPostgresEngine(cfg, deps, overrides)
+}
+
+func newPostgresEngine(cfg Config, deps Deps, overrides Stores) (*Engine, error) {
+	schema := strings.TrimSpace(cfg.Schema)
+	if schema == "" {
+		schema = userintelligence.DefaultSchema
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -392,26 +412,54 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		return nil
 	}
 
-	behPG, err := behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init behavior store: %w", err)
+	var (
+		behStore BehaviorStore = overrides.Behavior
+		behPG    *behaviorpg.Store
+		err      error
+	)
+	if behStore == nil {
+		behPG, err = behaviorpg.New(deps.Postgres, behaviorpg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init behavior store: %w", err)
+		}
+		behStore = behPG
+	} else if st, ok := behStore.(*behaviorpg.Store); ok {
+		behPG = st
 	}
 
 	actEvents := cfg.ActivityEvents
 	if actEvents == nil {
-		if eq, ok := cfg.ActivityEraser.(activity.EventQueryStore); ok {
+		actEvents = overrides.ActivityEvents
+	}
+	actEraser := cfg.ActivityEraser
+	if actEraser == nil {
+		actEraser = overrides.ActivityEraser
+	}
+	if actEvents == nil {
+		if eq, ok := actEraser.(activity.EventQueryStore); ok {
 			actEvents = eq
 		}
 	}
 	actForget := cfg.ActivityForget
 	if actForget == nil {
-		if fs, ok := cfg.ActivityEraser.(activity.ForgetStore); ok {
+		actForget = overrides.ActivityForget
+	}
+	if actForget == nil {
+		if fs, ok := actEraser.(activity.ForgetStore); ok {
 			actForget = fs
 		} else if fs, ok := actEvents.(activity.ForgetStore); ok {
 			actForget = fs
 		}
 	}
-	rsEmitter, err := newReadingStateWebhookEmitter(cfg.ReadingStateWebhooks, cfg.WebhookDispatcher, log, now)
+	rsWebhooksCfg := cfg.ReadingStateWebhooks
+	if len(rsWebhooksCfg) == 0 {
+		rsWebhooksCfg = overrides.ReadingStateWebhooks
+	}
+	whDispatcher := cfg.WebhookDispatcher
+	if whDispatcher == nil {
+		whDispatcher = overrides.WebhookDispatcher
+	}
+	rsEmitter, err := newReadingStateWebhookEmitter(rsWebhooksCfg, whDispatcher, log, now)
 	if err != nil {
 		return nil, err
 	}
@@ -420,42 +468,102 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 	var abortEvents outbox.AbortEventChecker
 	var attrQuery outbox.AttributionQuery
 	if actEvents != nil {
-		segResolver = newActivitySegmentResolver(actEvents, behPG)
-		abortEvents = newActivityAbortChecker(actEvents, behPG)
-		attrQuery = newActivityAttributionQuery(actEvents, behPG)
+		var lister activity.VisitorLinkLister
+		if l, ok := behStore.(activity.VisitorLinkLister); ok && l != nil {
+			lister = l
+		} else if behPG != nil {
+			lister = behPG
+		}
+		segResolver = newActivitySegmentResolver(actEvents, lister)
+		abortEvents = newActivityAbortChecker(actEvents, lister)
+		attrQuery = newActivityAttributionQuery(actEvents, lister)
 	}
 
-	profPG, err := profilespg.New(deps.Postgres, profilespg.Config{
-		Schema:        schema,
-		ReadPool:      readPool,
-		Now:           now,
-		OnConsentTx:   onConsentTx,
-		EventResolver: segResolver,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init profiles store: %w", err)
+	var (
+		profStore ProfileStore = overrides.Profiles
+		profPG    *profilespg.Store
+	)
+	if profStore == nil {
+		profPG, err = profilespg.New(deps.Postgres, profilespg.Config{
+			Schema:        schema,
+			ReadPool:      readPool,
+			Now:           now,
+			OnConsentTx:   onConsentTx,
+			EventResolver: segResolver,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init profiles store: %w", err)
+		}
+		profStore = profPG
+	} else if st, ok := profStore.(*profilespg.Store); ok {
+		profPG = st
 	}
-	catPG, err := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, ReadPool: readPool, Now: now})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init catalog store: %w", err)
+
+	catStore := overrides.Catalog
+	if catStore == nil {
+		catPG, cerr := catalogpg.New(deps.Postgres, catalogpg.Config{Schema: schema, ReadPool: readPool, Now: now})
+		if cerr != nil {
+			return nil, fmt.Errorf("embedded: init catalog store: %w", cerr)
+		}
+		catStore = catPG
 	}
-	jrnPG, err := journeypg.New(deps.Postgres, journeypg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init journey store: %w", err)
+
+	var (
+		jrnStore JourneyFunnelStore = overrides.JourneyFunnel
+		jrnPG    *journeypg.Store
+	)
+	if jrnStore == nil {
+		jrnPG, err = journeypg.New(deps.Postgres, journeypg.Config{Schema: schema, ReadPool: readPool, Logger: log, Now: now})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init journey store: %w", err)
+		}
+		jrnStore = jrnPG
+	} else if st, ok := jrnStore.(*journeypg.Store); ok {
+		jrnPG = st
 	}
-	pollsPG, err := pollspg.New(deps.Postgres, pollspg.Config{Schema: schema, ReadPool: readPool, Now: now})
-	if err != nil {
-		return nil, fmt.Errorf("embedded: init polls store: %w", err)
+
+	var (
+		pollsStore polls.Store      = overrides.Polls
+		pollsAdmin polls.AdminStore = overrides.PollsAdmin
+		pollsPG    *pollspg.Store
+	)
+	if pollsStore == nil {
+		pollsPG, err = pollspg.New(deps.Postgres, pollspg.Config{Schema: schema, ReadPool: readPool, Now: now})
+		if err != nil {
+			return nil, fmt.Errorf("embedded: init polls store: %w", err)
+		}
+		pollsStore = pollsPG
+	} else if st, ok := pollsStore.(*pollspg.Store); ok {
+		pollsPG = st
+	}
+	if pollsAdmin == nil {
+		if admin, ok := pollsStore.(polls.AdminStore); ok {
+			pollsAdmin = admin
+		}
+	}
+
+	fbStore := overrides.Feedback
+	if fbStore == nil {
+		fbStore = &pgFeedbackStore{pool: deps.Postgres, readPool: readPool, schema: schema}
 	}
 
 	out := deps.Outbox
 	if out == nil {
+		out = overrides.Outbox
+	}
+	if out == nil {
+		var outProfiles outbox.ProfileReader
+		if profPG != nil {
+			outProfiles = profPG
+		} else if pr, ok := profStore.(outbox.ProfileReader); ok {
+			outProfiles = pr
+		}
 		out, err = outbox.New(outbox.Config{
 			Pool:          deps.Postgres,
 			ReadPool:      readPool,
 			Schema:        schema,
 			JourneySchema: schema,
-			Profiles:      profPG,
+			Profiles:      outProfiles,
 			AbortEvents:   abortEvents,
 			Attribution:   attrQuery,
 			Logger:        log,
@@ -469,10 +577,14 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 
 	inb := deps.Inbox
 	if inb == nil {
+		inb = overrides.Inbox
+	}
+	if inb == nil {
 		inb, err = inbox.New(inbox.Config{
 			Pool:     deps.Postgres,
 			ReadPool: readPool,
 			Schema:   schema,
+			AppID:    cfg.AppID,
 			Outbox:   out,
 			Profiles: profPG,
 			Logger:   log,
@@ -482,20 +594,42 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		}
 	}
 
+	delivStore := overrides.Deliverability
+	if delivStore == nil && out != nil {
+		delivStore = &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out, now: now}
+	}
+
 	evSchema := cfg.EventSchema
+	if evSchema == nil {
+		evSchema = overrides.EventSchema
+	}
 	if evSchema == nil {
 		evSchema = behavior.DefaultSchema()
 	}
 	evRegistry := cfg.EventRegistry
 	if evRegistry == nil {
-		evRegistry = behavior.NewSchemaRegistry(behPG, evSchema)
+		evRegistry = overrides.EventRegistry
+	}
+	if evRegistry == nil {
+		var schemaStore behavior.SchemaStore
+		if ss, ok := behStore.(behavior.SchemaStore); ok {
+			schemaStore = ss
+		}
+		evRegistry = behavior.NewSchemaRegistry(schemaStore, evSchema)
 	}
 
 	rec := cfg.Recommender
 	if rec == nil {
-		rec = recommend.NewBaseline(catPG, behPG, recommend.WithNow(now), recommend.WithEventSchema(evSchema))
+		rec = overrides.Recommend
+	}
+	if rec == nil {
+		var br recommend.BehaviorReader
+		if r, ok := behStore.(recommend.BehaviorReader); ok {
+			br = r
+		}
+		rec = recommend.NewBaseline(catStore, br, recommend.WithNow(now), recommend.WithEventSchema(evSchema))
 	} else {
-		wireRecommenderUserLinks(rec, behPG)
+		wireRecommenderUserLinks(rec, behStore)
 	}
 	var discCache *recommend.CachedEngine
 	if !cfg.DiscoveryCache.Disabled {
@@ -511,14 +645,37 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		}
 	}
 
+	rsStore := overrides.ReadingStateStore
+	if rsStore == nil {
+		if st, ok := behStore.(activity.ReadingStateStore); ok {
+			rsStore = st
+		}
+	}
+	rsSink := cfg.ReadingStateSink
+	if rsSink == nil {
+		rsSink = overrides.ReadingStateSink
+	}
 	rs := cfg.ReadingState
 	if rs == nil {
+		rs = overrides.ReadingState
+	}
+	if rs == nil && (rsStore != nil || rsSink != nil || rsEmitter != nil) {
 		fanout := &readingStateFanoutSink{
-			local:   behPG,
-			host:    cfg.ReadingStateSink,
+			local:   rsStore,
+			host:    rsSink,
 			emitter: rsEmitter,
 		}
 		rs = activity.NewReadingStateExtractor(fanout, activity.WithReadingStateLogger(log))
+	}
+
+	actWriter := cfg.ActivityWriter
+	if actWriter == nil {
+		actWriter = overrides.ActivityWriter
+	}
+
+	var pruners []pruner
+	if p, ok := behStore.(pruner); ok && p != nil {
+		pruners = append(pruners, p)
 	}
 
 	return &Engine{
@@ -527,26 +684,29 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		schema:            schema,
 		log:               log,
 		now:               now,
-		profiles:          profPG,
-		behavior:          behPG,
-		catalog:           catPG,
-		feedback:          &pgFeedbackStore{pool: deps.Postgres, readPool: readPool, schema: schema},
-		journeyFun:        jrnPG,
-		polls:             pollsPG,
-		pollsAdmin:        pollsPG,
+		profiles:          profStore,
+		behavior:          behStore,
+		catalog:           catStore,
+		feedback:          fbStore,
+		journeyFun:        jrnStore,
+		polls:             pollsStore,
+		pollsAdmin:        pollsAdmin,
 		recommend:         rec,
 		discoveryCacheCfg: cfg.DiscoveryCache,
 		discoveryCache:    discCache,
 		inbox:             inb,
 		outbox:            out,
-		deliverability:    &pgDeliverabilityStore{pool: deps.Postgres, schema: schema, profiles: profPG, outbox: out},
+		deliverability:    delivStore,
+		outreach:          overrides.Outreach,
+		merger:            overrides.ProfileMerger,
+		eraser:            overrides.Eraser,
 		eventSchema:       evSchema,
 		eventRegistry:     evRegistry,
-		activityWriter:    cfg.ActivityWriter,
-		activityEraser:    cfg.ActivityEraser,
+		activityWriter:    actWriter,
+		activityEraser:    actEraser,
 		activityEvents:    actEvents,
 		activityForget:    actForget,
-		readingStateStore: behPG,
+		readingStateStore: rsStore,
 		readingState:      rs,
 		rsWebhooks:        rsEmitter,
 		pgProfiles:        profPG,
@@ -554,7 +714,7 @@ func New(ctx context.Context, cfg Config, deps Deps) (*Engine, error) {
 		pgJourney:         jrnPG,
 		pgPolls:           pollsPG,
 		pruneEvery:        cfg.PruneInterval,
-		pruners:           []pruner{behPG},
+		pruners:           pruners,
 	}, nil
 }
 
@@ -708,24 +868,52 @@ func (e *Engine) Scope(scope string) *client.Client {
 }
 
 // Typed subsystem accessors.
-func (e *Engine) Profiles() ProfileStore           { return e.profiles }
-func (e *Engine) Behavior() BehaviorStore          { return e.behavior }
-func (e *Engine) Catalog() catalog.Store           { return e.catalog }
-func (e *Engine) Feedback() FeedbackStore          { return e.feedback }
-func (e *Engine) JourneyFunnel() JourneyFunnelStore { return e.journeyFun }
-func (e *Engine) Polls() polls.Store               { return e.polls }
-func (e *Engine) PollsAdmin() polls.AdminStore     { return e.pollsAdmin }
-func (e *Engine) Recommend() recommend.Engine      { return e.recommend }
-func (e *Engine) Inbox() *inbox.Inbox              { return e.inbox }
-func (e *Engine) Outbox() *outbox.Outbox                     { return e.outbox }
-func (e *Engine) Deliverability() DeliverabilityStore        { return e.deliverability }
-func (e *Engine) EventSchema() *behavior.Schema              { return e.eventSchema }
-func (e *Engine) EventRegistry() *behavior.SchemaRegistry    { return e.eventRegistry }
-func (e *Engine) ActivityWriter() activity.Writer            { return e.activityWriter }
-func (e *Engine) ActivityEraser() activity.Eraser            { return e.activityEraser }
+func (e *Engine) ReadPool() *pgxpool.Pool                       { return e.readPool }
+func (e *Engine) Profiles() ProfileStore                        { return e.profiles }
+func (e *Engine) Behavior() BehaviorStore                       { return e.behavior }
+func (e *Engine) Catalog() catalog.Store                        { return e.catalog }
+func (e *Engine) Feedback() FeedbackStore                       { return e.feedback }
+func (e *Engine) JourneyFunnel() JourneyFunnelStore             { return e.journeyFun }
+func (e *Engine) Polls() polls.Store                            { return e.polls }
+func (e *Engine) PollsAdmin() polls.AdminStore                  { return e.pollsAdmin }
+func (e *Engine) Recommend() recommend.Engine                   { return e.recommend }
+func (e *Engine) DiscoveryCache() *recommend.CachedEngine       { return e.discoveryCache }
+func (e *Engine) Inbox() *inbox.Inbox                           { return e.inbox }
+func (e *Engine) Outbox() *outbox.Outbox                        { return e.outbox }
+func (e *Engine) Deliverability() DeliverabilityStore           { return e.deliverability }
+func (e *Engine) EventSchema() *behavior.Schema                 { return e.eventSchema }
+func (e *Engine) EventRegistry() *behavior.SchemaRegistry       { return e.eventRegistry }
+func (e *Engine) ActivityWriter() activity.Writer               { return e.activityWriter }
+func (e *Engine) ActivityEraser() activity.Eraser               { return e.activityEraser }
 func (e *Engine) ActivityEvents() activity.EventQueryStore      { return e.activityEvents }
 func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
 func (e *Engine) ReadingStateStore() activity.ReadingStateStore { return e.readingStateStore }
+
+// Ready pings the underlying PostgreSQL pool (when configured) with a 3s bound.
+func (e *Engine) Ready(ctx context.Context) error {
+	if e.pool != nil {
+		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return e.pool.Ping(pingCtx)
+	}
+	return nil
+}
+
+// EventSchemaForScope resolves the effective declarative event schema for scope.
+func (e *Engine) EventSchemaForScope(ctx context.Context, scope string) (*behavior.Schema, error) {
+	if e.eventRegistry != nil {
+		return e.eventRegistry.ForScope(ctx, scope)
+	}
+	if e.eventSchema != nil {
+		return e.eventSchema, nil
+	}
+	return behavior.DefaultSchema(), nil
+}
+
+// InvalidateDiscoveryCache drops all cached discovery results for scope.
+func (e *Engine) InvalidateDiscoveryCache(scope string) {
+	e.invalidateDiscoveryCache(scope)
+}
 
 func (e *Engine) invalidateDiscoveryCache(scope string) {
 	if e != nil && e.discoveryCache != nil {
