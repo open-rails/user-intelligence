@@ -462,37 +462,81 @@ func (s *AsymmetricSigner) Sign(ctx context.Context, claims Claims) (string, err
 	return token, nil
 }
 
+// ParsedToken holds pre-split wire segments and the decoded JWS protected
+// header from ParseToken so middleware can distinguish query tokens from API
+// keys / AuthKit access tokens and pass the parsed token straight into
+// Verifier.VerifyParsedContext without decoding the JWS header twice.
+type ParsedToken struct {
+	raw        string
+	isHMAC     bool
+	headerB64  string
+	payloadB64 string
+	sigB64     string
+	header     jwsHeader
+	headerErr  error
+}
+
+// ParseToken inspects tok once and reports whether it is a User Intelligence
+// discovery query token: either a legacy HMAC token starting with "uiqt_" or a
+// compact 3-part JWS whose decoded header declares typ == "discovery+jwt".
+// AuthKit access tokens ("at+jwt" / "JWT") and API keys return (zero, false).
+func ParseToken(tok string) (ParsedToken, bool) {
+	if tok == "" || len(tok) > MaxTokenBytes || strings.ContainsAny(tok, " \t\r\n") {
+		return ParsedToken{}, false
+	}
+	if strings.HasPrefix(tok, Prefix) {
+		return ParsedToken{raw: tok, isHMAC: true}, true
+	}
+	headerB64, rest, ok := strings.Cut(tok, ".")
+	if !ok || headerB64 == "" {
+		return ParsedToken{}, false
+	}
+	payloadB64, sigB64, ok := strings.Cut(rest, ".")
+	if !ok || payloadB64 == "" || sigB64 == "" || strings.Contains(sigB64, ".") {
+		return ParsedToken{}, false
+	}
+	rawHeader, err := base64.RawURLEncoding.Strict().DecodeString(headerB64)
+	if err != nil || len(rawHeader) == 0 {
+		return ParsedToken{}, false
+	}
+	var hdr jwsHeader
+	hdrDec := json.NewDecoder(bytes.NewReader(rawHeader))
+	hdrDec.DisallowUnknownFields()
+	if err := hdrDec.Decode(&hdr); err != nil || hdrDec.Decode(&struct{}{}) != io.EOF {
+		var loose struct {
+			Typ string `json:"typ"`
+		}
+		if json.Unmarshal(rawHeader, &loose) == nil && loose.Typ == TokenType {
+			return ParsedToken{
+				raw:        tok,
+				headerB64:  headerB64,
+				payloadB64: payloadB64,
+				sigB64:     sigB64,
+				headerErr:  fmt.Errorf("%w: malformed JWS header JSON", ErrInvalidToken),
+			}, true
+		}
+		return ParsedToken{}, false
+	}
+	if hdr.Typ != TokenType {
+		return ParsedToken{}, false
+	}
+	return ParsedToken{
+		raw:        tok,
+		headerB64:  headerB64,
+		payloadB64: payloadB64,
+		sigB64:     sigB64,
+		header:     hdr,
+	}, true
+}
+
 // IsQueryToken reports whether tok is a User Intelligence discovery query token:
 // either a legacy HMAC token starting with "uiqt_" or a compact 3-part JWS
 // whose decoded header declares typ == "discovery+jwt".
 //
 // AuthKit access tokens ("at+jwt" / "JWT") and API keys return false.
 func IsQueryToken(tok string) bool {
-	if tok == "" || len(tok) > MaxTokenBytes || strings.ContainsAny(tok, " \t\r\n") {
-		return false
-	}
-	if strings.HasPrefix(tok, Prefix) {
-		return true
-	}
-	headerB64, rest, ok := strings.Cut(tok, ".")
-	if !ok || headerB64 == "" {
-		return false
-	}
-	payloadB64, sigB64, ok := strings.Cut(rest, ".")
-	if !ok || payloadB64 == "" || sigB64 == "" || strings.Contains(sigB64, ".") {
-		return false
-	}
-	rawHeader, err := base64.RawURLEncoding.Strict().DecodeString(headerB64)
-	if err != nil || len(rawHeader) == 0 {
-		return false
-	}
-	var hdr struct {
-		Typ string `json:"typ"`
-	}
-	if err := json.Unmarshal(rawHeader, &hdr); err != nil {
-		return false
-	}
-	return hdr.Typ == TokenType
+	_, ok := ParseToken(tok)
+	return ok
 }
 
 func (v *Verifier) verifyAsymmetric(ctx context.Context, token string) (Claims, error) {
@@ -515,6 +559,20 @@ func (v *Verifier) verifyAsymmetric(ctx context.Context, token string) (Claims, 
 	if err := hdrDec.Decode(&hdr); err != nil || hdrDec.Decode(&struct{}{}) != io.EOF {
 		return Claims{}, fmt.Errorf("%w: malformed JWS header JSON", ErrInvalidToken)
 	}
+	return v.verifyAsymmetricParsed(ctx, ParsedToken{
+		raw:        token,
+		headerB64:  headerB64,
+		payloadB64: payloadB64,
+		sigB64:     sigB64,
+		header:     hdr,
+	})
+}
+
+func (v *Verifier) verifyAsymmetricParsed(ctx context.Context, pt ParsedToken) (Claims, error) {
+	if pt.headerErr != nil {
+		return Claims{}, pt.headerErr
+	}
+	hdr := pt.header
 	if hdr.Typ != TokenType {
 		return Claims{}, fmt.Errorf("%w: unsupported JWS typ %q", ErrInvalidToken, hdr.Typ)
 	}
@@ -526,11 +584,11 @@ func (v *Verifier) verifyAsymmetric(ctx context.Context, token string) (Claims, 
 		return Claims{}, fmt.Errorf("%w: unsupported JWS alg %q", ErrInvalidToken, hdr.Alg)
 	}
 
-	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(pt.sigB64)
 	if err != nil || len(sig) == 0 {
 		return Claims{}, fmt.Errorf("%w: malformed JWS signature encoding", ErrInvalidToken)
 	}
-	payloadJSON, err := base64.RawURLEncoding.Strict().DecodeString(payloadB64)
+	payloadJSON, err := base64.RawURLEncoding.Strict().DecodeString(pt.payloadB64)
 	if err != nil || len(payloadJSON) == 0 {
 		return Claims{}, fmt.Errorf("%w: malformed JWS payload encoding", ErrInvalidToken)
 	}
@@ -569,10 +627,10 @@ func (v *Verifier) verifyAsymmetric(ctx context.Context, token string) (Claims, 
 		return Claims{}, ErrInvalidSignature
 	}
 
-	signingInput := make([]byte, len(headerB64)+1+len(payloadB64))
-	copy(signingInput, headerB64)
-	signingInput[len(headerB64)] = '.'
-	copy(signingInput[len(headerB64)+1:], payloadB64)
+	signingInput := make([]byte, len(pt.headerB64)+1+len(pt.payloadB64))
+	copy(signingInput, pt.headerB64)
+	signingInput[len(pt.headerB64)] = '.'
+	copy(signingInput[len(pt.headerB64)+1:], pt.payloadB64)
 	if !alg.accepts(pubKey.Key) || !alg.verify(pubKey.Key, signingInput, sig) {
 		return Claims{}, ErrInvalidSignature
 	}

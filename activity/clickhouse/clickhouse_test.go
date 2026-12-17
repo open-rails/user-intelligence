@@ -876,10 +876,15 @@ func TestJobScheduleAndCallbacks(t *testing.T) {
 func TestUnifiedEventQueriesSQLGeneration(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	var captured []string
+	var (
+		mu       sync.Mutex
+		captured []string
+	)
 	conn := &mockConn{
 		queryFn: func(_ context.Context, q string, _ ...any) (driver.Rows, error) {
+			mu.Lock()
 			captured = append(captured, q)
+			mu.Unlock()
 			return &mockRows{}, nil
 		},
 	}
@@ -1094,11 +1099,10 @@ func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
 		t.Fatalf("WithRecommenderLinkStore: all=%d user=%d subjs=%d links=%d", ls.allCalls, ls.userCalls, len(subjs), len(links))
 	}
 
-	// 2. SetUserVisitorLinkLister auto-wires per-user links when only WithRecommenderLinks was configured.
+	// 2. SetUserVisitorLinkLister auto-wires per-user links after construction.
 	ls2 := &spyLinkStore{links: []activity.Link{{Anonymous: anon, Account: acct}}}
 	rec2 := NewRecommender(nil, newMemCatalog(), nil,
 		WithRecommenderNow(func() time.Time { return now }),
-		WithRecommenderLinks(ls2.ListVisitorLinks),
 	)
 	rec2.SetUserVisitorLinkLister(ls2.ListVisitorLinksByUser)
 	if _, _, err := rec2.resolveActorSubjects(ctx, "site-a", userID, ""); err != nil {

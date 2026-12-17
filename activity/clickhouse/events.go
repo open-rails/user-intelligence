@@ -14,6 +14,7 @@ import (
 	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/journey"
+	"golang.org/x/sync/errgroup"
 )
 
 // Compile-time checks that *Store implements activity.EventQueryStore and behavior.AnalyticsStore.
@@ -23,6 +24,84 @@ var (
 )
 
 var fallbackEventIDNamespace = uuid.MustParse("c3d5e7f9-1a2b-4c3d-8e4f-5a6b7c8d9e0f")
+
+// stitchedPersonExpr resolves the stitched person UUID across a.subject and
+// the LEFT ANY JOIN ui_links AS l external table.
+const stitchedPersonExpr = "if(l.account = " + zeroUUID + ", a.subject, l.account)"
+
+// activityQueryBuilder centralizes ClickHouse activity WHERE-clause assembly
+// (tenant scoping, GDPR erasure filtering on raw subject and stitched person,
+// event/action predicates, subject metadata filters, and time bounds).
+type activityQueryBuilder struct {
+	st     *Store
+	prefix string // "" or "a."
+	where  []string
+	args   []any
+}
+
+func (st *Store) newActivityQuery(scope, alias string, withStitchedPerson bool) *activityQueryBuilder {
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	b := &activityQueryBuilder{
+		st:     st,
+		prefix: prefix,
+		where:  make([]string, 0, 12),
+		args:   make([]any, 0, 16),
+	}
+	b.addCond(prefix+"tenant = ?", scope)
+	b.addCond(st.notErased(prefix+"subject"), scope)
+	if withStitchedPerson {
+		b.addCond(st.notErased(stitchedPersonExpr), scope)
+	}
+	return b
+}
+
+func (b *activityQueryBuilder) addCond(expr string, args ...any) {
+	b.where = append(b.where, expr)
+	b.args = append(b.args, args...)
+}
+
+func (b *activityQueryBuilder) addEventKinds(kinds []string) {
+	if len(kinds) == 0 {
+		return
+	}
+	b.addCond("("+b.prefix+"event IN ? OR ("+b.prefix+"event = '' AND "+b.prefix+"action IN ?))", kinds, kinds)
+}
+
+func (b *activityQueryBuilder) addEventKind(kind string) {
+	b.addCond("("+b.prefix+"event = ? OR ("+b.prefix+"event = '' AND "+b.prefix+"action = ?))", kind, kind)
+}
+
+func (b *activityQueryBuilder) addSubjectFilters(sys, typ, id string) {
+	if sys != "" {
+		b.addCond("JSONExtractString("+b.prefix+"properties, '_meta', 'sub_sys') = ?", sys)
+	}
+	if typ != "" {
+		b.addCond(b.prefix+"content_kind = ?", typ)
+	}
+	if id != "" {
+		b.addCond("(JSONExtractString("+b.prefix+"properties, '_meta', 'sub_id') = ? OR (JSONExtractString("+b.prefix+"properties, '_meta', 'sub_id') = '' AND toString("+b.prefix+"content_id) = ?))", id, id)
+	}
+}
+
+func (b *activityQueryBuilder) addTimeRange(since, before time.Time) {
+	if !since.IsZero() {
+		b.addCond(b.prefix+"ts >= ?", since.UTC())
+	}
+	if !before.IsZero() {
+		b.addCond(b.prefix+"ts < ?", before.UTC())
+	}
+}
+
+func (b *activityQueryBuilder) whereClause() string {
+	return strings.Join(b.where, " AND ")
+}
+
+func (b *activityQueryBuilder) fromLinksJoin() string {
+	return fmt.Sprintf("%s.activity AS a\nLEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject", b.st.db)
+}
 
 // ListEvents returns a newest-first keyset-paginated page of behavioral events
 // from ClickHouse activity ordered by (ts DESC, event_id DESC), joining
@@ -55,53 +134,25 @@ func (st *Store) ListEvents(ctx context.Context, scope string, opts behavior.Lis
 	}
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 15, "max_memory_usage": 1 << 30}))
 
-	personExpr := "if(l.account = " + zeroUUID + ", a.subject, l.account)"
-	where := []string{
-		"a.tenant = ?",
-		st.notErased("a.subject"),
-		st.notErased(personExpr),
-	}
-	args := []any{norm.Scope, norm.Scope, norm.Scope}
-
+	qb := st.newActivityQuery(norm.Scope, "a", true)
 	if subjects != nil {
-		where = append(where, "a.subject IN (SELECT subject FROM ui_subjects)")
+		qb.addCond("a.subject IN (SELECT subject FROM ui_subjects)")
 	}
 	if len(norm.Events) > 0 {
 		kinds := make([]string, len(norm.Events))
 		for i, k := range norm.Events {
 			kinds[i] = string(k)
 		}
-		where = append(where, "(a.event IN ? OR (a.event = '' AND a.action IN ?))")
-		args = append(args, kinds, kinds)
+		qb.addEventKinds(kinds)
 	}
-	if norm.SubjectSystem != "" {
-		where = append(where, "JSONExtractString(a.properties, '_meta', 'sub_sys') = ?")
-		args = append(args, norm.SubjectSystem)
-	}
-	if norm.SubjectType != "" {
-		where = append(where, "a.content_kind = ?")
-		args = append(args, norm.SubjectType)
-	}
-	if norm.SubjectID != "" {
-		where = append(where, "(JSONExtractString(a.properties, '_meta', 'sub_id') = ? OR (JSONExtractString(a.properties, '_meta', 'sub_id') = '' AND toString(a.content_id) = ?))")
-		args = append(args, norm.SubjectID, norm.SubjectID)
-	}
+	qb.addSubjectFilters(norm.SubjectSystem, norm.SubjectType, norm.SubjectID)
 	if norm.Surface != "" {
-		where = append(where, "a.surface = ?")
-		args = append(args, norm.Surface)
+		qb.addCond("a.surface = ?", norm.Surface)
 	}
-	if !norm.Since.IsZero() {
-		where = append(where, "a.ts >= ?")
-		args = append(args, norm.Since.UTC())
-	}
-	if !norm.Before.IsZero() {
-		where = append(where, "a.ts < ?")
-		args = append(args, norm.Before.UTC())
-	}
+	qb.addTimeRange(norm.Since, norm.Before)
 	if norm.Cursor != nil {
 		curAt := norm.Cursor.At.UTC()
-		where = append(where, "(a.ts < ? OR (a.ts = ? AND a.event_id < ?))")
-		args = append(args, curAt, curAt, norm.Cursor.ID)
+		qb.addCond("(a.ts < ? OR (a.ts = ? AND a.event_id < ?))", curAt, curAt, norm.Cursor.ID)
 	}
 
 	q := fmt.Sprintf(`SELECT
@@ -119,13 +170,12 @@ func (st *Store) ListEvents(ctx context.Context, scope string, opts behavior.Lis
  toString(a.currency),
  a.amount,
  a.properties
-FROM %s.activity AS a
-LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
+FROM %s
 WHERE %s
 ORDER BY a.ts DESC, a.event_id DESC
-LIMIT %d`, st.db, strings.Join(where, " AND "), norm.Limit+1)
+LIMIT %d`, qb.fromLinksJoin(), qb.whereClause(), norm.Limit+1)
 
-	rows, err := st.conn.Query(ctx, q, args...)
+	rows, err := st.conn.Query(ctx, q, qb.args...)
 	if err != nil {
 		return page, fmt.Errorf("clickhouse: list events: %w", err)
 	}
@@ -311,33 +361,14 @@ func (st *Store) HasMatchingEvent(ctx context.Context, q activity.HasMatchingEve
 
 	ctx = ch.Context(ctx, ch.WithExternalTable(table), ch.WithSettings(ch.Settings{"max_execution_time": 5}))
 
-	where := []string{
-		"tenant = ?",
-		"subject IN (SELECT subject FROM ui_subjects)",
-		"(event IN ? OR (event = '' AND action IN ?))",
-		st.notErased("subject"),
-	}
-	args := []any{scope, kinds, kinds, scope}
+	qb := st.newActivityQuery(scope, "", false)
+	qb.addCond("subject IN (SELECT subject FROM ui_subjects)")
+	qb.addEventKinds(kinds)
+	qb.addTimeRange(q.Since, time.Time{})
+	qb.addSubjectFilters(strings.TrimSpace(q.SubjectSystem), strings.TrimSpace(q.SubjectType), strings.TrimSpace(q.SubjectID))
 
-	if !q.Since.IsZero() {
-		where = append(where, "ts >= ?")
-		args = append(args, q.Since.UTC())
-	}
-	if sys := strings.TrimSpace(q.SubjectSystem); sys != "" {
-		where = append(where, "JSONExtractString(properties, '_meta', 'sub_sys') = ?")
-		args = append(args, sys)
-	}
-	if typ := strings.TrimSpace(q.SubjectType); typ != "" {
-		where = append(where, "content_kind = ?")
-		args = append(args, typ)
-	}
-	if id := strings.TrimSpace(q.SubjectID); id != "" {
-		where = append(where, "(JSONExtractString(properties, '_meta', 'sub_id') = ? OR (JSONExtractString(properties, '_meta', 'sub_id') = '' AND toString(content_id) = ?))")
-		args = append(args, id, id)
-	}
-
-	sqlQuery := fmt.Sprintf("SELECT 1 FROM %s.activity WHERE %s LIMIT 1", st.db, strings.Join(where, " AND "))
-	rows, err := st.conn.Query(ctx, sqlQuery, args...)
+	sqlQuery := fmt.Sprintf("SELECT 1 FROM %s.activity WHERE %s LIMIT 1", st.db, qb.whereClause())
+	rows, err := st.conn.Query(ctx, sqlQuery, qb.args...)
 	if err != nil {
 		return false, fmt.Errorf("clickhouse: has matching event: %w", err)
 	}
@@ -373,26 +404,16 @@ func (st *Store) SubjectsMatchingEvent(ctx context.Context, q activity.SubjectsM
 	}
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 10, "max_memory_usage": 1 << 30}))
 
-	personExpr := "if(l.account = " + zeroUUID + ", a.subject, l.account)"
-	where := []string{
-		"a.tenant = ?",
-		"(a.event = ? OR (a.event = '' AND a.action = ?))",
-		st.notErased("a.subject"),
-		st.notErased(personExpr),
-	}
-	args := []any{scope, string(evKind), string(evKind), scope, scope}
-	if !q.Since.IsZero() {
-		where = append(where, "a.ts >= ?")
-		args = append(args, q.Since.UTC())
-	}
-	args = append(args, uint64(minCount))
+	qb := st.newActivityQuery(scope, "a", true)
+	qb.addEventKind(string(evKind))
+	qb.addTimeRange(q.Since, time.Time{})
+	args := append(append([]any{}, qb.args...), uint64(minCount))
 
 	sqlQuery := fmt.Sprintf(`SELECT %s AS person
-FROM %s.activity AS a
-LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
+FROM %s
 WHERE %s
 GROUP BY person
-HAVING count() >= ?`, personExpr, st.db, strings.Join(where, " AND "))
+HAVING count() >= ?`, stitchedPersonExpr, qb.fromLinksJoin(), qb.whereClause())
 
 	rows, err := st.conn.Query(ctx, sqlQuery, args...)
 	if err != nil {
@@ -434,22 +455,9 @@ func (st *Store) Conversions(ctx context.Context, q activity.ConversionsQuery) (
 	}
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 15, "max_memory_usage": 1 << 30}))
 
-	personExpr := "if(l.account = " + zeroUUID + ", a.subject, l.account)"
-	where := []string{
-		"a.tenant = ?",
-		"(a.event IN ? OR (a.event = 'checkout_paid' AND JSONExtractString(a.properties, 'event_type') IN ?))",
-		st.notErased("a.subject"),
-		st.notErased(personExpr),
-	}
-	args := []any{scope, q.ConversionEvents, q.ConversionEvents, scope, scope}
-	if !q.Since.IsZero() {
-		where = append(where, "a.ts >= ?")
-		args = append(args, q.Since.UTC())
-	}
-	if !q.Before.IsZero() {
-		where = append(where, "a.ts < ?")
-		args = append(args, q.Before.UTC())
-	}
+	qb := st.newActivityQuery(scope, "a", true)
+	qb.addCond("(a.event IN ? OR (a.event = 'checkout_paid' AND JSONExtractString(a.properties, 'event_type') IN ?))", q.ConversionEvents, q.ConversionEvents)
+	qb.addTimeRange(q.Since, q.Before)
 
 	sqlQuery := fmt.Sprintf(`SELECT person, ts, amount, currency, has_val
 FROM (
@@ -461,14 +469,13 @@ FROM (
   toBool(a.amount != 0 OR a.currency != '' OR JSONExtractBool(a.properties, '_meta', 'has_val')) AS has_val,
   JSONExtractString(a.properties, '_meta', 'idem') AS idem,
   a.event_id AS event_id
- FROM %s.activity AS a
- LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
+ FROM %s
  WHERE %s
 )
 ORDER BY ts ASC, event_id ASC
-LIMIT 1 BY person, if(idem != '', idem, event_id)`, personExpr, st.db, strings.Join(where, " AND "))
+LIMIT 1 BY person, if(idem != '', idem, event_id)`, stitchedPersonExpr, qb.fromLinksJoin(), qb.whereClause())
 
-	rows, err := st.conn.Query(ctx, sqlQuery, args...)
+	rows, err := st.conn.Query(ctx, sqlQuery, qb.args...)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: conversions: %w", err)
 	}
@@ -507,7 +514,7 @@ LIMIT 1 BY person, if(idem != '', idem, event_id)`, personExpr, st.db, strings.J
 // EvaluateFunnel computes strict ordered funnel conversion using native
 // ClickHouse windowFunnel(<windowMs>, 'strict_once') grouped by stitched person
 // (ui_links) with GDPR erasure filtering, global filters, per-step matchers,
-// and optional hour/day grain bucketing.
+// and optional hour/day grain bucketing (run concurrently with overall counts).
 func (st *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelParams, links []activity.Link) (journey.EvaluatedFunnel, error) {
 	norm, err := journey.ValidateEvaluateFunnelParams(p)
 	if err != nil {
@@ -516,12 +523,6 @@ func (st *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPar
 	if len(norm.Steps) == 0 {
 		return journey.EvaluatedFunnel{}, fmt.Errorf("%w: clickhouse EvaluateFunnel requires resolved inline steps", journey.ErrInvalid)
 	}
-
-	ctx, err = withLinks(ctx, links, nil)
-	if err != nil {
-		return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel links: %w", err)
-	}
-	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 20, "max_memory_usage": 1 << 30}))
 
 	windowSec := norm.WindowSeconds
 	effectiveWindowSec := int64(windowSec)
@@ -574,44 +575,26 @@ func (st *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPar
 		stepExprs[i] = "(" + strings.Join(parts, " AND ") + ")"
 	}
 
-	personExpr := "if(l.account = " + zeroUUID + ", a.subject, l.account)"
-	globalWhere := []string{
-		"a.tenant = ?",
-		"(a.event IN ? OR (a.event = '' AND a.action IN ?))",
-		st.notErased("a.subject"),
-		st.notErased(personExpr),
-	}
-	globalArgs := []any{norm.Scope, eventNames, eventNames, norm.Scope, norm.Scope}
-
-	if !norm.From.IsZero() {
-		globalWhere = append(globalWhere, "a.ts >= ?")
-		globalArgs = append(globalArgs, norm.From.UTC())
-	}
-	if !norm.To.IsZero() {
-		globalWhere = append(globalWhere, "a.ts < ?")
-		globalArgs = append(globalArgs, norm.To.UTC())
-	}
+	qb := st.newActivityQuery(norm.Scope, "a", true)
+	qb.addEventKinds(eventNames)
+	qb.addTimeRange(norm.From, norm.To)
 	if norm.Country != "" {
-		globalWhere = append(globalWhere, "JSONExtractString(a.properties, '_meta', 'cc') = ?")
-		globalArgs = append(globalArgs, norm.Country)
+		qb.addCond("JSONExtractString(a.properties, '_meta', 'cc') = ?", norm.Country)
 	}
 	if norm.Source != "" {
-		globalWhere = append(globalWhere, "JSONExtractString(a.properties, '_meta', 'us') = ?")
-		globalArgs = append(globalArgs, norm.Source)
+		qb.addCond("JSONExtractString(a.properties, '_meta', 'us') = ?", norm.Source)
 	}
 	if norm.Campaign != "" {
-		globalWhere = append(globalWhere, "JSONExtractString(a.properties, '_meta', 'uc') = ?")
-		globalArgs = append(globalArgs, norm.Campaign)
+		qb.addCond("JSONExtractString(a.properties, '_meta', 'uc') = ?", norm.Campaign)
 	}
 	if norm.ProductKey != "" {
-		globalWhere = append(globalWhere, "JSONExtractString(a.properties, '_meta', 'pk') = ?")
-		globalArgs = append(globalArgs, norm.ProductKey)
+		qb.addCond("JSONExtractString(a.properties, '_meta', 'pk') = ?", norm.ProductKey)
 	}
 	if norm.SignedIn != nil {
 		if *norm.SignedIn {
-			globalWhere = append(globalWhere, "JSONExtractBool(a.properties, '_meta', 'si') = 1")
+			qb.addCond("JSONExtractBool(a.properties, '_meta', 'si') = 1")
 		} else {
-			globalWhere = append(globalWhere, "JSONExtractBool(a.properties, '_meta', 'si') = 0")
+			qb.addCond("JSONExtractBool(a.properties, '_meta', 'si') = 0")
 		}
 	}
 
@@ -626,9 +609,10 @@ func (st *Store) EvaluateFunnel(ctx context.Context, p journey.EvaluateFunnelPar
 		countExprs[i] = fmt.Sprintf("countIf(lvl >= %d)", i+1)
 	}
 
-	allArgs := append(append([]any{}, stepArgs...), globalArgs...)
+	allArgs := append(append([]any{}, stepArgs...), qb.args...)
+	fromJoin := qb.fromLinksJoin()
+	whereSQL := qb.whereClause()
 
-	// 1. Overall funnel counts.
 	overallQuery := fmt.Sprintf(`SELECT %s
 FROM (
  SELECT
@@ -639,8 +623,7 @@ FROM (
    %s AS person,
    toUInt64(toUnixTimestamp64Milli(a.ts)) AS ts_ms,
    %s
-  FROM %s.activity AS a
-  LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
+  FROM %s
   WHERE %s
  )
  WHERE %s
@@ -649,40 +632,57 @@ FROM (
 		strings.Join(countExprs, ", "),
 		windowMs,
 		strings.Join(wfConds, ", "),
-		personExpr,
+		stitchedPersonExpr,
 		strings.Join(condSelects, ", "),
-		st.db,
-		strings.Join(globalWhere, " AND "),
+		fromJoin,
+		whereSQL,
 		strings.Join(condFilter, " OR "),
 	)
 
 	overallCounts := make([]int64, numSteps)
-	rows, err := st.conn.Query(ctx, overallQuery, allArgs...)
-	if err != nil {
-		return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel overall: %w", err)
-	}
-	if rows.Next() {
-		rawCounts := make([]uint64, numSteps)
-		dest := make([]any, numSteps)
-		for i := range rawCounts {
-			dest[i] = &rawCounts[i]
-		}
-		if err := rows.Scan(dest...); err != nil {
-			rows.Close()
-			return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel overall scan: %w", err)
-		}
-		for i, c := range rawCounts {
-			overallCounts[i] = int64(c)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel overall rows: %w", err)
-	}
-	rows.Close()
-
-	// 2. Optional hour/day time-bucketed funnel counts.
 	var buckets []journey.EvaluatedBucket
+
+	runWithFreshLinks := func(qctx context.Context) (context.Context, error) {
+		lctx, lerr := withLinks(qctx, links, nil)
+		if lerr != nil {
+			return nil, fmt.Errorf("clickhouse: evaluate funnel links: %w", lerr)
+		}
+		return ch.Context(lctx, ch.WithSettings(ch.Settings{"max_execution_time": 20, "max_memory_usage": 1 << 30})), nil
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	// 1. Overall funnel counts.
+	g.Go(func() error {
+		qctx, qerr := runWithFreshLinks(gctx)
+		if qerr != nil {
+			return qerr
+		}
+		rows, rerr := st.conn.Query(qctx, overallQuery, allArgs...)
+		if rerr != nil {
+			return fmt.Errorf("clickhouse: evaluate funnel overall: %w", rerr)
+		}
+		defer rows.Close()
+		if rows.Next() {
+			rawCounts := make([]uint64, numSteps)
+			dest := make([]any, numSteps)
+			for i := range rawCounts {
+				dest[i] = &rawCounts[i]
+			}
+			if serr := rows.Scan(dest...); serr != nil {
+				return fmt.Errorf("clickhouse: evaluate funnel overall scan: %w", serr)
+			}
+			for i, c := range rawCounts {
+				overallCounts[i] = int64(c)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: evaluate funnel overall rows: %w", rerr)
+		}
+		return nil
+	})
+
+	// 2. Optional hour/day time-bucketed funnel counts (parallel with overall).
 	if norm.Grain != "" {
 		buckets = []journey.EvaluatedBucket{}
 		bucketExpr := "toStartOfHour(a.ts)"
@@ -714,8 +714,7 @@ FROM (
    toUInt64(toUnixTimestamp64Milli(a.ts)) AS ts_ms,
    %s AS ev_bucket,
    %s
-  FROM %s.activity AS a
-  LEFT ANY JOIN ui_links AS l ON l.anonymous = a.subject
+  FROM %s
   WHERE %s
  )
  WHERE %s
@@ -740,11 +739,11 @@ FROM (
 )
 GROUP BY bucket
 ORDER BY bucket ASC`,
-			personExpr,
+			stitchedPersonExpr,
 			bucketExpr,
 			strings.Join(condSelects, ", "),
-			st.db,
-			strings.Join(globalWhere, " AND "),
+			fromJoin,
+			whereSQL,
 			strings.Join(condFilter, " OR "),
 			strings.Join(countExprs, ", "),
 			windowMs,
@@ -752,35 +751,48 @@ ORDER BY bucket ASC`,
 			upperSpanSec,
 		)
 
-		bRows, err := st.conn.Query(ctx, bucketQuery, allArgs...)
-		if err != nil {
-			return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel buckets: %w", err)
-		}
-		defer bRows.Close()
+		g.Go(func() error {
+			qctx, qerr := runWithFreshLinks(gctx)
+			if qerr != nil {
+				return qerr
+			}
+			bRows, rerr := st.conn.Query(qctx, bucketQuery, allArgs...)
+			if rerr != nil {
+				return fmt.Errorf("clickhouse: evaluate funnel buckets: %w", rerr)
+			}
+			defer bRows.Close()
 
-		for bRows.Next() {
-			var bTime time.Time
-			rawCounts := make([]uint64, numSteps)
-			dest := make([]any, numSteps+1)
-			dest[0] = &bTime
-			for i := range rawCounts {
-				dest[i+1] = &rawCounts[i]
+			out := []journey.EvaluatedBucket{}
+			for bRows.Next() {
+				var bTime time.Time
+				rawCounts := make([]uint64, numSteps)
+				dest := make([]any, numSteps+1)
+				dest[0] = &bTime
+				for i := range rawCounts {
+					dest[i+1] = &rawCounts[i]
+				}
+				if serr := bRows.Scan(dest...); serr != nil {
+					return fmt.Errorf("clickhouse: evaluate funnel bucket scan: %w", serr)
+				}
+				counts := make([]int64, numSteps)
+				for i, c := range rawCounts {
+					counts[i] = int64(c)
+				}
+				out = append(out, journey.EvaluatedBucket{
+					Bucket: bTime.UTC(),
+					Steps:  journey.ComputeEvaluatedSteps(norm.Steps, counts),
+				})
 			}
-			if err := bRows.Scan(dest...); err != nil {
-				return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel bucket scan: %w", err)
+			if rerr := bRows.Err(); rerr != nil {
+				return fmt.Errorf("clickhouse: evaluate funnel bucket rows: %w", rerr)
 			}
-			counts := make([]int64, numSteps)
-			for i, c := range rawCounts {
-				counts[i] = int64(c)
-			}
-			buckets = append(buckets, journey.EvaluatedBucket{
-				Bucket: bTime.UTC(),
-				Steps:  journey.ComputeEvaluatedSteps(norm.Steps, counts),
-			})
-		}
-		if err := bRows.Err(); err != nil {
-			return journey.EvaluatedFunnel{}, fmt.Errorf("clickhouse: evaluate funnel bucket rows: %w", err)
-		}
+			buckets = out
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return journey.EvaluatedFunnel{}, err
 	}
 
 	return journey.EvaluatedFunnel{
@@ -795,8 +807,8 @@ ORDER BY bucket ASC`,
 }
 
 // SearchAnalytics aggregates search volume, zero-result rate, request_id click
-// attribution (CTR, average click position, MRR), and top zero-result queries
-// directly from ClickHouse activity.
+// attribution (CTR, average click position, MRR), top queries, and top
+// zero-result queries concurrently from ClickHouse activity.
 func (st *Store) SearchAnalytics(ctx context.Context, scope string, opts behavior.SearchAnalyticsOptions) (behavior.SearchAnalyticsSummary, error) {
 	scope, err := behavior.ValidateScope(scope)
 	if err != nil {
@@ -816,37 +828,27 @@ func (st *Store) SearchAnalytics(ctx context.Context, scope string, opts behavio
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 15, "max_memory_usage": 1 << 30}))
 
 	var sincePtr, untilPtr *time.Time
-	searchWhere := []string{
-		"a.tenant = ?",
-		"a.action = 'search'",
-		st.notErased("a.subject"),
-	}
-	searchArgs := []any{scope, scope}
+	searchQB := st.newActivityQuery(scope, "a", false)
+	searchQB.addCond("a.action = 'search'")
 	if !opts.Since.IsZero() {
 		t := opts.Since.UTC()
 		sincePtr = &t
-		searchWhere = append(searchWhere, "a.ts >= ?")
-		searchArgs = append(searchArgs, t)
 	}
 	if !opts.Until.IsZero() {
 		t := opts.Until.UTC()
 		untilPtr = &t
-		searchWhere = append(searchWhere, "a.ts < ?")
-		searchArgs = append(searchArgs, t)
 	}
+	searchQB.addTimeRange(opts.Since, opts.Until)
+	searchWhereSQL := searchQB.whereClause()
 
-	clickWhere := []string{
-		"s.request_id != " + zeroUUID,
-		"c.tenant = ?",
-		"c.action != 'search'",
-		"c.ts >= s.search_ts",
-		st.notErased("c.subject"),
-	}
-	clickArgs := []any{scope, scope}
+	clickQB := st.newActivityQuery(scope, "c", false)
+	clickQB.addCond("s.request_id != " + zeroUUID)
+	clickQB.addCond("c.action != 'search'")
+	clickQB.addCond("c.ts >= s.search_ts")
 	if sincePtr != nil {
-		clickWhere = append(clickWhere, "c.ts >= ?")
-		clickArgs = append(clickArgs, *sincePtr)
+		clickQB.addCond("c.ts >= ?", *sincePtr)
 	}
+	clickWhereSQL := clickQB.whereClause()
 
 	const zeroResultExpr = `((JSONHas(a.properties, '_meta', 'rc') AND JSONExtractInt(a.properties, '_meta', 'rc') = 0) OR (NOT JSONHas(a.properties, '_meta', 'rc') AND a.event = '' AND empty(a.results)))`
 
@@ -882,44 +884,8 @@ SELECT
  (SELECT count() FROM clicks) AS attributed_clicks,
  (SELECT if(countIf(pos > 0) > 0, avgIf(toFloat64(pos), pos > 0), 0.0) FROM clicks) AS avg_click_pos,
  (SELECT toFloat64(sum(if(best_pos > 0, 1.0 / toFloat64(best_pos), 0.0))) FROM per_search_clicks) AS sum_rr`,
-		zeroResultExpr,
-		st.db,
-		strings.Join(searchWhere, " AND "),
-		st.db,
-		strings.Join(clickWhere, " AND "),
+		zeroResultExpr, st.db, searchWhereSQL, st.db, clickWhereSQL,
 	)
-
-	var (
-		totalSearches      uint64
-		zeroResultSearches uint64
-		clickedSearches    uint64
-		attributedClicks   uint64
-		avgClickPos        float64
-		sumRR              float64
-	)
-	summaryArgs := append(append([]any{}, searchArgs...), clickArgs...)
-	rows, err := st.conn.Query(ctx, summarySQL, summaryArgs...)
-	if err != nil {
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search analytics: %w", err)
-	}
-	if rows.Next() {
-		if err := rows.Scan(
-			&totalSearches,
-			&zeroResultSearches,
-			&clickedSearches,
-			&attributedClicks,
-			&avgClickPos,
-			&sumRR,
-		); err != nil {
-			rows.Close()
-			return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search analytics scan: %w", err)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search analytics rows: %w", err)
-	}
-	rows.Close()
 
 	topQuerySQL := fmt.Sprintf(`WITH searches AS (
  SELECT
@@ -954,50 +920,8 @@ LEFT JOIN per_search_clicks AS p ON p.search_id = s.search_id
 GROUP BY s.q
 ORDER BY cnt DESC, last_seen_at DESC, top_q ASC
 LIMIT %d`,
-		zeroResultExpr,
-		st.db,
-		strings.Join(searchWhere, " AND "),
-		st.db,
-		strings.Join(clickWhere, " AND "),
-		limit,
+		zeroResultExpr, st.db, searchWhereSQL, st.db, clickWhereSQL, limit,
 	)
-
-	tqRows, err := st.conn.Query(ctx, topQuerySQL, summaryArgs...)
-	if err != nil {
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries: %w", err)
-	}
-	topQueries := []behavior.TopSearchQuery{}
-	for tqRows.Next() {
-		var (
-			qStr       string
-			cnt        uint64
-			zeroCnt    uint64
-			attrClicks uint64
-			clickedCnt uint64
-			lastAt     time.Time
-		)
-		if err := tqRows.Scan(&qStr, &cnt, &zeroCnt, &attrClicks, &clickedCnt, &lastAt); err != nil {
-			tqRows.Close()
-			return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries scan: %w", err)
-		}
-		var qCTR float64
-		if cnt > 0 {
-			qCTR = float64(clickedCnt) / float64(cnt)
-		}
-		topQueries = append(topQueries, behavior.TopSearchQuery{
-			Query:            qStr,
-			Count:            int64(cnt),
-			ZeroResultCount:  int64(zeroCnt),
-			AttributedClicks: int64(attrClicks),
-			ClickThroughRate: qCTR,
-			LastSeenAt:       lastAt.UTC(),
-		})
-	}
-	if err := tqRows.Err(); err != nil {
-		tqRows.Close()
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search top queries rows: %w", err)
-	}
-	tqRows.Close()
 
 	noResSQL := fmt.Sprintf(`SELECT
  lower(trimBoth(a.query)) AS q,
@@ -1009,32 +933,117 @@ WHERE %s
  AND lower(trimBoth(a.query)) != ''
 GROUP BY q
 ORDER BY cnt DESC, last_seen_at DESC, q ASC
-LIMIT %d`, st.db, strings.Join(searchWhere, " AND "), zeroResultExpr, limit)
+LIMIT %d`, st.db, searchWhereSQL, zeroResultExpr, limit)
 
-	nrRows, err := st.conn.Query(ctx, noResSQL, searchArgs...)
-	if err != nil {
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search no-results: %w", err)
-	}
-	defer nrRows.Close()
+	summaryArgs := append(append([]any{}, searchQB.args...), clickQB.args...)
 
-	topNoResults := []behavior.NoResultQuery{}
-	for nrRows.Next() {
-		var (
-			qStr   string
-			cnt    uint64
-			lastAt time.Time
-		)
-		if err := nrRows.Scan(&qStr, &cnt, &lastAt); err != nil {
-			return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search no-results scan: %w", err)
+	var (
+		totalSearches      uint64
+		zeroResultSearches uint64
+		clickedSearches    uint64
+		attributedClicks   uint64
+		avgClickPos        float64
+		sumRR              float64
+		topQueries         = []behavior.TopSearchQuery{}
+		topNoResults       = []behavior.NoResultQuery{}
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		rows, qerr := st.conn.Query(gctx, summarySQL, summaryArgs...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: search analytics: %w", qerr)
 		}
-		topNoResults = append(topNoResults, behavior.NoResultQuery{
-			Query:      qStr,
-			Count:      int64(cnt),
-			LastSeenAt: lastAt.UTC(),
-		})
-	}
-	if err := nrRows.Err(); err != nil {
-		return behavior.SearchAnalyticsSummary{}, fmt.Errorf("clickhouse: search no-results rows: %w", err)
+		defer rows.Close()
+		if rows.Next() {
+			if serr := rows.Scan(
+				&totalSearches,
+				&zeroResultSearches,
+				&clickedSearches,
+				&attributedClicks,
+				&avgClickPos,
+				&sumRR,
+			); serr != nil {
+				return fmt.Errorf("clickhouse: search analytics scan: %w", serr)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: search analytics rows: %w", rerr)
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		tqRows, qerr := st.conn.Query(gctx, topQuerySQL, summaryArgs...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: search top queries: %w", qerr)
+		}
+		defer tqRows.Close()
+		out := []behavior.TopSearchQuery{}
+		for tqRows.Next() {
+			var (
+				qStr       string
+				cnt        uint64
+				zeroCnt    uint64
+				attrClicks uint64
+				clickedCnt uint64
+				lastAt     time.Time
+			)
+			if serr := tqRows.Scan(&qStr, &cnt, &zeroCnt, &attrClicks, &clickedCnt, &lastAt); serr != nil {
+				return fmt.Errorf("clickhouse: search top queries scan: %w", serr)
+			}
+			var qCTR float64
+			if cnt > 0 {
+				qCTR = float64(clickedCnt) / float64(cnt)
+			}
+			out = append(out, behavior.TopSearchQuery{
+				Query:            qStr,
+				Count:            int64(cnt),
+				ZeroResultCount:  int64(zeroCnt),
+				AttributedClicks: int64(attrClicks),
+				ClickThroughRate: qCTR,
+				LastSeenAt:       lastAt.UTC(),
+			})
+		}
+		if rerr := tqRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: search top queries rows: %w", rerr)
+		}
+		topQueries = out
+		return nil
+	})
+
+	g.Go(func() error {
+		nrRows, qerr := st.conn.Query(gctx, noResSQL, searchQB.args...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: search no-results: %w", qerr)
+		}
+		defer nrRows.Close()
+		out := []behavior.NoResultQuery{}
+		for nrRows.Next() {
+			var (
+				qStr   string
+				cnt    uint64
+				lastAt time.Time
+			)
+			if serr := nrRows.Scan(&qStr, &cnt, &lastAt); serr != nil {
+				return fmt.Errorf("clickhouse: search no-results scan: %w", serr)
+			}
+			out = append(out, behavior.NoResultQuery{
+				Query:      qStr,
+				Count:      int64(cnt),
+				LastSeenAt: lastAt.UTC(),
+			})
+		}
+		if rerr := nrRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: search no-results rows: %w", rerr)
+		}
+		topNoResults = out
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return behavior.SearchAnalyticsSummary{}, err
 	}
 
 	var zeroRate, ctr, mrr float64
@@ -1062,7 +1071,7 @@ LIMIT %d`, st.db, strings.Join(searchWhere, " AND "), zeroResultExpr, limit)
 
 // EventUsage aggregates behavioral event volume, distinct subjects (signed-in
 // and anonymous), breakdown by event kind/action and surface, and daily UTC
-// buckets directly from ClickHouse activity.
+// buckets concurrently from ClickHouse activity.
 func (st *Store) EventUsage(ctx context.Context, scope string, opts behavior.EventUsageOptions) (behavior.EventUsageSummary, error) {
 	scope, err := behavior.ValidateScope(scope)
 	if err != nil {
@@ -1082,24 +1091,17 @@ func (st *Store) EventUsage(ctx context.Context, scope string, opts behavior.Eve
 	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"max_execution_time": 15, "max_memory_usage": 1 << 30}))
 
 	var sincePtr, untilPtr *time.Time
-	where := []string{
-		"a.tenant = ?",
-		st.notErased("a.subject"),
-	}
-	args := []any{scope, scope}
 	if !opts.Since.IsZero() {
 		t := opts.Since.UTC()
 		sincePtr = &t
-		where = append(where, "a.ts >= ?")
-		args = append(args, t)
 	}
 	if !opts.Until.IsZero() {
 		t := opts.Until.UTC()
 		untilPtr = &t
-		where = append(where, "a.ts < ?")
-		args = append(args, t)
 	}
-	whereClause := strings.Join(where, " AND ")
+	qb := st.newActivityQuery(scope, "a", false)
+	qb.addTimeRange(opts.Since, opts.Until)
+	whereClause := qb.whereClause()
 
 	const isAnonExpr = `(JSONExtractBool(a.properties, '_meta', 'anon') = 1 OR a.access = 'anonymous')`
 
@@ -1110,28 +1112,6 @@ func (st *Store) EventUsage(ctx context.Context, scope string, opts behavior.Eve
  uniqExactIf(a.subject, %s) AS unique_anonymous
 FROM %s.activity AS a
 WHERE %s`, isAnonExpr, isAnonExpr, st.db, whereClause)
-
-	var (
-		totalEvents     uint64
-		uniqueSubjects  uint64
-		uniqueUsers     uint64
-		uniqueAnonymous uint64
-	)
-	tRows, err := st.conn.Query(ctx, totalsSQL, args...)
-	if err != nil {
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals: %w", err)
-	}
-	if tRows.Next() {
-		if err := tRows.Scan(&totalEvents, &uniqueSubjects, &uniqueUsers, &uniqueAnonymous); err != nil {
-			tRows.Close()
-			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals scan: %w", err)
-		}
-	}
-	if err := tRows.Err(); err != nil {
-		tRows.Close()
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage totals rows: %w", err)
-	}
-	tRows.Close()
 
 	byKindSQL := fmt.Sprintf(`SELECT
  if(a.event != '', toString(a.event), toString(a.action)) AS ev_kind,
@@ -1144,35 +1124,6 @@ GROUP BY ev_kind, ev_action
 ORDER BY cnt DESC, ev_kind ASC, ev_action ASC
 LIMIT %d`, st.db, whereClause, limit)
 
-	kRows, err := st.conn.Query(ctx, byKindSQL, args...)
-	if err != nil {
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind: %w", err)
-	}
-	byKind := []behavior.EventKindCount{}
-	for kRows.Next() {
-		var (
-			kindStr   string
-			actionStr string
-			cnt       uint64
-			uniqSubj  uint64
-		)
-		if err := kRows.Scan(&kindStr, &actionStr, &cnt, &uniqSubj); err != nil {
-			kRows.Close()
-			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind scan: %w", err)
-		}
-		byKind = append(byKind, behavior.EventKindCount{
-			Kind:           behavior.Kind(kindStr),
-			Action:         actionStr,
-			Count:          int64(cnt),
-			UniqueSubjects: int64(uniqSubj),
-		})
-	}
-	if err := kRows.Err(); err != nil {
-		kRows.Close()
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by kind rows: %w", err)
-	}
-	kRows.Close()
-
 	bySurfaceSQL := fmt.Sprintf(`SELECT
  toString(a.surface) AS ev_surface,
  count() AS cnt
@@ -1181,31 +1132,6 @@ WHERE %s
 GROUP BY ev_surface
 ORDER BY cnt DESC, ev_surface ASC
 LIMIT %d`, st.db, whereClause, limit)
-
-	sRows, err := st.conn.Query(ctx, bySurfaceSQL, args...)
-	if err != nil {
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface: %w", err)
-	}
-	bySurface := []behavior.EventSurfaceCount{}
-	for sRows.Next() {
-		var (
-			surface string
-			cnt     uint64
-		)
-		if err := sRows.Scan(&surface, &cnt); err != nil {
-			sRows.Close()
-			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface scan: %w", err)
-		}
-		bySurface = append(bySurface, behavior.EventSurfaceCount{
-			Surface: surface,
-			Count:   int64(cnt),
-		})
-	}
-	if err := sRows.Err(); err != nil {
-		sRows.Close()
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage by surface rows: %w", err)
-	}
-	sRows.Close()
 
 	dailySQL := fmt.Sprintf(`SELECT
  toString(toDate(a.ts, 'UTC')) AS ev_day,
@@ -1217,34 +1143,127 @@ WHERE %s
 GROUP BY ev_day
 ORDER BY ev_day ASC`, st.db, whereClause)
 
-	dRows, err := st.conn.Query(ctx, dailySQL, args...)
-	if err != nil {
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily: %w", err)
-	}
-	daily := []behavior.EventUsageBucket{}
-	for dRows.Next() {
-		var (
-			day      string
-			tot      uint64
-			uniqSubj uint64
-			searches uint64
-		)
-		if err := dRows.Scan(&day, &tot, &uniqSubj, &searches); err != nil {
-			dRows.Close()
-			return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily scan: %w", err)
+	var (
+		totalEvents     uint64
+		uniqueSubjects  uint64
+		uniqueUsers     uint64
+		uniqueAnonymous uint64
+		byKind          = []behavior.EventKindCount{}
+		bySurface       = []behavior.EventSurfaceCount{}
+		daily           = []behavior.EventUsageBucket{}
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		tRows, qerr := st.conn.Query(gctx, totalsSQL, qb.args...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: event usage totals: %w", qerr)
 		}
-		daily = append(daily, behavior.EventUsageBucket{
-			Day:            day,
-			TotalEvents:    int64(tot),
-			UniqueSubjects: int64(uniqSubj),
-			Searches:       int64(searches),
-		})
+		defer tRows.Close()
+		if tRows.Next() {
+			if serr := tRows.Scan(&totalEvents, &uniqueSubjects, &uniqueUsers, &uniqueAnonymous); serr != nil {
+				return fmt.Errorf("clickhouse: event usage totals scan: %w", serr)
+			}
+		}
+		if rerr := tRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: event usage totals rows: %w", rerr)
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		kRows, qerr := st.conn.Query(gctx, byKindSQL, qb.args...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: event usage by kind: %w", qerr)
+		}
+		defer kRows.Close()
+		out := []behavior.EventKindCount{}
+		for kRows.Next() {
+			var (
+				kindStr   string
+				actionStr string
+				cnt       uint64
+				uniqSubj  uint64
+			)
+			if serr := kRows.Scan(&kindStr, &actionStr, &cnt, &uniqSubj); serr != nil {
+				return fmt.Errorf("clickhouse: event usage by kind scan: %w", serr)
+			}
+			out = append(out, behavior.EventKindCount{
+				Kind:           behavior.Kind(kindStr),
+				Action:         actionStr,
+				Count:          int64(cnt),
+				UniqueSubjects: int64(uniqSubj),
+			})
+		}
+		if rerr := kRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: event usage by kind rows: %w", rerr)
+		}
+		byKind = out
+		return nil
+	})
+
+	g.Go(func() error {
+		sRows, qerr := st.conn.Query(gctx, bySurfaceSQL, qb.args...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: event usage by surface: %w", qerr)
+		}
+		defer sRows.Close()
+		out := []behavior.EventSurfaceCount{}
+		for sRows.Next() {
+			var (
+				surface string
+				cnt     uint64
+			)
+			if serr := sRows.Scan(&surface, &cnt); serr != nil {
+				return fmt.Errorf("clickhouse: event usage by surface scan: %w", serr)
+			}
+			out = append(out, behavior.EventSurfaceCount{
+				Surface: surface,
+				Count:   int64(cnt),
+			})
+		}
+		if rerr := sRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: event usage by surface rows: %w", rerr)
+		}
+		bySurface = out
+		return nil
+	})
+
+	g.Go(func() error {
+		dRows, qerr := st.conn.Query(gctx, dailySQL, qb.args...)
+		if qerr != nil {
+			return fmt.Errorf("clickhouse: event usage daily: %w", qerr)
+		}
+		defer dRows.Close()
+		out := []behavior.EventUsageBucket{}
+		for dRows.Next() {
+			var (
+				day      string
+				tot      uint64
+				uniqSubj uint64
+				searches uint64
+			)
+			if serr := dRows.Scan(&day, &tot, &uniqSubj, &searches); serr != nil {
+				return fmt.Errorf("clickhouse: event usage daily scan: %w", serr)
+			}
+			out = append(out, behavior.EventUsageBucket{
+				Day:            day,
+				TotalEvents:    int64(tot),
+				UniqueSubjects: int64(uniqSubj),
+				Searches:       int64(searches),
+			})
+		}
+		if rerr := dRows.Err(); rerr != nil {
+			return fmt.Errorf("clickhouse: event usage daily rows: %w", rerr)
+		}
+		daily = out
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return behavior.EventUsageSummary{}, err
 	}
-	if err := dRows.Err(); err != nil {
-		dRows.Close()
-		return behavior.EventUsageSummary{}, fmt.Errorf("clickhouse: event usage daily rows: %w", err)
-	}
-	dRows.Close()
 
 	return behavior.EventUsageSummary{
 		Scope:           scope,

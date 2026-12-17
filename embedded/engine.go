@@ -50,20 +50,15 @@ var ErrNotConfigured = errors.New("embedded: subsystem not configured")
 // *profiles/postgres.Store implements ProfileStore directly.
 type ProfileStore interface {
 	Get(ctx context.Context, scope, userID string) (profiles.Profile, error)
+	Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error)
 	UpsertTraits(ctx context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error)
 	UpdateBilling(ctx context.Context, scope, userID string, b profiles.Billing) (profiles.Profile, error)
 	SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error)
 }
 
-// ProfileTimezoneStore is an optional interface implemented by ProfileStore
-// backends (including *profiles/postgres.Store) that support setting IANA timezones.
-type ProfileTimezoneStore interface {
-	SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error)
-}
-
-// ProfileUpserter is an optional interface implemented by ProfileStore backends
-// (including *profiles/postgres.Store) that atomically upsert traits, billing,
-// consent, and timezone in a single database round trip.
+// ProfileUpserter is implemented by every ProfileStore backend (including
+// *profiles/postgres.Store) that atomically upserts traits, billing, consent,
+// and timezone in a single database round trip.
 type ProfileUpserter interface {
 	Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error)
 }

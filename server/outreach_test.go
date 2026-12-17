@@ -92,6 +92,46 @@ func (s *stubOutreachStore) SetConsent(_ context.Context, scope, userID string, 
 	return p, nil
 }
 
+func (s *stubOutreachStore) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	var (
+		p   profiles.Profile
+		err error
+	)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = s.UpsertTraits(ctx, scope, userID, in.Traits)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Billing != nil {
+		p, err = s.UpdateBilling(ctx, scope, userID, *in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Consent != nil {
+		p, err = s.SetConsent(ctx, scope, userID, *in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Timezone != nil {
+		cleanTZ, terr := profiles.ValidateTimezone(*in.Timezone)
+		if terr != nil {
+			return profiles.Profile{}, terr
+		}
+		s.mu.Lock()
+		k := scope + ":" + userID
+		p = s.profiles[k]
+		p.Scope = scope
+		p.UserID = userID
+		p.Timezone = cleanTZ
+		s.profiles[k] = p
+		s.mu.Unlock()
+	}
+	return p, nil
+}
+
 func (s *stubOutreachStore) QuerySegments(_ context.Context, _ string, q profiles.SegmentQuery) (profiles.SegmentPage, error) {
 	if _, err := profiles.ValidateSegmentQuery(q); err != nil {
 		return profiles.SegmentPage{}, err

@@ -455,6 +455,24 @@ func (v *Verifier) VerifyContext(ctx context.Context, token string) (Claims, err
 	return Claims{}, fmt.Errorf("%w: unrecognized token format", ErrInvalidToken)
 }
 
+// VerifyParsedContext verifies a ParsedToken returned by ParseToken without
+// re-splitting the compact JWS or re-decoding the JWS protected header.
+func (v *Verifier) VerifyParsedContext(ctx context.Context, parsed ParsedToken) (Claims, error) {
+	if v == nil || (len(v.byScope) == 0 && len(v.issuers) == 0) {
+		return Claims{}, fmt.Errorf("%w: verifier is not configured", ErrInvalidConfig)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if parsed.raw == "" {
+		return Claims{}, fmt.Errorf("%w: empty parsed token", ErrInvalidToken)
+	}
+	if parsed.isHMAC {
+		return v.verifyHMAC(parsed.raw)
+	}
+	return v.verifyAsymmetricParsed(ctx, parsed)
+}
+
 func (v *Verifier) verifyHMAC(token string) (Claims, error) {
 	rest, ok := strings.CutPrefix(token, Prefix)
 	if !ok {
