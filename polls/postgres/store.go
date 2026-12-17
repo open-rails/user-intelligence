@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -72,10 +73,91 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 }
 
 const questionColumns = `id::text,scope,question,language,max_choices,allow_vote_change,is_active,live_at,closes_at,subject_system,subject_type,subject_id,total_voters,created_at,updated_at`
+const aliasedQuestionColumns = `q.id::text,q.scope,q.question,q.language,q.max_choices,q.allow_vote_change,q.is_active,q.live_at,q.closes_at,q.subject_system,q.subject_type,q.subject_id,q.total_voters,q.created_at,q.updated_at`
 
-type querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+func (s *Store) optionsJSONSubquery(scopeExpr, qidExpr string) string {
+	return `COALESCE((
+	SELECT json_agg(
+		json_build_object(
+			'id', o.id::text,
+			'question_id', o.question_id::text,
+			'label', o.label,
+			'image_key', o.image_key,
+			'position', o.position,
+			'vote_count', o.vote_count
+		) ORDER BY o.position ASC, o.id ASC
+	)
+	FROM ` + s.options + ` o
+	WHERE o.scope = ` + scopeExpr + ` AND o.question_id = ` + qidExpr + `
+), '[]'::json)`
+}
+
+func finalizeQuestionStats(q *polls.Question) {
+	if q.Options == nil {
+		q.Options = []polls.Option{}
+	}
+	if q.ViewerChoices == nil {
+		q.ViewerChoices = []string{}
+	}
+	var totalVotes int64
+	for i := range q.Options {
+		totalVotes += q.Options[i].VoteCount
+		q.Options[i].VoterShare = polls.ComputeVoterShare(q.Options[i].VoteCount, q.TotalVoters)
+	}
+	q.TotalVotes = totalVotes
+}
+
+func scanHydratedQuestion(row pgx.Row, withChoices bool) (polls.Question, error) {
+	var (
+		q       polls.Question
+		subSys  *string
+		subType *string
+		subID   *string
+		optsRaw []byte
+		choices []string
+	)
+	dest := []any{
+		&q.ID,
+		&q.Scope,
+		&q.Question,
+		&q.Language,
+		&q.MaxChoices,
+		&q.AllowVoteChange,
+		&q.IsActive,
+		&q.LiveAt,
+		&q.ClosesAt,
+		&subSys,
+		&subType,
+		&subID,
+		&q.TotalVoters,
+		&q.CreatedAt,
+		&q.UpdatedAt,
+		&optsRaw,
+	}
+	if withChoices {
+		dest = append(dest, &choices)
+	}
+	if err := row.Scan(dest...); err != nil {
+		return polls.Question{}, err
+	}
+	q.LiveAt = q.LiveAt.UTC()
+	q.CreatedAt = q.CreatedAt.UTC()
+	q.UpdatedAt = q.UpdatedAt.UTC()
+	if q.ClosesAt != nil {
+		c := q.ClosesAt.UTC()
+		q.ClosesAt = &c
+	}
+	if subID != nil && subSys != nil && subType != nil {
+		q.Subject = &polls.Subject{System: *subSys, Type: *subType, ID: *subID}
+	}
+	if len(optsRaw) > 0 {
+		if err := json.Unmarshal(optsRaw, &q.Options); err != nil {
+			return polls.Question{}, fmt.Errorf("polls: decode options: %w", err)
+		}
+	}
+	q.ViewerChoices = choices
+	finalizeQuestionStats(&q)
+	return q, nil
 }
 
 func scanQuestion(row pgx.Row) (polls.Question, error) {
@@ -156,22 +238,36 @@ func (s *Store) CreateQuestion(ctx context.Context, in polls.CreateQuestionInput
 			return fmt.Errorf("polls: create question: %w", err)
 		}
 
-		opts := make([]polls.Option, 0, len(in.Options))
+		optIDs := make([]*string, len(in.Options))
+		optPositions := make([]int, len(in.Options))
+		optLabels := make([]string, len(in.Options))
+		optImageKeys := make([]string, len(in.Options))
 		for i, o := range in.Options {
-			var optIDArg any
 			if o.ID != "" {
-				optIDArg = o.ID
+				id := o.ID
+				optIDs[i] = &id
 			}
-			var opt polls.Option
-			if err := tx.QueryRow(ctx,
-				`INSERT INTO `+s.options+` (scope,id,question_id,position,label,image_key)
-VALUES ($1,coalesce($2::uuid,uuidv7()),$3,$4,$5,$6)
+			optPositions[i] = i
+			optLabels[i] = o.Label
+			optImageKeys[i] = o.ImageKey
+		}
+		optRows, err := tx.Query(ctx,
+			`INSERT INTO `+s.options+` (scope,id,question_id,position,label,image_key)
+SELECT $1, coalesce(v.id, uuidv7()), $2, v.pos, v.label, v.image_key
+FROM unnest($3::uuid[], $4::int[], $5::text[], $6::text[]) AS v(id, pos, label, image_key)
 RETURNING id::text,question_id::text,label,image_key,position`,
-				q.Scope, optIDArg, q.ID, i, o.Label, o.ImageKey,
-			).Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position); err != nil {
-				return fmt.Errorf("polls: create option %d: %w", i, err)
-			}
-			opts = append(opts, opt)
+			q.Scope, q.ID, optIDs, optPositions, optLabels, optImageKeys,
+		)
+		if err != nil {
+			return fmt.Errorf("polls: create options: %w", err)
+		}
+		opts, err := pgx.CollectRows(optRows, func(row pgx.CollectableRow) (polls.Option, error) {
+			var opt polls.Option
+			err := row.Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position)
+			return opt, err
+		})
+		if err != nil {
+			return fmt.Errorf("polls: scan created options: %w", err)
 		}
 		q.Options = opts
 		created = q
@@ -184,7 +280,7 @@ RETURNING id::text,question_id::text,label,image_key,position`,
 }
 
 // CloseQuestion marks a question inactive and closes it immediately, returning
-// the updated question with final counts.
+// the updated question with final counts in 1 round-trip.
 func (s *Store) CloseQuestion(ctx context.Context, scope, questionID string) (polls.Question, error) {
 	scope, err := polls.ValidateScope(scope)
 	if err != nil {
@@ -196,42 +292,34 @@ func (s *Store) CloseQuestion(ctx context.Context, scope, questionID string) (po
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
 
-	var closed polls.Question
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q, err := scanQuestion(tx.QueryRow(ctx,
-			`UPDATE `+s.questions+`
-SET is_active = false,
-    closes_at = CASE
-        WHEN closes_at IS NOT NULL AND closes_at <= $3 THEN closes_at
-        WHEN $3 > live_at THEN $3
-        ELSE closes_at
-    END,
-    updated_at = $3
-WHERE scope = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING `+questionColumns,
-			scope, qid, now,
-		))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return polls.ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("polls: close question: %w", err)
-		}
-		list := []polls.Question{q}
-		if err := s.hydrateQuestions(ctx, tx, scope, list, "", nil); err != nil {
-			return err
-		}
-		closed = list[0]
-		return nil
-	})
+	closed, err := scanHydratedQuestion(s.pool.QueryRow(ctx,
+		`WITH upd AS (
+	UPDATE `+s.questions+`
+	SET is_active = false,
+	    closes_at = CASE
+	        WHEN closes_at IS NOT NULL AND closes_at <= $3 THEN closes_at
+	        WHEN $3 > live_at THEN $3
+	        ELSE closes_at
+	    END,
+	    updated_at = $3
+	WHERE scope = $1 AND id = $2 AND deleted_at IS NULL
+	RETURNING `+questionColumns+`
+)
+SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id::uuid")+`
+FROM upd q`,
+		scope, qid, now,
+	), false)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return polls.Question{}, polls.ErrNotFound
+	}
 	if err != nil {
-		return polls.Question{}, err
+		return polls.Question{}, fmt.Errorf("polls: close question: %w", err)
 	}
 	return closed, nil
 }
 
 // GetQuestion returns one non-deleted question in scope with option counts,
-// unique voter totals, voter shares, and viewer_choices.
+// unique voter totals, voter shares, and viewer_choices in 1 read-pool query.
 func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewer polls.ViewerRef) (polls.Question, error) {
 	scope, err := polls.ValidateScope(scope)
 	if err != nil {
@@ -246,32 +334,41 @@ func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewe
 		return polls.Question{}, err
 	}
 
-	var result polls.Question
-	err = pgx.BeginTxFunc(ctx, s.readPool, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	}, func(tx pgx.Tx) error {
-		q, err := scanQuestion(tx.QueryRow(ctx,
-			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL`,
-			scope, qid,
-		))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return polls.ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("polls: get question: %w", err)
-		}
-		list := []polls.Question{q}
-		if err := s.hydrateQuestions(ctx, tx, scope, list, uid, vhash); err != nil {
-			return err
-		}
-		result = list[0]
-		return nil
-	})
-	if err != nil {
-		return polls.Question{}, err
+	args := []any{scope, qid}
+	choicesExpr := `'{}'::text[]`
+	if uid != "" {
+		args = append(args, uid)
+		choicesExpr = `COALESCE(ARRAY(
+	SELECT v.option_id::text
+	FROM ` + s.votes + ` v
+	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
+	WHERE v.scope = q.scope AND v.question_id = q.id AND v.user_id = $3
+	ORDER BY o.position ASC, o.id ASC
+), '{}'::text[])`
+	} else if len(vhash) > 0 {
+		args = append(args, vhash)
+		choicesExpr = `COALESCE(ARRAY(
+	SELECT v.option_id::text
+	FROM ` + s.votes + ` v
+	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
+	WHERE v.scope = q.scope AND v.question_id = q.id AND v.visitor_hash = $3
+	ORDER BY o.position ASC, o.id ASC
+), '{}'::text[])`
 	}
-	return result, nil
+
+	q, err := scanHydratedQuestion(s.readPool.QueryRow(ctx,
+		`SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id")+`, `+choicesExpr+`
+FROM `+s.questions+` q
+WHERE q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`,
+		args...,
+	), true)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return polls.Question{}, polls.ErrNotFound
+	}
+	if err != nil {
+		return polls.Question{}, fmt.Errorf("polls: get question: %w", err)
+	}
+	return q, nil
 }
 
 // ListQuestions lists a newest-first cursor-paginated page of questions in
@@ -353,38 +450,58 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		where += ` AND (live_at, id) < (` + arg(cur.LiveAt) + `::timestamptz, ` + arg(cur.ID) + `::uuid)`
 	}
 
-	var out []polls.Question
-	err = pgx.BeginTxFunc(ctx, s.readPool, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx,
-			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE `+where+` ORDER BY live_at DESC, id DESC LIMIT `+arg(limit+1),
-			args...,
-		)
-		if err != nil {
-			return fmt.Errorf("polls: list questions: %w", err)
-		}
-		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (polls.Question, error) {
-			return scanQuestion(row)
-		})
-		if err != nil {
-			return fmt.Errorf("polls: list questions scan: %w", err)
-		}
-		if len(out) > limit {
-			out = out[:limit]
-			last := out[limit-1]
-			page.NextCursor = polls.EncodeQuestionCursor(scope, fp, last.LiveAt, last.ID)
-			page.HasMore = true
-		}
-		if len(out) == 0 {
-			out = []polls.Question{}
-			return nil
-		}
-		return s.hydrateQuestions(ctx, tx, scope, out, uid, vhash)
+	choicesExpr := `'{}'::text[]`
+	if uid != "" {
+		uidArg := arg(uid)
+		choicesExpr = `COALESCE(ARRAY(
+	SELECT v.option_id::text
+	FROM ` + s.votes + ` v
+	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
+	WHERE v.scope = q.scope AND v.question_id = q.id::uuid AND v.user_id = ` + uidArg + `
+	ORDER BY o.position ASC, o.id ASC
+), '{}'::text[])`
+	} else if len(vhash) > 0 {
+		vhashArg := arg(vhash)
+		choicesExpr = `COALESCE(ARRAY(
+	SELECT v.option_id::text
+	FROM ` + s.votes + ` v
+	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
+	WHERE v.scope = q.scope AND v.question_id = q.id::uuid AND v.visitor_hash = ` + vhashArg + `
+	ORDER BY o.position ASC, o.id ASC
+), '{}'::text[])`
+	}
+	limitArg := arg(limit + 1)
+
+	rows, err := s.readPool.Query(ctx,
+		`WITH page AS (
+	SELECT `+questionColumns+`
+	FROM `+s.questions+`
+	WHERE `+where+`
+	ORDER BY live_at DESC, id DESC
+	LIMIT `+limitArg+`
+)
+SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id::uuid")+`, `+choicesExpr+`
+FROM page q
+ORDER BY q.live_at DESC, q.id DESC`,
+		args...,
+	)
+	if err != nil {
+		return polls.QuestionPage{Items: []polls.Question{}}, fmt.Errorf("polls: list questions: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (polls.Question, error) {
+		return scanHydratedQuestion(row, true)
 	})
 	if err != nil {
-		return polls.QuestionPage{Items: []polls.Question{}}, err
+		return polls.QuestionPage{Items: []polls.Question{}}, fmt.Errorf("polls: list questions scan: %w", err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[limit-1]
+		page.NextCursor = polls.EncodeQuestionCursor(scope, fp, last.LiveAt, last.ID)
+		page.HasMore = true
+	}
+	if out == nil {
+		out = []polls.Question{}
 	}
 	page.Items = out
 	return page, nil
@@ -403,10 +520,13 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 
 	var updated polls.Question
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q, err := scanQuestion(tx.QueryRow(ctx,
-			`SELECT `+questionColumns+` FROM `+s.questions+` WHERE scope=$1 AND id=$2 AND deleted_at IS NULL FOR NO KEY UPDATE`,
+		q, err := scanHydratedQuestion(tx.QueryRow(ctx,
+			`SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id")+`
+FROM `+s.questions+` q
+WHERE q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL
+FOR NO KEY UPDATE OF q`,
 			v.Scope, v.QuestionID,
-		))
+		), false)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return polls.ErrNotFound
 		}
@@ -422,29 +542,16 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 		}
 
 		// Verify all submitted option IDs belong to this question in this scope.
-		optRows, err := tx.Query(ctx,
-			`SELECT id::text FROM `+s.options+` WHERE scope=$1 AND question_id=$2`,
-			v.Scope, v.QuestionID,
-		)
-		if err != nil {
-			return fmt.Errorf("polls: load question options: %w", err)
+		validOpts := make(map[string]int, len(q.Options))
+		for i, opt := range q.Options {
+			validOpts[opt.ID] = i
 		}
-		validOpts := make(map[string]struct{})
-		for optRows.Next() {
-			var oid string
-			if err := optRows.Scan(&oid); err != nil {
-				optRows.Close()
-				return fmt.Errorf("polls: scan question option: %w", err)
-			}
-			validOpts[oid] = struct{}{}
-		}
-		if err := optRows.Err(); err != nil {
-			return fmt.Errorf("polls: question option rows: %w", err)
-		}
+		selectedSet := make(map[string]struct{}, len(v.OptionIDs))
 		for _, oid := range v.OptionIDs {
 			if _, ok := validOpts[oid]; !ok {
 				return fmt.Errorf("%w: option %q does not belong to question", polls.ErrInvalidOption, oid)
 			}
+			selectedSet[oid] = struct{}{}
 		}
 
 		// Check or clear existing selections for this actor using the
@@ -493,21 +600,7 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 			hadPrev = len(prevOptionIDs) > 0
 		}
 
-		var userArg, visitorArg any
-		if v.UserID != "" {
-			userArg = v.UserID
-		} else {
-			visitorArg = v.VisitorHash
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO `+s.votes+` (scope,question_id,option_id,user_id,visitor_hash,created_at)
-SELECT $1,$2,oid,$4,$5,$6 FROM unnest($3::uuid[]) AS oid`,
-			v.Scope, v.QuestionID, v.OptionIDs, userArg, visitorArg, now,
-		); err != nil {
-			return fmt.Errorf("polls: insert vote: %w", err)
-		}
-
-		// Apply exact net vote_count deltas to affected options only.
+		// Compute exact net vote_count deltas for affected options.
 		deltas := make(map[string]int64, len(prevOptionIDs)+len(v.OptionIDs))
 		for _, oid := range prevOptionIDs {
 			deltas[oid]--
@@ -521,37 +614,75 @@ SELECT $1,$2,oid,$4,$5,$6 FROM unnest($3::uuid[]) AS oid`,
 				changedIDs = append(changedIDs, oid)
 			}
 		}
-		if len(changedIDs) > 0 {
-			slices.Sort(changedIDs)
-			changedDeltas := make([]int64, len(changedIDs))
-			for i, oid := range changedIDs {
-				changedDeltas[i] = deltas[oid]
-			}
-			if _, err := tx.Exec(ctx,
-				`UPDATE `+s.options+` o
-SET vote_count = o.vote_count + d.delta
-FROM unnest($3::uuid[], $4::bigint[]) AS d(option_id, delta)
-WHERE o.scope = $1 AND o.question_id = $2 AND o.id = d.option_id`,
-				v.Scope, v.QuestionID, changedIDs, changedDeltas,
-			); err != nil {
-				return fmt.Errorf("polls: update option vote counts: %w", err)
-			}
+		slices.Sort(changedIDs)
+		changedDeltas := make([]int64, len(changedIDs))
+		for i, oid := range changedIDs {
+			changedDeltas[i] = deltas[oid]
 		}
 
+		var userArg, visitorArg any
+		if v.UserID != "" {
+			userArg = v.UserID
+		} else {
+			visitorArg = v.VisitorHash
+		}
+		var voterDelta int64
 		if !hadPrev {
-			if err := tx.QueryRow(ctx,
-				`UPDATE `+s.questions+` SET total_voters = total_voters + 1 WHERE scope=$1 AND id=$2 RETURNING total_voters`,
-				v.Scope, v.QuestionID,
-			).Scan(&q.TotalVoters); err != nil {
-				return fmt.Errorf("polls: increment total_voters: %w", err)
-			}
+			voterDelta = 1
 		}
 
-		list := []polls.Question{q}
-		if err := s.hydrateQuestions(ctx, tx, v.Scope, list, v.UserID, v.VisitorHash); err != nil {
-			return err
+		// Insert votes, update affected option vote_counts, and increment
+		// total_voters in 1 CTE returning the updated counts directly.
+		var updatedOptsRaw []byte
+		if err := tx.QueryRow(ctx,
+			`WITH ins_votes AS (
+	INSERT INTO `+s.votes+` (scope,question_id,option_id,user_id,visitor_hash,created_at)
+	SELECT $1,$2,oid,$4,$5,$6 FROM unnest($3::uuid[]) AS oid
+),
+opt_upd AS (
+	UPDATE `+s.options+` o
+	SET vote_count = o.vote_count + d.delta
+	FROM unnest($7::uuid[], $8::bigint[]) AS d(option_id, delta)
+	WHERE o.scope = $1 AND o.question_id = $2 AND o.id = d.option_id
+	RETURNING o.id::text AS id, o.vote_count
+),
+q_upd AS (
+	UPDATE `+s.questions+`
+	SET total_voters = total_voters + $9::bigint
+	WHERE scope = $1 AND id = $2 AND $9::bigint > 0
+	RETURNING total_voters
+)
+SELECT
+	COALESCE((SELECT total_voters FROM q_upd), $10::bigint),
+	COALESCE((SELECT json_agg(json_build_object('id', id, 'vote_count', vote_count)) FROM opt_upd), '[]'::json)`,
+			v.Scope, v.QuestionID, v.OptionIDs, userArg, visitorArg, now,
+			changedIDs, changedDeltas, voterDelta, q.TotalVoters,
+		).Scan(&q.TotalVoters, &updatedOptsRaw); err != nil {
+			return fmt.Errorf("polls: apply vote: %w", err)
 		}
-		updated = list[0]
+
+		var optCounts []struct {
+			ID        string `json:"id"`
+			VoteCount int64  `json:"vote_count"`
+		}
+		if len(updatedOptsRaw) > 0 {
+			if err := json.Unmarshal(updatedOptsRaw, &optCounts); err != nil {
+				return fmt.Errorf("polls: decode updated vote counts: %w", err)
+			}
+		}
+		for _, oc := range optCounts {
+			if idx, ok := validOpts[oc.ID]; ok {
+				q.Options[idx].VoteCount = oc.VoteCount
+			}
+		}
+		q.ViewerChoices = make([]string, 0, len(selectedSet))
+		for _, opt := range q.Options {
+			if _, ok := selectedSet[opt.ID]; ok {
+				q.ViewerChoices = append(q.ViewerChoices, opt.ID)
+			}
+		}
+		finalizeQuestionStats(&q)
+		updated = q
 		return nil
 	})
 	if err != nil {
@@ -707,98 +838,5 @@ WHERE q.scope = $1 AND q.id = d.question_id`,
 	); err != nil {
 		return fmt.Errorf("polls: erase visitor votes: %w", err)
 	}
-	return nil
-}
-
-func (s *Store) hydrateQuestions(ctx context.Context, q querier, scope string, questions []polls.Question, userID string, visitorHash []byte) error {
-	if len(questions) == 0 {
-		return nil
-	}
-	ids := make([]string, len(questions))
-	idxByID := make(map[string]int, len(questions))
-	for i := range questions {
-		ids[i] = questions[i].ID
-		idxByID[questions[i].ID] = i
-		questions[i].Options = []polls.Option{}
-		questions[i].ViewerChoices = []string{}
-		questions[i].TotalVotes = 0
-	}
-
-	// 1. Load ordered options with maintained vote_count for all questions.
-	optRows, err := q.Query(ctx,
-		`SELECT id::text,question_id::text,label,image_key,position,vote_count
-FROM `+s.options+`
-WHERE scope=$1 AND question_id = ANY($2::uuid[])
-ORDER BY question_id ASC, position ASC, id ASC`,
-		scope, ids,
-	)
-	if err != nil {
-		return fmt.Errorf("polls: load options: %w", err)
-	}
-	for optRows.Next() {
-		var opt polls.Option
-		if err := optRows.Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position, &opt.VoteCount); err != nil {
-			optRows.Close()
-			return fmt.Errorf("polls: scan option: %w", err)
-		}
-		if idx, ok := idxByID[opt.QuestionID]; ok {
-			questions[idx].TotalVotes += opt.VoteCount
-			opt.VoterShare = polls.ComputeVoterShare(opt.VoteCount, questions[idx].TotalVoters)
-			questions[idx].Options = append(questions[idx].Options, opt)
-		}
-	}
-	if err := optRows.Err(); err != nil {
-		return fmt.Errorf("polls: option rows: %w", err)
-	}
-
-	// 2. Load viewer_choices if a viewer was provided, ordered by option position.
-	if userID != "" || len(visitorHash) > 0 {
-		var choiceRows pgx.Rows
-		if userID != "" {
-			choiceRows, err = q.Query(ctx,
-				`SELECT question_id::text, option_id::text
-FROM `+s.votes+`
-WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND user_id=$3`,
-				scope, ids, userID,
-			)
-		} else {
-			choiceRows, err = q.Query(ctx,
-				`SELECT question_id::text, option_id::text
-FROM `+s.votes+`
-WHERE scope=$1 AND question_id = ANY($2::uuid[]) AND visitor_hash=$3`,
-				scope, ids, visitorHash,
-			)
-		}
-		if err != nil {
-			return fmt.Errorf("polls: load viewer choices: %w", err)
-		}
-		selectedByQuestion := make(map[int]map[string]struct{})
-		for choiceRows.Next() {
-			var qid, oid string
-			if err := choiceRows.Scan(&qid, &oid); err != nil {
-				choiceRows.Close()
-				return fmt.Errorf("polls: scan viewer choice: %w", err)
-			}
-			if idx, ok := idxByID[qid]; ok {
-				set := selectedByQuestion[idx]
-				if set == nil {
-					set = make(map[string]struct{})
-					selectedByQuestion[idx] = set
-				}
-				set[oid] = struct{}{}
-			}
-		}
-		if err := choiceRows.Err(); err != nil {
-			return fmt.Errorf("polls: viewer choice rows: %w", err)
-		}
-		for idx, set := range selectedByQuestion {
-			for _, opt := range questions[idx].Options {
-				if _, ok := set[opt.ID]; ok {
-					questions[idx].ViewerChoices = append(questions[idx].ViewerChoices, opt.ID)
-				}
-			}
-		}
-	}
-
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/open-rails/user-intelligence/internal/httpx"
+	"golang.org/x/sync/errgroup"
 )
 
 // Error codes on the wire: {"error":{"code":…,"message":…}}.
@@ -404,54 +405,71 @@ func (h *adminHandler) getSummary(w http.ResponseWriter, r *http.Request) {
 	campaign := q.Get("campaign")
 	productKey := q.Get("product_key")
 
-	funnel, err := h.store.Funnel(ctx, FunnelParams{
-		Scope:      op.Scope,
-		From:       from,
-		To:         to,
-		Grain:      q.Get("grain"),
-		Country:    country,
-		Source:     source,
-		Campaign:   campaign,
-		ProductKey: productKey,
-		SignedIn:   signedIn,
+	var (
+		funnel    FunnelResult
+		dropoffs  []DropoffSummary
+		nonBuyers []NonBuyer
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		res, err := h.store.Funnel(gctx, FunnelParams{
+			Scope:      op.Scope,
+			From:       from,
+			To:         to,
+			Grain:      q.Get("grain"),
+			Country:    country,
+			Source:     source,
+			Campaign:   campaign,
+			ProductKey: productKey,
+			SignedIn:   signedIn,
+		})
+		if err != nil {
+			return err
+		}
+		if res.Steps == nil {
+			res.Steps = []FunnelStep{}
+		}
+		funnel = res
+		return nil
 	})
-	if err != nil {
+	g.Go(func() error {
+		res, err := h.store.DropoffReasons(gctx, DropoffParams{
+			Scope:      op.Scope,
+			From:       from,
+			To:         to,
+			Country:    country,
+			Source:     source,
+			ProductKey: productKey,
+		})
+		if err != nil {
+			return err
+		}
+		if res == nil {
+			res = []DropoffSummary{}
+		}
+		dropoffs = res
+		return nil
+	})
+	g.Go(func() error {
+		res, err := h.store.HighIntentNonBuyers(gctx, NonBuyerParams{
+			Scope:           op.Scope,
+			Since:           from,
+			Until:           to,
+			MinIntentEvents: minIntent,
+			Limit:           limit,
+		})
+		if err != nil {
+			return err
+		}
+		if res == nil {
+			res = []NonBuyer{}
+		}
+		nonBuyers = res
+		return nil
+	})
+	if err := g.Wait(); err != nil {
 		h.fail(w, r, err)
 		return
-	}
-	if funnel.Steps == nil {
-		funnel.Steps = []FunnelStep{}
-	}
-
-	dropoffs, err := h.store.DropoffReasons(ctx, DropoffParams{
-		Scope:      op.Scope,
-		From:       from,
-		To:         to,
-		Country:    country,
-		Source:     source,
-		ProductKey: productKey,
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if dropoffs == nil {
-		dropoffs = []DropoffSummary{}
-	}
-
-	nonBuyers, err := h.store.HighIntentNonBuyers(ctx, NonBuyerParams{
-		Scope:           op.Scope,
-		Since:           from,
-		Until:           to,
-		MinIntentEvents: minIntent,
-		Limit:           limit,
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if nonBuyers == nil {
-		nonBuyers = []NonBuyer{}
 	}
 
 	writeAdminJSON(w, http.StatusOK, SummaryResponse{

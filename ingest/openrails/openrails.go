@@ -139,28 +139,6 @@ type Event struct {
 	Metadata          map[string]any `json:"metadata,omitempty"`
 }
 
-type eventDataPayload struct {
-	UserID            string         `json:"user_id,omitempty"`
-	CustomerID        string         `json:"customer_id,omitempty"`
-	PaymentID         string         `json:"payment_id,omitempty"`
-	RefundedPaymentID string         `json:"refunded_payment_id,omitempty"`
-	PaymentAttemptID  string         `json:"payment_attempt_id,omitempty"`
-	InvoiceID         string         `json:"invoice_id,omitempty"`
-	CheckoutSessionID string         `json:"checkout_session_id,omitempty"`
-	SubscriptionID    string         `json:"subscription_id,omitempty"`
-	ProductID         string         `json:"product_id,omitempty"`
-	ProductIDs        []string       `json:"product_ids,omitempty"`
-	PriceID           string         `json:"price_id,omitempty"`
-	PlanKey           string         `json:"plan_key,omitempty"`
-	Amount            Amount         `json:"amount,omitempty"`
-	Currency          string         `json:"currency,omitempty"`
-	Status            string         `json:"status,omitempty"`
-	FailureReason     string         `json:"failure_reason,omitempty"`
-	Reason            string         `json:"reason,omitempty"`
-	DeclineCause      string         `json:"decline_cause,omitempty"`
-	Metadata          map[string]any `json:"metadata,omitempty"`
-}
-
 // MappedEvent is the deterministic User Intelligence representation of one
 // recognized OpenRails commerce event.
 type MappedEvent struct {
@@ -211,7 +189,10 @@ func MapEvent(evt Event, userID string) (MappedEvent, bool, error) {
 	if err != nil {
 		return MappedEvent{}, false, err
 	}
+	return mapNormalizedEvent(normalized, eventType, kind, userID)
+}
 
+func mapNormalizedEvent(normalized Event, eventType string, kind behavior.Kind, userID string) (MappedEvent, bool, error) {
 	resolvedUser := strings.TrimSpace(userID)
 	if resolvedUser == "" {
 		resolvedUser = extractUserID(normalized)
@@ -273,7 +254,9 @@ func IngestEvent(ctx context.Context, sink Sink, evt Event, opts ...IngestOption
 	if sink == nil {
 		return Result{}, fmt.Errorf("%w: sink is required", ErrInvalidConfig)
 	}
-	if !IsRecognizedEventType(evt.Type) {
+	eventType := strings.ToLower(strings.TrimSpace(evt.Type))
+	kind, ok := classifyEventType(eventType)
+	if !ok {
 		return Result{Ignored: true}, nil
 	}
 
@@ -297,7 +280,7 @@ func IngestEvent(ctx context.Context, sink Sink, evt Event, opts ...IngestOption
 		}
 	}
 
-	mapped, ok, err := MapEvent(normalized, resolvedUserID)
+	mapped, ok, err := mapNormalizedEvent(normalized, eventType, kind, resolvedUserID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -369,7 +352,7 @@ func normalizeEvent(evt Event) (Event, error) {
 	if raw == "" || raw == "null" {
 		return evt, nil
 	}
-	var data eventDataPayload
+	var data Event
 	if err := json.Unmarshal(evt.Data, &data); err != nil {
 		return Event{}, fmt.Errorf("%w: decode event data: %w", ErrInvalidEvent, err)
 	}
@@ -398,6 +381,7 @@ func normalizeEvent(evt Event) (Event, error) {
 	if len(evt.Metadata) == 0 && len(data.Metadata) > 0 {
 		evt.Metadata = data.Metadata
 	}
+	evt.Data = nil
 	return evt, nil
 }
 
@@ -512,7 +496,7 @@ func buildProperties(evt Event, eventType string) map[string]any {
 	if cleaned := behavior.StripPIIProperties(evt.Metadata); len(cleaned) > 0 {
 		props["metadata"] = cleaned
 	}
-	return behavior.StripPIIProperties(props)
+	return props
 }
 
 func buildProfilePatch(evt Event, eventType string, kind behavior.Kind, userID string, occurredAt time.Time) *client.ProfileUpsert {

@@ -165,56 +165,12 @@ func (b *CatalogBackfiller) Backfill(ctx context.Context) (BackfillStats, error)
 				}
 			}
 
-			for start := 0; start < len(toUpsert); start += catalog.MaxBatchSize {
-				end := start + catalog.MaxBatchSize
-				if end > len(toUpsert) {
-					end = len(toUpsert)
-				}
-				res, err := b.sink.UpsertCatalogItems(ctx, toUpsert[start:end]...)
-				if err != nil {
-					return stats, fmt.Errorf("contentkit: backfill upsert: %w", err)
-				}
-				if len(res.Rejected) > 0 {
-					return stats, fmt.Errorf("contentkit: backfill upsert rejected %d item(s): index %d (%s): %s",
-						len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-				}
-				stats.Upserted += end - start
-			}
-
-			if len(toUnpublish) > 0 {
-				if unpub, ok := b.sink.(CatalogUnpublisher); ok {
-					for start := 0; start < len(toUnpublish); start += catalog.MaxBatchSize {
-						end := start + catalog.MaxBatchSize
-						if end > len(toUnpublish) {
-							end = len(toUnpublish)
-						}
-						res, err := unpub.UnpublishCatalogItems(ctx, toUnpublish[start:end]...)
-						if err != nil {
-							return stats, fmt.Errorf("contentkit: backfill unpublish: %w", err)
-						}
-						if len(res.Rejected) > 0 {
-							return stats, fmt.Errorf("contentkit: backfill unpublish rejected %d ref(s): index %d (%s): %s",
-								len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-						}
-						stats.Unpublished += end - start
-					}
-				} else {
-					for start := 0; start < len(toUnpublish); start += catalog.MaxBatchSize {
-						end := start + catalog.MaxBatchSize
-						if end > len(toUnpublish) {
-							end = len(toUnpublish)
-						}
-						res, err := b.sink.DeleteCatalogItems(ctx, toUnpublish[start:end]...)
-						if err != nil {
-							return stats, fmt.Errorf("contentkit: backfill delete: %w", err)
-						}
-						if len(res.Rejected) > 0 {
-							return stats, fmt.Errorf("contentkit: backfill delete rejected %d ref(s): index %d (%s): %s",
-								len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-						}
-						stats.Deleted += end - start
-					}
-				}
+			flushed, err := flushCatalogOps(ctx, b.sink, "backfill ", "", toUpsert, toUnpublish, nil)
+			stats.Upserted += flushed.upserted
+			stats.Unpublished += flushed.unpublished
+			stats.Deleted += flushed.deleted
+			if err != nil {
+				return stats, err
 			}
 
 			next := strings.TrimSpace(page.NextCursor)

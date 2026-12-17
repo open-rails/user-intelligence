@@ -2,9 +2,6 @@ package contentkit
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -61,11 +58,8 @@ type HTTPContentSourceConfig struct {
 // HTTPContentSource reads content cards from ContentKit's GET /v1/contents
 // endpoint and implements both ContentLister and ItemHydrator.
 type HTTPContentSource struct {
-	baseURL          string
-	bearerToken      string
-	httpClient       *http.Client
-	maxResponseBytes int64
-	projectOpts      []ProjectCardOption
+	api         *httpClient
+	projectOpts []ProjectCardOption
 }
 
 var (
@@ -76,41 +70,13 @@ var (
 // NewHTTPContentSource validates cfg and builds an HTTPContentSource with
 // redirects disabled.
 func NewHTTPContentSource(cfg HTTPContentSourceConfig) (*HTTPContentSource, error) {
-	rawBase := strings.TrimSpace(cfg.BaseURL)
-	if rawBase == "" {
-		return nil, fmt.Errorf("%w: BaseURL is required", ErrInvalidConfig)
+	api, err := newHTTPClient(cfg.BaseURL, cfg.BearerToken, cfg.HTTPClient, cfg.Timeout, cfg.MaxResponseBytes)
+	if err != nil {
+		return nil, err
 	}
-	parsed, err := url.Parse(rawBase)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: BaseURL must be a valid http(s) URL", ErrInvalidConfig)
-	}
-
-	var hc http.Client
-	if cfg.HTTPClient != nil {
-		hc = *cfg.HTTPClient
-	}
-	if hc.Timeout <= 0 {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = DefaultHTTPTimeout
-		}
-		hc.Timeout = timeout
-	}
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	maxBytes := cfg.MaxResponseBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxResponseBytes
-	}
-
 	return &HTTPContentSource{
-		baseURL:          strings.TrimRight(rawBase, "/"),
-		bearerToken:      strings.TrimSpace(cfg.BearerToken),
-		httpClient:       &hc,
-		maxResponseBytes: maxBytes,
-		projectOpts:      append([]ProjectCardOption(nil), cfg.ProjectOptions...),
+		api:         api,
+		projectOpts: append([]ProjectCardOption(nil), cfg.ProjectOptions...),
 	}, nil
 }
 
@@ -145,53 +111,9 @@ func (s *HTTPContentSource) ListContents(ctx context.Context, opts ListContentsO
 		q.Set("limit", strconv.Itoa(opts.Limit))
 	}
 
-	endpoint := s.baseURL + "/v1/contents"
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return ContentPage{}, fmt.Errorf("contentkit: build contents request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	if s.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+s.bearerToken)
-	}
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return ContentPage{}, fmt.Errorf("contentkit: request contents: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, s.maxResponseBytes+1))
-	if err != nil {
-		return ContentPage{}, fmt.Errorf("contentkit: read contents response: %w", err)
-	}
-	if int64(len(body)) > s.maxResponseBytes {
-		return ContentPage{}, fmt.Errorf("contentkit: contents response exceeds %d bytes", s.maxResponseBytes)
-	}
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return ContentPage{}, &HTTPError{
-			StatusCode: resp.StatusCode,
-			Code:       "redirect_not_allowed",
-			Message:    "unexpected HTTP redirect from ContentKit contents endpoint",
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code, msg := parseErrorBody(body)
-		return ContentPage{}, &HTTPError{
-			StatusCode: resp.StatusCode,
-			Code:       code,
-			Message:    msg,
-		}
-	}
-
 	var page ContentPage
-	if err := json.Unmarshal(body, &page); err != nil {
-		return ContentPage{}, fmt.Errorf("contentkit: decode contents page: %w", err)
+	if err := s.api.getJSON(ctx, "/v1/contents", q, "contents", &page); err != nil {
+		return ContentPage{}, err
 	}
 	if page.Contents == nil {
 		page.Contents = []ContentCard{}
