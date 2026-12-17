@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -280,6 +281,10 @@ type Inbox struct {
 	unsubscribe    *unsubscriber
 	erasers        []UserEraser
 	log            *slog.Logger
+
+	storesMu  sync.RWMutex
+	stores    map[string]*postgres.Store
+	feedbacks map[string]*feedbackpg.Store
 }
 
 // New checks cfg. It neither migrates nor opens connections.
@@ -313,6 +318,8 @@ func New(cfg Config) (*Inbox, error) {
 		brandLocale:    make(map[string]string, len(cfg.BrandLocale)),
 		defaultLocale:  defaultLocale,
 		log:            cfg.Logger,
+		stores:         map[string]*postgres.Store{},
+		feedbacks:      map[string]*feedbackpg.Store{},
 	}
 	if in.log == nil {
 		in.log = slog.Default()
@@ -397,7 +404,8 @@ func New(cfg Config) (*Inbox, error) {
 }
 
 func (in *Inbox) remote(w *Webhook) (remote, error) {
-	if _, err := in.Store(w.Scope); err != nil {
+	// Validate scope without caching a store before producer rules finish loading.
+	if _, err := postgres.New(in.cfg.Pool, postgres.Config{Schema: in.cfg.Schema, Scope: w.Scope, AppID: in.cfg.AppID}); err != nil {
 		return remote{}, err
 	}
 	if len(w.Secrets) == 0 {
@@ -424,7 +432,15 @@ func (in *Inbox) binding(p Producer) notify.Producer {
 
 // Store is scope's inbox as this deployment shows it: the host's server-side
 // reads, read and dismissal changes, workflow transitions and erasure.
+// Scope-bound stores are cached and reused across requests.
 func (in *Inbox) Store(scope string) (*postgres.Store, error) {
+	in.storesMu.RLock()
+	if s, ok := in.stores[scope]; ok {
+		in.storesMu.RUnlock()
+		return s, nil
+	}
+	in.storesMu.RUnlock()
+
 	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
 	if in.cfg.Outbox != nil {
 		if len(in.rules) > 0 {
@@ -443,13 +459,42 @@ func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 			return err
 		}
 	}
-	return postgres.New(in.cfg.Pool, cfg)
+	s, err := postgres.New(in.cfg.Pool, cfg)
+	if err != nil {
+		return nil, err
+	}
+	in.storesMu.Lock()
+	if existing, ok := in.stores[scope]; ok {
+		in.storesMu.Unlock()
+		return existing, nil
+	}
+	in.stores[scope] = s
+	in.storesMu.Unlock()
+	return s, nil
 }
 
 // Feedback is scope's customer feedback: the host's server-side Record (an
-// importer's answers) and List (staff reads).
+// importer's answers) and List (staff reads). Scope-bound stores are cached.
 func (in *Inbox) Feedback(scope string) (*feedbackpg.Store, error) {
-	return feedbackpg.New(in.cfg.Pool, feedbackpg.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool})
+	in.storesMu.RLock()
+	if s, ok := in.feedbacks[scope]; ok {
+		in.storesMu.RUnlock()
+		return s, nil
+	}
+	in.storesMu.RUnlock()
+
+	s, err := feedbackpg.New(in.cfg.Pool, feedbackpg.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool})
+	if err != nil {
+		return nil, err
+	}
+	in.storesMu.Lock()
+	if existing, ok := in.feedbacks[scope]; ok {
+		in.storesMu.Unlock()
+		return existing, nil
+	}
+	in.feedbacks[scope] = s
+	in.storesMu.Unlock()
+	return s, nil
 }
 
 // EraseUser erases what User Intelligence holds of a user in scope, in a new

@@ -249,9 +249,18 @@ func noticePrefix(itemID string) string { return "notice:" + itemID + ":" }
 
 type deliveryPreparationKey struct{}
 
+type composedNotice struct {
+	m       message.Message
+	smsBody string
+	rule    Rule
+	live    bool
+	err     error
+}
+
 type preparedDelivery struct {
 	contacts   map[message.Scope]map[string]Recipient
 	heldEmails map[noticeKey]bool
+	composed   map[noticeKey]composedNotice
 }
 
 type noticeKey struct {
@@ -265,12 +274,16 @@ type contactLookupKey struct {
 	userID string
 }
 
-// prepare resolves contacts and email holds before opening the applying transaction.
+// prepare composes notices, resolves contacts, and checks email holds before
+// opening the applying transaction.
 func (in *Inbox) prepare(scope string) func(context.Context, []notify.Mutation) (context.Context, error) {
 	return func(ctx context.Context, batch []notify.Mutation) (context.Context, error) {
 		users := map[message.Scope][]string{}
 		seen := map[contactLookupKey]bool{}
-		ready := preparedDelivery{heldEmails: map[noticeKey]bool{}}
+		ready := preparedDelivery{
+			heldEmails: map[noticeKey]bool{},
+			composed:   make(map[noticeKey]composedNotice, len(batch)),
+		}
 		for _, m := range batch {
 			if m.Withdrawn {
 				continue
@@ -280,18 +293,20 @@ func (in *Inbox) prepare(scope string) func(context.Context, []notify.Mutation) 
 			if !ok {
 				continue
 			}
-			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence}, &rule)
+			key := noticeKey{m.Origin, m.Recipient, m.Sequence}
+			msg, smsBody, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence}, &rule)
+			ready.composed[key] = composedNotice{m: msg, smsBody: smsBody, rule: rule, live: live, err: err}
 			if err != nil || !live {
 				continue
 			}
 			if rule.Email && in.cfg.Outbox.ShouldHold(ctx, outbox.DeliveryMessage{
 				Scope: scope, Channel: outbox.ChannelEmail, Category: m.Kind, UserID: m.Recipient.ID, Origin: origin,
 			}) {
-				ready.heldEmails[noticeKey{m.Origin, m.Recipient, m.Sequence}] = true
+				ready.heldEmails[key] = true
 			}
 			cs := in.contactScope(origin)
-			if key := (contactLookupKey{scope: cs, userID: m.Recipient.ID}); !seen[key] {
-				seen[key] = true
+			if ck := (contactLookupKey{scope: cs, userID: m.Recipient.ID}); !seen[ck] {
+				seen[ck] = true
 				users[cs] = append(users[cs], m.Recipient.ID)
 			}
 		}
@@ -344,44 +359,64 @@ func (in *Inbox) lookupRecipients(ctx context.Context, users map[message.Scope][
 	return books, nil
 }
 
+type pendingSend struct {
+	itemID        string
+	m             message.Message
+	smsBody       string
+	rule          Rule
+	origin        notify.OriginScope
+	contactScope  message.Scope
+	marketing     bool
+	discordUserID string
+	key           noticeKey
+}
+
 // send is the store's Changed hook for scope: in the applying transaction it
-// queues eligible sends for shown notices using the contacts prepared outside
-// the transaction. It cancels queued and held sends for withdrawn notices.
+// queues eligible sends for shown notices using the pre-composed notices and
+// contacts prepared outside the transaction. It cancels queued and held sends
+// for withdrawn notices.
 func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Change) error {
 	return func(ctx context.Context, tx pgx.Tx, changes []postgres.Change) error {
 		scopedOutbox, err := in.cfg.Outbox.ForScope(scope)
 		if err != nil {
 			return err
 		}
-		type pending struct {
-			itemID        string
-			m             message.Message
-			smsBody       string
-			rule          Rule
-			origin        notify.OriginScope
-			contactScope  message.Scope
-			marketing     bool
-			discordUserID string
-			key           noticeKey
-		}
-		var sends []pending
+		ready, hasReady := ctx.Value(deliveryPreparationKey{}).(preparedDelivery)
+		var sends []pendingSend
+		var marketingUserIDs []string
 		for _, c := range changes {
 			n := c.Item
 			if c.Withdrawn {
-				sends = slices.DeleteFunc(sends, func(p pending) bool { return p.itemID == n.ID })
+				sends = slices.DeleteFunc(sends, func(p pendingSend) bool { return p.itemID == n.ID })
 				if err := scopedOutbox.CancelTx(ctx, tx, n.Recipient.ID, noticePrefix(n.ID)); err != nil {
 					return err
 				}
 				continue
 			}
 			origin := notify.OriginScope{System: n.Origin.System, Scope: n.Origin.Scope}
-			rule, ok := matchingDeliveryRule(in.rules[origin], n.Kind, n.Severity)
-			if !ok {
-				continue
-			}
-			m, smsBody, live, err := compose(n, &rule)
-			if err != nil {
-				return err
+			key := noticeKey{n.Origin, n.Recipient, n.ProducerSequence}
+			var (
+				m       message.Message
+				smsBody string
+				rule    Rule
+				live    bool
+			)
+			if cn, ok := ready.composed[key]; ok {
+				if cn.err != nil {
+					return cn.err
+				}
+				m, smsBody, rule, live = cn.m, cn.smsBody, cn.rule, cn.live
+				m.ID = noticePrefix(n.ID) + strconv.FormatInt(n.ProducerSequence, 10)
+			} else {
+				var matched bool
+				rule, matched = matchingDeliveryRule(in.rules[origin], n.Kind, n.Severity)
+				if !matched {
+					continue
+				}
+				m, smsBody, live, err = compose(n, &rule)
+				if err != nil {
+					return err
+				}
 			}
 			if !live {
 				continue
@@ -389,7 +424,10 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if rule.Marketing && in.cfg.Profiles == nil && !c.Marketing {
 				continue
 			}
-			sends = append(sends, pending{
+			if rule.Marketing && in.cfg.Profiles != nil {
+				marketingUserIDs = append(marketingUserIDs, m.To.UserID)
+			}
+			sends = append(sends, pendingSend{
 				itemID:        n.ID,
 				m:             m,
 				smsBody:       smsBody,
@@ -398,129 +436,175 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 				contactScope:  in.contactScope(origin),
 				marketing:     c.Marketing,
 				discordUserID: c.DiscordUserID,
-				key:           noticeKey{n.Origin, n.Recipient, n.ProducerSequence},
+				key:           key,
 			})
 		}
 		if len(sends) == 0 {
 			return nil
 		}
-		ready, ok := ctx.Value(deliveryPreparationKey{}).(preparedDelivery)
-		if !ok && (in.cfg.Contacts != nil || in.cfg.RecipientContacts != nil) {
+		if !hasReady && (in.cfg.Contacts != nil || in.cfg.RecipientContacts != nil) {
 			return errors.New("inbox: contacts were not prepared outside the transaction")
 		}
+		var profileMap map[string]profiles.Profile
+		if len(marketingUserIDs) > 0 {
+			profileMap, err = in.cfg.Profiles.GetManyTx(ctx, tx, scope, marketingUserIDs)
+			if err != nil {
+				return err
+			}
+		}
 		for _, p := range sends {
-			to := ready.contacts[p.contactScope][p.m.To.UserID]
-			fallbackLoc := in.fallbackLocale(p.origin, p.m.Brand)
-			resolvedLoc := in.resolveLocale(to.Language, p.m.Locale, fallbackLoc)
-			classification := outbox.ClassificationTransactional
-			emailAllowed, smsAllowed, discordAllowed := true, true, true
-			if p.rule.Marketing {
-				classification = outbox.ClassificationMarketing
-				emailAllowed, smsAllowed, discordAllowed = p.marketing, p.marketing, p.marketing
-				if in.cfg.Profiles != nil {
-					prof, perr := in.cfg.Profiles.GetTx(ctx, tx, scope, p.m.To.UserID)
-					if perr != nil && !errors.Is(perr, profiles.ErrNotFound) {
-						return perr
-					}
-					if perr == nil {
-						if prof.ErasedAt != nil {
-							emailAllowed, smsAllowed, discordAllowed = false, false, false
-						} else {
-							emailAllowed = prof.Consent.EmailMarketing || (prof.Consent.ConsentedAt == nil && prof.Consent.ConsentSource == "" && p.marketing)
-							smsAllowed = prof.Consent.SMSMarketing
-							discordAllowed = prof.Consent.DiscordDM
-						}
-					}
-				}
-			}
-			if p.rule.Email && emailAllowed && strings.TrimSpace(to.Email) != "" {
-				m := p.m
-				m.To.Email = strings.TrimSpace(to.Email)
-				m.To.Name = to.Name
-				m.From = in.emailFrom(p.origin, m.Brand)
-				m, err = in.render(ctx, outbox.ChannelEmail, resolvedLoc, fallbackLoc, to, m)
-				if err != nil {
-					return err
-				}
-				if in.cfg.Greeting != nil {
-					if name := strings.TrimSpace(to.Name); name != "" {
-						if g := strings.TrimSpace(in.cfg.Greeting(name, m.Locale)); g != "" {
-							if m.Body != "" {
-								m.Body = g + "\n\n" + m.Body
-							} else {
-								m.Body = g
-							}
-						}
-					}
-				}
-				if p.rule.Marketing {
-					m.Unsubscribe = in.unsubscribe.link(scope, m.To.UserID)
-				}
-				m = outbox.WithClassification(m, classification)
-				if err := scopedOutbox.QueueNoticeTx(ctx, tx, outbox.ChannelEmail, m, p.origin, ready.heldEmails[p.key]); err != nil {
-					return err
-				}
-			}
-			if p.rule.SMS && smsAllowed {
-				phone := strings.TrimSpace(to.Phone)
-				if to.PhoneVerified && outbox.ValidE164(phone) {
-					m := p.m
-					if p.smsBody != "" {
-						m.Body = p.smsBody
-						m.Fields = nil
-					}
-					m.To.Phone = phone
-					m.To.Name = to.Name
-					m.From = nil
-					m.ReplyTo = nil
-					m.Unsubscribe = ""
-					m, err = in.render(ctx, outbox.ChannelSMS, resolvedLoc, fallbackLoc, to, m)
-					if err != nil {
-						return err
-					}
-					m = outbox.WithClassification(m, classification)
-					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
-						if errors.Is(err, outbox.ErrSMSTooLong) || errors.Is(err, outbox.ErrInvalidPhone) {
-							in.log.WarnContext(ctx, "inbox: skipping invalid sms for recipient",
-								"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
-							continue
-						}
-						return err
-					}
-				}
-			}
-			if p.rule.DiscordDM && discordAllowed {
-				discordID := strings.TrimSpace(to.DiscordUserID)
-				if discordID == "" {
-					discordID = strings.TrimSpace(p.discordUserID)
-				}
-				if discordID != "" && outbox.ValidDiscordUserID(discordID) {
-					m := p.m
-					m.To.Email = ""
-					m.To.Phone = ""
-					m.To.Name = to.Name
-					m.From = nil
-					m.ReplyTo = nil
-					m.Unsubscribe = ""
-					m, err = in.render(ctx, outbox.ChannelDiscordDM, resolvedLoc, fallbackLoc, to, m)
-					if err != nil {
-						return err
-					}
-					m = outbox.WithDiscordUserID(m, discordID)
-					m = outbox.WithClassification(m, classification)
-					if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelDiscordDM, m); err != nil {
-						if errors.Is(err, outbox.ErrDiscordDMTooLong) || errors.Is(err, outbox.ErrInvalidDiscordUserID) {
-							in.log.WarnContext(ctx, "inbox: skipping invalid discord dm for recipient",
-								"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
-							continue
-						}
-						return err
-					}
-				}
+			if err := in.queueSendChannels(ctx, tx, scope, scopedOutbox, p, ready, profileMap); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
+}
+
+func (in *Inbox) queueSendChannels(
+	ctx context.Context,
+	tx pgx.Tx,
+	scope string,
+	scopedOutbox *outbox.Outbox,
+	p pendingSend,
+	ready preparedDelivery,
+	profileMap map[string]profiles.Profile,
+) error {
+	to := ready.contacts[p.contactScope][p.m.To.UserID]
+	fallbackLoc := in.fallbackLocale(p.origin, p.m.Brand)
+	resolvedLoc := in.resolveLocale(to.Language, p.m.Locale, fallbackLoc)
+	classification, emailAllowed, smsAllowed, discordAllowed := resolveChannelEligibility(p, in.cfg.Profiles != nil, profileMap)
+
+	if p.rule.Email && emailAllowed {
+		if err := in.queueEmailChannel(ctx, tx, scope, scopedOutbox, p, to, resolvedLoc, fallbackLoc, classification, ready.heldEmails[p.key]); err != nil {
+			return err
+		}
+	}
+	if p.rule.SMS && smsAllowed {
+		if err := in.queueSMSChannel(ctx, tx, scope, scopedOutbox, p, to, resolvedLoc, fallbackLoc, classification); err != nil {
+			return err
+		}
+	}
+	if p.rule.DiscordDM && discordAllowed {
+		if err := in.queueDiscordChannel(ctx, tx, scope, scopedOutbox, p, to, resolvedLoc, fallbackLoc, classification); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveChannelEligibility(p pendingSend, hasProfiles bool, profileMap map[string]profiles.Profile) (classification string, emailAllowed, smsAllowed, discordAllowed bool) {
+	if !p.rule.Marketing {
+		return outbox.ClassificationTransactional, true, true, true
+	}
+	classification = outbox.ClassificationMarketing
+	emailAllowed, smsAllowed, discordAllowed = p.marketing, p.marketing, p.marketing
+	if !hasProfiles {
+		return classification, emailAllowed, smsAllowed, discordAllowed
+	}
+	prof, ok := profileMap[p.m.To.UserID]
+	if !ok {
+		return classification, emailAllowed, smsAllowed, discordAllowed
+	}
+	if prof.ErasedAt != nil {
+		return classification, false, false, false
+	}
+	emailAllowed = prof.Consent.EmailMarketing || (prof.Consent.ConsentedAt == nil && prof.Consent.ConsentSource == "" && p.marketing)
+	return classification, emailAllowed, prof.Consent.SMSMarketing, prof.Consent.DiscordDM
+}
+
+func (in *Inbox) queueEmailChannel(ctx context.Context, tx pgx.Tx, scope string, scopedOutbox *outbox.Outbox, p pendingSend, to Recipient, resolvedLoc, fallbackLoc, classification string, held bool) error {
+	addr := strings.TrimSpace(to.Email)
+	if addr == "" {
+		return nil
+	}
+	m := p.m
+	m.To.Email = addr
+	m.To.Name = to.Name
+	m.From = in.emailFrom(p.origin, m.Brand)
+	var err error
+	if m, err = in.render(ctx, outbox.ChannelEmail, resolvedLoc, fallbackLoc, to, m); err != nil {
+		return err
+	}
+	if in.cfg.Greeting != nil {
+		if name := strings.TrimSpace(to.Name); name != "" {
+			if g := strings.TrimSpace(in.cfg.Greeting(name, m.Locale)); g != "" {
+				if m.Body != "" {
+					m.Body = g + "\n\n" + m.Body
+				} else {
+					m.Body = g
+				}
+			}
+		}
+	}
+	if p.rule.Marketing {
+		m.Unsubscribe = in.unsubscribe.link(scope, m.To.UserID)
+	}
+	m = outbox.WithClassification(m, classification)
+	return scopedOutbox.QueueNoticeTx(ctx, tx, outbox.ChannelEmail, m, p.origin, held)
+}
+
+func (in *Inbox) queueSMSChannel(ctx context.Context, tx pgx.Tx, scope string, scopedOutbox *outbox.Outbox, p pendingSend, to Recipient, resolvedLoc, fallbackLoc, classification string) error {
+	phone := strings.TrimSpace(to.Phone)
+	if !to.PhoneVerified || !outbox.ValidE164(phone) {
+		return nil
+	}
+	m := p.m
+	if p.smsBody != "" {
+		m.Body = p.smsBody
+		m.Fields = nil
+	}
+	m.To.Phone = phone
+	m.To.Name = to.Name
+	m.From = nil
+	m.ReplyTo = nil
+	m.Unsubscribe = ""
+	var err error
+	if m, err = in.render(ctx, outbox.ChannelSMS, resolvedLoc, fallbackLoc, to, m); err != nil {
+		return err
+	}
+	m = outbox.WithClassification(m, classification)
+	if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelSMS, m); err != nil {
+		if errors.Is(err, outbox.ErrSMSTooLong) || errors.Is(err, outbox.ErrInvalidPhone) {
+			in.log.WarnContext(ctx, "inbox: skipping invalid sms for recipient",
+				"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (in *Inbox) queueDiscordChannel(ctx context.Context, tx pgx.Tx, scope string, scopedOutbox *outbox.Outbox, p pendingSend, to Recipient, resolvedLoc, fallbackLoc, classification string) error {
+	discordID := strings.TrimSpace(to.DiscordUserID)
+	if discordID == "" {
+		discordID = strings.TrimSpace(p.discordUserID)
+	}
+	if discordID == "" || !outbox.ValidDiscordUserID(discordID) {
+		return nil
+	}
+	m := p.m
+	m.To.Email = ""
+	m.To.Phone = ""
+	m.To.Name = to.Name
+	m.From = nil
+	m.ReplyTo = nil
+	m.Unsubscribe = ""
+	var err error
+	if m, err = in.render(ctx, outbox.ChannelDiscordDM, resolvedLoc, fallbackLoc, to, m); err != nil {
+		return err
+	}
+	m = outbox.WithDiscordUserID(m, discordID)
+	m = outbox.WithClassification(m, classification)
+	if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelDiscordDM, m); err != nil {
+		if errors.Is(err, outbox.ErrDiscordDMTooLong) || errors.Is(err, outbox.ErrInvalidDiscordUserID) {
+			in.log.WarnContext(ctx, "inbox: skipping invalid discord dm for recipient",
+				"scope", scope, "category", m.Category, "locale", m.Locale, "error", err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // compose is the message a shown notice is sent as: its kind the category,
