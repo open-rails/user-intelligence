@@ -21,9 +21,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/helpers/message"
-	"github.com/open-rails/helpers/notify"
+	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
+	"github.com/open-rails/user-intelligence/notify"
 )
 
 // Channels a row is sent on.
@@ -47,6 +48,16 @@ const (
 // ErrDeliveryHeld is returned when a sensitive message cannot be sent because
 // the scope's effective delivery mode is DeliveryModeHold.
 var ErrDeliveryHeld = errors.New("outbox: delivery held")
+
+// DeliveryMessage identifies a send without exposing its address or content.
+// An inbox notice has no outbox message ID when its hold is first evaluated.
+type DeliveryMessage struct {
+	Scope, Channel, ID, Category, UserID string
+	Origin                               notify.OriginScope
+}
+
+// MessageHold reports whether an individual message must wait for release.
+type MessageHold func(context.Context, DeliveryMessage) bool
 
 // Config is the host's outbox.
 type Config struct {
@@ -106,7 +117,7 @@ type Config struct {
 	// their inbox: inbox.Inbox.Publisher on this database, so the notice
 	// commits with the queued send. The notice's kind is the category and
 	// its data the content.
-	Notices notify.Publisher
+	Notices hnotify.Publisher
 	// MaxAttempts bounds a queued send's tries; 0 is 10. A refusal ends it
 	// at once.
 	MaxAttempts int
@@ -147,6 +158,9 @@ type Config struct {
 	// DeliveryModeOf optionally resolves the delivery posture per scope. When
 	// non-nil and returning a non-empty mode, it overrides DeliveryMode.
 	DeliveryModeOf func(ctx context.Context, scope string) (DeliveryMode, error)
+	// HoldMessage can hold individual inbox sends at admission and outbox rows at claim.
+	// If the condition still holds after release, the worker holds the row again.
+	HoldMessage MessageHold
 	// TransactionalRateCap optionally limits transactional deliveries per
 	// recipient per channel over a rolling window. When exceeded, the worker
 	// snoozes due_at past the window instead of failing or dropping.
@@ -339,15 +353,16 @@ func (o *Outbox) ForScope(scope string) (*Outbox, error) {
 // content is what a queued row keeps of its message, and an inbox notice's
 // data.
 type content struct {
-	Title   string           `json:"title"`
-	Body    string           `json:"body,omitempty"`
-	Fields  []message.Field  `json:"fields,omitempty"`
-	Link    *message.Link    `json:"link,omitempty"`
-	Locale  string           `json:"locale,omitempty"`
-	From    *message.Address `json:"from,omitempty"`
-	ReplyTo *message.Address `json:"reply_to,omitempty"`
-	Brand   string           `json:"brand,omitempty"`
-	ToName  string           `json:"to_name,omitempty"`
+	Title   string             `json:"title"`
+	Body    string             `json:"body,omitempty"`
+	Fields  []message.Field    `json:"fields,omitempty"`
+	Link    *message.Link      `json:"link,omitempty"`
+	Locale  string             `json:"locale,omitempty"`
+	From    *message.Address   `json:"from,omitempty"`
+	ReplyTo *message.Address   `json:"reply_to,omitempty"`
+	Brand   string             `json:"brand,omitempty"`
+	ToName  string             `json:"to_name,omitempty"`
+	Origin  notify.OriginScope `json:"origin,omitzero"`
 	// Unsubscribe is a marketing message's one-click unsubscribe.
 	Unsubscribe string `json:"unsubscribe,omitempty"`
 }
@@ -511,16 +526,21 @@ func (o *Outbox) effectiveDeliveryMode(ctx context.Context, scope string) (Deliv
 	return o.cfg.DeliveryMode, nil
 }
 
+// ShouldHold evaluates the per-message policy before an inbox opens its transaction.
+func (o *Outbox) ShouldHold(ctx context.Context, m DeliveryMessage) bool {
+	return o.cfg.HoldMessage != nil && o.cfg.HoldMessage(ctx, m)
+}
+
 func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string) error {
 	o := c.o
 	var held bool
 	err := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		id, data, rowHeld, err := o.insert(ctx, tx, c.name, m, addr, cls)
+		id, data, rowHeld, err := o.insert(ctx, tx, c.name, m, addr, cls, notify.OriginScope{}, false)
 		held = rowHeld
 		if id == "" || err != nil || o.cfg.Notices == nil {
 			return err
 		}
-		user, err := notify.CanonicalID(m.To.UserID)
+		user, err := hnotify.CanonicalID(m.To.UserID)
 		if err != nil {
 			return nil // not an inbox user
 		}
@@ -529,7 +549,7 @@ func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string
 			key = id
 		}
 		now := o.cfg.Now().UTC()
-		return o.cfg.Notices.Publish(ctx, []notify.Publication{{RecipientID: user, ID: "message:" + key,
+		return o.cfg.Notices.Publish(ctx, []hnotify.Publication{{RecipientID: user, ID: "message:" + key,
 			Sequence: now.UnixMicro(), Kind: m.Category, Data: data, CreatedAt: now}}, tx)
 	})
 	if err != nil {
@@ -547,6 +567,13 @@ func (c *channel) queue(ctx context.Context, m message.Message, addr, cls string
 // publishes m as a notice. A message without the channel's address is
 // message.ErrNoAddress; a sensitive one, which is never queued, is refused.
 func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message) error {
+	return o.QueueNoticeTx(ctx, tx, channel, m, notify.OriginScope{}, false)
+}
+
+// QueueNoticeTx queues an inbox-generated send and preserves the producer
+// origin for HoldMessage, including when a different worker claims the send.
+// Pass the result of ShouldHold evaluated before opening the transaction.
+func (o *Outbox) QueueNoticeTx(ctx context.Context, tx pgx.Tx, channel string, m message.Message, origin notify.OriginScope, hold bool) error {
 	switch {
 	case o.cfg.Scope == "":
 		return errors.New("outbox: a scope is required")
@@ -563,7 +590,7 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 	if err != nil {
 		return err
 	}
-	_, _, held, err := o.insert(ctx, tx, channel, m, addr, cls)
+	_, _, held, err := o.insert(ctx, tx, channel, m, addr, cls, origin, hold)
 	if err != nil {
 		return fmt.Errorf("outbox: queue %s: %w", m.Category, err)
 	}
@@ -576,14 +603,14 @@ func (o *Outbox) QueueTx(ctx context.Context, tx pgx.Tx, channel string, m messa
 // insert queues or holds an addressed message on channel and returns its row's
 // ID, content, and whether it was held; an empty ID means it was already
 // persisted under its message ID.
-func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message, addr, cls string) (string, []byte, bool, error) {
+func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m message.Message, addr, cls string, origin notify.OriginScope, hold bool) (string, []byte, bool, error) {
 	mode, err := o.effectiveDeliveryMode(ctx, o.cfg.Scope)
 	if err != nil {
 		return "", nil, false, err
 	}
-	held := mode == DeliveryModeHold
+	held := mode == DeliveryModeHold || hold
 	data, err := json.Marshal(content{Title: m.Title, Body: m.Body, Fields: stripInternalFields(m.Fields), Link: m.Link, Locale: m.Locale, From: m.From,
-		ReplyTo: m.ReplyTo, Brand: m.Brand, ToName: m.To.Name, Unsubscribe: m.Unsubscribe})
+		ReplyTo: m.ReplyTo, Brand: m.Brand, ToName: m.To.Name, Origin: origin, Unsubscribe: m.Unsubscribe})
 	if err != nil {
 		return "", nil, held, err
 	}

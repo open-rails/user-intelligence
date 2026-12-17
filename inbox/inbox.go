@@ -428,7 +428,7 @@ func (in *Inbox) Store(scope string) (*postgres.Store, error) {
 	cfg := postgres.Config{Schema: in.cfg.Schema, Scope: scope, ReadPool: in.cfg.ReadPool, AppID: in.cfg.AppID, Directory: in.cfg.Directory, QuietUpdates: in.cfg.QuietUpdates}
 	if in.cfg.Outbox != nil {
 		if len(in.rules) > 0 {
-			cfg.Prepare = in.prepare()
+			cfg.Prepare = in.prepare(scope)
 			cfg.AlertOnSeverity = func(origin notify.OriginScope, kind, severity string) bool {
 				rule, ok := matchingDeliveryRule(in.rules[origin], kind, severity)
 				return ok && rule.Severity != ""
