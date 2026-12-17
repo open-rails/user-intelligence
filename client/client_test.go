@@ -39,7 +39,7 @@ type wireStore struct {
 	erased    map[string]bool
 	behavior  []behavior.Event
 	behLinks  map[string]string
-	catalog   map[string]catalog.Item
+	catalog   *catalog.MemoryStore
 	feedback  []feedback.Answer
 	questions map[string]polls.Question
 	votes     map[string]map[string][]string
@@ -50,7 +50,7 @@ func newWireStore() *wireStore {
 		profiles:  map[string]profiles.Profile{},
 		erased:    map[string]bool{},
 		behLinks:  map[string]string{},
-		catalog:   map[string]catalog.Item{},
+		catalog:   catalog.NewMemoryStore(),
 		questions: map[string]polls.Question{},
 		votes:     map[string]map[string][]string{},
 	}
@@ -474,59 +474,29 @@ func (w *wireStore) EventUsage(_ context.Context, scope string, opts behavior.Ev
 
 type wireCatalog struct{ w *wireStore }
 
-func (c wireCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	c.w.mu.Lock()
-	defer c.w.mu.Unlock()
-	for _, it := range items {
-		v, err := catalog.ValidateItem(it)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		c.w.catalog[scope+"|"+v.System+"|"+v.Type+"|"+v.ID] = v
-	}
-	return nil
+func (c wireCatalog) Upsert(ctx context.Context, scope string, items ...catalog.Item) error {
+	return c.w.catalog.Upsert(ctx, scope, items...)
 }
-
-func (c wireCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	c.w.mu.Lock()
-	defer c.w.mu.Unlock()
-	for _, r := range refs {
-		delete(c.w.catalog, scope+"|"+r.System+"|"+r.Type+"|"+r.ID)
-	}
-	return nil
+func (c wireCatalog) Delete(ctx context.Context, scope string, refs ...catalog.DeleteRef) error {
+	return c.w.catalog.Delete(ctx, scope, refs...)
 }
-
-func (c wireCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	c.w.mu.Lock()
-	defer c.w.mu.Unlock()
-	it, ok := c.w.catalog[scope+"|"+system+"|"+itemType+"|"+id]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
+func (c wireCatalog) Get(ctx context.Context, scope, system, itemType, id string) (catalog.Item, error) {
+	return c.w.catalog.Get(ctx, scope, system, itemType, id)
 }
-
-func (c wireCatalog) List(_ context.Context, scope string, f catalog.ListFilter) (catalog.ItemPage, error) {
-	c.w.mu.Lock()
-	defer c.w.mu.Unlock()
-	out := []catalog.Item{}
-	for _, it := range c.w.catalog {
-		if it.Scope != scope {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		out = append(out, it)
-	}
-	return catalog.ItemPage{Items: out}, nil
+func (c wireCatalog) List(ctx context.Context, scope string, f catalog.ListFilter) (catalog.ItemPage, error) {
+	return c.w.catalog.List(ctx, scope, f)
+}
+func (c wireCatalog) ListByIDs(ctx context.Context, scope string, ids []string, f catalog.ListFilter) ([]catalog.Item, error) {
+	return c.w.catalog.ListByIDs(ctx, scope, ids, f)
+}
+func (c wireCatalog) ListKinds(ctx context.Context, scope, system string) ([]string, error) {
+	return c.w.catalog.ListKinds(ctx, scope, system)
+}
+func (c wireCatalog) Browse(ctx context.Context, scope string, q catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	return c.w.catalog.Browse(ctx, scope, q)
+}
+func (c wireCatalog) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return c.w.catalog.CountAndFacets(ctx, scope, q)
 }
 
 type wireFeedback struct{ w *wireStore }

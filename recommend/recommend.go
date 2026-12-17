@@ -1,7 +1,7 @@
 // Package recommend defines User Intelligence's pluggable intelligence read
 // contracts — popularity rankings, personalized recommendations, and search —
-// plus a deterministic baseline implementation over catalog and behavior
-// storage. It is pure Go with zero database driver dependencies.
+// plus a unified discovery orchestrator and deterministic baseline over catalog
+// and behavior storage. It is pure Go with zero database driver dependencies.
 package recommend
 
 import (
@@ -56,6 +56,9 @@ var (
 	ErrInvalid = errors.New("recommend: invalid input")
 	// ErrNotFound indicates a referenced seed item does not exist in the catalog.
 	ErrNotFound = errors.New("recommend: item not found")
+	// ErrSignalUnavailable indicates a SignalProvider backend is offline or cold
+	// and the Orchestrator should delegate to its configured fallback Engine.
+	ErrSignalUnavailable = errors.New("recommend: signal provider unavailable")
 )
 
 // FacetCount is one facet value bucket returned in FacetCounts.
@@ -70,6 +73,27 @@ type RankedItem struct {
 	Score  float64        `json:"score"`
 	Reason string         `json:"reason,omitempty"`
 	Card   map[string]any `json:"card,omitempty"`
+}
+
+// BaseQuery holds the shared actor, facet, exclusion, and pagination fields
+// common to RankingsQuery, RecommendQuery, SearchQuery, and SimilarQuery.
+type BaseQuery struct {
+	UserID             string          `json:"user_id,omitempty"`
+	AnonymousID        string          `json:"anonymous_id,omitempty"`
+	System             string          `json:"system,omitempty"`
+	Type               string          `json:"type,omitempty"`
+	Tags               []string        `json:"tags,omitempty"`
+	Creators           []string        `json:"creators,omitempty"`
+	Language           string          `json:"language,omitempty"`
+	AllowedAccessTiers []string        `json:"allowed_access_tiers,omitempty"`
+	Country            string          `json:"country,omitempty"`
+	ExcludeIDs         []string        `json:"exclude_ids,omitempty"`
+	ExcludeSeen        bool            `json:"exclude_seen,omitempty"`
+	ExcludeHidden      bool            `json:"exclude_hidden,omitempty"`
+	Filter             *catalog.Filter `json:"filter,omitempty"`
+	Limit              int             `json:"limit,omitempty"`
+	Offset             int             `json:"offset,omitempty"`
+	FacetsRequested    []string        `json:"facets_requested,omitempty"`
 }
 
 // RankingsQuery requests popular/trending active catalog items within Window,
@@ -97,6 +121,25 @@ type RankingsQuery struct {
 	FacetsRequested    []string        `json:"facets_requested,omitempty"`
 }
 
+// Base extracts the shared BaseQuery projection from RankingsQuery.
+func (q RankingsQuery) Base() BaseQuery {
+	return BaseQuery{
+		UserID: q.UserID, AnonymousID: q.AnonymousID, System: q.System, Type: q.Type,
+		Tags: q.Tags, Creators: q.Creators, Language: q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers, Country: q.Country,
+		ExcludeIDs: q.ExcludeIDs, ExcludeSeen: q.ExcludeSeen, ExcludeHidden: q.ExcludeHidden,
+		Filter: q.Filter, Limit: q.Limit, Offset: q.Offset, FacetsRequested: q.FacetsRequested,
+	}
+}
+
+func (q *RankingsQuery) setBase(b BaseQuery) {
+	q.UserID, q.AnonymousID, q.System, q.Type = b.UserID, b.AnonymousID, b.System, b.Type
+	q.Tags, q.Creators, q.Language = b.Tags, b.Creators, b.Language
+	q.AllowedAccessTiers, q.Country = b.AllowedAccessTiers, b.Country
+	q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden = b.ExcludeIDs, b.ExcludeSeen, b.ExcludeHidden
+	q.Filter, q.Limit, q.Offset, q.FacetsRequested = b.Filter, b.Limit, b.Offset, b.FacetsRequested
+}
+
 // RecommendQuery requests personalized active catalog items for UserID or
 // AnonymousID, falling back cleanly to popularity on cold start.
 type RecommendQuery struct {
@@ -116,6 +159,25 @@ type RecommendQuery struct {
 	Limit              int             `json:"limit,omitempty"`
 	Offset             int             `json:"offset,omitempty"`
 	FacetsRequested    []string        `json:"facets_requested,omitempty"`
+}
+
+// Base extracts the shared BaseQuery projection from RecommendQuery.
+func (q RecommendQuery) Base() BaseQuery {
+	return BaseQuery{
+		UserID: q.UserID, AnonymousID: q.AnonymousID, System: q.System, Type: q.Type,
+		Tags: q.Tags, Creators: q.Creators, Language: q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers, Country: q.Country,
+		ExcludeIDs: q.ExcludeIDs, ExcludeSeen: q.ExcludeSeen, ExcludeHidden: q.ExcludeHidden,
+		Filter: q.Filter, Limit: q.Limit, Offset: q.Offset, FacetsRequested: q.FacetsRequested,
+	}
+}
+
+func (q *RecommendQuery) setBase(b BaseQuery) {
+	q.UserID, q.AnonymousID, q.System, q.Type = b.UserID, b.AnonymousID, b.System, b.Type
+	q.Tags, q.Creators, q.Language = b.Tags, b.Creators, b.Language
+	q.AllowedAccessTiers, q.Country = b.AllowedAccessTiers, b.Country
+	q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden = b.ExcludeIDs, b.ExcludeSeen, b.ExcludeHidden
+	q.Filter, q.Limit, q.Offset, q.FacetsRequested = b.Filter, b.Limit, b.Offset, b.FacetsRequested
 }
 
 // SearchQuery requests keyword/semantic search or empty-query filtered browse
@@ -144,6 +206,25 @@ type SearchQuery struct {
 	FacetsRequested    []string        `json:"facets_requested,omitempty"`
 }
 
+// Base extracts the shared BaseQuery projection from SearchQuery.
+func (q SearchQuery) Base() BaseQuery {
+	return BaseQuery{
+		UserID: q.UserID, AnonymousID: q.AnonymousID, System: q.System, Type: q.Type,
+		Tags: q.Tags, Creators: q.Creators, Language: q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers, Country: q.Country,
+		ExcludeIDs: q.ExcludeIDs, ExcludeSeen: q.ExcludeSeen, ExcludeHidden: q.ExcludeHidden,
+		Filter: q.Filter, Limit: q.Limit, Offset: q.Offset, FacetsRequested: q.FacetsRequested,
+	}
+}
+
+func (q *SearchQuery) setBase(b BaseQuery) {
+	q.UserID, q.AnonymousID, q.System, q.Type = b.UserID, b.AnonymousID, b.System, b.Type
+	q.Tags, q.Creators, q.Language = b.Tags, b.Creators, b.Language
+	q.AllowedAccessTiers, q.Country = b.AllowedAccessTiers, b.Country
+	q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden = b.ExcludeIDs, b.ExcludeSeen, b.ExcludeHidden
+	q.Filter, q.Limit, q.Offset, q.FacetsRequested = b.Filter, b.Limit, b.Offset, b.FacetsRequested
+}
+
 // SimilarQuery requests active catalog items similar to the seed item
 // identified by (System, Type, ID).
 type SimilarQuery struct {
@@ -166,8 +247,28 @@ type SimilarQuery struct {
 	FacetsRequested    []string        `json:"facets_requested,omitempty"`
 }
 
-// RankingsResult is the ranked response from Ranker.Rankings.
-type RankingsResult struct {
+// Base extracts the shared BaseQuery projection from SimilarQuery.
+func (q SimilarQuery) Base() BaseQuery {
+	return BaseQuery{
+		UserID: q.UserID, AnonymousID: q.AnonymousID, System: q.System, Type: q.Type,
+		Tags: q.Tags, Creators: q.Creators, Language: q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers, Country: q.Country,
+		ExcludeIDs: q.ExcludeIDs, ExcludeSeen: q.ExcludeSeen, ExcludeHidden: q.ExcludeHidden,
+		Filter: q.Filter, Limit: q.Limit, Offset: q.Offset, FacetsRequested: q.FacetsRequested,
+	}
+}
+
+func (q *SimilarQuery) setBase(b BaseQuery) {
+	q.UserID, q.AnonymousID, q.System, q.Type = b.UserID, b.AnonymousID, b.System, b.Type
+	q.Tags, q.Creators, q.Language = b.Tags, b.Creators, b.Language
+	q.AllowedAccessTiers, q.Country = b.AllowedAccessTiers, b.Country
+	q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden = b.ExcludeIDs, b.ExcludeSeen, b.ExcludeHidden
+	q.Filter, q.Limit, q.Offset, q.FacetsRequested = b.Filter, b.Limit, b.Offset, b.FacetsRequested
+}
+
+// Result is the unified ranked response envelope returned by all discovery
+// endpoints (Rankings, Recommend, Search, Similar).
+type Result struct {
 	RequestID   string                  `json:"request_id,omitempty"`
 	Items       []RankedItem            `json:"items"`
 	Total       int                     `json:"total"`
@@ -177,38 +278,13 @@ type RankingsResult struct {
 	GeneratedAt time.Time               `json:"generated_at"`
 }
 
-// RecommendResult is the personalized response from Recommender.Recommend.
-type RecommendResult struct {
-	RequestID   string                  `json:"request_id,omitempty"`
-	Items       []RankedItem            `json:"items"`
-	Total       int                     `json:"total"`
-	HasMore     bool                    `json:"has_more"`
-	FacetCounts map[string][]FacetCount `json:"facet_counts,omitempty"`
-	Model       string                  `json:"model"`
-	GeneratedAt time.Time               `json:"generated_at"`
-}
-
-// SearchResult is the search/browse response from Searcher.Search.
-type SearchResult struct {
-	RequestID   string                  `json:"request_id,omitempty"`
-	Items       []RankedItem            `json:"items"`
-	Total       int                     `json:"total"`
-	HasMore     bool                    `json:"has_more"`
-	FacetCounts map[string][]FacetCount `json:"facet_counts,omitempty"`
-	Model       string                  `json:"model"`
-	GeneratedAt time.Time               `json:"generated_at"`
-}
-
-// SimilarResult is the item-to-item similarity response from SimilarFinder.Similar.
-type SimilarResult struct {
-	RequestID   string                  `json:"request_id,omitempty"`
-	Items       []RankedItem            `json:"items"`
-	Total       int                     `json:"total"`
-	HasMore     bool                    `json:"has_more"`
-	FacetCounts map[string][]FacetCount `json:"facet_counts,omitempty"`
-	Model       string                  `json:"model"`
-	GeneratedAt time.Time               `json:"generated_at"`
-}
+// Type aliases preserve full source and JSON compatibility for endpoint result types.
+type (
+	RankingsResult  = Result
+	RecommendResult = Result
+	SearchResult    = Result
+	SimilarResult   = Result
+)
 
 // Ranker serves popularity rankings for a tenant scope.
 type Ranker interface {
@@ -241,16 +317,39 @@ type Engine interface {
 	SimilarFinder
 }
 
-type facetFilters struct {
-	system             string
-	itemType           string
-	language           string
-	tags               []string
-	creators           []string
-	allowedAccessTiers []string
-	country            string
-	excludeIDs         []string
-	filter             *catalog.Filter
+func (b BaseQuery) listFilter(activeOnly bool, limit int) catalog.ListFilter {
+	return catalog.ListFilter{
+		System:             b.System,
+		Type:               b.Type,
+		Tags:               b.Tags,
+		Creators:           b.Creators,
+		Language:           b.Language,
+		AllowedAccessTiers: b.AllowedAccessTiers,
+		Country:            b.Country,
+		Filter:             b.Filter,
+		ActiveOnly:         activeOnly,
+		Limit:              limit,
+	}
+}
+
+func (b BaseQuery) browseQuery(excludeIDs []string, sortMode, randomSeed string, limit, offset int, facets []string, noCount bool) catalog.BrowseQuery {
+	return catalog.BrowseQuery{
+		System:             b.System,
+		Type:               b.Type,
+		Tags:               b.Tags,
+		Creators:           b.Creators,
+		Language:           b.Language,
+		AllowedAccessTiers: b.AllowedAccessTiers,
+		Country:            b.Country,
+		ExcludeIDs:         excludeIDs,
+		Filter:             b.Filter,
+		Sort:               sortMode,
+		RandomSeed:         randomSeed,
+		Limit:              limit,
+		Offset:             offset,
+		FacetsRequested:    facets,
+		NoCount:            noCount,
+	}
 }
 
 func normalizeLowerList(field string, values []string, maxCount, maxBytes int) ([]string, error) {
@@ -308,46 +407,6 @@ func normalizeExcludeIDs(ids []string) ([]string, error) {
 	return clean, nil
 }
 
-func normalizeFacets(in facetFilters) (facetFilters, error) {
-	var out facetFilters
-	out.system = strings.TrimSpace(in.system)
-	if out.system != "" && !catalog.ValidKey(out.system) {
-		return facetFilters{}, fmt.Errorf("%w: invalid system %q", ErrInvalid, out.system)
-	}
-	out.itemType = strings.TrimSpace(in.itemType)
-	if out.itemType != "" && !catalog.ValidKey(out.itemType) {
-		return facetFilters{}, fmt.Errorf("%w: invalid type %q", ErrInvalid, out.itemType)
-	}
-	out.language = strings.ToLower(strings.TrimSpace(in.language))
-	if len(out.language) > catalog.MaxLanguageBytes || !utf8.ValidString(out.language) || strings.ContainsRune(out.language, 0) {
-		return facetFilters{}, fmt.Errorf("%w: invalid language", ErrInvalid)
-	}
-	var err error
-	if out.tags, err = normalizeLowerList("tags", in.tags, catalog.MaxTags, catalog.MaxTagBytes); err != nil {
-		return facetFilters{}, err
-	}
-	if out.creators, err = normalizeLowerList("creators", in.creators, catalog.MaxCreators, catalog.MaxCreatorBytes); err != nil {
-		return facetFilters{}, err
-	}
-	if out.allowedAccessTiers, err = normalizeLowerList("allowed_access_tiers", in.allowedAccessTiers, catalog.MaxAccessTiers, catalog.MaxAccessTierBytes); err != nil {
-		return facetFilters{}, err
-	}
-	if out.country, err = catalog.NormalizeCountry(in.country); err != nil {
-		return facetFilters{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	if out.excludeIDs, err = normalizeExcludeIDs(in.excludeIDs); err != nil {
-		return facetFilters{}, err
-	}
-	if in.filter != nil {
-		norm, ferr := in.filter.Normalize()
-		if ferr != nil {
-			return facetFilters{}, fmt.Errorf("%w: %v", ErrInvalid, ferr)
-		}
-		out.filter = norm
-	}
-	return out, nil
-}
-
 func validateActor(userID, anonymousID string) (string, string, error) {
 	if u := strings.TrimSpace(userID); u != "" {
 		uid, err := behavior.ValidateUserID(u)
@@ -370,6 +429,63 @@ func validateActor(userID, anonymousID string) (string, string, error) {
 	return userID, anonymousID, nil
 }
 
+// Validate validates and normalizes all shared BaseQuery fields, applying
+// defaultLimit when Limit == 0 and enforcing Limit <= maxLimit.
+func (b BaseQuery) Validate(defaultLimit, maxLimit int) (BaseQuery, error) {
+	out := b
+	out.System = strings.TrimSpace(b.System)
+	if out.System != "" && !catalog.ValidKey(out.System) {
+		return BaseQuery{}, fmt.Errorf("%w: invalid system %q", ErrInvalid, out.System)
+	}
+	out.Type = strings.TrimSpace(b.Type)
+	if out.Type != "" && !catalog.ValidKey(out.Type) {
+		return BaseQuery{}, fmt.Errorf("%w: invalid type %q", ErrInvalid, out.Type)
+	}
+	out.Language = strings.ToLower(strings.TrimSpace(b.Language))
+	if len(out.Language) > catalog.MaxLanguageBytes || !utf8.ValidString(out.Language) || strings.ContainsRune(out.Language, 0) {
+		return BaseQuery{}, fmt.Errorf("%w: invalid language", ErrInvalid)
+	}
+	var err error
+	if out.Tags, err = normalizeLowerList("tags", b.Tags, catalog.MaxTags, catalog.MaxTagBytes); err != nil {
+		return BaseQuery{}, err
+	}
+	if out.Creators, err = normalizeLowerList("creators", b.Creators, catalog.MaxCreators, catalog.MaxCreatorBytes); err != nil {
+		return BaseQuery{}, err
+	}
+	if out.AllowedAccessTiers, err = normalizeLowerList("allowed_access_tiers", b.AllowedAccessTiers, catalog.MaxAccessTiers, catalog.MaxAccessTierBytes); err != nil {
+		return BaseQuery{}, err
+	}
+	if out.Country, err = catalog.NormalizeCountry(b.Country); err != nil {
+		return BaseQuery{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if out.ExcludeIDs, err = normalizeExcludeIDs(b.ExcludeIDs); err != nil {
+		return BaseQuery{}, err
+	}
+	if b.Filter != nil {
+		norm, ferr := b.Filter.Normalize()
+		if ferr != nil {
+			return BaseQuery{}, fmt.Errorf("%w: %v", ErrInvalid, ferr)
+		}
+		out.Filter = norm
+	}
+	if out.UserID, out.AnonymousID, err = validateActor(b.UserID, b.AnonymousID); err != nil {
+		return BaseQuery{}, err
+	}
+	if out.Limit < 0 || out.Limit > maxLimit {
+		return BaseQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, maxLimit)
+	}
+	if out.Limit == 0 {
+		out.Limit = defaultLimit
+	}
+	if out.Offset < 0 || out.Offset > MaxOffset {
+		return BaseQuery{}, fmt.Errorf("%w: offset must be 0-%d", ErrInvalid, MaxOffset)
+	}
+	if out.FacetsRequested, err = catalog.ValidateFacetsRequested(b.FacetsRequested); err != nil {
+		return BaseQuery{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return out, nil
+}
+
 // ParseNumericSort parses a generic "numeric:<key>:<asc|desc>" sort string.
 func ParseNumericSort(sortMode string) (key string, desc bool, ok bool) {
 	if !strings.HasPrefix(sortMode, "numeric:") {
@@ -389,39 +505,13 @@ func ParseNumericSort(sortMode string) (key string, desc bool, ok bool) {
 	}
 }
 
-func validateOffsetAndFacets(offset int, facets []string) (int, []string, error) {
-	if offset < 0 || offset > MaxOffset {
-		return 0, nil, fmt.Errorf("%w: offset must be 0-%d", ErrInvalid, MaxOffset)
-	}
-	normFacets, err := catalog.ValidateFacetsRequested(facets)
-	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	return offset, normFacets, nil
-}
-
 // ValidateRankingsQuery validates and applies defaults/caps to a RankingsQuery.
 func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
-	f, err := normalizeFacets(facetFilters{
-		system:             q.System,
-		itemType:           q.Type,
-		language:           q.Language,
-		tags:               q.Tags,
-		creators:           q.Creators,
-		allowedAccessTiers: q.AllowedAccessTiers,
-		country:            q.Country,
-		excludeIDs:         q.ExcludeIDs,
-		filter:             q.Filter,
-	})
+	b, err := q.Base().Validate(DefaultRankingsLimit, MaxRankingsLimit)
 	if err != nil {
 		return RankingsQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
-	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
-	if err != nil {
-		return RankingsQuery{}, err
-	}
+	q.setBase(b)
 	if q.Window < 0 {
 		return RankingsQuery{}, fmt.Errorf("%w: window must be >= 0", ErrInvalid)
 	}
@@ -462,49 +552,16 @@ func ValidateRankingsQuery(q RankingsQuery) (RankingsQuery, error) {
 			q.Window = MaxRankingsWindow
 		}
 	}
-	if q.Limit < 0 || q.Limit > MaxRankingsLimit {
-		return RankingsQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxRankingsLimit)
-	}
-	if q.Limit == 0 {
-		q.Limit = DefaultRankingsLimit
-	}
-	if q.Offset, q.FacetsRequested, err = validateOffsetAndFacets(q.Offset, q.FacetsRequested); err != nil {
-		return RankingsQuery{}, err
-	}
 	return q, nil
 }
 
 // ValidateRecommendQuery validates and applies defaults to a RecommendQuery.
 func ValidateRecommendQuery(q RecommendQuery) (RecommendQuery, error) {
-	f, err := normalizeFacets(facetFilters{
-		system:             q.System,
-		itemType:           q.Type,
-		language:           q.Language,
-		tags:               q.Tags,
-		creators:           q.Creators,
-		allowedAccessTiers: q.AllowedAccessTiers,
-		country:            q.Country,
-		excludeIDs:         q.ExcludeIDs,
-		filter:             q.Filter,
-	})
+	b, err := q.Base().Validate(DefaultRecommendLimit, MaxRecommendLimit)
 	if err != nil {
 		return RecommendQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
-	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
-	if err != nil {
-		return RecommendQuery{}, err
-	}
-	if q.Limit < 0 || q.Limit > MaxRecommendLimit {
-		return RecommendQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxRecommendLimit)
-	}
-	if q.Limit == 0 {
-		q.Limit = DefaultRecommendLimit
-	}
-	if q.Offset, q.FacetsRequested, err = validateOffsetAndFacets(q.Offset, q.FacetsRequested); err != nil {
-		return RecommendQuery{}, err
-	}
+	q.setBase(b)
 	return q, nil
 }
 
@@ -539,37 +596,13 @@ func ValidateSearchQuery(q SearchQuery) (SearchQuery, error) {
 		return SearchQuery{}, fmt.Errorf("%w: random_seed must be <= %d valid UTF-8 bytes without NUL", ErrInvalid, MaxRandomSeedBytes)
 	}
 
-	f, err := normalizeFacets(facetFilters{
-		system:             q.System,
-		itemType:           q.Type,
-		language:           q.Language,
-		tags:               q.Tags,
-		creators:           q.Creators,
-		allowedAccessTiers: q.AllowedAccessTiers,
-		country:            q.Country,
-		excludeIDs:         q.ExcludeIDs,
-		filter:             q.Filter,
-	})
+	b, err := q.Base().Validate(DefaultSearchLimit, MaxSearchLimit)
 	if err != nil {
 		return SearchQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
+	q.setBase(b)
 	if q.Surface, err = behavior.ValidateSurface(q.Surface); err != nil {
 		return SearchQuery{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
-	if err != nil {
-		return SearchQuery{}, err
-	}
-	if q.Limit < 0 || q.Limit > MaxSearchLimit {
-		return SearchQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxSearchLimit)
-	}
-	if q.Limit == 0 {
-		q.Limit = DefaultSearchLimit
-	}
-	if q.Offset, q.FacetsRequested, err = validateOffsetAndFacets(q.Offset, q.FacetsRequested); err != nil {
-		return SearchQuery{}, err
 	}
 	return q, nil
 }
@@ -580,34 +613,10 @@ func ValidateSimilarQuery(q SimilarQuery) (SimilarQuery, error) {
 	if q.ID == "" || len(q.ID) > catalog.MaxIDBytes || !utf8.ValidString(q.ID) || strings.ContainsRune(q.ID, 0) {
 		return SimilarQuery{}, fmt.Errorf("%w: id must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, catalog.MaxIDBytes)
 	}
-	f, err := normalizeFacets(facetFilters{
-		system:             q.System,
-		itemType:           q.Type,
-		language:           q.Language,
-		tags:               q.Tags,
-		creators:           q.Creators,
-		allowedAccessTiers: q.AllowedAccessTiers,
-		country:            q.Country,
-		excludeIDs:         q.ExcludeIDs,
-		filter:             q.Filter,
-	})
+	b, err := q.Base().Validate(DefaultSimilarLimit, MaxSimilarLimit)
 	if err != nil {
 		return SimilarQuery{}, err
 	}
-	q.System, q.Type, q.Language, q.Tags, q.Creators, q.AllowedAccessTiers, q.Country, q.ExcludeIDs, q.Filter =
-		f.system, f.itemType, f.language, f.tags, f.creators, f.allowedAccessTiers, f.country, f.excludeIDs, f.filter
-	q.UserID, q.AnonymousID, err = validateActor(q.UserID, q.AnonymousID)
-	if err != nil {
-		return SimilarQuery{}, err
-	}
-	if q.Limit < 0 || q.Limit > MaxSimilarLimit {
-		return SimilarQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxSimilarLimit)
-	}
-	if q.Limit == 0 {
-		q.Limit = DefaultSimilarLimit
-	}
-	if q.Offset, q.FacetsRequested, err = validateOffsetAndFacets(q.Offset, q.FacetsRequested); err != nil {
-		return SimilarQuery{}, err
-	}
+	q.setBase(b)
 	return q, nil
 }

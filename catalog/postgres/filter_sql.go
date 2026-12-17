@@ -3,10 +3,80 @@ package postgres
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/open-rails/user-intelligence/catalog"
 )
+
+type sqlArgs struct {
+	values []any
+}
+
+func (a *sqlArgs) add(v any) string {
+	a.values = append(a.values, v)
+	return "$" + strconv.Itoa(len(a.values))
+}
+
+type catalogWhereSpec struct {
+	System             string
+	Type               string
+	Tags               []string
+	Creators           []string
+	Language           string
+	AllowedAccessTiers []string
+	Country            string
+	IDs                []string
+	ExcludeIDs         []string
+	Filter             *catalog.Filter
+	ActiveOnly         bool
+}
+
+// buildCatalogWhere constructs the unified parameterized WHERE clause shared by
+// List, ListByIDs, Browse, CountAndFacets, GatherCandidates, and SearchLexical.
+// $1 is always scope so callers joining on c.scope = $1 can rely on it.
+func buildCatalogWhere(scope string, spec catalogWhereSpec) (string, *sqlArgs, error) {
+	a := &sqlArgs{values: []any{scope}}
+	where := `scope = $1`
+	if spec.ActiveOnly {
+		where += ` AND active = true`
+	}
+	if len(spec.IDs) > 0 {
+		where += ` AND id = ANY(` + a.add(spec.IDs) + `::text[])`
+	}
+	if spec.System != "" {
+		where += ` AND system = ` + a.add(spec.System)
+	}
+	if spec.Type != "" {
+		where += ` AND kind = ` + a.add(spec.Type)
+	}
+	if len(spec.Tags) > 0 {
+		where += ` AND tags @> ` + a.add(spec.Tags) + `::text[]`
+	}
+	if len(spec.Creators) > 0 {
+		where += ` AND creators && ` + a.add(spec.Creators) + `::text[]`
+	}
+	if spec.Language != "" {
+		where += ` AND language = ` + a.add(spec.Language)
+	}
+	if len(spec.AllowedAccessTiers) > 0 {
+		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + a.add(spec.AllowedAccessTiers) + `::text[])`
+	}
+	if spec.Country != "" {
+		where += ` AND NOT (` + a.add(spec.Country) + ` = ANY(blocked_countries))`
+	}
+	if len(spec.ExcludeIDs) > 0 {
+		where += ` AND NOT (id = ANY(` + a.add(spec.ExcludeIDs) + `::text[]))`
+	}
+	if spec.Filter != nil {
+		filterSQL, err := compileFilterSQL(spec.Filter, a.add)
+		if err != nil {
+			return "", nil, err
+		}
+		where += ` AND ` + filterSQL
+	}
+	return where, a, nil
+}
 
 // compileFilterSQL compiles a normalized catalog.Filter AST into a strictly
 // parameterized PostgreSQL boolean expression with zero raw identifier or value

@@ -385,9 +385,10 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		anonID = "anon_visitor_token_1234567890"
 	)
 
-	// Rankings: UserID, ExcludeIDs, ExcludeSeen, ExcludeHidden bypass cache.
+	// Rankings: ExcludeIDs, ExcludeSeen, ExcludeHidden bypass cache.
 	for _, q := range []recommend.RankingsQuery{
-		{UserID: userID},
+		{UserID: userID, ExcludeSeen: true},
+		{UserID: userID, ExcludeHidden: true},
 		{ExcludeIDs: []string{"item-1"}},
 		{AnonymousID: anonID, ExcludeSeen: true},
 		{AnonymousID: anonID, ExcludeHidden: true},
@@ -406,8 +407,11 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		}
 	}
 
-	// Rankings with AnonymousID and NO exclusions shares the global cache AND strips AnonymousID before calling store.
+	// Rankings with UserID or AnonymousID and NO exclusions shares the global cache AND strips actor IDs (#53).
 	before := stub.rankingsCalls.Load()
+	if _, err := cached.Rankings(ctx, "site-a", recommend.RankingsQuery{UserID: userID, System: "contentkit"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cached.Rankings(ctx, "site-a", recommend.RankingsQuery{AnonymousID: anonID, System: "contentkit"}); err != nil {
 		t.Fatal(err)
 	}
@@ -415,11 +419,11 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := stub.rankingsCalls.Load() - before; got != 1 {
-		t.Fatalf("Rankings with non-excluded AnonymousID made %d calls, want 1", got)
+		t.Fatalf("Rankings with non-excluded UserID/AnonymousID made %d calls, want 1", got)
 	}
 	stub.mu.Lock()
-	if stub.lastRankingsQ.AnonymousID != "" {
-		t.Fatalf("Rankings store received AnonymousID=%q, want empty", stub.lastRankingsQ.AnonymousID)
+	if stub.lastRankingsQ.UserID != "" || stub.lastRankingsQ.AnonymousID != "" {
+		t.Fatalf("Rankings store received UserID=%q AnonymousID=%q, want both empty", stub.lastRankingsQ.UserID, stub.lastRankingsQ.AnonymousID)
 	}
 	stub.mu.Unlock()
 
@@ -443,11 +447,12 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		}
 	}
 
-	// Search: UserID, non-empty Query + AnonymousID, Exclude*, and unseeded SortRandom all bypass cache!
+	// Search: non-empty Query with UserID/AnonymousID, Exclude*, and unseeded SortRandom all bypass cache!
 	for _, q := range []recommend.SearchQuery{
 		{Query: "dragon", UserID: userID},
 		{Query: "dragon", AnonymousID: anonID},
-		{Query: "", UserID: userID},
+		{Query: "", UserID: userID, ExcludeSeen: true},
+		{Query: "", UserID: userID, ExcludeHidden: true},
 		{Query: "", AnonymousID: anonID, ExcludeSeen: true},
 		{Query: "", AnonymousID: anonID, ExcludeHidden: true},
 		{Query: "dragon", ExcludeIDs: []string{"item-1"}},
@@ -465,8 +470,11 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		}
 	}
 
-	// Empty-query browse with AnonymousID and no exclusions shares cache and strips AnonymousID.
+	// Empty-query browse with UserID or AnonymousID and no exclusions shares cache and strips actor IDs (#53).
 	before = stub.searchCalls.Load()
+	if _, err := cached.Search(ctx, "site-a", recommend.SearchQuery{Query: "", UserID: userID, Sort: recommend.SortNewest}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cached.Search(ctx, "site-a", recommend.SearchQuery{Query: "", AnonymousID: anonID, Sort: recommend.SortNewest}); err != nil {
 		t.Fatal(err)
 	}
@@ -477,8 +485,8 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		t.Fatalf("empty-query browse made %d calls, want 1", got)
 	}
 	stub.mu.Lock()
-	if stub.lastSearchQ.AnonymousID != "" {
-		t.Fatalf("empty-query browse store received AnonymousID=%q, want empty", stub.lastSearchQ.AnonymousID)
+	if stub.lastSearchQ.UserID != "" || stub.lastSearchQ.AnonymousID != "" {
+		t.Fatalf("empty-query browse store received UserID=%q AnonymousID=%q, want both empty", stub.lastSearchQ.UserID, stub.lastSearchQ.AnonymousID)
 	}
 	stub.mu.Unlock()
 
@@ -503,9 +511,10 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		t.Fatalf("seeded SortRandom collision: r1=%q r2=%q r3=%q", r1.Items[0].ID, r2.Items[0].ID, r3.Items[0].ID)
 	}
 
-	// Similar: UserID, ExcludeIDs, ExcludeSeen, ExcludeHidden bypass cache; non-excluded AnonymousID shares cache.
+	// Similar: ExcludeIDs, ExcludeSeen, ExcludeHidden bypass cache; non-excluded UserID/AnonymousID share cache (#53).
 	for _, q := range []recommend.SimilarQuery{
-		{ID: "seed-1", UserID: userID},
+		{ID: "seed-1", UserID: userID, ExcludeSeen: true},
+		{ID: "seed-1", UserID: userID, ExcludeHidden: true},
 		{ID: "seed-1", ExcludeIDs: []string{"item-1"}},
 		{ID: "seed-1", AnonymousID: anonID, ExcludeSeen: true},
 		{ID: "seed-1", AnonymousID: anonID, ExcludeHidden: true},
@@ -522,6 +531,9 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		}
 	}
 	before = stub.similarCalls.Load()
+	if _, err := cached.Similar(ctx, "site-a", recommend.SimilarQuery{ID: "seed-1", UserID: userID}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cached.Similar(ctx, "site-a", recommend.SimilarQuery{ID: "seed-1", AnonymousID: anonID}); err != nil {
 		t.Fatal(err)
 	}
@@ -529,11 +541,11 @@ func TestCachedEnginePersonalizedAndNonDeterministicBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := stub.similarCalls.Load() - before; got != 1 {
-		t.Fatalf("Similar with non-excluded AnonymousID made %d calls, want 1", got)
+		t.Fatalf("Similar with non-excluded UserID/AnonymousID made %d calls, want 1", got)
 	}
 	stub.mu.Lock()
-	if stub.lastSimilarQ.AnonymousID != "" {
-		t.Fatalf("Similar store received AnonymousID=%q, want empty", stub.lastSimilarQ.AnonymousID)
+	if stub.lastSimilarQ.UserID != "" || stub.lastSimilarQ.AnonymousID != "" {
+		t.Fatalf("Similar store received UserID=%q AnonymousID=%q, want both empty", stub.lastSimilarQ.UserID, stub.lastSimilarQ.AnonymousID)
 	}
 	stub.mu.Unlock()
 }

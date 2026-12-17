@@ -107,106 +107,10 @@ func (m *mockConn) Ping(ctx context.Context) error {
 	return nil
 }
 
-// memCatalog is a simple in-memory catalog.Store for unit tests.
-type memCatalog struct {
-	mu    sync.Mutex
-	items []catalog.Item
-}
+type memCatalog = catalog.MemoryStore
 
-func (m *memCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, it := range items {
-		norm, err := catalog.ValidateItem(it)
-		if err != nil {
-			return err
-		}
-		norm.Scope = scope
-		if norm.UpdatedAt.IsZero() {
-			norm.UpdatedAt = time.Now().UTC()
-		}
-		replaced := false
-		for i, cur := range m.items {
-			if cur.Scope == scope && cur.System == norm.System && cur.Type == norm.Type && cur.ID == norm.ID {
-				m.items[i] = norm
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			m.items = append(m.items, norm)
-		}
-	}
-	return nil
-}
-
-func (m *memCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, ref := range refs {
-		r, err := catalog.ValidateDeleteRef(ref)
-		if err != nil {
-			return err
-		}
-		kept := m.items[:0]
-		for _, it := range m.items {
-			if it.Scope == scope && it.System == r.System && it.Type == r.Type && it.ID == r.ID {
-				continue
-			}
-			kept = append(kept, it)
-		}
-		m.items = kept
-	}
-	return nil
-}
-
-func (m *memCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, it := range m.items {
-		if it.Scope == scope && it.System == system && it.Type == itemType && it.ID == id {
-			return it, nil
-		}
-	}
-	return catalog.Item{}, catalog.ErrNotFound
-}
-
-func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{}, err
-	}
-	var out []catalog.Item
-	for _, it := range m.items {
-		if it.Scope != scope {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && !strings.EqualFold(it.Language, f.Language) {
-			continue
-		}
-		if len(f.Tags) > 0 && !containsAll(it.Tags, f.Tags) {
-			continue
-		}
-		if len(f.Creators) > 0 && !containsAny(it.Creators, f.Creators) {
-			continue
-		}
-		out = append(out, it)
-	}
-	if out == nil {
-		out = []catalog.Item{}
-	}
-	return catalog.ItemPage{Items: out}, nil
+func newMemCatalog() *memCatalog {
+	return catalog.NewMemoryStore()
 }
 
 func TestConfigValidationAndTLS(t *testing.T) {
@@ -667,7 +571,7 @@ func TestLiveDaysAndTrendingScore(t *testing.T) {
 
 func TestRecommenderOutageFallbackAndAffinityMath(t *testing.T) {
 	ctx := context.Background()
-	cat := &memCatalog{}
+	cat := newMemCatalog()
 	pub := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	items := []catalog.Item{
 		{
@@ -754,7 +658,7 @@ func TestRecommenderOutageFallbackAndAffinityMath(t *testing.T) {
 
 func TestRecommenderFilterAndCardParity(t *testing.T) {
 	ctx := context.Background()
-	cat := &memCatalog{}
+	cat := newMemCatalog()
 	pub := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	minPages := 40.0
 	if err := cat.Upsert(ctx, "site-main",
@@ -787,21 +691,16 @@ func TestRecommenderFilterAndCardParity(t *testing.T) {
 		},
 	}
 
-	// Verify filterItems honors catalog.Filter and toRankedItems clones Card.
-	filtered := filterItems(cat.items, facetSpec{filter: flt})
-	if len(filtered) != 1 || filtered[0].ID != "g-match" {
-		t.Fatalf("filterItems with catalog.Filter = %+v", filtered)
-	}
-	ranked := toRankedItems([]scoredCandidate{{item: filtered[0], score: 1.0, reason: "test"}}, 10)
-	if len(ranked) != 1 || ranked[0].Card["code"] != "deluxe" {
-		t.Fatalf("toRankedItems Card = %+v", ranked)
-	}
-
-	// Verify fallback through Recommender preserves Filter and Card across all 3 methods.
+	// Verify Recommender preserves Filter and Card cloning across Rankings and Search.
 	rec := NewRecommender(func() *Store { return nil }, cat, nil, WithRecommenderLogger(quietLogger()))
 	rRes, err := rec.Rankings(ctx, "site-main", recommend.RankingsQuery{Filter: flt})
 	if err != nil || len(rRes.Items) != 1 || rRes.Items[0].ID != "g-match" || rRes.Items[0].Card["code"] != "deluxe" {
 		t.Fatalf("Rankings with filter+card: %+v err=%v", rRes, err)
+	}
+	rRes.Items[0].Card["code"] = "mutated"
+	rRes2, err := rec.Rankings(ctx, "site-main", recommend.RankingsQuery{Filter: flt})
+	if err != nil || len(rRes2.Items) != 1 || rRes2.Items[0].Card["code"] != "deluxe" {
+		t.Fatalf("Rankings Card was not cloned: %+v err=%v", rRes2, err)
 	}
 	sRes, err := rec.Search(ctx, "site-main", recommend.SearchQuery{Query: "スターライト", Filter: flt})
 	if err != nil || len(sRes.Items) != 1 || sRes.Items[0].ID != "g-match" || sRes.Items[0].Card["code"] != "deluxe" {
@@ -870,7 +769,7 @@ func TestSubjectExclusionsQueryAndFallbackOnError(t *testing.T) {
 	}
 
 	// Verify ClickHouse SubjectExclusions error falls back cleanly in Search and Rankings.
-	cat := &memCatalog{}
+	cat := newMemCatalog()
 	pub := now.Add(-24 * time.Hour)
 	_ = cat.Upsert(ctx, "site-main", catalog.Item{
 		System: "contentkit", Type: "gallery", ID: "g-1", Title: "Starlight", Active: true, PublishedAt: &pub,
@@ -1140,10 +1039,14 @@ func (s *spyLinkStore) ListVisitorLinksByUser(_ context.Context, _ string, _ str
 }
 
 type spyBrowseItemsCatalog struct {
-	memCatalog
+	*catalog.MemoryStore
 	listKindsCalls   int
 	browseCalls      int
 	browseItemsCalls int
+}
+
+func newSpyBrowseItemsCatalog() *spyBrowseItemsCatalog {
+	return &spyBrowseItemsCatalog{MemoryStore: catalog.NewMemoryStore()}
 }
 
 func (s *spyBrowseItemsCatalog) ListByIDs(_ context.Context, _ string, _ []string, _ catalog.ListFilter) ([]catalog.Item, error) {
@@ -1179,7 +1082,7 @@ func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
 
 	// 1. WithRecommenderLinkStore auto-detects ListVisitorLinksByUser and never calls ListVisitorLinks.
 	ls := &spyLinkStore{links: []activity.Link{{Anonymous: anon, Account: acct}}}
-	rec := NewRecommender(nil, &memCatalog{}, nil,
+	rec := NewRecommender(nil, newMemCatalog(), nil,
 		WithRecommenderNow(func() time.Time { return now }),
 		WithRecommenderLinkStore(ls),
 	)
@@ -1193,7 +1096,7 @@ func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
 
 	// 2. SetUserVisitorLinkLister auto-wires per-user links when only WithRecommenderLinks was configured.
 	ls2 := &spyLinkStore{links: []activity.Link{{Anonymous: anon, Account: acct}}}
-	rec2 := NewRecommender(nil, &memCatalog{}, nil,
+	rec2 := NewRecommender(nil, newMemCatalog(), nil,
 		WithRecommenderNow(func() time.Time { return now }),
 		WithRecommenderLinks(ls2.ListVisitorLinks),
 	)
@@ -1206,7 +1109,7 @@ func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
 	}
 
 	// 3. ListKinds singleflight 2m cache hits within TTL and refreshes after expiry.
-	spyCat := &spyBrowseItemsCatalog{}
+	spyCat := newSpyBrowseItemsCatalog()
 	popQueries := 0
 	popConn := &mockConn{
 		queryFn: func(_ context.Context, _ string, _ ...any) (driver.Rows, error) {
@@ -1258,9 +1161,24 @@ func TestRecommenderPhase3CachingAutoLinksAndBrowseItems(t *testing.T) {
 		t.Fatalf("Popularity after TTL expected 2 CH queries, got %d", popQueries)
 	}
 
-	// 5. browseItems prefers BrowseItems over Browse (skipping COUNT(*)).
-	items, err := rec3.browseItems(ctx, spyCat, "site-a", catalog.BrowseQuery{Limit: 10})
-	if err != nil || len(items) != 1 || spyCat.browseItemsCalls != 1 || spyCat.browseCalls != 0 {
-		t.Fatalf("browseItems: len=%d browseItemsCalls=%d browseCalls=%d err=%v", len(items), spyCat.browseItemsCalls, spyCat.browseCalls, err)
+	// 5. CoEngagement 2m cache hits within TTL and refreshes after expiry (#53).
+	seedID := uuid.New()
+	coFrom := utcDay(now.Add(-defaultAffinityWindow))
+	coTo := utcDay(now).AddDate(0, 0, 1)
+	popBefore := popQueries
+	if _, err := rec3.cachedCoEngagement(ctx, st, "site-a", seedID, coFrom, coTo, now); err != nil {
+		t.Fatalf("cachedCoEngagement 1: %v", err)
+	}
+	if _, err := rec3.cachedCoEngagement(ctx, st, "site-a", seedID, coFrom, coTo, now.Add(time.Minute)); err != nil {
+		t.Fatalf("cachedCoEngagement 2: %v", err)
+	}
+	if got := popQueries - popBefore; got != 1 {
+		t.Fatalf("CoEngagement cache hit expected 1 CH query, got %d", got)
+	}
+	if _, err := rec3.cachedCoEngagement(ctx, st, "site-a", seedID, coFrom, coTo, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("cachedCoEngagement 3: %v", err)
+	}
+	if got := popQueries - popBefore; got != 2 {
+		t.Fatalf("CoEngagement after TTL expected 2 CH queries, got %d", got)
 	}
 }

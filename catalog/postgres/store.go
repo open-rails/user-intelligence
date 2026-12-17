@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +52,12 @@ type Store struct {
 // catalog.LifecycleStore, catalog.LexicalSearcher, catalog.IDLookupStore, and
 // catalog.DiscoveryStore.
 var (
-	_ catalog.Store           = (*Store)(nil)
-	_ catalog.LifecycleStore  = (*Store)(nil)
-	_ catalog.LexicalSearcher = (*Store)(nil)
-	_ catalog.IDLookupStore   = (*Store)(nil)
-	_ catalog.DiscoveryStore  = (*Store)(nil)
+	_ catalog.Store             = (*Store)(nil)
+	_ catalog.LifecycleStore    = (*Store)(nil)
+	_ catalog.LexicalSearcher   = (*Store)(nil)
+	_ catalog.IDLookupStore     = (*Store)(nil)
+	_ catalog.DiscoveryStore    = (*Store)(nil)
+	_ catalog.CandidateGatherer = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -488,50 +488,27 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 		cur = &c
 	}
 
-	args := []any{scope}
-	arg := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
-	}
-	where := `scope=$1`
-	if f.System != "" {
-		where += ` AND system=` + arg(f.System)
-	}
-	if f.Type != "" {
-		where += ` AND kind=` + arg(f.Type)
-	}
-	if len(f.Tags) > 0 {
-		where += ` AND tags @> ` + arg(f.Tags) + `::text[]`
-	}
-	if len(f.Creators) > 0 {
-		where += ` AND creators && ` + arg(f.Creators) + `::text[]`
-	}
-	if f.Language != "" {
-		where += ` AND language=` + arg(f.Language)
-	}
-	if len(f.AllowedAccessTiers) > 0 {
-		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(f.AllowedAccessTiers) + `::text[])`
-	}
-	if f.Country != "" {
-		where += ` AND NOT (` + arg(f.Country) + ` = ANY(blocked_countries))`
-	}
-	if f.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(f.Filter, arg)
-		if ferr != nil {
-			return page, ferr
-		}
-		where += ` AND ` + filterSQL
-	}
-	if f.ActiveOnly {
-		where += ` AND active=true`
+	where, args, err := buildCatalogWhere(scope, catalogWhereSpec{
+		System:             f.System,
+		Type:               f.Type,
+		Tags:               f.Tags,
+		Creators:           f.Creators,
+		Language:           f.Language,
+		AllowedAccessTiers: f.AllowedAccessTiers,
+		Country:            f.Country,
+		Filter:             f.Filter,
+		ActiveOnly:         f.ActiveOnly,
+	})
+	if err != nil {
+		return page, err
 	}
 	if cur != nil {
-		updArg := arg(cur.UpdatedAt)
-		sysArg := arg(cur.System)
-		typeArg := arg(cur.Type)
-		idArg := arg(cur.ID)
+		updArg := args.add(cur.UpdatedAt)
+		sysArg := args.add(cur.System)
+		typeArg := args.add(cur.Type)
+		idArg := args.add(cur.ID)
 		if cur.PublishedAt != nil {
-			pubArg := arg(*cur.PublishedAt)
+			pubArg := args.add(*cur.PublishedAt)
 			where += ` AND (published_at IS NULL` +
 				` OR published_at < ` + pubArg + `::timestamptz` +
 				` OR (published_at = ` + pubArg + `::timestamptz AND updated_at < ` + updArg + `::timestamptz)` +
@@ -543,10 +520,10 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 		}
 	}
 
-	limitArg := arg(f.Limit + 1)
+	limitArg := args.add(f.Limit + 1)
 	rows, err := s.readPool.Query(ctx,
 		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where+` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT `+limitArg,
-		args...,
+		args.values...,
 	)
 	if err != nil {
 		return page, fmt.Errorf("catalog: list: %w", err)
@@ -607,45 +584,23 @@ func (s *Store) ListByIDs(ctx context.Context, scope string, ids []string, filte
 		return nil, err
 	}
 
-	args := []any{scope, cleanIDs}
-	arg := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
-	}
-	where := `scope=$1 AND id = ANY($2::text[])`
-	if f.System != "" {
-		where += ` AND system=` + arg(f.System)
-	}
-	if f.Type != "" {
-		where += ` AND kind=` + arg(f.Type)
-	}
-	if len(f.Tags) > 0 {
-		where += ` AND tags @> ` + arg(f.Tags) + `::text[]`
-	}
-	if len(f.Creators) > 0 {
-		where += ` AND creators && ` + arg(f.Creators) + `::text[]`
-	}
-	if f.Language != "" {
-		where += ` AND language=` + arg(f.Language)
-	}
-	if len(f.AllowedAccessTiers) > 0 {
-		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + arg(f.AllowedAccessTiers) + `::text[])`
-	}
-	if f.Country != "" {
-		where += ` AND NOT (` + arg(f.Country) + ` = ANY(blocked_countries))`
-	}
-	if f.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(f.Filter, arg)
-		if ferr != nil {
-			return nil, ferr
-		}
-		where += ` AND ` + filterSQL
-	}
-	if f.ActiveOnly {
-		where += ` AND active=true`
+	where, args, err := buildCatalogWhere(scope, catalogWhereSpec{
+		IDs:                cleanIDs,
+		System:             f.System,
+		Type:               f.Type,
+		Tags:               f.Tags,
+		Creators:           f.Creators,
+		Language:           f.Language,
+		AllowedAccessTiers: f.AllowedAccessTiers,
+		Country:            f.Country,
+		Filter:             f.Filter,
+		ActiveOnly:         f.ActiveOnly,
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	rows, err := s.readPool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args...)
+	rows, err := s.readPool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args.values...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: list by ids: %w", err)
 	}

@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -51,27 +50,9 @@ func validateBrowseQuery(q catalog.BrowseQuery, allowZeroLimit bool) (catalog.Br
 		return catalog.BrowseQuery{}, fmt.Errorf("%w: offset must be 0-%d", catalog.ErrInvalid, catalog.MaxOffset)
 	}
 
-	if len(q.ExcludeIDs) > catalog.MaxBrowseExcludeIDs {
-		return catalog.BrowseQuery{}, fmt.Errorf("%w: exclude_ids exceeds %d entries", catalog.ErrInvalid, catalog.MaxBrowseExcludeIDs)
-	}
-	if len(q.ExcludeIDs) > 0 {
-		clean := make([]string, 0, len(q.ExcludeIDs))
-		seen := make(map[string]struct{}, len(q.ExcludeIDs))
-		for _, raw := range q.ExcludeIDs {
-			id := strings.TrimSpace(raw)
-			if id == "" {
-				continue
-			}
-			if len(id) > catalog.MaxIDBytes || !utf8.ValidString(id) || strings.ContainsRune(id, 0) {
-				return catalog.BrowseQuery{}, fmt.Errorf("%w: invalid exclude_id", catalog.ErrInvalid)
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			clean = append(clean, id)
-		}
-		q.ExcludeIDs = clean
+	q.ExcludeIDs, err = cleanIDSlice(q.ExcludeIDs, catalog.MaxBrowseExcludeIDs, "exclude_ids")
+	if err != nil {
+		return catalog.BrowseQuery{}, err
 	}
 
 	q.Sort = strings.TrimSpace(q.Sort)
@@ -95,6 +76,35 @@ func validateBrowseQuery(q catalog.BrowseQuery, allowZeroLimit bool) (catalog.Br
 	return q, nil
 }
 
+func cleanIDSlice(rawIDs []string, maxCount int, field string) ([]string, error) {
+	if len(rawIDs) > maxCount {
+		return nil, fmt.Errorf("%w: %s exceeds %d entries", catalog.ErrInvalid, field, maxCount)
+	}
+	if len(rawIDs) == 0 {
+		return nil, nil
+	}
+	clean := make([]string, 0, len(rawIDs))
+	seen := make(map[string]struct{}, len(rawIDs))
+	for _, raw := range rawIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if len(id) > catalog.MaxIDBytes || !utf8.ValidString(id) || strings.ContainsRune(id, 0) {
+			return nil, fmt.Errorf("%w: invalid %s entry", catalog.ErrInvalid, field)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	return clean, nil
+}
+
 func parseBrowseSort(sortMode string) (numericKey string, numericDesc bool, err error) {
 	switch sortMode {
 	case "newest", "oldest", "title", "random":
@@ -109,50 +119,19 @@ func parseBrowseSort(sortMode string) (numericKey string, numericDesc bool, err 
 	return "", false, fmt.Errorf("%w: unsupported browse sort %q", catalog.ErrInvalid, sortMode)
 }
 
-type sqlArgs struct {
-	values []any
-}
-
-func (a *sqlArgs) add(v any) string {
-	a.values = append(a.values, v)
-	return "$" + strconv.Itoa(len(a.values))
-}
-
 func buildBrowseWhere(scope string, q catalog.BrowseQuery) (string, *sqlArgs, error) {
-	a := &sqlArgs{values: []any{scope}}
-	where := `scope = $1 AND active = true`
-	if q.System != "" {
-		where += ` AND system = ` + a.add(q.System)
-	}
-	if q.Type != "" {
-		where += ` AND kind = ` + a.add(q.Type)
-	}
-	if len(q.Tags) > 0 {
-		where += ` AND tags @> ` + a.add(q.Tags) + `::text[]`
-	}
-	if len(q.Creators) > 0 {
-		where += ` AND creators && ` + a.add(q.Creators) + `::text[]`
-	}
-	if q.Language != "" {
-		where += ` AND language = ` + a.add(q.Language)
-	}
-	if len(q.AllowedAccessTiers) > 0 {
-		where += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + a.add(q.AllowedAccessTiers) + `::text[])`
-	}
-	if q.Country != "" {
-		where += ` AND NOT (` + a.add(q.Country) + ` = ANY(blocked_countries))`
-	}
-	if len(q.ExcludeIDs) > 0 {
-		where += ` AND NOT (id = ANY(` + a.add(q.ExcludeIDs) + `::text[]))`
-	}
-	if q.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(q.Filter, a.add)
-		if ferr != nil {
-			return "", nil, ferr
-		}
-		where += ` AND ` + filterSQL
-	}
-	return where, a, nil
+	return buildCatalogWhere(scope, catalogWhereSpec{
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ExcludeIDs:         q.ExcludeIDs,
+		Filter:             q.Filter,
+		ActiveOnly:         true,
+	})
 }
 
 func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (string, error) {
@@ -186,33 +165,26 @@ func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (str
 	}
 }
 
-func (s *Store) beginReadOnlyDiscoveryTx(ctx context.Context) (pgx.Tx, error) {
-	tx, err := s.readPool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+// discoveryQueryContext caps ctx to the default discovery statement timeout
+// without wrapping single read-only SELECTs in 4-RTT BEGIN+SET LOCAL+ROLLBACK
+// transactions. When the deadline expires, pgx cancels the query on PostgreSQL.
+func discoveryQueryContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	timeoutMS, err := searchStatementTimeoutMS(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: begin discovery tx: %w", err)
+		return nil, func() {}, err
 	}
-	timeoutMS := defaultSearchStatementTimeoutMS
-	if deadline, ok := ctx.Deadline(); ok {
-		rem := int(time.Until(deadline).Milliseconds())
-		if rem <= 0 {
-			_ = tx.Rollback(ctx)
-			return nil, context.DeadlineExceeded
-		}
-		if rem < timeoutMS {
-			timeoutMS = rem
-		}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}, nil
 	}
-	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.Itoa(timeoutMS)); err != nil {
-		_ = tx.Rollback(ctx)
-		return nil, fmt.Errorf("catalog: set discovery timeout: %w", err)
-	}
-	return tx, nil
+	qctx, cancel := context.WithTimeout(ctx, timeout)
+	return qctx, cancel, nil
 }
 
 const syntheticTotalFacetKey = "__total__"
 
 // baseColumnsForFacets returns the minimal projection needed by the
-// materialized base CTE in queryFacetCountsAndTotalTx so unrequested wide
+// materialized base CTE in buildFacetCountsAndTotalSQL so unrequested wide
 // columns (tags, creators, facets) are never detoasted across the catalog.
 func baseColumnsForFacets(facetsRequested []string) string {
 	var needKind, needLang, needTags, needCreators, needFacets bool
@@ -252,18 +224,10 @@ func baseColumnsForFacets(facetsRequested []string) string {
 	return strings.Join(cols, ", ")
 }
 
-func (s *Store) queryFacetCountsAndTotalTx(ctx context.Context, tx pgx.Tx, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
-	if len(q.FacetsRequested) == 0 {
-		return 0, nil, nil
-	}
-	out := make(map[string][]catalog.FacetCount, len(q.FacetsRequested))
-	for _, k := range q.FacetsRequested {
-		out[k] = []catalog.FacetCount{}
-	}
-
+func (s *Store) buildFacetCountsAndTotalSQL(scope string, q catalog.BrowseQuery) (string, []any, error) {
 	where, args, err := buildBrowseWhere(scope, q)
 	if err != nil {
-		return 0, nil, err
+		return "", nil, err
 	}
 
 	// Fold exact filtered total into the same materialized base CTE so
@@ -304,13 +268,15 @@ SELECT facet_key, val, cnt
 FROM ranked
 WHERE rn <= ` + maxBucketsArg + `
 ORDER BY facet_key ASC, cnt DESC, val ASC`
+	return sql, args.values, nil
+}
 
-	rows, err := tx.Query(ctx, sql, args.values...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("catalog: facet counts: %w", err)
-	}
+func scanFacetCountsAndTotal(rows pgx.Rows, facetsRequested []string) (int, map[string][]catalog.FacetCount, error) {
 	defer rows.Close()
-
+	out := make(map[string][]catalog.FacetCount, len(facetsRequested))
+	for _, k := range facetsRequested {
+		out[k] = []catalog.FacetCount{}
+	}
 	var total int
 	for rows.Next() {
 		var key, val string
@@ -330,24 +296,22 @@ ORDER BY facet_key ASC, cnt DESC, val ASC`
 	return total, out, nil
 }
 
-func (s *Store) queryBrowseItemsTx(ctx context.Context, tx pgx.Tx, scope string, q catalog.BrowseQuery, limit int) ([]catalog.Item, error) {
+func (s *Store) buildBrowseItemsSQL(scope string, q catalog.BrowseQuery, limit int) (string, []any, error) {
 	itemWhere, itemArgs, err := buildBrowseWhere(scope, q)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	orderSQL, err := buildBrowseOrderSQL(q.Sort, q.RandomSeed, itemArgs.add)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	limArg := itemArgs.add(limit)
 	offArg := itemArgs.add(q.Offset)
-	rows, err := tx.Query(ctx,
-		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+itemWhere+` ORDER BY `+orderSQL+` LIMIT `+limArg+` OFFSET `+offArg,
-		itemArgs.values...,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: browse items: %w", err)
-	}
+	sql := `SELECT ` + itemColumns + ` FROM ` + s.items + ` WHERE ` + itemWhere + ` ORDER BY ` + orderSQL + ` LIMIT ` + limArg + ` OFFSET ` + offArg
+	return sql, itemArgs.values, nil
+}
+
+func collectBrowseItems(rows pgx.Rows) ([]catalog.Item, error) {
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
 		return scanItem(row)
 	})
@@ -360,9 +324,8 @@ func (s *Store) queryBrowseItemsTx(ctx context.Context, tx pgx.Tx, scope string,
 	return items, nil
 }
 
-// BrowseItems returns one ordered page of active catalog items without running
-// a COUNT(*) or facet aggregation scan. Useful for backfill, candidate
-// generation, and empty-query lexical browse paths that do not need totals.
+// BrowseItems returns one ordered page of active catalog items in a single
+// round-trip without running a COUNT(*) or facet aggregation scan.
 func (s *Store) BrowseItems(ctx context.Context, scope string, q catalog.BrowseQuery) ([]catalog.Item, error) {
 	scope, err := catalog.ValidateScope(scope)
 	if err != nil {
@@ -373,19 +336,27 @@ func (s *Store) BrowseItems(ctx context.Context, scope string, q catalog.BrowseQ
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.beginReadOnlyDiscoveryTx(ctx)
+	qctx, cancel, err := discoveryQueryContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer cancel()
 
-	return s.queryBrowseItemsTx(ctx, tx, scope, q, q.Limit)
+	sql, args, err := s.buildBrowseItemsSQL(scope, q, q.Limit)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.readPool.Query(qctx, sql, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: browse items: %w", err)
+	}
+	return collectBrowseItems(rows)
 }
 
-// Browse executes a SQL-backed catalog browse inside a single read-only
-// PostgreSQL transaction, returning the requested page, exact filtered Total
-// (unless q.NoCount is set without facets), HasMore, and optional single-query
-// FacetCounts.
+// Browse executes a SQL-backed catalog browse in a single PostgreSQL wire
+// round-trip (direct SELECT for NoCount, or pipelined pgx.Batch for count/facets
+// + page items), returning the requested page, exact filtered Total (unless
+// q.NoCount is set without facets), HasMore, and optional FacetCounts.
 func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery) (catalog.BrowseResult, error) {
 	res := catalog.BrowseResult{Items: []catalog.Item{}}
 	scope, err := catalog.ValidateScope(scope)
@@ -396,16 +367,23 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 	if err != nil {
 		return res, err
 	}
-
-	tx, err := s.beginReadOnlyDiscoveryTx(ctx)
+	qctx, cancel, err := discoveryQueryContext(ctx)
 	if err != nil {
 		return res, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer cancel()
 
-	// Fast NoCount path: skip COUNT(*) and probe HasMore via LIMIT+1.
+	// Fast NoCount path: single SELECT with LIMIT+1 (1 wire RTT).
 	if q.NoCount && len(q.FacetsRequested) == 0 {
-		items, err := s.queryBrowseItemsTx(ctx, tx, scope, q, q.Limit+1)
+		sql, args, err := s.buildBrowseItemsSQL(scope, q, q.Limit+1)
+		if err != nil {
+			return res, err
+		}
+		rows, err := s.readPool.Query(qctx, sql, args...)
+		if err != nil {
+			return res, fmt.Errorf("catalog: browse items: %w", err)
+		}
+		items, err := collectBrowseItems(rows)
 		if err != nil {
 			return res, err
 		}
@@ -417,44 +395,76 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 		return res, nil
 	}
 
-	var total int
-	if len(q.FacetsRequested) > 0 {
-		// Single materialized base CTE scan computes both exact total and facets.
-		fcTotal, fc, ferr := s.queryFacetCountsAndTotalTx(ctx, tx, scope, q)
+	// Pipeline count/facets + page SELECT in a single pgx.Batch (1 wire RTT).
+	batch := &pgx.Batch{}
+	hasFacets := len(q.FacetsRequested) > 0
+	if hasFacets {
+		fSQL, fArgs, ferr := s.buildFacetCountsAndTotalSQL(scope, q)
 		if ferr != nil {
 			return res, ferr
+		}
+		batch.Queue(fSQL, fArgs...)
+	} else {
+		countWhere, countArgs, cerr := buildBrowseWhere(scope, q)
+		if cerr != nil {
+			return res, cerr
+		}
+		batch.Queue(`SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...)
+	}
+
+	itemSQL, itemArgs, err := s.buildBrowseItemsSQL(scope, q, q.Limit)
+	if err != nil {
+		return res, err
+	}
+	batch.Queue(itemSQL, itemArgs...)
+
+	br := s.readPool.SendBatch(qctx, batch)
+	defer br.Close()
+
+	var total int
+	if hasFacets {
+		rows, ferr := br.Query()
+		if ferr != nil {
+			return res, fmt.Errorf("catalog: facet counts: %w", ferr)
+		}
+		fcTotal, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+		if serr != nil {
+			return res, serr
 		}
 		total = fcTotal
 		res.FacetCounts = fc
 	} else {
-		countWhere, countArgs, err := buildBrowseWhere(scope, q)
-		if err != nil {
-			return res, err
-		}
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
+		if err := br.QueryRow().Scan(&total); err != nil {
 			return res, fmt.Errorf("catalog: browse count: %w", err)
 		}
 	}
 	res.Total = total
 
-	if total == 0 {
-		return res, nil
+	itemRows, ierr := br.Query()
+	if ierr != nil {
+		return res, fmt.Errorf("catalog: browse items: %w", ierr)
+	}
+	items, serr := collectBrowseItems(itemRows)
+	if serr != nil {
+		return res, serr
+	}
+	if err := br.Close(); err != nil {
+		return res, fmt.Errorf("catalog: browse batch close: %w", err)
 	}
 
-	if q.Offset < total {
-		items, err := s.queryBrowseItemsTx(ctx, tx, scope, q, q.Limit)
-		if err != nil {
-			return res, err
-		}
-		res.Items = items
-		res.HasMore = q.Offset+len(items) < total
+	if total == 0 || q.Offset >= total {
+		res.Items = []catalog.Item{}
+		res.HasMore = false
+		return res, nil
 	}
+	res.Items = items
+	res.HasMore = q.Offset+len(items) < total
 	return res, nil
 }
 
 // CountAndFacets computes exact filtered Total and optional single-query
-// FacetCounts inside a single read-only PostgreSQL transaction without scanning
-// catalog items into Go RAM.
+// FacetCounts in a single PostgreSQL wire round-trip without scanning catalog
+// items into Go RAM.
 func (s *Store) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
 	scope, err := catalog.ValidateScope(scope)
 	if err != nil {
@@ -464,15 +474,22 @@ func (s *Store) CountAndFacets(ctx context.Context, scope string, q catalog.Brow
 	if err != nil {
 		return 0, nil, err
 	}
-
-	tx, err := s.beginReadOnlyDiscoveryTx(ctx)
+	qctx, cancel, err := discoveryQueryContext(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer cancel()
 
 	if len(q.FacetsRequested) > 0 {
-		return s.queryFacetCountsAndTotalTx(ctx, tx, scope, q)
+		fSQL, fArgs, ferr := s.buildFacetCountsAndTotalSQL(scope, q)
+		if ferr != nil {
+			return 0, nil, ferr
+		}
+		rows, err := s.readPool.Query(qctx, fSQL, fArgs...)
+		if err != nil {
+			return 0, nil, fmt.Errorf("catalog: facet counts: %w", err)
+		}
+		return scanFacetCountsAndTotal(rows, q.FacetsRequested)
 	}
 
 	countWhere, countArgs, err := buildBrowseWhere(scope, q)
@@ -480,8 +497,132 @@ func (s *Store) CountAndFacets(ctx context.Context, scope string, q catalog.Brow
 		return 0, nil, err
 	}
 	var total int
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
+	if err := s.readPool.QueryRow(qctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
 		return 0, nil, fmt.Errorf("catalog: count: %w", err)
 	}
 	return total, nil, nil
+}
+
+// GatherCandidates executes multiple bounded candidate branches (IDs, creators,
+// tags, facets, newest) in a single SQL UNION ALL round-trip on readPool,
+// deduplicating candidate keys in PostgreSQL before hydrating item columns.
+func (s *Store) GatherCandidates(ctx context.Context, scope string, q catalog.CandidateQuery) ([]catalog.Item, error) {
+	scope, err := catalog.ValidateScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	if len(q.Branches) == 0 {
+		return []catalog.Item{}, nil
+	}
+	lf, err := catalog.ValidateListFilter(catalog.ListFilter{
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		Filter:             q.Filter,
+		ActiveOnly:         true,
+		Limit:              catalog.DefaultListLimit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	baseExcl, err := cleanIDSlice(q.ExcludeIDs, catalog.MaxBrowseExcludeIDs, "exclude_ids")
+	if err != nil {
+		return nil, err
+	}
+
+	baseWhere, args, err := buildCatalogWhere(scope, catalogWhereSpec{
+		System:             lf.System,
+		Type:               lf.Type,
+		Tags:               lf.Tags,
+		Creators:           lf.Creators,
+		Language:           lf.Language,
+		AllowedAccessTiers: lf.AllowedAccessTiers,
+		Country:            lf.Country,
+		ExcludeIDs:         baseExcl,
+		Filter:             lf.Filter,
+		ActiveOnly:         true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	branchSQLs := make([]string, 0, len(q.Branches))
+	for _, br := range q.Branches {
+		w := baseWhere
+		if len(br.IDs) > 0 {
+			ids, err := cleanIDSlice(br.IDs, catalog.MaxListByIDs, "ids")
+			if err != nil {
+				return nil, err
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			w += ` AND id = ANY(` + args.add(ids) + `::text[])`
+		}
+		if len(br.Creators) > 0 {
+			blf, err := catalog.ValidateListFilter(catalog.ListFilter{Creators: br.Creators, Limit: catalog.DefaultListLimit})
+			if err != nil {
+				return nil, err
+			}
+			if len(blf.Creators) > 0 {
+				w += ` AND creators && ` + args.add(blf.Creators) + `::text[]`
+			}
+		}
+		if len(br.ExcludeIDs) > 0 {
+			excl, err := cleanIDSlice(br.ExcludeIDs, catalog.MaxBrowseExcludeIDs, "branch.exclude_ids")
+			if err != nil {
+				return nil, err
+			}
+			if len(excl) > 0 {
+				w += ` AND NOT (id = ANY(` + args.add(excl) + `::text[]))`
+			}
+		}
+		if br.ExtraFilter != nil {
+			normExtra, err := br.ExtraFilter.Normalize()
+			if err != nil {
+				return nil, err
+			}
+			extraSQL, err := compileFilterSQL(normExtra, args.add)
+			if err != nil {
+				return nil, err
+			}
+			w += ` AND ` + extraSQL
+		}
+
+		sub := `SELECT system, kind, id FROM ` + s.items + ` WHERE ` + w
+		if br.Limit > 0 {
+			lim := br.Limit
+			if lim > catalog.MaxListLimit {
+				lim = catalog.MaxListLimit
+			}
+			sub += ` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT ` + args.add(lim)
+		}
+		branchSQLs = append(branchSQLs, `(`+sub+`)`)
+	}
+	if len(branchSQLs) == 0 {
+		return []catalog.Item{}, nil
+	}
+
+	qctx, cancel, err := discoveryQueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+
+	fullSQL := `WITH gathered AS (` + strings.Join(branchSQLs, ` UNION ALL `) + `),
+dedup AS (SELECT DISTINCT system, kind, id FROM gathered)
+SELECT ` + prefixedItemColumns("c") + `
+FROM dedup d
+JOIN ` + s.items + ` c
+  ON c.scope = $1 AND c.system = d.system AND c.kind = d.kind AND c.id = d.id`
+
+	rows, err := s.readPool.Query(qctx, fullSQL, args.values...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: gather candidates: %w", err)
+	}
+	return collectBrowseItems(rows)
 }

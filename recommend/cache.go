@@ -1,14 +1,12 @@
 package recommend
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,9 +45,13 @@ type CacheConfig struct {
 }
 
 // CachedEngine wraps a recommend.Engine with a bounded LRU+TTL cache and
-// singleflight stampede protection for strictly non-personalized discovery
-// queries. Personalized requests (non-empty UserID, personalized AnonymousID,
-// ExcludeIDs, ExcludeSeen, or ExcludeHidden) and errors always bypass the cache.
+// singleflight stampede protection for public (non-personalized) discovery
+// queries. Signed-in requests on Rankings, Similar, and empty-query browse
+// Search share the cache whenever ExcludeIDs is empty and !ExcludeSeen &&
+// !ExcludeHidden (with UserID and AnonymousID stripped before calling next).
+// Personalized queries (Recommend with actor identity, non-empty keyword Search
+// with actor identity, ExcludeIDs, ExcludeSeen, ExcludeHidden, unseeded random
+// sort) and errors always bypass the cache.
 type CachedEngine struct {
 	next         Engine
 	disabled     bool
@@ -59,7 +61,7 @@ type CachedEngine struct {
 	similarTTL   time.Duration
 	now          func() time.Time
 
-	cache    *discoveryLRU
+	cache    *TTLCache[[32]byte, Result]
 	sf       singleflight.Group
 	invalGen atomic.Uint64
 }
@@ -90,7 +92,7 @@ func NewCached(next Engine, cfg CacheConfig) *CachedEngine {
 		searchTTL:    searchTTL,
 		similarTTL:   similarTTL,
 		now:          now,
-		cache:        newDiscoveryLRU(maxEntries),
+		cache:        NewTTLCache[[32]byte, Result](maxEntries),
 	}
 }
 
@@ -117,7 +119,7 @@ func (c *CachedEngine) Len() int {
 	if c == nil || c.cache == nil {
 		return 0
 	}
-	return c.cache.len()
+	return c.cache.Len()
 }
 
 // InvalidateScope evicts all cached discovery entries for scope and prevents
@@ -129,7 +131,7 @@ func (c *CachedEngine) InvalidateScope(scope string) {
 	}
 	c.invalGen.Add(1)
 	if norm, err := catalog.ValidateScope(scope); err == nil {
-		c.cache.invalidateScope(norm)
+		c.cache.InvalidateScope(norm)
 	}
 }
 
@@ -139,16 +141,16 @@ func (c *CachedEngine) Clear() {
 		return
 	}
 	c.invalGen.Add(1)
-	c.cache.clear()
+	c.cache.Clear()
 }
 
-// Rankings serves anonymous/global rankings through the bounded singleflight
-// cache and bypasses it for any personalized or exclusion-filtered query.
+// Rankings serves public rankings (including signed-in requests without
+// seen/hidden/explicit exclusions) through the bounded singleflight cache.
 func (c *CachedEngine) Rankings(ctx context.Context, scope string, q RankingsQuery) (RankingsResult, error) {
 	if c.next == nil {
 		return RankingsResult{}, fmt.Errorf("%w: underlying recommend engine is required", ErrInvalid)
 	}
-	if c.disabled || c.rankingsTTL <= 0 || !rankingsQueryCacheableRaw(q) {
+	if c.disabled || c.rankingsTTL <= 0 || !publicQueryCacheable(q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden) {
 		return c.next.Rankings(ctx, scope, q)
 	}
 	normScope, err := catalog.ValidateScope(scope)
@@ -159,29 +161,33 @@ func (c *CachedEngine) Rankings(ctx context.Context, scope string, q RankingsQue
 	if err != nil {
 		return c.next.Rankings(ctx, scope, q)
 	}
-	// Rankings without ExcludeSeen/ExcludeHidden never personalizes on AnonymousID;
-	// strip it before calling next so shared entries can never depend on any visitor.
+	// Rankings without ExcludeSeen/ExcludeHidden never personalizes on actor
+	// identity; strip both UserID and AnonymousID before calling next.
 	fetchQ := normQ
+	fetchQ.UserID = ""
 	fetchQ.AnonymousID = ""
 
-	key, ok := buildRankingsCacheKey(normScope, fetchQ)
+	var fromStr, toStr string
+	if fetchQ.From != nil {
+		fromStr = fetchQ.From.UTC().Format(time.RFC3339Nano)
+	}
+	if fetchQ.To != nil {
+		toStr = fetchQ.To.UTC().Format(time.RFC3339Nano)
+	}
+	key, ok := buildDiscoveryCacheKey(discoveryCacheKey{
+		Endpoint: "rankings",
+		Scope:    normScope,
+		Window:   fetchQ.Window,
+		AllTime:  fetchQ.AllTime,
+		From:     fromStr,
+		To:       toStr,
+	}, fetchQ.Base())
 	if !ok {
 		return c.next.Rankings(ctx, scope, q)
 	}
-	return doCached(
-		ctx,
-		c,
-		normScope,
-		key,
-		c.rankingsTTL,
-		func(callCtx context.Context) (RankingsResult, error) {
-			return c.next.Rankings(callCtx, normScope, fetchQ)
-		},
-		cloneRankingsResult,
-		func(res *RankingsResult, _ time.Time) {
-			res.RequestID = newRequestID()
-		},
-	)
+	return c.doCached(ctx, normScope, key, c.rankingsTTL, func(callCtx context.Context) (Result, error) {
+		return c.next.Rankings(callCtx, normScope, fetchQ)
+	}, false)
 }
 
 // Recommend serves cold-start unpersonalized recommendations (both UserID and
@@ -191,7 +197,10 @@ func (c *CachedEngine) Recommend(ctx context.Context, scope string, q RecommendQ
 	if c.next == nil {
 		return RecommendResult{}, fmt.Errorf("%w: underlying recommend engine is required", ErrInvalid)
 	}
-	if c.disabled || c.recommendTTL <= 0 || !recommendQueryCacheableRaw(q) {
+	if c.disabled || c.recommendTTL <= 0 ||
+		strings.TrimSpace(q.UserID) != "" ||
+		strings.TrimSpace(q.AnonymousID) != "" ||
+		!publicQueryCacheable(q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden) {
 		return c.next.Recommend(ctx, scope, q)
 	}
 	normScope, err := catalog.ValidateScope(scope)
@@ -202,30 +211,23 @@ func (c *CachedEngine) Recommend(ctx context.Context, scope string, q RecommendQ
 	if err != nil {
 		return c.next.Recommend(ctx, scope, q)
 	}
-	key, ok := buildRecommendCacheKey(normScope, normQ)
+	key, ok := buildDiscoveryCacheKey(discoveryCacheKey{
+		Endpoint: "recommend_cold",
+		Scope:    normScope,
+	}, normQ.Base())
 	if !ok {
 		return c.next.Recommend(ctx, scope, q)
 	}
-	return doCached(
-		ctx,
-		c,
-		normScope,
-		key,
-		c.recommendTTL,
-		func(callCtx context.Context) (RecommendResult, error) {
-			return c.next.Recommend(callCtx, normScope, normQ)
-		},
-		cloneRecommendResult,
-		func(res *RecommendResult, _ time.Time) {
-			res.RequestID = newRequestID()
-		},
-	)
+	return c.doCached(ctx, normScope, key, c.recommendTTL, func(callCtx context.Context) (Result, error) {
+		return c.next.Recommend(callCtx, normScope, normQ)
+	}, false)
 }
 
-// Search serves anonymous/global search and empty-query browse through the
-// bounded singleflight cache, minting a fresh RequestID and current GeneratedAt
-// on every cache hit or coalesced return so downstream search analytics and
-// click attribution stay 100% accurate.
+// Search serves public keyword search and empty-query browse (including
+// signed-in browse without seen/hidden/explicit exclusions) through the bounded
+// singleflight cache, minting a fresh RequestID and current GeneratedAt on
+// every cache hit or coalesced return so downstream search analytics and click
+// attribution stay 100% accurate.
 func (c *CachedEngine) Search(ctx context.Context, scope string, q SearchQuery) (SearchResult, error) {
 	if c.next == nil {
 		return SearchResult{}, fmt.Errorf("%w: underlying recommend engine is required", ErrInvalid)
@@ -246,40 +248,35 @@ func (c *CachedEngine) Search(ctx context.Context, scope string, q SearchQuery) 
 	}
 	fetchQ := normQ
 	// Empty-query browse without ExcludeSeen/ExcludeHidden is non-personalized;
-	// strip AnonymousID before calling next so shared entries never depend on a visitor.
-	// Non-empty queries with AnonymousID already bypassed above.
+	// strip UserID and AnonymousID before calling next. Non-empty queries with
+	// UserID or AnonymousID already bypassed above.
+	fetchQ.UserID = ""
 	fetchQ.AnonymousID = ""
 	fetchQ.Surface = ""
 
-	key, ok := buildSearchCacheKey(normScope, fetchQ)
+	key, ok := buildDiscoveryCacheKey(discoveryCacheKey{
+		Endpoint:   "search",
+		Scope:      normScope,
+		Query:      fetchQ.Query,
+		Sort:       fetchQ.Sort,
+		RandomSeed: fetchQ.RandomSeed,
+	}, fetchQ.Base())
 	if !ok {
 		return c.next.Search(ctx, scope, q)
 	}
-	return doCached(
-		ctx,
-		c,
-		normScope,
-		key,
-		c.searchTTL,
-		func(callCtx context.Context) (SearchResult, error) {
-			return c.next.Search(callCtx, normScope, fetchQ)
-		},
-		cloneSearchResult,
-		func(res *SearchResult, now time.Time) {
-			res.RequestID = newRequestID()
-			res.GeneratedAt = now.UTC().Truncate(time.Microsecond)
-		},
-	)
+	return c.doCached(ctx, normScope, key, c.searchTTL, func(callCtx context.Context) (Result, error) {
+		return c.next.Search(callCtx, normScope, fetchQ)
+	}, true)
 }
 
-// Similar serves anonymous/global item-to-item similarity through the bounded
-// singleflight cache and bypasses it for any personalized or exclusion-filtered
-// request.
+// Similar serves public item-to-item similarity (including signed-in requests
+// without seen/hidden/explicit exclusions) through the bounded singleflight
+// cache.
 func (c *CachedEngine) Similar(ctx context.Context, scope string, q SimilarQuery) (SimilarResult, error) {
 	if c.next == nil {
 		return SimilarResult{}, fmt.Errorf("%w: underlying recommend engine is required", ErrInvalid)
 	}
-	if c.disabled || c.similarTTL <= 0 || !similarQueryCacheableRaw(q) {
+	if c.disabled || c.similarTTL <= 0 || !publicQueryCacheable(q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden) {
 		return c.next.Similar(ctx, scope, q)
 	}
 	normScope, err := catalog.ValidateScope(scope)
@@ -291,92 +288,63 @@ func (c *CachedEngine) Similar(ctx context.Context, scope string, q SimilarQuery
 		return c.next.Similar(ctx, scope, q)
 	}
 	fetchQ := normQ
+	fetchQ.UserID = ""
 	fetchQ.AnonymousID = ""
 
-	key, ok := buildSimilarCacheKey(normScope, fetchQ)
+	key, ok := buildDiscoveryCacheKey(discoveryCacheKey{
+		Endpoint: "similar",
+		Scope:    normScope,
+		ID:       fetchQ.ID,
+	}, fetchQ.Base())
 	if !ok {
 		return c.next.Similar(ctx, scope, q)
 	}
-	return doCached(
-		ctx,
-		c,
-		normScope,
-		key,
-		c.similarTTL,
-		func(callCtx context.Context) (SimilarResult, error) {
-			return c.next.Similar(callCtx, normScope, fetchQ)
-		},
-		cloneSimilarResult,
-		func(res *SimilarResult, _ time.Time) {
-			res.RequestID = newRequestID()
-		},
-	)
+	return c.doCached(ctx, normScope, key, c.similarTTL, func(callCtx context.Context) (Result, error) {
+		return c.next.Similar(callCtx, normScope, fetchQ)
+	}, false)
 }
 
-func rankingsQueryCacheableRaw(q RankingsQuery) bool {
-	return strings.TrimSpace(q.UserID) == "" &&
-		len(q.ExcludeIDs) == 0 &&
-		!q.ExcludeSeen &&
-		!q.ExcludeHidden
-}
-
-func recommendQueryCacheableRaw(q RecommendQuery) bool {
-	return strings.TrimSpace(q.UserID) == "" &&
-		strings.TrimSpace(q.AnonymousID) == "" &&
-		len(q.ExcludeIDs) == 0 &&
-		!q.ExcludeSeen &&
-		!q.ExcludeHidden
+func publicQueryCacheable(excludeIDs []string, excludeSeen, excludeHidden bool) bool {
+	return len(excludeIDs) == 0 && !excludeSeen && !excludeHidden
 }
 
 func searchQueryCacheableRaw(q SearchQuery) bool {
-	if strings.TrimSpace(q.UserID) != "" || len(q.ExcludeIDs) > 0 || q.ExcludeSeen || q.ExcludeHidden {
+	if !publicQueryCacheable(q.ExcludeIDs, q.ExcludeSeen, q.ExcludeHidden) {
 		return false
 	}
-	// Non-empty keyword search applies personal affinity boosting for AnonymousID.
-	if strings.TrimSpace(q.Query) != "" && strings.TrimSpace(q.AnonymousID) != "" {
+	// Non-empty keyword search applies personal affinity boosting for UserID or AnonymousID.
+	if strings.TrimSpace(q.Query) != "" && (strings.TrimSpace(q.UserID) != "" || strings.TrimSpace(q.AnonymousID) != "") {
 		return false
 	}
 	return true
 }
 
-func similarQueryCacheableRaw(q SimilarQuery) bool {
-	return strings.TrimSpace(q.UserID) == "" &&
-		len(q.ExcludeIDs) == 0 &&
-		!q.ExcludeSeen &&
-		!q.ExcludeHidden
-}
-
-type sfOutcome[T any] struct {
-	val       T
+type sfOutcome struct {
+	val       Result
 	fromCache bool
 }
 
-func doCached[T any](
+func (c *CachedEngine) doCached(
 	ctx context.Context,
-	c *CachedEngine,
 	scope string,
 	key [32]byte,
 	ttl time.Duration,
-	fetch func(context.Context) (T, error),
-	clone func(T) T,
-	refresh func(*T, time.Time),
-) (T, error) {
-	var zero T
+	fetch func(context.Context) (Result, error),
+	refreshGeneratedAt bool,
+) (Result, error) {
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return Result{}, err
 	}
 	now := c.now()
-	if raw, ok := c.cache.get(key, now); ok {
-		out := clone(raw.(T))
-		refresh(&out, now)
-		return out, nil
+	if val, ok := c.cache.Get(key, now); ok {
+		return refreshResult(cloneResult(val), now, refreshGeneratedAt), nil
 	}
 
 	sfKey := string(key[:])
 	startGen := c.invalGen.Load()
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
-		if raw, ok := c.cache.get(key, c.now()); ok {
-			return sfOutcome[T]{val: raw.(T), fromCache: true}, nil
+		if val, ok := c.cache.Get(key, c.now()); ok {
+			return sfOutcome{val: val, fromCache: true}, nil
 		}
 		callCtx, cancel := singleflightContext(ctx)
 		defer cancel()
@@ -384,27 +352,35 @@ func doCached[T any](
 		if err != nil {
 			return nil, err
 		}
-		stored := clone(res)
+		stored := cloneResult(res)
 		if c.invalGen.Load() == startGen {
-			c.cache.set(key, scope, stored, c.now().Add(ttl))
+			c.cache.Set(key, scope, stored, c.now().Add(ttl))
 		}
-		return sfOutcome[T]{val: stored, fromCache: false}, nil
+		return sfOutcome{val: stored, fromCache: false}, nil
 	})
 
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return Result{}, ctx.Err()
 	case r := <-ch:
 		if r.Err != nil {
-			return zero, r.Err
+			return Result{}, r.Err
 		}
-		outcome := r.Val.(sfOutcome[T])
-		out := clone(outcome.val)
+		outcome := r.Val.(sfOutcome)
+		out := cloneResult(outcome.val)
 		if outcome.fromCache || r.Shared {
-			refresh(&out, c.now())
+			out = refreshResult(out, c.now(), refreshGeneratedAt)
 		}
 		return out, nil
 	}
+}
+
+func refreshResult(res Result, now time.Time, refreshGeneratedAt bool) Result {
+	res.RequestID = newRequestID()
+	if refreshGeneratedAt {
+		res.GeneratedAt = now.UTC().Truncate(time.Microsecond)
+	}
+	return res
 }
 
 func singleflightContext(parent context.Context) (context.Context, context.CancelFunc) {
@@ -426,163 +402,47 @@ func sortedCopy(in []string) []string {
 	return cp
 }
 
-func hashCacheKey(payload any) ([32]byte, bool) {
-	raw, err := json.Marshal(payload)
+type discoveryCacheKey struct {
+	Endpoint           string          `json:"e"`
+	Scope              string          `json:"s"`
+	System             string          `json:"sys,omitempty"`
+	Type               string          `json:"t,omitempty"`
+	ID                 string          `json:"id,omitempty"`
+	Query              string          `json:"q,omitempty"`
+	Sort               string          `json:"sort,omitempty"`
+	RandomSeed         string          `json:"seed,omitempty"`
+	Window             time.Duration   `json:"w,omitempty"`
+	AllTime            bool            `json:"at,omitempty"`
+	From               string          `json:"fr,omitempty"`
+	To                 string          `json:"to,omitempty"`
+	Tags               []string        `json:"tg,omitempty"`
+	Creators           []string        `json:"cr,omitempty"`
+	Language           string          `json:"lg,omitempty"`
+	AllowedAccessTiers []string        `json:"tier,omitempty"`
+	Country            string          `json:"cc,omitempty"`
+	Filter             *catalog.Filter `json:"flt,omitempty"`
+	Limit              int             `json:"lim"`
+	Offset             int             `json:"off,omitempty"`
+	FacetsRequested    []string        `json:"fac,omitempty"`
+}
+
+func buildDiscoveryCacheKey(k discoveryCacheKey, b BaseQuery) ([32]byte, bool) {
+	k.System = b.System
+	k.Type = b.Type
+	k.Tags = sortedCopy(b.Tags)
+	k.Creators = sortedCopy(b.Creators)
+	k.Language = b.Language
+	k.AllowedAccessTiers = sortedCopy(b.AllowedAccessTiers)
+	k.Country = b.Country
+	k.Filter = b.Filter
+	k.Limit = b.Limit
+	k.Offset = b.Offset
+	k.FacetsRequested = sortedCopy(b.FacetsRequested)
+	raw, err := json.Marshal(k)
 	if err != nil {
 		return [32]byte{}, false
 	}
 	return sha256.Sum256(raw), true
-}
-
-func buildRankingsCacheKey(scope string, q RankingsQuery) ([32]byte, bool) {
-	var fromStr, toStr string
-	if q.From != nil {
-		fromStr = q.From.UTC().Format(time.RFC3339Nano)
-	}
-	if q.To != nil {
-		toStr = q.To.UTC().Format(time.RFC3339Nano)
-	}
-	return hashCacheKey(struct {
-		Endpoint           string          `json:"e"`
-		Scope              string          `json:"s"`
-		System             string          `json:"sys,omitempty"`
-		Type               string          `json:"t,omitempty"`
-		Window             time.Duration   `json:"w,omitempty"`
-		AllTime            bool            `json:"at,omitempty"`
-		From               string          `json:"fr,omitempty"`
-		To                 string          `json:"to,omitempty"`
-		Tags               []string        `json:"tg,omitempty"`
-		Creators           []string        `json:"cr,omitempty"`
-		Language           string          `json:"lg,omitempty"`
-		AllowedAccessTiers []string        `json:"tier,omitempty"`
-		Country            string          `json:"cc,omitempty"`
-		Filter             *catalog.Filter `json:"flt,omitempty"`
-		Limit              int             `json:"lim"`
-		Offset             int             `json:"off,omitempty"`
-		FacetsRequested    []string        `json:"fac,omitempty"`
-	}{
-		Endpoint:           "rankings",
-		Scope:              scope,
-		System:             q.System,
-		Type:               q.Type,
-		Window:             q.Window,
-		AllTime:            q.AllTime,
-		From:               fromStr,
-		To:                 toStr,
-		Tags:               sortedCopy(q.Tags),
-		Creators:           sortedCopy(q.Creators),
-		Language:           q.Language,
-		AllowedAccessTiers: sortedCopy(q.AllowedAccessTiers),
-		Country:            q.Country,
-		Filter:             q.Filter,
-		Limit:              q.Limit,
-		Offset:             q.Offset,
-		FacetsRequested:    sortedCopy(q.FacetsRequested),
-	})
-}
-
-func buildRecommendCacheKey(scope string, q RecommendQuery) ([32]byte, bool) {
-	return hashCacheKey(struct {
-		Endpoint           string          `json:"e"`
-		Scope              string          `json:"s"`
-		System             string          `json:"sys,omitempty"`
-		Type               string          `json:"t,omitempty"`
-		Tags               []string        `json:"tg,omitempty"`
-		Creators           []string        `json:"cr,omitempty"`
-		Language           string          `json:"lg,omitempty"`
-		AllowedAccessTiers []string        `json:"tier,omitempty"`
-		Country            string          `json:"cc,omitempty"`
-		Filter             *catalog.Filter `json:"flt,omitempty"`
-		Limit              int             `json:"lim"`
-		Offset             int             `json:"off,omitempty"`
-		FacetsRequested    []string        `json:"fac,omitempty"`
-	}{
-		Endpoint:           "recommend_cold",
-		Scope:              scope,
-		System:             q.System,
-		Type:               q.Type,
-		Tags:               sortedCopy(q.Tags),
-		Creators:           sortedCopy(q.Creators),
-		Language:           q.Language,
-		AllowedAccessTiers: sortedCopy(q.AllowedAccessTiers),
-		Country:            q.Country,
-		Filter:             q.Filter,
-		Limit:              q.Limit,
-		Offset:             q.Offset,
-		FacetsRequested:    sortedCopy(q.FacetsRequested),
-	})
-}
-
-func buildSearchCacheKey(scope string, q SearchQuery) ([32]byte, bool) {
-	return hashCacheKey(struct {
-		Endpoint           string          `json:"e"`
-		Scope              string          `json:"s"`
-		Query              string          `json:"q,omitempty"`
-		System             string          `json:"sys,omitempty"`
-		Type               string          `json:"t,omitempty"`
-		Sort               string          `json:"sort,omitempty"`
-		RandomSeed         string          `json:"seed,omitempty"`
-		Tags               []string        `json:"tg,omitempty"`
-		Creators           []string        `json:"cr,omitempty"`
-		Language           string          `json:"lg,omitempty"`
-		AllowedAccessTiers []string        `json:"tier,omitempty"`
-		Country            string          `json:"cc,omitempty"`
-		Filter             *catalog.Filter `json:"flt,omitempty"`
-		Limit              int             `json:"lim"`
-		Offset             int             `json:"off,omitempty"`
-		FacetsRequested    []string        `json:"fac,omitempty"`
-	}{
-		Endpoint:           "search",
-		Scope:              scope,
-		Query:              q.Query,
-		System:             q.System,
-		Type:               q.Type,
-		Sort:               q.Sort,
-		RandomSeed:         q.RandomSeed,
-		Tags:               sortedCopy(q.Tags),
-		Creators:           sortedCopy(q.Creators),
-		Language:           q.Language,
-		AllowedAccessTiers: sortedCopy(q.AllowedAccessTiers),
-		Country:            q.Country,
-		Filter:             q.Filter,
-		Limit:              q.Limit,
-		Offset:             q.Offset,
-		FacetsRequested:    sortedCopy(q.FacetsRequested),
-	})
-}
-
-func buildSimilarCacheKey(scope string, q SimilarQuery) ([32]byte, bool) {
-	return hashCacheKey(struct {
-		Endpoint           string          `json:"e"`
-		Scope              string          `json:"s"`
-		System             string          `json:"sys,omitempty"`
-		Type               string          `json:"t,omitempty"`
-		ID                 string          `json:"id"`
-		Tags               []string        `json:"tg,omitempty"`
-		Creators           []string        `json:"cr,omitempty"`
-		Language           string          `json:"lg,omitempty"`
-		AllowedAccessTiers []string        `json:"tier,omitempty"`
-		Country            string          `json:"cc,omitempty"`
-		Filter             *catalog.Filter `json:"flt,omitempty"`
-		Limit              int             `json:"lim"`
-		Offset             int             `json:"off,omitempty"`
-		FacetsRequested    []string        `json:"fac,omitempty"`
-	}{
-		Endpoint:           "similar",
-		Scope:              scope,
-		System:             q.System,
-		Type:               q.Type,
-		ID:                 q.ID,
-		Tags:               sortedCopy(q.Tags),
-		Creators:           sortedCopy(q.Creators),
-		Language:           q.Language,
-		AllowedAccessTiers: sortedCopy(q.AllowedAccessTiers),
-		Country:            q.Country,
-		Filter:             q.Filter,
-		Limit:              q.Limit,
-		Offset:             q.Offset,
-		FacetsRequested:    sortedCopy(q.FacetsRequested),
-	})
 }
 
 func cloneRankedItems(in []RankedItem) []RankedItem {
@@ -610,130 +470,8 @@ func cloneFacetCounts(in map[string][]FacetCount) map[string][]FacetCount {
 	return out
 }
 
-func cloneRankingsResult(in RankingsResult) RankingsResult {
+func cloneResult(in Result) Result {
 	in.Items = cloneRankedItems(in.Items)
 	in.FacetCounts = cloneFacetCounts(in.FacetCounts)
 	return in
-}
-
-func cloneRecommendResult(in RecommendResult) RecommendResult {
-	in.Items = cloneRankedItems(in.Items)
-	in.FacetCounts = cloneFacetCounts(in.FacetCounts)
-	return in
-}
-
-func cloneSearchResult(in SearchResult) SearchResult {
-	in.Items = cloneRankedItems(in.Items)
-	in.FacetCounts = cloneFacetCounts(in.FacetCounts)
-	return in
-}
-
-func cloneSimilarResult(in SimilarResult) SimilarResult {
-	in.Items = cloneRankedItems(in.Items)
-	in.FacetCounts = cloneFacetCounts(in.FacetCounts)
-	return in
-}
-
-type discoveryCacheEntry struct {
-	key       [32]byte
-	scope     string
-	val       any
-	expiresAt time.Time
-}
-
-// discoveryLRU is a bounded thread-safe LRU + TTL cache. Locks are only ever
-// held for O(1) map/list operations and bounded scope eviction, never during IO.
-type discoveryLRU struct {
-	mu         sync.Mutex
-	maxEntries int
-	order      *list.List
-	items      map[[32]byte]*list.Element
-}
-
-func newDiscoveryLRU(maxEntries int) *discoveryLRU {
-	if maxEntries <= 0 {
-		maxEntries = DefaultCacheMaxEntries
-	}
-	return &discoveryLRU{
-		maxEntries: maxEntries,
-		order:      list.New(),
-		items:      make(map[[32]byte]*list.Element),
-	}
-}
-
-func (l *discoveryLRU) get(key [32]byte, now time.Time) (any, bool) {
-	l.mu.Lock()
-	el, ok := l.items[key]
-	if !ok {
-		l.mu.Unlock()
-		return nil, false
-	}
-	ent := el.Value.(*discoveryCacheEntry)
-	if !now.Before(ent.expiresAt) {
-		l.order.Remove(el)
-		delete(l.items, key)
-		l.mu.Unlock()
-		return nil, false
-	}
-	l.order.MoveToFront(el)
-	val := ent.val
-	l.mu.Unlock()
-	return val, true
-}
-
-func (l *discoveryLRU) set(key [32]byte, scope string, val any, expiresAt time.Time) {
-	l.mu.Lock()
-	if el, ok := l.items[key]; ok {
-		ent := el.Value.(*discoveryCacheEntry)
-		ent.scope = scope
-		ent.val = val
-		ent.expiresAt = expiresAt
-		l.order.MoveToFront(el)
-		l.mu.Unlock()
-		return
-	}
-	for l.order.Len() >= l.maxEntries {
-		tail := l.order.Back()
-		if tail == nil {
-			break
-		}
-		l.order.Remove(tail)
-		delete(l.items, tail.Value.(*discoveryCacheEntry).key)
-	}
-	el := l.order.PushFront(&discoveryCacheEntry{
-		key:       key,
-		scope:     scope,
-		val:       val,
-		expiresAt: expiresAt,
-	})
-	l.items[key] = el
-	l.mu.Unlock()
-}
-
-func (l *discoveryLRU) invalidateScope(scope string) {
-	l.mu.Lock()
-	for el := l.order.Front(); el != nil; {
-		next := el.Next()
-		ent := el.Value.(*discoveryCacheEntry)
-		if ent.scope == scope {
-			l.order.Remove(el)
-			delete(l.items, ent.key)
-		}
-		el = next
-	}
-	l.mu.Unlock()
-}
-
-func (l *discoveryLRU) clear() {
-	l.mu.Lock()
-	l.order.Init()
-	clear(l.items)
-	l.mu.Unlock()
-}
-
-func (l *discoveryLRU) len() int {
-	l.mu.Lock()
-	n := len(l.items)
-	l.mu.Unlock()
-	return n
 }

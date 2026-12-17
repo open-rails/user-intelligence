@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -185,10 +183,7 @@ func toRankedPage(cands []scoredCandidate, offset, limit int) []RankedItem {
 	if offset >= len(cands) {
 		return []RankedItem{}
 	}
-	end := offset + limit
-	if end > len(cands) {
-		end = len(cands)
-	}
+	end := min(offset+limit, len(cands))
 	return toRankedItems(cands[offset:end], limit)
 }
 
@@ -201,8 +196,7 @@ func candidateItems(cands []scoredCandidate) []catalog.Item {
 }
 
 func mergeExcludeIDs(base []string, extra ...map[itemKey]struct{}) []string {
-	var total int
-	total += len(base)
+	total := len(base)
 	for _, m := range extra {
 		total += len(m)
 	}
@@ -236,6 +230,12 @@ func mergeExcludeIDs(base []string, extra ...map[itemKey]struct{}) []string {
 	return out
 }
 
+// ClampBrowseExcludeIDs deduplicates and caps exclusion ID groups to
+// catalog.MaxBrowseExcludeIDs, preserving priority order across groups.
+func ClampBrowseExcludeIDs(groups ...[]string) []string {
+	return clampBrowseExcludeIDs(groups...)
+}
+
 func clampBrowseExcludeIDs(groups ...[]string) []string {
 	total := 0
 	for _, g := range groups {
@@ -244,10 +244,7 @@ func clampBrowseExcludeIDs(groups ...[]string) []string {
 	if total == 0 {
 		return nil
 	}
-	capHint := total
-	if capHint > catalog.MaxBrowseExcludeIDs {
-		capHint = catalog.MaxBrowseExcludeIDs
-	}
+	capHint := min(total, catalog.MaxBrowseExcludeIDs)
 	seen := make(map[string]struct{}, capHint)
 	out := make([]string, 0, capHint)
 	for _, g := range groups {
@@ -468,32 +465,92 @@ func ScoreContentSimilarity(seed, cand catalog.Item, pop float64) (float64, stri
 	return score, reason
 }
 
+func buildSelectiveFacetFilter(seedFacets map[string][]string, baseFilter *catalog.Filter) *catalog.Filter {
+	if len(seedFacets) == 0 {
+		return nil
+	}
+	excludedKeys := excludedSimilarFacetKeys(baseFilter)
+	facetKeys := make([]string, 0, len(seedFacets))
+	for k := range seedFacets {
+		if _, skip := excludedKeys[k]; skip {
+			continue
+		}
+		facetKeys = append(facetKeys, k)
+	}
+	slices.Sort(facetKeys)
+	var orClauses []*catalog.Filter
+	for _, k := range facetKeys {
+		vals := seedFacets[k]
+		if len(vals) == 0 {
+			continue
+		}
+		if len(vals) > 32 {
+			vals = vals[:32]
+		}
+		orClauses = append(orClauses, &catalog.Filter{FacetIn: &catalog.FacetIn{Key: k, Values: vals}})
+		if len(orClauses) >= 8 {
+			break
+		}
+	}
+	switch len(orClauses) {
+	case 0:
+		return nil
+	case 1:
+		return orClauses[0]
+	default:
+		return &catalog.Filter{Or: orClauses}
+	}
+}
+
 // gatherSimilarCandidates collects bounded active candidates sharing creators,
-// tags, or facets with seed when store supports indexed lookups, falling back
-// to store.List for simple in-memory stores.
+// tags, or selective facets with seed.
 func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope string, seed catalog.Item, q SimilarQuery) ([]catalog.Item, error) {
+	return gatherSimilarCandidatesWithCoIDs(ctx, store, scope, seed, q, nil)
+}
+
+func gatherSimilarCandidatesWithCoIDs(ctx context.Context, store catalog.Store, scope string, seed catalog.Item, q SimilarQuery, coIDs []string) ([]catalog.Item, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, similarCandidateFetchTimeout)
 	defer cancel()
 
-	_, hasIDLookup := store.(catalog.IDLookupStore)
-	if !hasIDLookup {
-		page, err := store.List(fetchCtx, scope, catalog.ListFilter{
+	facetNode := buildSelectiveFacetFilter(seed.Facets, q.Filter)
+
+	// Fast single-round-trip UNION ALL path when store implements CandidateGatherer.
+	if cg, ok := store.(catalog.CandidateGatherer); ok {
+		branches := make([]catalog.CandidateBranch, 0, 4)
+		for start := 0; start < len(coIDs); start += catalog.MaxListByIDs {
+			end := min(start+catalog.MaxListByIDs, len(coIDs))
+			branches = append(branches, catalog.CandidateBranch{IDs: coIDs[start:end]})
+		}
+		if len(seed.Creators) > 0 {
+			branches = append(branches, catalog.CandidateBranch{Creators: seed.Creators, Limit: 200})
+		}
+		if len(seed.Tags) > 0 {
+			tags := seed.Tags
+			if len(tags) > catalog.MaxFilterInValues {
+				tags = tags[:catalog.MaxFilterInValues]
+			}
+			branches = append(branches, catalog.CandidateBranch{ExtraFilter: &catalog.Filter{TagIn: tags}, Limit: 300})
+		}
+		if facetNode != nil {
+			branches = append(branches, catalog.CandidateBranch{ExtraFilter: facetNode, Limit: 200})
+		}
+		if len(branches) == 0 {
+			return []catalog.Item{}, nil
+		}
+		return cg.GatherCandidates(fetchCtx, scope, catalog.CandidateQuery{
 			System:             q.System,
 			Tags:               q.Tags,
 			Creators:           q.Creators,
 			Language:           q.Language,
 			AllowedAccessTiers: q.AllowedAccessTiers,
 			Country:            q.Country,
+			ExcludeIDs:         q.ExcludeIDs,
 			Filter:             q.Filter,
-			ActiveOnly:         true,
-			Limit:              catalog.MaxListLimit,
+			Branches:           branches,
 		})
-		if err != nil {
-			return nil, err
-		}
-		return page.Items, nil
 	}
 
+	// Standard catalog.Store path (used by MemoryStore and recording test stores).
 	seen := make(map[itemKey]struct{})
 	var out []catalog.Item
 	addItems := func(items []catalog.Item) {
@@ -504,6 +561,27 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 			}
 			seen[k] = struct{}{}
 			out = append(out, it)
+		}
+	}
+
+	if len(coIDs) > 0 {
+		lf := catalog.ListFilter{
+			System:             q.System,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			Filter:             q.Filter,
+			ActiveOnly:         true,
+		}
+		for start := 0; start < len(coIDs); start += catalog.MaxListByIDs {
+			end := min(start+catalog.MaxListByIDs, len(coIDs))
+			hydrated, err := store.ListByIDs(fetchCtx, scope, coIDs[start:end], lf)
+			if err != nil {
+				return nil, err
+			}
+			addItems(hydrated)
 		}
 	}
 
@@ -525,7 +603,7 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 		}, nil
 	}
 
-	// 1. Creator overlap candidates (uses GIN index on creators).
+	// 1. Creator overlap candidates.
 	if len(seed.Creators) > 0 {
 		var creatorFilter *catalog.Filter
 		creatorsArg := q.Creators
@@ -534,184 +612,34 @@ func gatherSimilarCandidates(ctx context.Context, store catalog.Store, scope str
 		} else {
 			creatorFilter = &catalog.Filter{CreatorIn: seed.Creators}
 		}
-		lf, err := baseFilter(creatorFilter, creatorsArg, 200)
-		if err == nil {
+		if lf, err := baseFilter(creatorFilter, creatorsArg, 200); err == nil {
 			if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
 				addItems(page.Items)
 			}
 		}
 	}
 
-	// 2. Tag overlap candidates (uses GIN index on tags via TagIn OR semantics).
+	// 2. Tag overlap candidates.
 	if len(seed.Tags) > 0 {
 		tags := seed.Tags
 		if len(tags) > catalog.MaxFilterInValues {
 			tags = tags[:catalog.MaxFilterInValues]
 		}
-		lf, err := baseFilter(&catalog.Filter{TagIn: tags}, q.Creators, 300)
-		if err == nil {
+		if lf, err := baseFilter(&catalog.Filter{TagIn: tags}, q.Creators, 300); err == nil {
 			if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
 				addItems(page.Items)
 			}
 		}
 	}
 
-	// 3. Facet overlap candidates (uses GIN jsonb_path_ops index on facets).
-	// Exclude constant/low-selectivity keys ("system" and keys already fixed by
-	// FacetEq in q.Filter) so an OR branch never matches 100% of the catalog.
-	if len(seed.Facets) > 0 {
-		excludedKeys := excludedSimilarFacetKeys(q.Filter)
-		facetKeys := make([]string, 0, len(seed.Facets))
-		for k := range seed.Facets {
-			if _, skip := excludedKeys[k]; skip {
-				continue
-			}
-			facetKeys = append(facetKeys, k)
-		}
-		slices.Sort(facetKeys)
-		var orClauses []*catalog.Filter
-		for _, k := range facetKeys {
-			vals := seed.Facets[k]
-			if len(vals) == 0 {
-				continue
-			}
-			if len(vals) > 32 {
-				vals = vals[:32]
-			}
-			orClauses = append(orClauses, &catalog.Filter{FacetIn: &catalog.FacetIn{Key: k, Values: vals}})
-			if len(orClauses) >= 8 {
-				break
-			}
-		}
-		if len(orClauses) > 0 {
-			var fNode *catalog.Filter
-			if len(orClauses) == 1 {
-				fNode = orClauses[0]
-			} else {
-				fNode = &catalog.Filter{Or: orClauses}
-			}
-			lf, err := baseFilter(fNode, q.Creators, 200)
-			if err == nil {
-				if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
-					addItems(page.Items)
-				}
+	// 3. Selective facet overlap candidates.
+	if facetNode != nil {
+		if lf, err := baseFilter(facetNode, q.Creators, 200); err == nil {
+			if page, lerr := store.List(fetchCtx, scope, lf); lerr == nil {
+				addItems(page.Items)
 			}
 		}
 	}
 
 	return out, nil
-}
-
-// Similar returns active catalog items similar to the seed item identified by
-// (q.System, q.Type, q.ID) using cosine creator, tag, and facet overlap plus
-// language bonus and popularity prior. Loads inactive seeds cleanly; returns
-// ErrNotFound when the seed item does not exist.
-func (b *Baseline) Similar(ctx context.Context, scope string, q SimilarQuery) (SimilarResult, error) {
-	if b.catalog == nil {
-		return SimilarResult{}, fmt.Errorf("%w: catalog store is required", ErrInvalid)
-	}
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return SimilarResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	q, err = ValidateSimilarQuery(q)
-	if err != nil {
-		return SimilarResult{}, err
-	}
-
-	seedSys := q.System
-	if seedSys == "" {
-		seedSys = catalog.DefaultSystem
-	}
-	seedType := q.Type
-	if seedType == "" {
-		seedType = catalog.DefaultType
-	}
-	seed, err := b.catalog.Get(ctx, scope, seedSys, seedType, q.ID)
-	if err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			return SimilarResult{}, fmt.Errorf("%w: %v", ErrNotFound, err)
-		}
-		return SimilarResult{}, err
-	}
-
-	now := b.now().UTC().Truncate(time.Microsecond)
-	items, err := gatherSimilarCandidates(ctx, b.catalog, scope, seed, q)
-	if err != nil {
-		return SimilarResult{}, err
-	}
-
-	var seenKeys, hiddenKeys map[itemKey]struct{}
-	if (q.ExcludeSeen || q.ExcludeHidden) && (q.UserID != "" || q.AnonymousID != "") && b.behavior != nil {
-		seenKeys, hiddenKeys, err = b.loadActorExclusions(ctx, scope, q.UserID, q.AnonymousID, q.System, "")
-		if err != nil {
-			return SimilarResult{}, err
-		}
-	}
-
-	popScores, err := b.loadPopularityScores(ctx, scope, q.System, "", DefaultRankingsWindow, now)
-	if err != nil {
-		return SimilarResult{}, err
-	}
-
-	excludeIDs := make(map[string]struct{}, len(q.ExcludeIDs))
-	for _, id := range q.ExcludeIDs {
-		excludeIDs[id] = struct{}{}
-	}
-	seedKey := keyForItem(seed)
-
-	cands := make([]scoredCandidate, 0, len(items))
-	for _, it := range items {
-		if !it.Active {
-			continue
-		}
-		k := keyForItem(it)
-		if k == seedKey {
-			continue
-		}
-		if _, excluded := excludeIDs[it.ID]; excluded {
-			continue
-		}
-		if q.ExcludeSeen {
-			if _, seen := seenKeys[k]; seen {
-				continue
-			}
-		}
-		if q.ExcludeHidden {
-			if _, hidden := hiddenKeys[k]; hidden {
-				continue
-			}
-		}
-		if !matchesAccessAndCountry(it, q.AllowedAccessTiers, q.Country) {
-			continue
-		}
-		if q.Filter != nil && !q.Filter.Matches(it) {
-			continue
-		}
-		score, reason := ScoreContentSimilarity(seed, it, popScores[k])
-		if score <= 0 {
-			continue
-		}
-		cands = append(cands, scoredCandidate{
-			item:   it,
-			score:  score,
-			reason: reason,
-		})
-	}
-	sortCandidates(cands)
-	total := len(cands)
-	pageItems := toRankedPage(cands, q.Offset, q.Limit)
-	var facetCounts map[string][]FacetCount
-	if len(q.FacetsRequested) > 0 {
-		facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
-	}
-	return SimilarResult{
-		RequestID:   newRequestID(),
-		Items:       pageItems,
-		Total:       total,
-		HasMore:     q.Offset+len(pageItems) < total,
-		FacetCounts: facetCounts,
-		Model:       ModelBaselineSimilar,
-		GeneratedAt: now,
-	}, nil
 }
