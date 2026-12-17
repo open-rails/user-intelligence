@@ -2,6 +2,7 @@ package embedded
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -32,63 +33,64 @@ func (b *scopedBackend) Live(_ context.Context) error {
 }
 
 func (b *scopedBackend) Ready(ctx context.Context) error {
-	if b.engine.pool != nil {
-		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		return b.engine.pool.Ping(pingCtx)
-	}
-	return nil
+	return b.engine.Ready(ctx)
 }
 
-func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.ProfileUpsert) (profiles.Profile, error) {
-	if b.engine.profiles == nil {
+// UpsertProfileInput atomically upserts traits, billing, consent, and optional
+// timezone (including explicit empty-string clear via non-nil *string) for userID.
+func (e *Engine) UpsertProfileInput(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	if e.profiles == nil {
 		return profiles.Profile{}, fmt.Errorf("%w: profiles", ErrNotConfigured)
 	}
-	userID, err := profiles.ValidateUserID(profile.UserID)
+	uid, err := profiles.ValidateUserID(userID)
 	if err != nil {
 		return profiles.Profile{}, err
 	}
-	if upserter, ok := b.engine.profiles.(ProfileUpserter); ok {
-		in := profiles.UpsertInput{
-			Traits:  profile.Traits,
-			Billing: profile.Billing,
-			Consent: profile.Consent,
-		}
-		if tz := strings.TrimSpace(profile.Timezone); tz != "" {
-			in.Timezone = &tz
-		}
-		return upserter.Upsert(ctx, b.scope, userID, in)
+	if upserter, ok := e.profiles.(ProfileUpserter); ok {
+		return upserter.Upsert(ctx, scope, uid, in)
 	}
 	var p profiles.Profile
-	if profile.Traits != nil || (profile.Billing == nil && profile.Consent == nil && strings.TrimSpace(profile.Timezone) == "") {
-		p, err = b.engine.profiles.UpsertTraits(ctx, b.scope, userID, profile.Traits)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = e.profiles.UpsertTraits(ctx, scope, uid, in.Traits)
 		if err != nil {
 			return profiles.Profile{}, err
 		}
 	}
-	if profile.Billing != nil {
-		p, err = b.engine.profiles.UpdateBilling(ctx, b.scope, userID, *profile.Billing)
+	if in.Billing != nil {
+		p, err = e.profiles.UpdateBilling(ctx, scope, uid, *in.Billing)
 		if err != nil {
 			return profiles.Profile{}, err
 		}
 	}
-	if profile.Consent != nil {
-		p, err = b.engine.profiles.SetConsent(ctx, b.scope, userID, *profile.Consent)
+	if in.Consent != nil {
+		p, err = e.profiles.SetConsent(ctx, scope, uid, *in.Consent)
 		if err != nil {
 			return profiles.Profile{}, err
 		}
 	}
-	if tz := strings.TrimSpace(profile.Timezone); tz != "" {
-		tzStore, ok := b.engine.profiles.(ProfileTimezoneStore)
+	if in.Timezone != nil {
+		tzStore, ok := e.profiles.(ProfileTimezoneStore)
 		if !ok {
 			return profiles.Profile{}, fmt.Errorf("%w: profiles_timezone", ErrNotConfigured)
 		}
-		p, err = tzStore.SetTimezone(ctx, b.scope, userID, tz)
+		p, err = tzStore.SetTimezone(ctx, scope, uid, *in.Timezone)
 		if err != nil {
 			return profiles.Profile{}, err
 		}
 	}
 	return p, nil
+}
+
+func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.ProfileUpsert) (profiles.Profile, error) {
+	in := profiles.UpsertInput{
+		Traits:  profile.Traits,
+		Billing: profile.Billing,
+		Consent: profile.Consent,
+	}
+	if tz := strings.TrimSpace(profile.Timezone); tz != "" {
+		in.Timezone = &tz
+	}
+	return b.engine.UpsertProfileInput(ctx, b.scope, profile.UserID, in)
 }
 
 func (b *scopedBackend) GetProfile(ctx context.Context, userID string) (profiles.Profile, error) {
@@ -108,7 +110,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 		return err
 	}
 	b.engine.dropReadingStateUser(b.scope, uid)
-	if b.engine.pool != nil {
+	if b.engine.pool != nil && b.engine.pgProfiles != nil && b.engine.pgBehavior != nil && b.engine.pgPolls != nil {
 		return pgx.BeginFunc(ctx, b.engine.pool, func(tx pgx.Tx) error {
 			return b.engine.eraseUserTx(ctx, tx, b.scope, uid, params)
 		})
@@ -138,6 +140,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 		b.engine.profiles,
 		b.engine.behavior,
 		b.engine.feedback,
+		b.engine.journeyFun,
 		b.engine.polls,
 		b.engine.pollsAdmin,
 	} {
@@ -171,13 +174,7 @@ func (b *scopedBackend) EraseUser(ctx context.Context, userID string, params cli
 }
 
 func (b *scopedBackend) eventSchema(ctx context.Context) (*behavior.Schema, error) {
-	if b.engine.eventRegistry != nil {
-		return b.engine.eventRegistry.ForScope(ctx, b.scope)
-	}
-	if b.engine.eventSchema != nil {
-		return b.engine.eventSchema, nil
-	}
-	return behavior.DefaultSchema(), nil
+	return b.engine.EventSchemaForScope(ctx, b.scope)
 }
 
 func (b *scopedBackend) listVisitorLinks(ctx context.Context) ([]activity.Link, error) {
@@ -197,8 +194,16 @@ func (b *scopedBackend) listVisitorLinksForUser(ctx context.Context, userID stri
 }
 
 func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.EventInput) (client.EventBatchResult, error) {
+	return b.engine.RecordEventsWithIngestCheck(ctx, b.scope, events, false)
+}
+
+// RecordEventsWithIngestCheck validates and persists a slice of events in scope
+// through a single unified pipeline (supporting ClickHouse ActivityWriter,
+// ReadingStateExtractor, and PostgreSQL fallback). When isBrowserIngest is true,
+// ServerOnly schema rules are rejected with code "forbidden".
+func (e *Engine) RecordEventsWithIngestCheck(ctx context.Context, scope string, events []behavior.EventInput, isBrowserIngest bool) (client.EventBatchResult, error) {
 	empty := client.EventBatchResult{Rejected: []client.BatchRejection{}, Events: []behavior.Event{}}
-	if b.engine.behavior == nil && b.engine.activityWriter == nil {
+	if e.behavior == nil && e.activityWriter == nil {
 		return empty, fmt.Errorf("%w: behavior", ErrNotConfigured)
 	}
 	if len(events) == 0 {
@@ -207,11 +212,11 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	if len(events) > behavior.MaxBatchSize {
 		return empty, fmt.Errorf("%w: events exceeds maximum batch size", behavior.ErrInvalid)
 	}
-	sc, err := b.eventSchema(ctx)
+	sc, err := e.EventSchemaForScope(ctx, scope)
 	if err != nil {
 		return empty, err
 	}
-	now := b.engine.now().UTC().Truncate(time.Microsecond)
+	now := e.now().UTC().Truncate(time.Microsecond)
 	type validEntry struct {
 		in   behavior.EventInput
 		val  behavior.Event
@@ -220,7 +225,7 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	validEntries := make([]validEntry, 0, len(events))
 	rejected := []client.BatchRejection{}
 	for i, ev := range events {
-		ev.Scope = b.scope
+		ev.Scope = scope
 		val, err := behavior.Validate(ev)
 		if err != nil {
 			rejected = append(rejected, client.BatchRejection{
@@ -230,11 +235,15 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 			})
 			continue
 		}
-		rule, err := sc.CheckIngest(val.Event, false)
+		rule, err := sc.CheckIngest(val.Event, isBrowserIngest)
 		if err != nil {
+			code := "invalid_request"
+			if errors.Is(err, behavior.ErrForbidden) {
+				code = "forbidden"
+			}
 			rejected = append(rejected, client.BatchRejection{
 				Index:   i,
-				Code:    "invalid_request",
+				Code:    code,
 				Message: err.Error(),
 			})
 			continue
@@ -259,14 +268,14 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 	var rsRows []activity.SignedInRow
 
 	for i, entry := range validEntries {
-		if b.engine.activityWriter != nil {
+		if e.activityWriter != nil {
 			ev := entry.val
 			ev.ID = newEventUUID()
 			if row, rule, ok := activity.FromValidatedEventWithSchema(sc, ev, ev.OccurredAt); ok {
 				actRows = append(actRows, row)
-				if b.engine.readingState != nil && rule.ExtractReadingState && ev.UserID != "" {
+				if e.readingState != nil && rule.ExtractReadingState && ev.UserID != "" {
 					if uid, err := uuid.Parse(ev.UserID); err == nil && uid != uuid.Nil {
-						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
+						rsRows = append(rsRows, activity.SignedInRow{Scope: scope, UserID: uid, Row: row})
 					}
 				}
 				stored[i] = ev
@@ -276,12 +285,9 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 		pgIndices = append(pgIndices, i)
 		pgInputs = append(pgInputs, entry.in)
 	}
-	if len(actRows) > 0 {
-		b.engine.activityWriter.Add(b.scope, actRows...)
-	}
 
 	if len(pgInputs) > 0 {
-		if b.engine.behavior == nil {
+		if e.behavior == nil {
 			return empty, fmt.Errorf("%w: behavior", ErrNotConfigured)
 		}
 		var (
@@ -290,12 +296,12 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 		)
 		if len(pgInputs) == 1 && len(events) == 1 {
 			var one behavior.Event
-			one, err = b.engine.behavior.Record(ctx, pgInputs[0])
+			one, err = e.behavior.Record(ctx, pgInputs[0])
 			if err == nil {
 				pgStored = []behavior.Event{one}
 			}
 		} else {
-			pgStored, err = b.engine.behavior.RecordBatch(ctx, pgInputs)
+			pgStored, err = e.behavior.RecordBatch(ctx, pgInputs)
 		}
 		if err != nil {
 			return empty, err
@@ -306,17 +312,20 @@ func (b *scopedBackend) RecordEvents(ctx context.Context, events []behavior.Even
 			}
 			// If ActivityWriter is nil but ReadingStateExtractor is wired, still
 			// feed signed-in events with ExtractReadingState into reading_state.
-			if b.engine.activityWriter == nil && b.engine.readingState != nil && validEntries[idx].rule.ExtractReadingState && validEntries[idx].val.UserID != "" {
+			if e.activityWriter == nil && e.readingState != nil && validEntries[idx].rule.ExtractReadingState && validEntries[idx].val.UserID != "" {
 				if uid, uerr := uuid.Parse(validEntries[idx].val.UserID); uerr == nil && uid != uuid.Nil {
 					if row, _, ok := activity.FromValidatedEventWithSchema(sc, validEntries[idx].val, validEntries[idx].val.OccurredAt); ok {
-						rsRows = append(rsRows, activity.SignedInRow{Scope: b.scope, UserID: uid, Row: row})
+						rsRows = append(rsRows, activity.SignedInRow{Scope: scope, UserID: uid, Row: row})
 					}
 				}
 			}
 		}
 	}
+	if len(actRows) > 0 {
+		e.activityWriter.Add(scope, actRows...)
+	}
 	if len(rsRows) > 0 {
-		b.engine.readingState.RecordSignedInBatch(rsRows)
+		e.readingState.RecordSignedInBatch(rsRows)
 	}
 
 	return client.EventBatchResult{
@@ -423,14 +432,6 @@ func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts 
 		return summarizeUserEvents(b.scope, uid, page.Items, limit), nil
 	}
 
-	recent, err := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, system, opts.Events, limit)
-	if err != nil {
-		return behavior.UserSummary{}, err
-	}
-	if recent == nil {
-		recent = []behavior.RecentSubject{}
-	}
-
 	events, err := b.engine.behavior.ListByUser(ctx, b.scope, uid, behavior.ListOptions{
 		Kinds:         opts.Events,
 		SubjectSystem: system,
@@ -439,24 +440,7 @@ func (b *scopedBackend) ProfileSummary(ctx context.Context, userID string, opts 
 	if err != nil {
 		return behavior.UserSummary{}, err
 	}
-
-	eventCounts := make(map[behavior.Kind]int64)
-	var lastAt *time.Time
-	for _, ev := range events {
-		eventCounts[ev.Event]++
-		if lastAt == nil || ev.OccurredAt.After(*lastAt) {
-			t := ev.OccurredAt.UTC()
-			lastAt = &t
-		}
-	}
-	return behavior.UserSummary{
-		Scope:          b.scope,
-		UserID:         uid,
-		TotalEvents:    int64(len(events)),
-		EventCounts:    eventCounts,
-		RecentSubjects: recent,
-		LastOccurredAt: lastAt,
-	}, nil
+	return summarizeUserEvents(b.scope, uid, events, limit), nil
 }
 
 func summarizeUserEvents(scope, userID string, events []behavior.Event, recentLimit int) behavior.UserSummary {

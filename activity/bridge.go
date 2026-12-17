@@ -479,6 +479,72 @@ func WithReadingStateExtractorRegistry(rs *ReadingStateExtractor, reg *behavior.
 	})
 }
 
+// WithActivityAndReadingStateSchema returns a single behavior.HandlerOption
+// that resolves FromValidatedEventWithSchema at most once per event and fans
+// out to w (when non-nil) and rs (when non-nil and ExtractReadingState is true).
+func WithActivityAndReadingStateSchema(w Writer, rs *ReadingStateExtractor, schema *behavior.Schema) behavior.HandlerOption {
+	if w == nil && rs == nil {
+		return nil
+	}
+	return behavior.WithEventRouter(func(_ context.Context, _ behavior.EventInput, validated behavior.Event) (bool, error) {
+		return routeValidatedEvent(w, rs, schema, validated), nil
+	})
+}
+
+// WithActivityAndReadingStateRegistry returns a single behavior.HandlerOption
+// that resolves the per-scope schema and calls FromValidatedEventWithSchema at
+// most once per event, fanning out to w (when non-nil) and rs (when non-nil and
+// ExtractReadingState is true).
+func WithActivityAndReadingStateRegistry(w Writer, rs *ReadingStateExtractor, reg *behavior.SchemaRegistry) behavior.HandlerOption {
+	if w == nil && rs == nil {
+		return nil
+	}
+	return behavior.WithEventRouter(func(ctx context.Context, _ behavior.EventInput, validated behavior.Event) (bool, error) {
+		if w == nil {
+			if validated.UserID == "" {
+				return false, nil
+			}
+			if uid, err := uuid.Parse(validated.UserID); err != nil || uid == uuid.Nil {
+				return false, nil
+			}
+		}
+		var sc *behavior.Schema
+		if reg != nil {
+			var err error
+			sc, err = reg.ForScope(ctx, validated.Scope)
+			if err != nil {
+				return false, err
+			}
+		}
+		return routeValidatedEvent(w, rs, sc, validated), nil
+	})
+}
+
+func routeValidatedEvent(w Writer, rs *ReadingStateExtractor, sc *behavior.Schema, validated behavior.Event) bool {
+	var uid uuid.UUID
+	canExtractRS := false
+	if rs != nil && validated.UserID != "" {
+		if parsed, err := uuid.Parse(validated.UserID); err == nil && parsed != uuid.Nil {
+			uid = parsed
+			canExtractRS = true
+		}
+	}
+	if w == nil && !canExtractRS {
+		return false
+	}
+	row, rule, ok := FromValidatedEventWithSchema(sc, validated, validated.OccurredAt)
+	if !ok {
+		return false
+	}
+	if w != nil {
+		w.Add(validated.Scope, row)
+	}
+	if canExtractRS && rule.ExtractReadingState {
+		rs.RecordSignedInRow(validated.Scope, uid, row)
+	}
+	return w != nil
+}
+
 func propString(props map[string]any, key string) string {
 	if len(props) == 0 {
 		return ""

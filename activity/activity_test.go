@@ -825,3 +825,44 @@ func TestBehaviorHandlerActivityRouting(t *testing.T) {
 		t.Fatalf("search_result_clicked should not trigger ReadingStateExtractor, deltas=%+v", sink.byScope["site-a"])
 	}
 }
+
+func TestWithActivityAndReadingStateCombinedSinglePass(t *testing.T) {
+	userID := uuid.NewString()
+	contentID := uuid.NewString()
+	rec := &fakeBehaviorRecorder{}
+	aw := &fakeActivityWriter{}
+	sink := newFakeReadingStateSink()
+	rs := activity.NewReadingStateExtractor(sink)
+	reg := behavior.NewSchemaRegistry(nil, nil)
+
+	h := behavior.Handler(
+		rec,
+		func(_ *http.Request) (behavior.Viewer, error) {
+			return behavior.Viewer{Scope: "site-a", UserID: userID}, nil
+		},
+		behavior.WithEventSchemaRegistry(reg),
+		activity.WithActivityAndReadingStateRegistry(aw, rs, reg),
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(
+		`{"event":"content_progress","subject":{"system":"contentkit","type":"gallery","id":"`+contentID+`"},"properties":{"furthest":6,"current":6,"length":10,"unit":"page"}}`,
+	))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("combined router status = %d (%s), want 202", w.Code, w.Body.String())
+	}
+	if len(rec.recorded) != 0 {
+		t.Fatalf("expected 0 Postgres writes, got %d", len(rec.recorded))
+	}
+	if len(aw.rows["site-a"]) != 1 || aw.rows["site-a"][0].Action != activity.ActionProgress {
+		t.Fatalf("unexpected ActivityWriter rows: %+v", aw.rows["site-a"])
+	}
+	if err := rs.Flush(t.Context()); err != nil {
+		t.Fatalf("rs.Flush: %v", err)
+	}
+	if len(sink.byScope["site-a"]) != 1 || sink.byScope["site-a"][0].Outcome != activity.OutcomeGood {
+		t.Fatalf("unexpected ReadingState deltas: %+v", sink.byScope["site-a"])
+	}
+}

@@ -102,6 +102,10 @@ func Validate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 type Config struct {
 	// Pool reaches the PostgreSQL database migrated with Migrate. Required.
 	Pool *pgxpool.Pool
+	// ReadPool optionally supplies a read-only PostgreSQL replica pool for pure
+	// read-only queries across behavior, journey, polls, and inbox stores.
+	// Nil falls back to Engine.ReadPool() (when Engine is set) or Pool.
+	ReadPool *pgxpool.Pool
 	// Schema is the PostgreSQL schema name. Empty defaults to DefaultSchema ("crm").
 	Schema string
 	// Scope is the User Intelligence tenant namespace shared by inbox,
@@ -212,22 +216,33 @@ func New(cfg Config) (*CRM, error) {
 		}
 	}
 
+	readPool := cfg.ReadPool
+	if readPool == nil && cfg.Engine != nil {
+		readPool = cfg.Engine.ReadPool()
+	}
+	if readPool == nil {
+		readPool = cfg.Pool
+	}
+
 	behaviorStore, err := behaviorpg.New(cfg.Pool, behaviorpg.Config{
-		Schema: schema,
-		Logger: log,
+		Schema:   schema,
+		ReadPool: readPool,
+		Logger:   log,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("user-intelligence/authkit: behavior store: %w", err)
 	}
 	journeyStore, err := journeypg.New(cfg.Pool, journeypg.Config{
-		Schema: schema,
-		Logger: log,
+		Schema:   schema,
+		ReadPool: readPool,
+		Logger:   log,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("user-intelligence/authkit: journey store: %w", err)
 	}
 	pollsStore, err := pollspg.New(cfg.Pool, pollspg.Config{
-		Schema: schema,
+		Schema:   schema,
+		ReadPool: readPool,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("user-intelligence/authkit: polls store: %w", err)
@@ -243,6 +258,7 @@ func New(cfg Config) (*CRM, error) {
 
 	in, err := inbox.New(inbox.Config{
 		Pool:              cfg.Pool,
+		ReadPool:          readPool,
 		Schema:            schema,
 		AppID:             cfg.AppID,
 		Directory:         Directory(cfg.Users),
@@ -353,18 +369,11 @@ func (c *CRM) BehaviorHandler() http.Handler {
 	} else if c.eventSchema != nil {
 		opts = append(opts, behavior.WithEventSchema(c.eventSchema))
 	}
-	if c.activityWriter != nil {
+	if c.activityWriter != nil || c.readingState != nil {
 		if c.eventRegistry != nil {
-			opts = append(opts, activity.WithActivityWriterRegistry(c.activityWriter, c.eventRegistry))
+			opts = append(opts, activity.WithActivityAndReadingStateRegistry(c.activityWriter, c.readingState, c.eventRegistry))
 		} else {
-			opts = append(opts, activity.WithActivityWriterSchema(c.activityWriter, c.eventSchema))
-		}
-	}
-	if c.readingState != nil {
-		if c.eventRegistry != nil {
-			opts = append(opts, activity.WithReadingStateExtractorRegistry(c.readingState, c.eventRegistry))
-		} else {
-			opts = append(opts, activity.WithReadingStateExtractorSchema(c.readingState, c.eventSchema))
+			opts = append(opts, activity.WithActivityAndReadingStateSchema(c.activityWriter, c.readingState, c.eventSchema))
 		}
 	}
 	return behavior.Handler(c.behavior, BehaviorIdentify(c.scope, c.trustedProxies), opts...)
