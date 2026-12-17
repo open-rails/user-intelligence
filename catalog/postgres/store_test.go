@@ -1742,3 +1742,50 @@ func TestStoreMigration0007ExtendedStatistics(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreGatherCandidatesUnionAll(t *testing.T) {
+	ctx := t.Context()
+	st, _, _ := testStore(t)
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	p1 := now.Add(-1 * time.Hour)
+	p2 := now.Add(-2 * time.Hour)
+	p3 := now.Add(-3 * time.Hour)
+	p4 := now.Add(-4 * time.Hour)
+
+	if err := st.Upsert(ctx, "gather-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_creator", Title: "By Nova", Creators: []string{"nova"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p3, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_tag", Title: "SciFi Tale", Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p2, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_co", Title: "CoEngaged", Facets: map[string][]string{"rating": {"all_ages"}, "parody": {"touhou"}}, PublishedAt: &p4, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_newest", Title: "Newest", Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_mature", Title: "Filtered Out", Creators: []string{"nova"}, Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"mature"}}, PublishedAt: &p1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_excluded", Title: "Excluded", Creators: []string{"nova"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p1, Active: true},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	items, err := st.GatherCandidates(ctx, "gather-site", catalog.CandidateQuery{
+		System:     "contentkit",
+		ExcludeIDs: []string{"g_excluded"},
+		Filter:     &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		Branches: []catalog.CandidateBranch{
+			{IDs: []string{"g_co", "g_creator", "g_mature"}},
+			{Creators: []string{"nova"}, Limit: 10},
+			{ExtraFilter: &catalog.Filter{TagIn: []string{"sci-fi"}}, Limit: 10},
+			{Limit: 1}, // newest branch -> g_newest
+		},
+	})
+	if err != nil {
+		t.Fatalf("GatherCandidates: %v", err)
+	}
+
+	gotIDs := make([]string, len(items))
+	for i, it := range items {
+		gotIDs[i] = it.ID
+	}
+	slices.Sort(gotIDs)
+	want := []string{"g_co", "g_creator", "g_newest", "g_tag"}
+	if !slices.Equal(gotIDs, want) {
+		t.Fatalf("GatherCandidates IDs = %v, want %v", gotIDs, want)
+	}
+}

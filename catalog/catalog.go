@@ -144,12 +144,16 @@ type ListCursor struct {
 }
 
 // Store persists and queries lightweight catalog items scoped by tenant/site.
-// *catalog/postgres.Store implements Store directly.
+// All Store implementations support bounded ID hydration (IDLookupStore) and
+// indexed browse/count/facets (DiscoveryStore); *catalog/postgres.Store and
+// *catalog.MemoryStore both implement Store directly.
 type Store interface {
 	Upsert(ctx context.Context, scope string, items ...Item) error
 	Delete(ctx context.Context, scope string, refs ...DeleteRef) error
 	Get(ctx context.Context, scope, system, itemType, id string) (Item, error)
 	List(ctx context.Context, scope string, filter ListFilter) (ItemPage, error)
+	IDLookupStore
+	DiscoveryStore
 }
 
 // LifecycleStore is an optional extension of Store supporting non-destructive
@@ -236,13 +240,44 @@ type BrowseResult struct {
 	FacetCounts map[string][]FacetCount
 }
 
-// DiscoveryStore is an optional extension of Store implemented by backends
-// (such as *catalog/postgres.Store) that support SQL-native browse, exact
-// filtered counts, and single-transaction facet count aggregation without
-// scanning the catalog into Go RAM.
+// DiscoveryStore defines SQL-native browse, exact filtered counts, and
+// facet count aggregation without scanning the catalog into Go RAM.
 type DiscoveryStore interface {
 	Browse(ctx context.Context, scope string, q BrowseQuery) (BrowseResult, error)
 	CountAndFacets(ctx context.Context, scope string, q BrowseQuery) (total int, facetCounts map[string][]FacetCount, err error)
+}
+
+// CandidateBranch describes one bounded candidate query branch in a
+// multi-branch CandidateGatherer.GatherCandidates call.
+type CandidateBranch struct {
+	IDs         []string // optional: match id = ANY(IDs)
+	Creators    []string // optional: match creators && Creators (ANDed with base Creators if set)
+	ExtraFilter *Filter  // optional: additional AST predicate ANDed with base Filter
+	ExcludeIDs  []string // optional: extra IDs to exclude in this branch
+	Limit       int      // optional: max rows from this branch (0 = no LIMIT when IDs is set)
+}
+
+// CandidateQuery configures a single-round-trip UNION ALL candidate gather
+// across multiple indexed branches (co-engaged/popular IDs, creators, tags,
+// selective facets, newest backfill).
+type CandidateQuery struct {
+	System             string
+	Type               string
+	Tags               []string
+	Creators           []string
+	Language           string
+	AllowedAccessTiers []string
+	Country            string
+	ExcludeIDs         []string
+	Filter             *Filter
+	Branches           []CandidateBranch
+}
+
+// CandidateGatherer is an optional extension of Store (implemented by
+// *catalog/postgres.Store) that executes multiple bounded candidate branches in
+// a single SQL UNION ALL round-trip with server-side deduplication.
+type CandidateGatherer interface {
+	GatherCandidates(ctx context.Context, scope string, q CandidateQuery) ([]Item, error)
 }
 
 // ValidateFacetsRequested validates and deduplicates a facets_requested list

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -22,115 +21,10 @@ const (
 	testBobID   = "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
 )
 
-type memCatalog struct {
-	items map[string]catalog.Item
-}
+type memCatalog = catalog.MemoryStore
 
 func newMemCatalog() *memCatalog {
-	return &memCatalog{items: map[string]catalog.Item{}}
-}
-
-func (m *memCatalog) key(scope, system, kind, id string) string {
-	return scope + "|" + system + "|" + kind + "|" + id
-}
-
-func (m *memCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	for _, it := range items {
-		v, err := catalog.ValidateItem(it)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
-}
-
-func (m *memCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	for _, r := range refs {
-		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
-}
-
-func (m *memCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	it, ok := m.items[m.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
-}
-
-func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{Items: []catalog.Item{}}, err
-	}
-	out := []catalog.Item{}
-	for _, it := range m.items {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.Creators) > 0 {
-			ok := false
-			for _, c := range f.Creators {
-				if slices.Contains(it.Creators, c) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
-			ok := false
-			for _, tier := range it.AccessTiers {
-				if slices.Contains(f.AllowedAccessTiers, tier) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
-			continue
-		}
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	hasMore := false
-	if len(out) > f.Limit {
-		out = out[:f.Limit]
-		hasMore = true
-	}
-	return catalog.ItemPage{Items: out, HasMore: hasMore}, nil
+	return catalog.NewMemoryStore()
 }
 
 type memBehavior struct {

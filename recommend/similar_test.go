@@ -46,6 +46,12 @@ func (s *recordingSimilarCatalogStore) ListByIDs(context.Context, string, []stri
 func (s *recordingSimilarCatalogStore) ListKinds(context.Context, string, string) ([]string, error) {
 	return []string{"gallery"}, nil
 }
+func (s *recordingSimilarCatalogStore) Browse(context.Context, string, catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	return catalog.BrowseResult{Items: s.items, Total: len(s.items)}, nil
+}
+func (s *recordingSimilarCatalogStore) CountAndFacets(context.Context, string, catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return len(s.items), nil, nil
+}
 
 func filterContainsFacetInKey(f *catalog.Filter, key string) bool {
 	if f == nil {

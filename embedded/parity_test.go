@@ -49,7 +49,7 @@ type parityMemoryStore struct {
 	erased    map[string]bool
 	behavior  []behavior.Event
 	behLinks  map[string]string // scope:hexhash -> userID
-	catalog   map[string]catalog.Item
+	catalog   *catalog.MemoryStore
 	feedback     []feedback.Answer
 	questions    map[string]polls.Question
 	suppressions []client.Suppression
@@ -64,7 +64,7 @@ func newParityMemoryStore(now func() time.Time) *parityMemoryStore {
 		profiles:   map[string]profiles.Profile{},
 		erased:     map[string]bool{},
 		behLinks:   map[string]string{},
-		catalog:    map[string]catalog.Item{},
+		catalog:    catalog.NewMemoryStore().WithNow(now),
 		questions:  map[string]polls.Question{},
 		delivUsers: map[string]string{},
 	}
@@ -732,221 +732,32 @@ func (m *parityMemoryStore) RunPruner(ctx context.Context, _ time.Duration) erro
 
 type parityCatalog struct{ m *parityMemoryStore }
 
-func (c parityCatalog) key(scope, system, itemType, id string) string {
-	return scope + "|" + system + "|" + itemType + "|" + id
+func (c parityCatalog) Upsert(ctx context.Context, scope string, items ...catalog.Item) error {
+	return c.m.catalog.Upsert(ctx, scope, items...)
 }
-
-func (c parityCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	now := c.m.now().UTC()
-	for _, raw := range items {
-		v, err := catalog.ValidateItem(raw)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		v.UpdatedAt = now
-		c.m.catalog[c.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
+func (c parityCatalog) Delete(ctx context.Context, scope string, refs ...catalog.DeleteRef) error {
+	return c.m.catalog.Delete(ctx, scope, refs...)
 }
-
-func (c parityCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		delete(c.m.catalog, c.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
+func (c parityCatalog) SetActive(ctx context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
+	return c.m.catalog.SetActive(ctx, scope, active, refs...)
 }
-
-func (c parityCatalog) SetActive(_ context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	now := c.m.now().UTC()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		k := c.key(scope, r.System, r.Type, r.ID)
-		if it, ok := c.m.catalog[k]; ok {
-			it.Active = active
-			it.UpdatedAt = now
-			c.m.catalog[k] = it
-		}
-	}
-	return nil
+func (c parityCatalog) Get(ctx context.Context, scope, system, itemType, id string) (catalog.Item, error) {
+	return c.m.catalog.Get(ctx, scope, system, itemType, id)
 }
-
-func (c parityCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	it, ok := c.m.catalog[c.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
+func (c parityCatalog) List(ctx context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
+	return c.m.catalog.List(ctx, scope, filter)
 }
-
-func compareCatalogOrder(a, b catalog.Item) int {
-	// published_at DESC NULLS LAST, updated_at DESC, system ASC, type ASC, id ASC
-	switch {
-	case a.PublishedAt != nil && b.PublishedAt == nil:
-		return -1
-	case a.PublishedAt == nil && b.PublishedAt != nil:
-		return 1
-	case a.PublishedAt != nil && b.PublishedAt != nil:
-		if !a.PublishedAt.Equal(*b.PublishedAt) {
-			if a.PublishedAt.After(*b.PublishedAt) {
-				return -1
-			}
-			return 1
-		}
-	}
-	if !a.UpdatedAt.Equal(b.UpdatedAt) {
-		if a.UpdatedAt.After(b.UpdatedAt) {
-			return -1
-		}
-		return 1
-	}
-	if a.System != b.System {
-		if a.System < b.System {
-			return -1
-		}
-		return 1
-	}
-	if a.Type != b.Type {
-		if a.Type < b.Type {
-			return -1
-		}
-		return 1
-	}
-	if a.ID != b.ID {
-		if a.ID < b.ID {
-			return -1
-		}
-		return 1
-	}
-	return 0
+func (c parityCatalog) ListByIDs(ctx context.Context, scope string, ids []string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	return c.m.catalog.ListByIDs(ctx, scope, ids, filter)
 }
-
-func (c parityCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return catalog.ItemPage{}, err
-	}
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{}, err
-	}
-	fp := catalog.ListFilterFingerprint(f)
-	var curItem *catalog.Item
-	if f.Cursor != "" {
-		dec, derr := catalog.DecodeListCursor(f.Cursor, scope, fp)
-		if derr != nil {
-			return catalog.ItemPage{}, derr
-		}
-		curItem = &catalog.Item{
-			PublishedAt: dec.PublishedAt,
-			UpdatedAt:   dec.UpdatedAt,
-			System:      dec.System,
-			Type:        dec.Type,
-			ID:          dec.ID,
-		}
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	out := []catalog.Item{}
-	for _, it := range c.m.catalog {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if f.Filter != nil && !f.Filter.Matches(it) {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.Creators) > 0 {
-			ok := false
-			for _, cr := range f.Creators {
-				if slices.Contains(it.Creators, cr) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
-			ok := false
-			for _, tier := range it.AccessTiers {
-				if slices.Contains(f.AllowedAccessTiers, tier) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
-			continue
-		}
-		if curItem != nil && compareCatalogOrder(it, *curItem) <= 0 {
-			continue
-		}
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool { return compareCatalogOrder(out[i], out[j]) < 0 })
-	page := catalog.ItemPage{Items: []catalog.Item{}}
-	if len(out) > f.Limit {
-		page.HasMore = true
-		out = out[:f.Limit]
-		page.NextCursor = catalog.EncodeListCursor(scope, fp, out[len(out)-1])
-	}
-	page.Items = append(page.Items, out...)
-	return page, nil
+func (c parityCatalog) ListKinds(ctx context.Context, scope, system string) ([]string, error) {
+	return c.m.catalog.ListKinds(ctx, scope, system)
+}
+func (c parityCatalog) Browse(ctx context.Context, scope string, q catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	return c.m.catalog.Browse(ctx, scope, q)
+}
+func (c parityCatalog) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return c.m.catalog.CountAndFacets(ctx, scope, q)
 }
 
 // --- Feedback ---

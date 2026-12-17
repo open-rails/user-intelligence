@@ -1288,104 +1288,10 @@ func (m *memBehaviorStore) ListSubjectEvents(_ context.Context, scope string, op
 	return out, nil
 }
 
-type memCatalogStore struct {
-	mu    sync.Mutex
-	items map[string]catalog.Item
-}
+type memCatalogStore = catalog.MemoryStore
 
 func newMemCatalogStore() *memCatalogStore {
-	return &memCatalogStore{items: map[string]catalog.Item{}}
-}
-
-func (m *memCatalogStore) key(scope, system, kind, id string) string {
-	return scope + "|" + system + "|" + kind + "|" + id
-}
-
-func (m *memCatalogStore) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, raw := range items {
-		v, err := catalog.ValidateItem(raw)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		v.UpdatedAt = time.Now().UTC()
-		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
-}
-
-func (m *memCatalogStore) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
-}
-
-func (m *memCatalogStore) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	it, ok := m.items[m.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
-}
-
-func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{Items: []catalog.Item{}}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := []catalog.Item{}
-	for _, it := range m.items {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		out = append(out, it)
-	}
-	return catalog.ItemPage{Items: out}, nil
+	return catalog.NewMemoryStore()
 }
 
 func TestCatalogAndIntelligenceRoutes(t *testing.T) {

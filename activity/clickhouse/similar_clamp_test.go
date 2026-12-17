@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/open-rails/user-intelligence/catalog"
 	"github.com/open-rails/user-intelligence/recommend"
 )
@@ -47,6 +48,12 @@ func (s *recordingCHSimilarCatalogStore) ListByIDs(context.Context, string, []st
 func (s *recordingCHSimilarCatalogStore) ListKinds(context.Context, string, string) ([]string, error) {
 	return []string{"gallery"}, nil
 }
+func (s *recordingCHSimilarCatalogStore) Browse(context.Context, string, catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	return catalog.BrowseResult{Items: s.items, Total: len(s.items)}, nil
+}
+func (s *recordingCHSimilarCatalogStore) CountAndFacets(context.Context, string, catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return len(s.items), nil, nil
+}
 
 func chFilterContainsFacetInKey(f *catalog.Filter, key string) bool {
 	if f == nil {
@@ -72,9 +79,20 @@ func chFilterContainsFacetInKey(f *catalog.Filter, key string) bool {
 }
 
 func TestClickHouseGatherSimilarCandidatesExcludesConstantFacetsAndHonorsDepth(t *testing.T) {
+	mockCH := func() *Store {
+		conn := &mockConn{
+			queryFn: func(_ context.Context, _ string, _ ...any) (driver.Rows, error) {
+				return &mockRows{}, nil
+			},
+		}
+		st, err := NewStore(conn, "analytics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
 	t.Run("system-only facet produces zero facet-overlap List calls", func(t *testing.T) {
-		store := &recordingCHSimilarCatalogStore{}
-		rec := &Recommender{catalog: store}
 		seed := catalog.Item{
 			System: "doujins",
 			Type:   "gallery",
@@ -83,8 +101,11 @@ func TestClickHouseGatherSimilarCandidatesExcludesConstantFacetsAndHonorsDepth(t
 			Facets: map[string][]string{"system": {"doujins"}},
 			Active: true,
 		}
-		if _, err := rec.gatherSimilarCandidates(context.Background(), "site-a", seed, recommend.SimilarQuery{ID: "seed_1"}, nil); err != nil {
-			t.Fatalf("gatherSimilarCandidates: %v", err)
+		store := &recordingCHSimilarCatalogStore{items: []catalog.Item{seed}}
+		st := mockCH()
+		rec := NewRecommender(func() *Store { return st }, store, nil, WithRecommenderLogger(quietLogger()))
+		if _, err := rec.Similar(context.Background(), "site-a", recommend.SimilarQuery{System: "doujins", Type: "gallery", ID: "seed_1"}); err != nil {
+			t.Fatalf("Similar: %v", err)
 		}
 		if len(store.listFilters) != 0 {
 			t.Fatalf("expected 0 List calls when only constant facet 'system' is present, got %d", len(store.listFilters))
@@ -92,8 +113,6 @@ func TestClickHouseGatherSimilarCandidatesExcludesConstantFacetsAndHonorsDepth(t
 	})
 
 	t.Run("excludes system and FacetEq forced keys, enforces timeout, and composes depth-5 filters", func(t *testing.T) {
-		store := &recordingCHSimilarCatalogStore{}
-		rec := &Recommender{catalog: store}
 		depth4User := &catalog.Filter{
 			Or: []*catalog.Filter{
 				{And: []*catalog.Filter{
@@ -119,12 +138,17 @@ func TestClickHouseGatherSimilarCandidatesExcludesConstantFacetsAndHonorsDepth(t
 			},
 			Active: true,
 		}
+		store := &recordingCHSimilarCatalogStore{items: []catalog.Item{seed}}
+		st := mockCH()
+		rec := NewRecommender(func() *Store { return st }, store, nil, WithRecommenderLogger(quietLogger()))
 		start := time.Now()
-		if _, err := rec.gatherSimilarCandidates(context.Background(), "site-a", seed, recommend.SimilarQuery{
+		if _, err := rec.Similar(context.Background(), "site-a", recommend.SimilarQuery{
+			System: "doujins",
+			Type:   "gallery",
 			ID:     "seed_2",
 			Filter: composed,
-		}, nil); err != nil {
-			t.Fatalf("gatherSimilarCandidates: %v", err)
+		}); err != nil {
+			t.Fatalf("Similar: %v", err)
 		}
 		if len(store.listFilters) != 2 {
 			t.Fatalf("expected 2 List calls (tags + selective facets), got %d", len(store.listFilters))
@@ -139,7 +163,7 @@ func TestClickHouseGatherSimilarCandidatesExcludesConstantFacetsAndHonorsDepth(t
 		if len(store.deadlines) != 2 {
 			t.Fatalf("expected bounded deadlines on List calls, got %d", len(store.deadlines))
 		}
-		if rem := store.deadlines[0].Sub(start); rem <= 0 || rem > similarCandidateFetchTimeout+500*time.Millisecond {
+		if rem := store.deadlines[0].Sub(start); rem <= 0 || rem > 2*time.Second+500*time.Millisecond {
 			t.Fatalf("unexpected candidate fetch timeout %v", rem)
 		}
 	})
@@ -153,7 +177,7 @@ func TestClickHouseClampBrowseExcludeIDs(t *testing.T) {
 		huge[i] = fmt.Sprintf("seen_%06d", i)
 	}
 
-	got := clampBrowseExcludeIDs(explicit, warm, huge)
+	got := recommend.ClampBrowseExcludeIDs(explicit, warm, huge)
 	if len(got) != catalog.MaxBrowseExcludeIDs {
 		t.Fatalf("len(got) = %d, want %d", len(got), catalog.MaxBrowseExcludeIDs)
 	}

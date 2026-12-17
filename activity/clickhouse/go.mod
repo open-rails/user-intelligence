@@ -11,6 +11,8 @@ require (
 	golang.org/x/sync v0.23.0
 )
 
+replace github.com/open-rails/user-intelligence => ../..
+
 require (
 	github.com/ClickHouse/ch-go v0.68.0 // indirect
 	github.com/andybalholm/brotli v1.2.0 // indirect
