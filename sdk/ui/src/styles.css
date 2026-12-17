@@ -312,6 +312,17 @@
   background: color-mix(in oklab, var(--uii-primary) 90%, transparent);
 }
 
+:where(.uii) .uii-destructive {
+  justify-self: start;
+  border-color: var(--uii-destructive);
+  background: var(--uii-destructive);
+  color: #ffffff;
+}
+
+:where(.uii) .uii-destructive:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--uii-destructive) 90%, transparent);
+}
+
 :where(.uii) [tabindex="-1"]:focus {
   outline: none;
 }

@@ -25,37 +25,39 @@ const (
 
 // Bounds enforced on catalog items and queries.
 const (
-	MaxScopeBytes         = 512
-	MaxIDBytes            = 512
-	MaxTitleBytes         = 512
-	MaxDescriptionBytes   = 8192
-	MaxAliasBytes         = 512
-	MaxAliases            = 64
-	MaxTagBytes           = 128
-	MaxTags               = 128
-	MaxCreatorBytes       = 128
-	MaxCreators           = 64
-	MaxLanguageBytes      = 16
-	MaxAccessTierBytes    = 64
-	MaxAccessTiers        = 32
-	MaxBlockedCountries   = 64
-	MaxFacetKeys          = 64
-	MaxFacetValuesPerKey  = 64
-	MaxFacetValueBytes    = 128
-	MaxFacetsBytes        = 8192
-	MaxNumericFacetKeys   = 32
-	MaxNumericFacetsBytes = 2048
-	MaxCardBytes          = 8192
-	MaxCardDepth          = 6
-	MaxMetadataBytes      = 8192
-	MaxBatchSize          = 500
-	DefaultListLimit      = 100
-	MaxListLimit          = 1000
-	MaxListByIDs          = 1000
-	MaxOffset             = 10_000
-	MaxFacetsRequested    = 16
-	MaxFacetCountBuckets  = 50
-	MaxBrowseExcludeIDs   = 10_500
+	MaxScopeBytes              = 512
+	MaxIDBytes                 = 512
+	MaxTitleBytes              = 512
+	MaxDescriptionBytes        = 8192
+	MaxAliasBytes              = 512
+	MaxAliases                 = 64
+	MaxTagBytes                = 128
+	MaxTags                    = 128
+	MaxCreatorBytes            = 128
+	MaxCreators                = 64
+	MaxLanguageBytes           = 16
+	MaxAccessTierBytes         = 64
+	MaxAccessTiers             = 32
+	MaxBlockedCountries        = 64
+	MaxFacetKeys               = 64
+	MaxFacetValuesPerKey       = 64
+	MaxFacetValueBytes         = 128
+	MaxFacetsBytes             = 8192
+	MaxNumericFacetKeys        = 32
+	MaxNumericFacetsBytes      = 2048
+	MaxCardBytes               = 8192
+	MaxCardDepth               = 6
+	MaxMetadataBytes           = 8192
+	MaxBatchSize               = 500
+	DefaultListLimit           = 100
+	MaxListLimit               = 1000
+	MaxListByIDs               = 1000
+	DefaultListCatalogIDsLimit = 500
+	MaxListCatalogIDsLimit     = 2000
+	MaxOffset                  = 10_000
+	MaxFacetsRequested         = 16
+	MaxFacetCountBuckets       = 50
+	MaxBrowseExcludeIDs        = 10_500
 
 	// Pre-DB bounds enforced on lexical/fuzzy search queries.
 	MaxSearchQueryBytes = 1024
@@ -177,14 +179,29 @@ type LexicalSearchQuery struct {
 	Country            string   `json:"country,omitempty"`
 	ExcludeIDs         []string `json:"exclude_ids,omitempty"`
 	Filter             *Filter  `json:"filter,omitempty"`
+	Sort               string   `json:"sort,omitempty"`
+	RandomSeed         string   `json:"random_seed,omitempty"`
 	Limit              int      `json:"limit,omitempty"`
+	Offset             int      `json:"offset,omitempty"`
+	FacetsRequested    []string `json:"facets_requested,omitempty"`
+	NoCount            bool     `json:"no_count,omitempty"`
 }
 
-// LexicalSearchHit is one candidate returned by LexicalSearcher.SearchLexical.
+// LexicalSearchHit is one candidate returned by LexicalSearcher.SearchLexical
+// or LexicalPageSearcher.SearchLexicalPage.
 type LexicalSearchHit struct {
 	Item   Item    `json:"item"`
 	Score  float64 `json:"score"`
 	Reason string  `json:"reason,omitempty"`
+}
+
+// LexicalSearchResult is the paginated response returned by
+// LexicalPageSearcher.SearchLexicalPage.
+type LexicalSearchResult struct {
+	Hits        []LexicalSearchHit      `json:"hits"`
+	Total       int                     `json:"total"`
+	HasMore     bool                    `json:"has_more"`
+	FacetCounts map[string][]FacetCount `json:"facet_counts,omitempty"`
 }
 
 // LexicalSearcher is an optional extension of Store implemented by backends
@@ -192,6 +209,40 @@ type LexicalSearchHit struct {
 // *catalog/postgres.Store).
 type LexicalSearcher interface {
 	SearchLexical(ctx context.Context, scope string, q LexicalSearchQuery) ([]LexicalSearchHit, error)
+}
+
+// LexicalPageSearcher is an optional extension of LexicalSearcher implemented
+// by backends (such as *catalog/postgres.Store) that compute exact total match
+// counts, SQL-pushed sorting/offset pagination past MaxListLimit, and SQL facet
+// aggregation over the full lexical match set.
+type LexicalPageSearcher interface {
+	SearchLexicalPage(ctx context.Context, scope string, q LexicalSearchQuery) (LexicalSearchResult, error)
+}
+
+// ListCatalogIDsQuery configures keyset-paginated listing of catalog item IDs
+// ordered deterministically by id ASC for stale-item reconciliation.
+type ListCatalogIDsQuery struct {
+	Scope              string `json:"scope,omitempty"`
+	System             string `json:"system,omitempty"`
+	ItemType           string `json:"item_type,omitempty"`
+	AfterID            string `json:"after_id,omitempty"`
+	Limit              int    `json:"limit,omitempty"`
+	IncludeUnpublished bool   `json:"include_unpublished,omitempty"`
+}
+
+// ListCatalogIDsResult is one keyset-paginated page of catalog item IDs.
+// IDs is always non-nil; HasMore is true iff NextAfterID is non-empty.
+type ListCatalogIDsResult struct {
+	IDs         []string `json:"ids"`
+	NextAfterID string   `json:"next_after_id"`
+	HasMore     bool     `json:"has_more"`
+}
+
+// IDListStore is an optional extension of Store supporting bounded keyset
+// pagination over catalog item IDs for stale-item reconciliation.
+// *catalog/postgres.Store and *catalog.MemoryStore both implement IDListStore.
+type IDListStore interface {
+	ListCatalogIDs(ctx context.Context, q ListCatalogIDsQuery) (ListCatalogIDsResult, error)
 }
 
 // FacetCount is one facet value count bucket returned when facets_requested is
@@ -843,6 +894,37 @@ func ValidateListFilter(f ListFilter) (ListFilter, error) {
 		return ListFilter{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
 	}
 	return f, nil
+}
+
+// ValidateListCatalogIDsQuery validates and normalizes a ListCatalogIDsQuery,
+// applying DefaultListCatalogIDsLimit when Limit == 0 and enforcing
+// Limit <= MaxListCatalogIDsLimit.
+func ValidateListCatalogIDsQuery(q ListCatalogIDsQuery) (ListCatalogIDsQuery, error) {
+	scope, err := ValidateScope(q.Scope)
+	if err != nil {
+		return ListCatalogIDsQuery{}, err
+	}
+	q.Scope = scope
+
+	q.System = strings.TrimSpace(q.System)
+	if q.System != "" && !ValidKey(q.System) {
+		return ListCatalogIDsQuery{}, fmt.Errorf("%w: invalid system %q", ErrInvalid, q.System)
+	}
+	q.ItemType = strings.TrimSpace(q.ItemType)
+	if q.ItemType != "" && !ValidKey(q.ItemType) {
+		return ListCatalogIDsQuery{}, fmt.Errorf("%w: invalid item_type %q", ErrInvalid, q.ItemType)
+	}
+	q.AfterID, err = validateText("after_id", q.AfterID, false, MaxIDBytes)
+	if err != nil {
+		return ListCatalogIDsQuery{}, err
+	}
+	if q.Limit < 0 || q.Limit > MaxListCatalogIDsLimit {
+		return ListCatalogIDsQuery{}, fmt.Errorf("%w: limit must be 0-%d", ErrInvalid, MaxListCatalogIDsLimit)
+	}
+	if q.Limit == 0 {
+		q.Limit = DefaultListCatalogIDsLimit
+	}
+	return q, nil
 }
 
 // ListFilterFingerprint computes a deterministic SHA-256 fingerprint for a

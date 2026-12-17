@@ -926,7 +926,12 @@ func (o *Orchestrator) Search(ctx context.Context, scope string, q SearchQuery) 
 
 	excludeSet := toSet(q.ExcludeIDs)
 
-	// Store-native indexed multi-language lexical/fuzzy search fused via RRF.
+	// Store-native indexed multi-language lexical/fuzzy search.
+	// Prefer LexicalPageSearcher for exact SQL totals, SQL-pushed sorting/offset
+	// pagination past MaxListLimit, and SQL facet counts.
+	if lps, ok := o.catalog.(catalog.LexicalPageSearcher); ok {
+		return o.searchLexicalPage(ctx, lps, scope, q, excludeSet, now)
+	}
 	if ls, ok := o.catalog.(catalog.LexicalSearcher); ok {
 		return o.searchLexical(ctx, ls, scope, q, excludeSet, now)
 	}
@@ -1066,6 +1071,419 @@ func (o *Orchestrator) Search(ctx context.Context, scope string, q SearchQuery) 
 	}, nil
 }
 
+// lexicalScoringCandidateLimit is the fixed candidate pool bound fetched for
+// relevance and popularity-scored keyword searches so ranking and totals never
+// shift or reshuffle as callers paginate across offsets.
+const lexicalScoringCandidateLimit = catalog.MaxListLimit
+
+func isSQLSortableSearchSort(sortMode string) bool {
+	switch sortMode {
+	case SortNewest, SortOldest, SortTitle, SortRandom:
+		return true
+	default:
+		_, _, ok := ParseNumericSort(sortMode)
+		return ok
+	}
+}
+
+func (o *Orchestrator) searchLexicalPage(
+	ctx context.Context,
+	lps catalog.LexicalPageSearcher,
+	scope string,
+	q SearchQuery,
+	excludeSet map[string]struct{},
+	now time.Time,
+) (SearchResult, error) {
+	models := o.provider.Models()
+	hasActor := q.UserID != "" || q.AnonymousID != ""
+	needExcl := (q.ExcludeSeen || q.ExcludeHidden) && hasActor
+
+	// SQL-sortable modes push ORDER BY, LIMIT, OFFSET, COUNT(*), and facets
+	// directly into the catalog store over the full unified lexical match set.
+	if isSQLSortableSearchSort(q.Sort) {
+		var actorSig ActorSignals
+		if needExcl {
+			var err error
+			actorSig, err = o.provider.ActorSignals(ctx, ActorRequest{
+				Scope:         scope,
+				UserID:        q.UserID,
+				AnonymousID:   q.AnonymousID,
+				System:        q.System,
+				Type:          q.Type,
+				NeedAffinity:  false,
+				ExcludeSeen:   q.ExcludeSeen,
+				ExcludeHidden: q.ExcludeHidden,
+				Now:           now,
+			})
+			if err != nil {
+				if errors.Is(err, ErrSignalUnavailable) {
+					return o.fallbackSearch(ctx, scope, q)
+				}
+				return SearchResult{}, err
+			}
+		}
+
+		mergedExcl := clampBrowseExcludeIDs(q.ExcludeIDs, actorSig.ExcludeIDs)
+		pageRes, err := lps.SearchLexicalPage(ctx, scope, catalog.LexicalSearchQuery{
+			Query:              q.Query,
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         mergedExcl,
+			Filter:             q.Filter,
+			Sort:               q.Sort,
+			RandomSeed:         q.RandomSeed,
+			Limit:              q.Limit,
+			Offset:             q.Offset,
+			FacetsRequested:    q.FacetsRequested,
+		})
+		if err != nil {
+			return SearchResult{}, err
+		}
+
+		cands := make([]scoredCandidate, 0, len(pageRes.Hits))
+		for _, h := range pageRes.Hits {
+			if _, excluded := excludeSet[h.Item.ID]; excluded {
+				continue
+			}
+			if needExcl && actorSig.IsExcluded != nil && actorSig.IsExcluded(h.Item) {
+				continue
+			}
+			if !matchesAccessAndCountry(h.Item, q.AllowedAccessTiers, q.Country) {
+				continue
+			}
+			if q.Filter != nil && !q.Filter.Matches(h.Item) {
+				continue
+			}
+			reason := h.Reason
+			if reason == "" {
+				reason = sortReason(q.Sort)
+			}
+			score := h.Score
+			if score <= 0 {
+				score = 1.0
+			}
+			cands = append(cands, scoredCandidate{
+				item:   h.Item,
+				score:  score,
+				reason: reason,
+			})
+		}
+		ranked := toRankedItems(cands, q.Limit)
+		total := pageRes.Total
+		if total < len(ranked) {
+			total = len(ranked)
+		}
+		facetCounts := pageRes.FacetCounts
+		if len(q.FacetsRequested) > 0 && facetCounts == nil {
+			facetCounts = emptyFacetCounts(q.FacetsRequested)
+		}
+		return Result{
+			RequestID:   newRequestID(),
+			Items:       ranked,
+			Total:       total,
+			HasMore:     q.Offset+len(ranked) < total,
+			FacetCounts: facetCounts,
+			Model:       models.Search,
+			GeneratedAt: now,
+		}, nil
+	}
+
+	// Relevance and popularity-scored modes: decouple candidate pool size from
+	// q.Offset so scoring is 100% deterministic across pages, preserve exact SQL
+	// Total and FacetCounts, and tail-backfill past the scored pool up to MaxOffset.
+	popWin, popAllTime, isPopSort := popularitySortWindow(q.Sort)
+	if !isPopSort {
+		popWin = o.provider.PriorWindow()
+	}
+
+	var actorSig ActorSignals
+	if needExcl {
+		var err error
+		actorSig, err = o.provider.ActorSignals(ctx, ActorRequest{
+			Scope:         scope,
+			UserID:        q.UserID,
+			AnonymousID:   q.AnonymousID,
+			System:        q.System,
+			Type:          q.Type,
+			NeedAffinity:  !isPopSort,
+			ExcludeSeen:   q.ExcludeSeen,
+			ExcludeHidden: q.ExcludeHidden,
+			Now:           now,
+		})
+		if err != nil {
+			if errors.Is(err, ErrSignalUnavailable) {
+				return o.fallbackSearch(ctx, scope, q)
+			}
+			return SearchResult{}, err
+		}
+	}
+
+	mergedExcl := clampBrowseExcludeIDs(q.ExcludeIDs, actorSig.ExcludeIDs)
+	pageRes, err := lps.SearchLexicalPage(ctx, scope, catalog.LexicalSearchQuery{
+		Query:              q.Query,
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ExcludeIDs:         mergedExcl,
+		Filter:             q.Filter,
+		Sort:               SortRelevance,
+		Limit:              lexicalScoringCandidateLimit,
+		Offset:             0,
+		FacetsRequested:    q.FacetsRequested,
+	})
+	if err != nil {
+		return SearchResult{}, err
+	}
+
+	filteredHits := make([]catalog.LexicalSearchHit, 0, len(pageRes.Hits))
+	for _, h := range pageRes.Hits {
+		if _, excluded := excludeSet[h.Item.ID]; excluded {
+			continue
+		}
+		if needExcl && actorSig.IsExcluded != nil && actorSig.IsExcluded(h.Item) {
+			continue
+		}
+		if !matchesAccessAndCountry(h.Item, q.AllowedAccessTiers, q.Country) {
+			continue
+		}
+		if q.Filter != nil && !q.Filter.Matches(h.Item) {
+			continue
+		}
+		filteredHits = append(filteredHits, h)
+	}
+	dropped := len(pageRes.Hits) - len(filteredHits)
+	exactTotal := pageRes.Total
+	if dropped > 0 && exactTotal >= dropped {
+		exactTotal -= dropped
+	}
+	if exactTotal < len(filteredHits) {
+		exactTotal = len(filteredHits)
+	}
+
+	if len(filteredHits) == 0 {
+		return Result{
+			RequestID:   newRequestID(),
+			Items:       []RankedItem{},
+			Total:       0,
+			HasMore:     false,
+			FacetCounts: emptyFacetCounts(q.FacetsRequested),
+			Model:       models.Search,
+			GeneratedAt: now,
+		}, nil
+	}
+
+	var popData PopularityData
+	g, gctx := errgroup.WithContext(ctx)
+	if !needExcl && hasActor && !isPopSort {
+		g.Go(func() error {
+			var aerr error
+			actorSig, aerr = o.provider.ActorSignals(gctx, ActorRequest{
+				Scope:         scope,
+				UserID:        q.UserID,
+				AnonymousID:   q.AnonymousID,
+				System:        q.System,
+				Type:          q.Type,
+				NeedAffinity:  true,
+				ExcludeSeen:   false,
+				ExcludeHidden: false,
+				Now:           now,
+			})
+			return aerr
+		})
+	}
+	g.Go(func() error {
+		kinds := distinctItemKinds(filteredHits)
+		if len(kinds) == 0 {
+			return nil
+		}
+		pd, perr := o.provider.Popularity(gctx, PopularityRequest{
+			Scope:    scope,
+			System:   q.System,
+			Type:     q.Type,
+			Kinds:    kinds,
+			Language: q.Language,
+			Window:   popWin,
+			AllTime:  popAllTime,
+			Now:      now,
+			ForPrior: true,
+		})
+		if perr != nil {
+			if errors.Is(perr, ErrSignalUnavailable) {
+				return perr
+			}
+			return nil
+		}
+		popData = pd
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		if errors.Is(err, ErrSignalUnavailable) {
+			return o.fallbackSearch(ctx, scope, q)
+		}
+		return SearchResult{}, err
+	}
+
+	cands := o.scoreLexicalHits(filteredHits, actorSig, popData, isPopSort)
+	sortCandidates(cands)
+
+	var pageCands []scoredCandidate
+	if q.Offset < len(cands) {
+		end := min(q.Offset+q.Limit, len(cands))
+		pageCands = append(pageCands, cands[q.Offset:end]...)
+	}
+
+	// Tail-backfill past the fixed scored candidate pool so pages >42
+	// (offset >= 1000 up to MaxOffset) continue seamlessly with zero duplicates.
+	if len(pageCands) < q.Limit && q.Offset+len(pageCands) < exactTotal {
+		need := q.Limit - len(pageCands)
+		bfOffset := max(q.Offset-len(cands), 0)
+		scoredIDs := make([]string, len(cands))
+		for i, c := range cands {
+			scoredIDs[i] = c.item.ID
+		}
+		bfExcl := clampBrowseExcludeIDs(mergedExcl, scoredIDs)
+		tailRes, terr := lps.SearchLexicalPage(ctx, scope, catalog.LexicalSearchQuery{
+			Query:              q.Query,
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         bfExcl,
+			Filter:             q.Filter,
+			Sort:               SortNewest,
+			Limit:              need,
+			Offset:             bfOffset,
+			NoCount:            true,
+		})
+		if terr != nil {
+			return SearchResult{}, terr
+		}
+		for _, h := range tailRes.Hits {
+			if _, excluded := excludeSet[h.Item.ID]; excluded {
+				continue
+			}
+			if needExcl && actorSig.IsExcluded != nil && actorSig.IsExcluded(h.Item) {
+				continue
+			}
+			score := 0.01
+			reason := "lexical_match"
+			if isPopSort {
+				score = 0
+				reason = "recent"
+			}
+			pageCands = append(pageCands, scoredCandidate{
+				item:   h.Item,
+				score:  score,
+				reason: reason,
+			})
+		}
+	}
+
+	ranked := toRankedItems(pageCands, q.Limit)
+	facetCounts := pageRes.FacetCounts
+	if len(q.FacetsRequested) > 0 && facetCounts == nil {
+		facetCounts = catalog.ComputeFacetCounts(candidateItems(cands), q.FacetsRequested)
+	}
+	return Result{
+		RequestID:   newRequestID(),
+		Items:       ranked,
+		Total:       exactTotal,
+		HasMore:     q.Offset+len(ranked) < exactTotal,
+		FacetCounts: facetCounts,
+		Model:       models.Search,
+		GeneratedAt: now,
+	}, nil
+}
+
+func (o *Orchestrator) scoreLexicalHits(
+	filteredHits []catalog.LexicalSearchHit,
+	actorSig ActorSignals,
+	popData PopularityData,
+	isPopSort bool,
+) []scoredCandidate {
+	lookupPop := popData.Lookup
+	if lookupPop == nil {
+		lookupPop = defaultPopularityLookup(popData.Entries)
+	}
+
+	type hitSig struct {
+		aff   float64
+		pop   float64
+		opens uint64
+	}
+	sigs := make([]hitSig, len(filteredHits))
+	var affOrder, popOrder []int
+	for i, h := range filteredHits {
+		ts, cs := scoreAffinity(h.Item, actorSig.Tags, actorSig.Creators)
+		sigs[i].aff = ts + cs
+		sigs[i].pop, sigs[i].opens, _ = lookupPop(h.Item)
+		if sigs[i].aff > 0 {
+			affOrder = append(affOrder, i)
+		}
+		if sigs[i].pop > 0 {
+			popOrder = append(popOrder, i)
+		}
+	}
+	sort.SliceStable(affOrder, func(a, b int) bool { return sigs[affOrder[a]].aff > sigs[affOrder[b]].aff })
+	sort.SliceStable(popOrder, func(a, b int) bool { return sigs[popOrder[a]].pop > sigs[popOrder[b]].pop })
+
+	affRank := make(map[int]int, len(affOrder))
+	for r, idx := range affOrder {
+		affRank[idx] = r + 1
+	}
+	popRank := make(map[int]int, len(popOrder))
+	for r, idx := range popOrder {
+		popRank[idx] = r + 1
+	}
+
+	const rrfK = 60.0
+	cands := make([]scoredCandidate, 0, len(filteredHits))
+	for i, h := range filteredHits {
+		score := h.Score
+		reason := h.Reason
+		if reason == "" {
+			reason = "keyword_match"
+		}
+		if isPopSort {
+			score = sigs[i].pop
+		} else {
+			if r, ok := affRank[i]; ok {
+				score += 0.05 * (rrfK / (rrfK + float64(r)))
+				if o.fallback != nil && (reason == "keyword_match" || reason == "lexical_match") {
+					reason = "keyword_affinity"
+				}
+			} else if sigs[i].aff < 0 {
+				score -= 0.04 * math.Min(1.0, math.Log1p(-sigs[i].aff))
+			}
+			if r, ok := popRank[i]; ok {
+				score += 0.02 * (rrfK / (rrfK + float64(r)))
+			}
+			if score < 0.01 {
+				score = 0.01
+			}
+		}
+		cands = append(cands, scoredCandidate{
+			item:   h.Item,
+			score:  score,
+			opens:  sigs[i].opens,
+			reason: reason,
+		})
+	}
+	return cands
+}
+
 func (o *Orchestrator) searchLexical(
 	ctx context.Context,
 	ls catalog.LexicalSearcher,
@@ -1075,7 +1493,8 @@ func (o *Orchestrator) searchLexical(
 	now time.Time,
 ) (SearchResult, error) {
 	models := o.provider.Models()
-	candLimit := min(max((q.Offset+q.Limit)*2, q.Limit*4, 100), catalog.MaxListLimit)
+	// Decouple candidate pool size from q.Offset so total and ordering remain
+	// deterministic across pages even on legacy LexicalSearcher implementations.
 	hits, err := ls.SearchLexical(ctx, scope, catalog.LexicalSearchQuery{
 		Query:              q.Query,
 		System:             q.System,
@@ -1087,7 +1506,7 @@ func (o *Orchestrator) searchLexical(
 		Country:            q.Country,
 		ExcludeIDs:         q.ExcludeIDs,
 		Filter:             q.Filter,
-		Limit:              candLimit,
+		Limit:              lexicalScoringCandidateLimit,
 	})
 	if err != nil {
 		return SearchResult{}, err
@@ -1199,74 +1618,7 @@ func (o *Orchestrator) searchLexical(
 		}
 	}
 
-	lookupPop := popData.Lookup
-	if lookupPop == nil {
-		lookupPop = defaultPopularityLookup(popData.Entries)
-	}
-
-	type hitSig struct {
-		aff   float64
-		pop   float64
-		opens uint64
-	}
-	sigs := make([]hitSig, len(filteredHits))
-	var affOrder, popOrder []int
-	for i, h := range filteredHits {
-		ts, cs := scoreAffinity(h.Item, actorSig.Tags, actorSig.Creators)
-		sigs[i].aff = ts + cs
-		sigs[i].pop, sigs[i].opens, _ = lookupPop(h.Item)
-		if sigs[i].aff > 0 {
-			affOrder = append(affOrder, i)
-		}
-		if sigs[i].pop > 0 {
-			popOrder = append(popOrder, i)
-		}
-	}
-	sort.SliceStable(affOrder, func(a, b int) bool { return sigs[affOrder[a]].aff > sigs[affOrder[b]].aff })
-	sort.SliceStable(popOrder, func(a, b int) bool { return sigs[popOrder[a]].pop > sigs[popOrder[b]].pop })
-
-	affRank := make(map[int]int, len(affOrder))
-	for r, idx := range affOrder {
-		affRank[idx] = r + 1
-	}
-	popRank := make(map[int]int, len(popOrder))
-	for r, idx := range popOrder {
-		popRank[idx] = r + 1
-	}
-
-	const rrfK = 60.0
-	cands := make([]scoredCandidate, 0, len(filteredHits))
-	for i, h := range filteredHits {
-		score := h.Score
-		reason := h.Reason
-		if reason == "" {
-			reason = "keyword_match"
-		}
-		if isPopSort {
-			score = sigs[i].pop
-		} else {
-			if r, ok := affRank[i]; ok {
-				score += 0.05 * (rrfK / (rrfK + float64(r)))
-				if o.fallback != nil && (reason == "keyword_match" || reason == "lexical_match") {
-					reason = "keyword_affinity"
-				}
-			} else if sigs[i].aff < 0 {
-				score -= 0.04 * math.Min(1.0, math.Log1p(-sigs[i].aff))
-			}
-			if r, ok := popRank[i]; ok {
-				score += 0.02 * (rrfK / (rrfK + float64(r)))
-			}
-			if score < 0.01 {
-				score = 0.01
-			}
-		}
-		cands = append(cands, scoredCandidate{
-			item:   h.Item,
-			score:  score,
-			opens:  sigs[i].opens,
-			reason: reason,
-		})
-	}
+	cands := o.scoreLexicalHits(filteredHits, actorSig, popData, isPopSort)
 	sortCandidatesByMode(cands, q.Sort, q.RandomSeed)
 	total := len(cands)
 	ranked := toRankedPage(cands, q.Offset, q.Limit)

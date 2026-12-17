@@ -24,6 +24,7 @@ export interface PollOption {
 export interface PollQuestion {
   id: string
   scope: string
+  app_id?: string
   question: string
   language: string
   max_choices: number
@@ -119,6 +120,8 @@ export interface PollsAdminClient {
   getQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Creates a single-select or multi-select poll question (2-20 options). */
   createQuestion(input: CreatePollQuestionInput, signal?: AbortSignal): Promise<PollQuestion>
+  /** Publishes an unpublished draft poll question and returns the live question. */
+  publishQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Closes a poll question immediately and returns its final tallies. */
   closeQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Calls listener when refresh() is triggered. */
@@ -252,7 +255,8 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
 
 /**
  * Creates a browser/Node operator client for polls.AdminHandler
- * (GET /questions, POST /questions, GET /questions/{id}, POST /questions/{id}/close).
+ * (GET /questions, POST /questions, GET /questions/{id},
+ * POST /questions/{id}/publish, POST /questions/{id}/close).
  */
 export function createPollsAdminClient(options: PollsAdminClientOptions): PollsAdminClient {
   const base = options.baseUrl.replace(/\/+$/, "")
@@ -334,6 +338,10 @@ export function createPollsAdminClient(options: PollsAdminClientOptions): PollsA
 
     createQuestion(input, signal) {
       return request<PollQuestion>("POST", "/questions", { signal, body: input })
+    },
+
+    publishQuestion(questionId, signal) {
+      return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/publish`, { signal })
     },
 
     closeQuestion(questionId, signal) {

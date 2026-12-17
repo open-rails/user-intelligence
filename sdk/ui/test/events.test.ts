@@ -86,6 +86,63 @@ test("createEventTracker generates, persists, migrates legacy visitor_id, and re
   assert.equal(legacyStorage.data.get("openrails.ui.anonymous_id"), rotatedId)
 })
 
+test("createEventTracker defaults to localStorage and falls back to sessionStorage when localStorage throws", () => {
+  const prevLocal = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  const prevSession = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage")
+  const restore = () => {
+    if (prevLocal) Object.defineProperty(globalThis, "localStorage", prevLocal)
+    else delete (globalThis as Record<string, unknown>).localStorage
+    if (prevSession) Object.defineProperty(globalThis, "sessionStorage", prevSession)
+    else delete (globalThis as Record<string, unknown>).sessionStorage
+  }
+
+  try {
+    // 1. Prefers localStorage over sessionStorage when both are available.
+    const local = makeMemoryStorage()
+    const session = makeMemoryStorage()
+    Object.defineProperty(globalThis, "localStorage", { value: local, configurable: true })
+    Object.defineProperty(globalThis, "sessionStorage", { value: session, configurable: true })
+
+    const trackerA = createEventTracker({ baseUrl: "/api/v1" })
+    const trackerB = createEventTracker({ baseUrl: "/api/v1" })
+    const id = trackerA.getAnonymousId()
+    assert.equal(trackerB.getAnonymousId(), id)
+    assert.equal(local.data.get("openrails.ui.anonymous_id"), id)
+    assert.equal(session.data.get("openrails.ui.anonymous_id"), undefined)
+
+    // 2. Falls back to sessionStorage when accessing localStorage throws SecurityError.
+    Object.defineProperty(globalThis, "localStorage", {
+      get() {
+        throw new Error("SecurityError")
+      },
+      configurable: true,
+    })
+    const fallbackTracker = createEventTracker({ baseUrl: "/api/v1" })
+    const fallbackId = fallbackTracker.getAnonymousId()
+    assert.ok(fallbackId.length >= 16)
+    assert.equal(session.data.get("openrails.ui.anonymous_id"), fallbackId)
+
+    // 3. Falls back to sessionStorage when localStorage.setItem throws QuotaExceededError.
+    const session2 = makeMemoryStorage()
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: () => null,
+        setItem: () => {
+          throw new Error("QuotaExceededError")
+        },
+        removeItem: () => {},
+      },
+      configurable: true,
+    })
+    Object.defineProperty(globalThis, "sessionStorage", { value: session2, configurable: true })
+    const quotaFallback = createEventTracker({ baseUrl: "/api/v1" })
+    const quotaId = quotaFallback.getAnonymousId()
+    assert.equal(session2.data.get("openrails.ui.anonymous_id"), quotaId)
+  } finally {
+    restore()
+  }
+})
+
 test("createEventTracker track() sends attribution, search, and commerce fields with anonymous_id", async () => {
   const storage = makeMemoryStorage()
   let accessToken: string | null = null

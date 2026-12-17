@@ -22,6 +22,7 @@ const (
 	MinOptions           = 2
 	MaxOptions           = 20
 	MaxScopeBytes        = 512
+	MaxAppIDBytes        = 512
 	MaxQuestionLength    = 1000
 	MaxOptionLabelLength = 256
 	MaxImageKeyBytes     = 512
@@ -50,6 +51,8 @@ var (
 	ErrInvalidOption = errors.New("polls: invalid option for question")
 	// ErrAlreadyVoted indicates the viewer already voted on a poll that disallows vote changes.
 	ErrAlreadyVoted = errors.New("polls: viewer has already voted")
+	// ErrNotDraft indicates an operation requires an unpublished draft poll.
+	ErrNotDraft = errors.New("polls: question is not a draft")
 )
 
 // Subject is an optional reference into another system, such as
@@ -79,6 +82,7 @@ type Option struct {
 type Question struct {
 	ID              string     `json:"id"`
 	Scope           string     `json:"scope"`
+	AppID           string     `json:"app_id,omitempty"`
 	Question        string     `json:"question"`
 	Language        string     `json:"language"`
 	MaxChoices      int        `json:"max_choices"`
@@ -120,6 +124,7 @@ type OptionInput struct {
 type CreateQuestionInput struct {
 	ID              string        `json:"id,omitempty"`
 	Scope           string        `json:"scope"`
+	AppID           string        `json:"app_id,omitempty"`
 	Question        string        `json:"question"`
 	Language        string        `json:"language,omitempty"`
 	MaxChoices      int           `json:"max_choices,omitempty"`
@@ -134,16 +139,19 @@ type CreateQuestionInput struct {
 // Bool returns a pointer to v for optional boolean inputs such as IsActive.
 func Bool(v bool) *bool { return &v }
 
-// ViewerRef identifies whose selections to populate in Question.ViewerChoices.
+// ViewerRef identifies whose selections to populate in Question.ViewerChoices,
+// and optionally scopes question reads to one AppID within a tenant scope.
 // Set at most one of UserID or AnonymousID; leaving both empty yields empty ViewerChoices.
 type ViewerRef struct {
 	UserID      string
 	AnonymousID string
+	AppID       string
 }
 
 // ListQuestionsOptions filters ListQuestions.
 type ListQuestionsOptions struct {
 	Scope           string
+	AppID           string
 	Language        string
 	Subject         *Subject
 	Viewer          ViewerRef
@@ -177,6 +185,7 @@ type QuestionCursor struct {
 // Specify either UserID (authenticated) or AnonymousID (anonymous), never both.
 type VoteInput struct {
 	Scope       string   `json:"scope"`
+	AppID       string   `json:"app_id,omitempty"`
 	QuestionID  string   `json:"question_id"`
 	OptionIDs   []string `json:"option_ids"`
 	UserID      string   `json:"user_id,omitempty"`
@@ -187,6 +196,7 @@ type VoteInput struct {
 // Raw VisitorToken is hashed into VisitorHash (32-byte SHA-256) and discarded.
 type ValidatedVote struct {
 	Scope       string
+	AppID       string
 	QuestionID  string
 	OptionIDs   []string
 	UserID      string
@@ -226,6 +236,19 @@ func ValidateScope(scope string) (string, error) {
 		return "", fmt.Errorf("%w: scope must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxScopeBytes)
 	}
 	return scope, nil
+}
+
+// ValidateAppID validates and trims an optional per-site application identifier.
+// Empty/whitespace input returns "", nil.
+func ValidateAppID(appID string) (string, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return "", nil
+	}
+	if len(appID) > MaxAppIDBytes || !utf8.ValidString(appID) || strings.ContainsRune(appID, 0) {
+		return "", fmt.Errorf("%w: app_id must be at most %d valid UTF-8 bytes", ErrInvalid, MaxAppIDBytes)
+	}
+	return appID, nil
 }
 
 // ValidateUUID validates and canonicalizes a nonzero UUID string.
@@ -285,6 +308,9 @@ func ValidateSubject(s *Subject) (*Subject, error) {
 // ValidateViewerRef validates an optional ViewerRef for read operations and
 // returns canonical (userID, visitorHash).
 func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
+	if _, err := ValidateAppID(v.AppID); err != nil {
+		return "", nil, err
+	}
 	uidRaw := strings.TrimSpace(v.UserID)
 	tokRaw := strings.TrimSpace(v.AnonymousID)
 	if uidRaw != "" && tokRaw != "" {
@@ -343,6 +369,17 @@ func QuestionFilterFingerprintForOptions(language string, subject *Subject, incl
 	return cursor.Fingerprint(language, subject, includeClosed, includeInactive, month)
 }
 
+// QuestionFilterFingerprintWithApp returns a deterministic SHA-256 fingerprint
+// binding cursors to an optional appID in addition to all list filters. When
+// appID is empty it matches QuestionFilterFingerprintForOptions for cursor
+// compatibility.
+func QuestionFilterFingerprintWithApp(appID, language string, subject *Subject, includeClosed, includeInactive bool, month string) string {
+	if appID == "" {
+		return QuestionFilterFingerprintForOptions(language, subject, includeClosed, includeInactive, month)
+	}
+	return cursor.Fingerprint(appID, language, subject, includeClosed, includeInactive, month)
+}
+
 // EncodeQuestionCursor encodes a composite (live_at, id) keyset cursor bound to
 // scope and filterFingerprint as unpadded base64url JSON.
 func EncodeQuestionCursor(scope, filterFingerprint string, liveAt time.Time, id string) string {
@@ -365,6 +402,9 @@ func DecodeQuestionCursor(raw, scope, filterFingerprint string) (QuestionCursor,
 func ValidateCreateQuestion(in CreateQuestionInput) (CreateQuestionInput, error) {
 	var err error
 	if in.Scope, err = ValidateScope(in.Scope); err != nil {
+		return CreateQuestionInput{}, err
+	}
+	if in.AppID, err = ValidateAppID(in.AppID); err != nil {
 		return CreateQuestionInput{}, err
 	}
 	if in.ID != "" {
@@ -448,6 +488,10 @@ func ValidateVote(in VoteInput) (ValidatedVote, error) {
 	if err != nil {
 		return ValidatedVote{}, err
 	}
+	appID, err := ValidateAppID(in.AppID)
+	if err != nil {
+		return ValidatedVote{}, err
+	}
 	qid, err := ValidateUUID("question_id", in.QuestionID)
 	if err != nil {
 		return ValidatedVote{}, err
@@ -499,6 +543,7 @@ func ValidateVote(in VoteInput) (ValidatedVote, error) {
 
 	return ValidatedVote{
 		Scope:       scope,
+		AppID:       appID,
 		QuestionID:  qid,
 		OptionIDs:   dedup,
 		UserID:      userID,

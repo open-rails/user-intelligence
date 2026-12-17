@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/catalog"
 )
 
@@ -135,17 +136,27 @@ func buildBrowseWhere(scope string, q catalog.BrowseQuery) (string, *sqlArgs, er
 }
 
 func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (string, error) {
+	return buildBrowseOrderSQLWithAlias("", sortMode, randomSeed, arg)
+}
+
+func buildBrowseOrderSQLWithAlias(alias, sortMode, randomSeed string, arg func(any) string) (string, error) {
+	col := func(name string) string {
+		if alias == "" {
+			return name
+		}
+		return alias + "." + name
+	}
 	switch sortMode {
 	case "newest":
-		return `published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC`, nil
+		return col("published_at") + ` DESC NULLS LAST, ` + col("updated_at") + ` DESC, ` + col("system") + ` ASC, ` + col("kind") + ` ASC, ` + col("id") + ` ASC`, nil
 	case "oldest":
-		return `published_at ASC NULLS LAST, updated_at ASC, system ASC, kind ASC, id ASC`, nil
+		return col("published_at") + ` ASC NULLS LAST, ` + col("updated_at") + ` ASC, ` + col("system") + ` ASC, ` + col("kind") + ` ASC, ` + col("id") + ` ASC`, nil
 	case "title":
-		return `norm_title ASC, system ASC, kind ASC, id ASC`, nil
+		return col("norm_title") + ` ASC, ` + col("system") + ` ASC, ` + col("kind") + ` ASC, ` + col("id") + ` ASC`, nil
 	case "random":
 		if randomSeed != "" {
 			seedArg := arg(randomSeed)
-			return `md5(` + seedArg + `::text || ':' || system || ':' || kind || ':' || id) ASC`, nil
+			return `md5(` + seedArg + `::text || ':' || ` + col("system") + ` || ':' || ` + col("kind") + ` || ':' || ` + col("id") + `) ASC`, nil
 		}
 		return `random()`, nil
 	default:
@@ -158,10 +169,11 @@ func buildBrowseOrderSQL(sortMode, randomSeed string, arg func(any) string) (str
 		if desc {
 			dir = "DESC"
 		}
-		expr := `(CASE WHEN numeric_facets ? ` + keyArg +
-			` AND jsonb_typeof(numeric_facets -> ` + keyArg + `) = 'number'` +
-			` THEN (numeric_facets ->> ` + keyArg + `)::double precision ELSE NULL END)`
-		return expr + ` ` + dir + ` NULLS LAST, published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC`, nil
+		nf := col("numeric_facets")
+		expr := `(CASE WHEN ` + nf + ` ? ` + keyArg +
+			` AND jsonb_typeof(` + nf + ` -> ` + keyArg + `) = 'number'` +
+			` THEN (` + nf + ` ->> ` + keyArg + `)::double precision ELSE NULL END)`
+		return expr + ` ` + dir + ` NULLS LAST, ` + col("published_at") + ` DESC NULLS LAST, ` + col("updated_at") + ` DESC, ` + col("system") + ` ASC, ` + col("kind") + ` ASC, ` + col("id") + ` ASC`, nil
 	}
 }
 
@@ -187,6 +199,10 @@ const syntheticTotalFacetKey = "__total__"
 // materialized base CTE in buildFacetCountsAndTotalSQL so unrequested wide
 // columns (tags, creators, facets) are never detoasted across the catalog.
 func baseColumnsForFacets(facetsRequested []string) string {
+	return baseColumnsForFacetsWithAlias("", facetsRequested)
+}
+
+func baseColumnsForFacetsWithAlias(alias string, facetsRequested []string) string {
 	var needKind, needLang, needTags, needCreators, needFacets bool
 	for _, k := range facetsRequested {
 		switch k {
@@ -202,21 +218,27 @@ func baseColumnsForFacets(facetsRequested []string) string {
 			needFacets = true
 		}
 	}
+	col := func(name string) string {
+		if alias == "" {
+			return name
+		}
+		return alias + "." + name
+	}
 	cols := make([]string, 0, 5)
 	if needKind {
-		cols = append(cols, "kind")
+		cols = append(cols, col("kind"))
 	}
 	if needLang {
-		cols = append(cols, "language")
+		cols = append(cols, col("language"))
 	}
 	if needTags {
-		cols = append(cols, "tags")
+		cols = append(cols, col("tags"))
 	}
 	if needCreators {
-		cols = append(cols, "creators")
+		cols = append(cols, col("creators"))
 	}
 	if needFacets {
-		cols = append(cols, "facets")
+		cols = append(cols, col("facets"))
 	}
 	if len(cols) == 0 {
 		return "1"
@@ -224,18 +246,13 @@ func baseColumnsForFacets(facetsRequested []string) string {
 	return strings.Join(cols, ", ")
 }
 
-func (s *Store) buildFacetCountsAndTotalSQL(scope string, q catalog.BrowseQuery) (string, []any, error) {
-	where, args, err := buildBrowseWhere(scope, q)
-	if err != nil {
-		return "", nil, err
-	}
-
+func buildFacetCountTailSQL(facetsRequested []string, arg func(any) string) string {
 	// Fold exact filtered total into the same materialized base CTE so
-	// Browse and CountAndFacets never scan catalog_items twice for count + facets.
+	// Browse, CountAndFacets, and SearchLexicalPage never scan twice for count + facets.
 	// "__total__" cannot collide with ValidKey (which must start with a-z).
-	branches := make([]string, 0, len(q.FacetsRequested)+1)
+	branches := make([]string, 0, len(facetsRequested)+1)
 	branches = append(branches, `SELECT '`+syntheticTotalFacetKey+`'::text AS facet_key, ''::text AS val, COUNT(*)::int AS cnt FROM base`)
-	for _, k := range q.FacetsRequested {
+	for _, k := range facetsRequested {
 		switch k {
 		case "tags":
 			branches = append(branches, `SELECT 'tags'::text AS facet_key, val, COUNT(*)::int AS cnt FROM base, LATERAL unnest(base.tags) AS val WHERE val <> '' GROUP BY val`)
@@ -246,7 +263,7 @@ func (s *Store) buildFacetCountsAndTotalSQL(scope string, q catalog.BrowseQuery)
 		case "kind":
 			branches = append(branches, `SELECT 'kind'::text AS facet_key, base.kind AS val, COUNT(*)::int AS cnt FROM base WHERE base.kind <> '' GROUP BY base.kind`)
 		default:
-			keyArg := args.add(k)
+			keyArg := arg(k)
 			branches = append(branches,
 				`SELECT `+keyArg+`::text AS facet_key, val, COUNT(*)::int AS cnt FROM base, `+
 					`LATERAL jsonb_array_elements_text(CASE WHEN base.facets ? `+keyArg+` AND jsonb_typeof(base.facets -> `+keyArg+`) = 'array' THEN base.facets -> `+keyArg+` ELSE '[]'::jsonb END) AS val `+
@@ -254,11 +271,9 @@ func (s *Store) buildFacetCountsAndTotalSQL(scope string, q catalog.BrowseQuery)
 			)
 		}
 	}
-	maxBucketsArg := args.add(catalog.MaxFacetCountBuckets)
+	maxBucketsArg := arg(catalog.MaxFacetCountBuckets)
 
-	baseCols := baseColumnsForFacets(q.FacetsRequested)
-	sql := `WITH base AS MATERIALIZED (SELECT ` + baseCols + ` FROM ` + s.items + ` WHERE ` + where + `),
-unioned AS (` + strings.Join(branches, ` UNION ALL `) + `),
+	return `unioned AS (` + strings.Join(branches, ` UNION ALL `) + `),
 ranked AS (
 	SELECT facet_key, val, cnt,
 		ROW_NUMBER() OVER (PARTITION BY facet_key ORDER BY cnt DESC, val ASC) AS rn
@@ -268,6 +283,17 @@ SELECT facet_key, val, cnt
 FROM ranked
 WHERE rn <= ` + maxBucketsArg + `
 ORDER BY facet_key ASC, cnt DESC, val ASC`
+}
+
+func (s *Store) buildFacetCountsAndTotalSQL(scope string, q catalog.BrowseQuery) (string, []any, error) {
+	where, args, err := buildBrowseWhere(scope, q)
+	if err != nil {
+		return "", nil, err
+	}
+	baseCols := baseColumnsForFacets(q.FacetsRequested)
+	tail := buildFacetCountTailSQL(q.FacetsRequested, args.add)
+	sql := `WITH base AS MATERIALIZED (SELECT ` + baseCols + ` FROM ` + s.items + ` WHERE ` + where + `),
+` + tail
 	return sql, args.values, nil
 }
 
@@ -336,21 +362,23 @@ func (s *Store) BrowseItems(ctx context.Context, scope string, q catalog.BrowseQ
 	if err != nil {
 		return nil, err
 	}
-	qctx, cancel, err := discoveryQueryContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
 
 	sql, args, err := s.buildBrowseItemsSQL(scope, q, q.Limit)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.readPool.Query(qctx, sql, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: browse items: %w", err)
-	}
-	return collectBrowseItems(rows)
+	return withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]catalog.Item, error) {
+		qctx, cancel, cerr := discoveryQueryContext(ctx)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer cancel()
+		rows, qerr := pool.Query(qctx, sql, args...)
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: browse items: %w", qerr)
+		}
+		return collectBrowseItems(rows)
+	})
 }
 
 // Browse executes a SQL-backed catalog browse in a single PostgreSQL wire
@@ -367,11 +395,6 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 	if err != nil {
 		return res, err
 	}
-	qctx, cancel, err := discoveryQueryContext(ctx)
-	if err != nil {
-		return res, err
-	}
-	defer cancel()
 
 	// Fast NoCount path: single SELECT with LIMIT+1 (1 wire RTT).
 	if q.NoCount && len(q.FacetsRequested) == 0 {
@@ -379,11 +402,18 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 		if err != nil {
 			return res, err
 		}
-		rows, err := s.readPool.Query(qctx, sql, args...)
-		if err != nil {
-			return res, fmt.Errorf("catalog: browse items: %w", err)
-		}
-		items, err := collectBrowseItems(rows)
+		items, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]catalog.Item, error) {
+			qctx, cancel, cerr := discoveryQueryContext(ctx)
+			if cerr != nil {
+				return nil, cerr
+			}
+			defer cancel()
+			rows, qerr := pool.Query(qctx, sql, args...)
+			if qerr != nil {
+				return nil, fmt.Errorf("catalog: browse items: %w", qerr)
+			}
+			return collectBrowseItems(rows)
+		})
 		if err != nil {
 			return res, err
 		}
@@ -395,71 +425,86 @@ func (s *Store) Browse(ctx context.Context, scope string, q catalog.BrowseQuery)
 		return res, nil
 	}
 
-	// Pipeline count/facets + page SELECT in a single pgx.Batch (1 wire RTT).
-	batch := &pgx.Batch{}
+	// Pre-build both SQL statements so retries against primary never rebuild SQL.
 	hasFacets := len(q.FacetsRequested) > 0
+	var (
+		countSQL  string
+		countArgs []any
+	)
 	if hasFacets {
-		fSQL, fArgs, ferr := s.buildFacetCountsAndTotalSQL(scope, q)
-		if ferr != nil {
-			return res, ferr
+		countSQL, countArgs, err = s.buildFacetCountsAndTotalSQL(scope, q)
+		if err != nil {
+			return res, err
 		}
-		batch.Queue(fSQL, fArgs...)
 	} else {
-		countWhere, countArgs, cerr := buildBrowseWhere(scope, q)
+		countWhere, ca, cerr := buildBrowseWhere(scope, q)
 		if cerr != nil {
 			return res, cerr
 		}
-		batch.Queue(`SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...)
+		countSQL = `SELECT COUNT(*) FROM ` + s.items + ` WHERE ` + countWhere
+		countArgs = ca.values
 	}
 
 	itemSQL, itemArgs, err := s.buildBrowseItemsSQL(scope, q, q.Limit)
 	if err != nil {
 		return res, err
 	}
-	batch.Queue(itemSQL, itemArgs...)
 
-	br := s.readPool.SendBatch(qctx, batch)
-	defer br.Close()
-
-	var total int
-	if hasFacets {
-		rows, ferr := br.Query()
-		if ferr != nil {
-			return res, fmt.Errorf("catalog: facet counts: %w", ferr)
+	return withReadFallback(ctx, s, func(pool *pgxpool.Pool) (catalog.BrowseResult, error) {
+		out := catalog.BrowseResult{Items: []catalog.Item{}}
+		qctx, cancel, cerr := discoveryQueryContext(ctx)
+		if cerr != nil {
+			return out, cerr
 		}
-		fcTotal, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+		defer cancel()
+
+		batch := &pgx.Batch{}
+		batch.Queue(countSQL, countArgs...)
+		batch.Queue(itemSQL, itemArgs...)
+
+		br := pool.SendBatch(qctx, batch)
+		defer br.Close()
+
+		var total int
+		if hasFacets {
+			rows, ferr := br.Query()
+			if ferr != nil {
+				return out, fmt.Errorf("catalog: facet counts: %w", ferr)
+			}
+			fcTotal, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+			if serr != nil {
+				return out, serr
+			}
+			total = fcTotal
+			out.FacetCounts = fc
+		} else {
+			if err := br.QueryRow().Scan(&total); err != nil {
+				return out, fmt.Errorf("catalog: browse count: %w", err)
+			}
+		}
+		out.Total = total
+
+		itemRows, ierr := br.Query()
+		if ierr != nil {
+			return out, fmt.Errorf("catalog: browse items: %w", ierr)
+		}
+		items, serr := collectBrowseItems(itemRows)
 		if serr != nil {
-			return res, serr
+			return out, serr
 		}
-		total = fcTotal
-		res.FacetCounts = fc
-	} else {
-		if err := br.QueryRow().Scan(&total); err != nil {
-			return res, fmt.Errorf("catalog: browse count: %w", err)
+		if err := br.Close(); err != nil {
+			return out, fmt.Errorf("catalog: browse batch close: %w", err)
 		}
-	}
-	res.Total = total
 
-	itemRows, ierr := br.Query()
-	if ierr != nil {
-		return res, fmt.Errorf("catalog: browse items: %w", ierr)
-	}
-	items, serr := collectBrowseItems(itemRows)
-	if serr != nil {
-		return res, serr
-	}
-	if err := br.Close(); err != nil {
-		return res, fmt.Errorf("catalog: browse batch close: %w", err)
-	}
-
-	if total == 0 || q.Offset >= total {
-		res.Items = []catalog.Item{}
-		res.HasMore = false
-		return res, nil
-	}
-	res.Items = items
-	res.HasMore = q.Offset+len(items) < total
-	return res, nil
+		if total == 0 || q.Offset >= total {
+			out.Items = []catalog.Item{}
+			out.HasMore = false
+			return out, nil
+		}
+		out.Items = items
+		out.HasMore = q.Offset+len(items) < total
+		return out, nil
+	})
 }
 
 // CountAndFacets computes exact filtered Total and optional single-query
@@ -474,31 +519,57 @@ func (s *Store) CountAndFacets(ctx context.Context, scope string, q catalog.Brow
 	if err != nil {
 		return 0, nil, err
 	}
-	qctx, cancel, err := discoveryQueryContext(ctx)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer cancel()
 
+	type countResult struct {
+		total  int
+		facets map[string][]catalog.FacetCount
+	}
 	if len(q.FacetsRequested) > 0 {
 		fSQL, fArgs, ferr := s.buildFacetCountsAndTotalSQL(scope, q)
 		if ferr != nil {
 			return 0, nil, ferr
 		}
-		rows, err := s.readPool.Query(qctx, fSQL, fArgs...)
+		cr, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) (countResult, error) {
+			qctx, cancel, cerr := discoveryQueryContext(ctx)
+			if cerr != nil {
+				return countResult{}, cerr
+			}
+			defer cancel()
+			rows, qerr := pool.Query(qctx, fSQL, fArgs...)
+			if qerr != nil {
+				return countResult{}, fmt.Errorf("catalog: facet counts: %w", qerr)
+			}
+			tot, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+			if serr != nil {
+				return countResult{}, serr
+			}
+			return countResult{total: tot, facets: fc}, nil
+		})
 		if err != nil {
-			return 0, nil, fmt.Errorf("catalog: facet counts: %w", err)
+			return 0, nil, err
 		}
-		return scanFacetCountsAndTotal(rows, q.FacetsRequested)
+		return cr.total, cr.facets, nil
 	}
 
 	countWhere, countArgs, err := buildBrowseWhere(scope, q)
 	if err != nil {
 		return 0, nil, err
 	}
-	var total int
-	if err := s.readPool.QueryRow(qctx, `SELECT COUNT(*) FROM `+s.items+` WHERE `+countWhere, countArgs.values...).Scan(&total); err != nil {
-		return 0, nil, fmt.Errorf("catalog: count: %w", err)
+	countSQL := `SELECT COUNT(*) FROM ` + s.items + ` WHERE ` + countWhere
+	total, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) (int, error) {
+		qctx, cancel, cerr := discoveryQueryContext(ctx)
+		if cerr != nil {
+			return 0, cerr
+		}
+		defer cancel()
+		var tot int
+		if qerr := pool.QueryRow(qctx, countSQL, countArgs.values...).Scan(&tot); qerr != nil {
+			return 0, fmt.Errorf("catalog: count: %w", qerr)
+		}
+		return tot, nil
+	})
+	if err != nil {
+		return 0, nil, err
 	}
 	return total, nil, nil
 }
@@ -607,12 +678,6 @@ func (s *Store) GatherCandidates(ctx context.Context, scope string, q catalog.Ca
 		return []catalog.Item{}, nil
 	}
 
-	qctx, cancel, err := discoveryQueryContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
-
 	fullSQL := `WITH gathered AS (` + strings.Join(branchSQLs, ` UNION ALL `) + `),
 dedup AS (SELECT DISTINCT system, kind, id FROM gathered)
 SELECT ` + prefixedItemColumns("c") + `
@@ -620,9 +685,16 @@ FROM dedup d
 JOIN ` + s.items + ` c
   ON c.scope = $1 AND c.system = d.system AND c.kind = d.kind AND c.id = d.id`
 
-	rows, err := s.readPool.Query(qctx, fullSQL, args.values...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: gather candidates: %w", err)
-	}
-	return collectBrowseItems(rows)
+	return withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]catalog.Item, error) {
+		qctx, cancel, cerr := discoveryQueryContext(ctx)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer cancel()
+		rows, qerr := pool.Query(qctx, fullSQL, args.values...)
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: gather candidates: %w", qerr)
+		}
+		return collectBrowseItems(rows)
+	})
 }

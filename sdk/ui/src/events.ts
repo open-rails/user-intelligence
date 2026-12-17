@@ -26,7 +26,7 @@ export interface EventStorage {
 
 /** Configuration for createEventTracker. */
 export interface EventTrackerOptions extends BaseClientOptions {
-  /** First-party storage for anonymous_id; defaults to sessionStorage with in-memory fallback. */
+  /** First-party storage for anonymous_id; defaults to localStorage with sessionStorage and in-memory fallback. */
   storage?: EventStorage
   /** Storage key for anonymous_id; defaults to "openrails.ui.anonymous_id". */
   storageKey?: string
@@ -181,14 +181,29 @@ export interface EventTracker {
 export const DEFAULT_ANONYMOUS_ID_STORAGE_KEY = "openrails.ui.anonymous_id"
 const LEGACY_VISITOR_ID_STORAGE_KEY = "openrails.journey.visitor_id"
 
-function defaultStorage(): EventStorage | undefined {
+function tryStorage(getStore: () => EventStorage | undefined): EventStorage | undefined {
   try {
-    return typeof globalThis.sessionStorage === "object" && globalThis.sessionStorage !== null
-      ? globalThis.sessionStorage
-      : undefined
+    const store = getStore()
+    if (
+      typeof store !== "object" ||
+      store === null ||
+      typeof store.getItem !== "function" ||
+      typeof store.setItem !== "function" ||
+      typeof store.removeItem !== "function"
+    ) {
+      return undefined
+    }
+    const probeKey = "__openrails_ui_storage_probe__"
+    store.setItem(probeKey, "1")
+    store.removeItem(probeKey)
+    return store
   } catch {
     return undefined
   }
+}
+
+function defaultStorage(): EventStorage | undefined {
+  return tryStorage(() => globalThis.localStorage) ?? tryStorage(() => globalThis.sessionStorage)
 }
 
 function generateAnonymousId(): string {
@@ -263,8 +278,9 @@ function normalizeBatchResult(raw: Partial<EventBatchResult>): EventBatchResult 
  * Creates a unified browser/Node event tracker for User Intelligence
  * (POST {baseUrl}/events and POST {baseUrl}/identify).
  *
- * Manages an opaque first-party anonymous_id in sessionStorage (with one-time
- * read fallback from legacy "openrails.journey.visitor_id"), provides typed
+ * Manages an opaque first-party anonymous_id in localStorage (falling back to
+ * sessionStorage and in-memory storage when restricted, with one-time read
+ * fallback from legacy "openrails.journey.visitor_id"), provides typed
  * single/batch event ingestion with partial-failure reporting, and exposes
  * keepalive fire-and-forget funnel helpers that never disrupt the host UI.
  */

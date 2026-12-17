@@ -32,6 +32,7 @@ type MemoryStore struct {
 var (
 	_ Store          = (*MemoryStore)(nil)
 	_ LifecycleStore = (*MemoryStore)(nil)
+	_ IDListStore    = (*MemoryStore)(nil)
 )
 
 // NewMemoryStore constructs an empty in-memory catalog.Store.
@@ -497,6 +498,51 @@ func (m *MemoryStore) ListKinds(_ context.Context, scope, system string) ([]stri
 	}
 	slices.Sort(kinds)
 	return kinds, nil
+}
+
+// ListCatalogIDs returns a keyset-paginated page of catalog item IDs ordered by
+// id ASC for stale-item reconciliation.
+func (m *MemoryStore) ListCatalogIDs(_ context.Context, q ListCatalogIDsQuery) (ListCatalogIDsResult, error) {
+	res := ListCatalogIDsResult{IDs: []string{}}
+	q, err := ValidateListCatalogIDsQuery(q)
+	if err != nil {
+		return res, err
+	}
+
+	m.mu.RLock()
+	seen := make(map[string]struct{})
+	for k, it := range m.items {
+		if k.scope != q.Scope {
+			continue
+		}
+		if !q.IncludeUnpublished && !it.Active {
+			continue
+		}
+		if q.System != "" && it.System != q.System {
+			continue
+		}
+		if q.ItemType != "" && it.Type != q.ItemType {
+			continue
+		}
+		if q.AfterID != "" && it.ID <= q.AfterID {
+			continue
+		}
+		seen[it.ID] = struct{}{}
+	}
+	m.mu.RUnlock()
+
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if len(ids) > q.Limit {
+		ids = ids[:q.Limit]
+		res.HasMore = true
+		res.NextAfterID = ids[q.Limit-1]
+	}
+	res.IDs = ids
+	return res, nil
 }
 
 func (m *MemoryStore) filterForBrowse(scope string, q BrowseQuery, allowZeroLimit bool) ([]Item, BrowseQuery, error) {

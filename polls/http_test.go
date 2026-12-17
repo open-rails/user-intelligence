@@ -369,3 +369,218 @@ func TestHandlerAnonymousIDHeaderPrecedence(t *testing.T) {
 		t.Fatalf("signed-in GET leaked header anonymous_id: %+v", st.getCalls[1].viewer)
 	}
 }
+
+func TestHandlerAppIDIsolationFromIdentify(t *testing.T) {
+	st := &stubStore{
+		listResult: QuestionPage{Items: []Question{}},
+		getResult:  Question{ID: testQID, Scope: "tenant-1", AppID: "https://site-a.example", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
+		voteResult: Question{ID: testQID, Scope: "tenant-1", AppID: "https://site-a.example", IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
+	}
+	h := Handler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "tenant-1", AppID: "https://site-a.example", UserID: testUserA}, nil
+	})
+
+	rr := getReq(h, "/questions?app_id=spoofed-site")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.listOpts) != 1 || st.listOpts[0].AppID != "https://site-a.example" || st.listOpts[0].Viewer.AppID != "https://site-a.example" {
+		t.Fatalf("list AppID not enforced from Identify: %+v", st.listOpts)
+	}
+
+	rr = getReq(h, "/questions/"+testQID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions/{id}: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.getCalls) != 1 || st.getCalls[0].viewer.AppID != "https://site-a.example" {
+		t.Fatalf("get AppID not enforced from Identify: %+v", st.getCalls)
+	}
+
+	rr = postJSON(h, "/questions/"+testQID+"/vote", map[string]any{"option_ids": []string{testOpt1}})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST vote: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.voteCalls) != 1 || st.voteCalls[0].AppID != "https://site-a.example" {
+		t.Fatalf("vote AppID not enforced from Identify: %+v", st.voteCalls)
+	}
+
+	// Client-supplied app_id in vote JSON is rejected by strict JSON decoding.
+	rr = postJSON(h, "/questions/"+testQID+"/vote", map[string]any{"option_ids": []string{testOpt1}, "app_id": "https://site-b.example"})
+	if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+		t.Fatalf("client app_id in vote body: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHandlerHardenedAnonymousCookiesAndIPGuard(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	st := &stubStore{
+		listResult: QuestionPage{Items: []Question{}},
+		getResult:  Question{ID: testQID, Scope: "tenant-1", AppID: "site-a", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
+		voteResult: Question{ID: testQID, Scope: "tenant-1", AppID: "site-a", IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
+	}
+	h := Handler(
+		st,
+		func(_ *http.Request) (Viewer, error) {
+			return Viewer{Scope: "tenant-1", AppID: "site-a"}, nil
+		},
+		WithAnonymousCookieSecret(secret),
+		WithVoteClientIP(func(r *http.Request) string {
+			return r.Header.Get("X-Test-Client-IP")
+		}),
+	)
+
+	// 1. First GET /questions over HTTPS sets an HttpOnly, SameSite=Lax, Secure signed cookie
+	// and ignores any client-supplied X-Anonymous-Id header.
+	req := httptest.NewRequest(http.MethodGet, "/questions", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set(HeaderAnonymousID, "client-chosen-id-1")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /questions: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if st.listOpts[0].Viewer.AnonymousID != "" {
+		t.Fatalf("client-supplied X-Anonymous-Id leaked into hardened GET: %+v", st.listOpts[0].Viewer)
+	}
+	cookies := rr.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected 1 Set-Cookie header, got %d", len(cookies))
+	}
+	vidCookie := cookies[0]
+	if vidCookie.Name != DefaultAnonymousCookieName || !vidCookie.HttpOnly || !vidCookie.Secure || vidCookie.SameSite != http.SameSiteLaxMode || vidCookie.Path != "/" || vidCookie.MaxAge != 365*24*3600 {
+		t.Fatalf("unexpected cookie attributes: %+v", vidCookie)
+	}
+
+	// 2. Subsequent POST /vote with the valid cookie uses the cookie's verified ID
+	// and ignores rotating client-supplied anonymous_id / X-Anonymous-Id values.
+	for i, spoofed := range []string{"rotated-uuid-1", "rotated-uuid-2"} {
+		body := bytes.NewBufferString(`{"option_ids":["` + testOpt1 + `"],"anonymous_id":"` + spoofed + `"}`)
+		vreq := httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/vote", body)
+		vreq.Header.Set("Content-Type", "application/json")
+		vreq.Header.Set(HeaderAnonymousID, "header-"+spoofed)
+		vreq.Header.Set("X-Test-Client-IP", "203.0.113.10")
+		vreq.AddCookie(vidCookie)
+		vrr := httptest.NewRecorder()
+		h.ServeHTTP(vrr, vreq)
+		if vrr.Code != http.StatusOK {
+			t.Fatalf("vote %d: status=%d body=%s", i, vrr.Code, vrr.Body.String())
+		}
+		if got := st.voteCalls[i].AnonymousID; got == "" || got == spoofed || got == "header-"+spoofed {
+			t.Fatalf("vote %d trusted client anonymous_id: got %q", i, got)
+		}
+	}
+	if st.voteCalls[0].AnonymousID != st.voteCalls[1].AnonymousID {
+		t.Fatalf("same cookie produced different anonymous IDs: %q vs %q", st.voteCalls[0].AnonymousID, st.voteCalls[1].AnonymousID)
+	}
+	cookieResolvedID := st.voteCalls[0].AnonymousID
+
+	// 3. Reloading GET /questions/{id} with the cookie passes the same verified ID for viewer_choices.
+	greq := httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
+	greq.AddCookie(vidCookie)
+	grr := httptest.NewRecorder()
+	h.ServeHTTP(grr, greq)
+	if grr.Code != http.StatusOK || st.getCalls[0].viewer.AnonymousID != cookieResolvedID {
+		t.Fatalf("GET with valid cookie: status=%d viewer=%+v want=%q", grr.Code, st.getCalls[0].viewer, cookieResolvedID)
+	}
+
+	// 4. Tampered cookie is rejected; cookieless/tampered POST /vote falls back to deterministic IP identity
+	// so stateless scripts dropping cookies cannot stuff votes from the same IP.
+	tampered := &http.Cookie{Name: DefaultAnonymousCookieName, Value: vidCookie.Value + "x"}
+	for i, spoofed := range []string{"curl-1", "curl-2"} {
+		vreq := httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/vote", bytes.NewBufferString(`{"option_ids":["`+testOpt1+`"],"anonymous_id":"`+spoofed+`"}`))
+		vreq.Header.Set("Content-Type", "application/json")
+		vreq.Header.Set("X-Test-Client-IP", "198.51.100.7")
+		if i == 0 {
+			vreq.AddCookie(tampered)
+		}
+		vrr := httptest.NewRecorder()
+		h.ServeHTTP(vrr, vreq)
+		if vrr.Code != http.StatusOK {
+			t.Fatalf("cookieless vote %d: status=%d body=%s", i, vrr.Code, vrr.Body.String())
+		}
+		// Must also issue a valid signed cookie for SSR browsers.
+		if len(vrr.Result().Cookies()) != 1 {
+			t.Fatalf("cookieless vote %d did not set signed cookie", i)
+		}
+	}
+	ipID1 := st.voteCalls[2].AnonymousID
+	ipID2 := st.voteCalls[3].AnonymousID
+	if ipID1 == "" || ipID1 != ipID2 || ipID1 == cookieResolvedID {
+		t.Fatalf("cookieless IP fallback not deterministic/distinct: ip1=%q ip2=%q cookie=%q", ipID1, ipID2, cookieResolvedID)
+	}
+
+	// 5. Different IP gets a distinct fallback identity.
+	vreqDiff := httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/vote", bytes.NewBufferString(`{"option_ids":["`+testOpt1+`"]}`))
+	vreqDiff.Header.Set("Content-Type", "application/json")
+	vreqDiff.Header.Set("X-Test-Client-IP", "198.51.100.8")
+	vrrDiff := httptest.NewRecorder()
+	h.ServeHTTP(vrrDiff, vreqDiff)
+	if vrrDiff.Code != http.StatusOK {
+		t.Fatalf("different IP vote: status=%d body=%s", vrrDiff.Code, vrrDiff.Body.String())
+	}
+	if st.voteCalls[4].AnonymousID == ipID1 {
+		t.Fatalf("different IPs collided on same anonymous ID: %q", ipID1)
+	}
+
+	// 6. Cookie signed for site-a is NOT valid on site-b.
+	stB := &stubStore{
+		getResult: Question{ID: testQID, Scope: "tenant-1", AppID: "site-b", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
+	}
+	hB := Handler(stB, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "tenant-1", AppID: "site-b"}, nil
+	}, WithAnonymousCookieSecret(secret))
+	crossReq := httptest.NewRequest(http.MethodGet, "/questions/"+testQID, nil)
+	crossReq.AddCookie(vidCookie)
+	crossRR := httptest.NewRecorder()
+	hB.ServeHTTP(crossRR, crossReq)
+	if crossRR.Code != http.StatusOK || stB.getCalls[0].viewer.AnonymousID != "" {
+		t.Fatalf("cross-app cookie was accepted: viewer=%+v", stB.getCalls[0].viewer)
+	}
+}
+
+func TestHandlerIdentifyAnonymousIDAndStrictTrustOption(t *testing.T) {
+	st := &stubStore{
+		getResult:  Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{}},
+		voteResult: Question{ID: testQID, Scope: "site-main", IsActive: true, Options: []Option{}, ViewerChoices: []string{testOpt1}},
+	}
+
+	// Identify-supplied AnonymousID always overrides client-supplied anonymous_id.
+	hServerAnon := Handler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-main", AnonymousID: "server-derived-token"}, nil
+	})
+	req := httptest.NewRequest(http.MethodGet, "/questions/"+testQID+"?anonymous_id=spoofed", nil)
+	req.Header.Set(HeaderAnonymousID, "spoofed-header")
+	rr := httptest.NewRecorder()
+	hServerAnon.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || st.getCalls[0].viewer.AnonymousID != "server-derived-token" {
+		t.Fatalf("GET with server AnonymousID: status=%d viewer=%+v", rr.Code, st.getCalls[0].viewer)
+	}
+
+	rr = postJSON(hServerAnon, "/questions/"+testQID+"/vote", map[string]any{
+		"option_ids":   []string{testOpt1},
+		"anonymous_id": "spoofed-body",
+	})
+	if rr.Code != http.StatusOK || st.voteCalls[0].AnonymousID != "server-derived-token" {
+		t.Fatalf("POST vote with server AnonymousID: status=%d calls=%+v", rr.Code, st.voteCalls)
+	}
+
+	// WithTrustClientAnonymousID(false) without cookie secret or IP fallback refuses client anonymous_id.
+	hStrict := Handler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "site-main"}, nil
+	}, WithTrustClientAnonymousID(false))
+	rr = postJSON(hStrict, "/questions/"+testQID+"/vote", map[string]any{
+		"option_ids":   []string{testOpt1},
+		"anonymous_id": "client-uuid",
+	})
+	if rr.Code != http.StatusBadRequest || decodeErrCode(t, rr) != CodeInvalidRequest {
+		t.Fatalf("strict handler accepted client anonymous_id: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Short cookie secret panics immediately as a programmer error.
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on short cookie secret")
+		}
+	}()
+	_ = WithAnonymousCookieSecret([]byte("too-short"))
+}

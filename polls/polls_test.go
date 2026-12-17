@@ -209,4 +209,51 @@ func TestParseMonthAndFilterFingerprint(t *testing.T) {
 	if fpWithMonth == fpNoMonth {
 		t.Fatal("month filter did not change cursor fingerprint")
 	}
+
+	if got := QuestionFilterFingerprintWithApp("", "en", nil, true, false, "2026-09"); got != fpWithMonth {
+		t.Fatalf("empty appID fingerprint mismatch: got %q want %q", got, fpWithMonth)
+	}
+	fpAppA := QuestionFilterFingerprintWithApp("https://site-a.example", "en", nil, true, false, "2026-09")
+	fpAppB := QuestionFilterFingerprintWithApp("https://site-b.example", "en", nil, true, false, "2026-09")
+	if fpAppA == fpWithMonth || fpAppA == fpAppB {
+		t.Fatalf("appID did not isolate cursor fingerprints: empty=%q a=%q b=%q", fpWithMonth, fpAppA, fpAppB)
+	}
+}
+
+func TestValidateAppID(t *testing.T) {
+	if got, err := ValidateAppID("   "); err != nil || got != "" {
+		t.Fatalf("empty AppID: got=%q err=%v", got, err)
+	}
+	if got, err := ValidateAppID(" https://site-a.example "); err != nil || got != "https://site-a.example" {
+		t.Fatalf("trimmed AppID: got=%q err=%v", got, err)
+	}
+	for name, bad := range map[string]string{
+		"too long":     strings.Repeat("a", MaxAppIDBytes+1),
+		"nul byte":     "site\x00a",
+		"invalid utf8": string([]byte{0xff, 0xfe}),
+	} {
+		if _, err := ValidateAppID(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateAppID(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, err := ValidateCreateQuestion(CreateQuestionInput{
+			Scope:    "tenant",
+			AppID:    bad,
+			Question: "Q?",
+			Options:  []OptionInput{{Label: "A"}, {Label: "B"}},
+		}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateCreateQuestion(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, err := ValidateVote(VoteInput{
+			Scope:      "tenant",
+			AppID:      bad,
+			QuestionID: testQID,
+			OptionIDs:  []string{testOpt1},
+			UserID:     testUserA,
+		}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateVote(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, _, err := ValidateViewerRef("tenant", ViewerRef{AppID: bad}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateViewerRef(%s): got %v, want ErrInvalid", name, err)
+		}
+	}
 }

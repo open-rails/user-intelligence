@@ -43,21 +43,26 @@ type Store struct {
 	capsChecked          bool
 	caps                 searchCapabilities
 	pgroongaForcePrimary atomic.Bool
+	replicaCooldownUntil atomic.Int64
 
-	// searchLexicalOnPoolFn overrides searchLexicalOnPool in whitebox tests.
-	searchLexicalOnPoolFn func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error)
+	// Whitebox test hooks overriding pool execution.
+	searchLexicalOnPoolFn     func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error)
+	searchLexicalPageOnPoolFn func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) (catalog.LexicalSearchResult, error)
 }
 
 // Compile-time checks that *Store satisfies catalog.Store,
-// catalog.LifecycleStore, catalog.LexicalSearcher, catalog.IDLookupStore, and
-// catalog.DiscoveryStore.
+// catalog.LifecycleStore, catalog.LexicalSearcher, catalog.LexicalPageSearcher,
+// catalog.IDLookupStore, catalog.IDListStore, catalog.DiscoveryStore, and
+// catalog.CandidateGatherer.
 var (
-	_ catalog.Store             = (*Store)(nil)
-	_ catalog.LifecycleStore    = (*Store)(nil)
-	_ catalog.LexicalSearcher   = (*Store)(nil)
-	_ catalog.IDLookupStore     = (*Store)(nil)
-	_ catalog.DiscoveryStore    = (*Store)(nil)
-	_ catalog.CandidateGatherer = (*Store)(nil)
+	_ catalog.Store               = (*Store)(nil)
+	_ catalog.LifecycleStore      = (*Store)(nil)
+	_ catalog.LexicalSearcher     = (*Store)(nil)
+	_ catalog.LexicalPageSearcher = (*Store)(nil)
+	_ catalog.IDLookupStore       = (*Store)(nil)
+	_ catalog.IDListStore         = (*Store)(nil)
+	_ catalog.DiscoveryStore      = (*Store)(nil)
+	_ catalog.CandidateGatherer   = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -451,10 +456,10 @@ func (s *Store) Get(ctx context.Context, scope, system, itemType, id string) (ca
 	if err != nil {
 		return catalog.Item{}, err
 	}
-	it, err := scanItem(s.readPool.QueryRow(ctx,
-		`SELECT `+itemColumns+` FROM `+s.items+` WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`,
-		scope, ref.System, ref.Type, ref.ID,
-	))
+	query := `SELECT ` + itemColumns + ` FROM ` + s.items + ` WHERE scope=$1 AND system=$2 AND kind=$3 AND id=$4`
+	it, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) (catalog.Item, error) {
+		return scanItem(pool.QueryRow(ctx, query, scope, ref.System, ref.Type, ref.ID))
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Item{}, catalog.ErrNotFound
 	}
@@ -521,18 +526,22 @@ func (s *Store) List(ctx context.Context, scope string, filter catalog.ListFilte
 	}
 
 	limitArg := args.add(f.Limit + 1)
-	rows, err := s.readPool.Query(ctx,
-		`SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where+` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT `+limitArg,
-		args.values...,
-	)
-	if err != nil {
-		return page, fmt.Errorf("catalog: list: %w", err)
-	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
-		return scanItem(row)
+	listSQL := `SELECT ` + itemColumns + ` FROM ` + s.items + ` WHERE ` + where + ` ORDER BY published_at DESC NULLS LAST, updated_at DESC, system ASC, kind ASC, id ASC LIMIT ` + limitArg
+	items, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]catalog.Item, error) {
+		rows, qerr := pool.Query(ctx, listSQL, args.values...)
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: list: %w", qerr)
+		}
+		got, serr := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
+			return scanItem(row)
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("catalog: list scan: %w", serr)
+		}
+		return got, nil
 	})
 	if err != nil {
-		return page, fmt.Errorf("catalog: list scan: %w", err)
+		return page, err
 	}
 	if len(items) > f.Limit {
 		items = items[:f.Limit]
@@ -600,15 +609,22 @@ func (s *Store) ListByIDs(ctx context.Context, scope string, ids []string, filte
 		return nil, err
 	}
 
-	rows, err := s.readPool.Query(ctx, `SELECT `+itemColumns+` FROM `+s.items+` WHERE `+where, args.values...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: list by ids: %w", err)
-	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
-		return scanItem(row)
+	byIDsSQL := `SELECT ` + itemColumns + ` FROM ` + s.items + ` WHERE ` + where
+	items, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]catalog.Item, error) {
+		rows, qerr := pool.Query(ctx, byIDsSQL, args.values...)
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: list by ids: %w", qerr)
+		}
+		got, serr := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalog.Item, error) {
+			return scanItem(row)
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("catalog: list by ids scan: %w", serr)
+		}
+		return got, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("catalog: list by ids scan: %w", err)
+		return nil, err
 	}
 	if items == nil {
 		items = []catalog.Item{}
@@ -628,30 +644,98 @@ func (s *Store) ListKinds(ctx context.Context, scope, system string) ([]string, 
 		return nil, fmt.Errorf("%w: invalid system %q", catalog.ErrInvalid, system)
 	}
 
-	var (
-		rows pgx.Rows
-		qerr error
-	)
-	if system != "" {
-		rows, qerr = s.readPool.Query(ctx,
-			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true AND system=$2 ORDER BY kind ASC`,
-			scope, system,
+	kinds, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]string, error) {
+		var (
+			rows pgx.Rows
+			qerr error
 		)
-	} else {
-		rows, qerr = s.readPool.Query(ctx,
-			`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true ORDER BY kind ASC`,
-			scope,
-		)
-	}
-	if qerr != nil {
-		return nil, fmt.Errorf("catalog: list kinds: %w", qerr)
-	}
-	kinds, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if system != "" {
+			rows, qerr = pool.Query(ctx,
+				`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true AND system=$2 ORDER BY kind ASC`,
+				scope, system,
+			)
+		} else {
+			rows, qerr = pool.Query(ctx,
+				`SELECT DISTINCT kind FROM `+s.items+` WHERE scope=$1 AND active=true ORDER BY kind ASC`,
+				scope,
+			)
+		}
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: list kinds: %w", qerr)
+		}
+		got, serr := pgx.CollectRows(rows, pgx.RowTo[string])
+		if serr != nil {
+			return nil, fmt.Errorf("catalog: list kinds scan: %w", serr)
+		}
+		return got, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("catalog: list kinds scan: %w", err)
+		return nil, err
 	}
 	if kinds == nil {
 		kinds = []string{}
 	}
 	return kinds, nil
+}
+
+func (s *Store) buildListCatalogIDsSQL(q catalog.ListCatalogIDsQuery) (string, []any) {
+	a := &sqlArgs{values: []any{q.Scope}}
+	where := `scope = $1`
+	if q.System != "" {
+		where += ` AND system = ` + a.add(q.System)
+	}
+	if q.ItemType != "" {
+		where += ` AND kind = ` + a.add(q.ItemType)
+	}
+	if !q.IncludeUnpublished {
+		where += ` AND active = true`
+	}
+	if q.AfterID != "" {
+		where += ` AND id > ` + a.add(q.AfterID)
+	}
+	limArg := a.add(q.Limit + 1)
+
+	selectClause := `SELECT DISTINCT id`
+	if q.System != "" && q.ItemType != "" {
+		// (scope, system, kind, id) is the primary key, so id is unique without DISTINCT.
+		selectClause = `SELECT id`
+	}
+	sql := selectClause + ` FROM ` + s.items + ` WHERE ` + where + ` ORDER BY id ASC LIMIT ` + limArg
+	return sql, a.values
+}
+
+// ListCatalogIDs returns a keyset-paginated page of catalog item IDs ordered
+// deterministically by id ASC for stale-item reconciliation.
+func (s *Store) ListCatalogIDs(ctx context.Context, q catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	res := catalog.ListCatalogIDsResult{IDs: []string{}}
+	q, err := catalog.ValidateListCatalogIDsQuery(q)
+	if err != nil {
+		return res, err
+	}
+
+	querySQL, args := s.buildListCatalogIDsSQL(q)
+	ids, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) ([]string, error) {
+		rows, qerr := pool.Query(ctx, querySQL, args...)
+		if qerr != nil {
+			return nil, fmt.Errorf("catalog: list catalog ids: %w", qerr)
+		}
+		got, serr := pgx.CollectRows(rows, pgx.RowTo[string])
+		if serr != nil {
+			return nil, fmt.Errorf("catalog: list catalog ids scan: %w", serr)
+		}
+		return got, nil
+	})
+	if err != nil {
+		return res, err
+	}
+	if len(ids) > q.Limit {
+		ids = ids[:q.Limit]
+		res.HasMore = true
+		res.NextAfterID = ids[q.Limit-1]
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	res.IDs = ids
+	return res, nil
 }

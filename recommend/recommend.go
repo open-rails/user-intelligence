@@ -19,7 +19,7 @@ import (
 // Bounds and defaults enforced on intelligence queries.
 const (
 	DefaultRankingsWindow = 7 * 24 * time.Hour
-	MaxRankingsWindow     = 90 * 24 * time.Hour
+	MaxRankingsWindow     = 366 * 24 * time.Hour
 	DefaultRankingsLimit  = 50
 	MaxRankingsLimit      = 500
 
