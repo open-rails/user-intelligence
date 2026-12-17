@@ -59,11 +59,11 @@ func sending(t *testing.T) *sender {
 	billing := inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
 		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
 		Rules: map[string]inbox.Rule{paymentFailed: {Email: true}, offer: {Email: true, Marketing: true}}}
-	return sendingWith(t, contacts, billing)
+	return sendingWith(t, contacts, nil, billing)
 }
 
 // sendingWith is sending with the host's directory and producers given.
-func sendingWith(t *testing.T, contacts message.Contacts, producers ...inbox.Producer) *sender {
+func sendingWith(t *testing.T, contacts message.Contacts, hold outbox.MessageHold, producers ...inbox.Producer) *sender {
 	t.Helper()
 	pool, schema := database(t)
 	must(t, outbox.Migrate(t.Context(), pool, schema))
@@ -73,7 +73,7 @@ func sendingWith(t *testing.T, contacts message.Contacts, producers ...inbox.Pro
 	mail, err := email.New(email.Config{Transport: server, Brand: email.Brand{Name: "Shop"},
 		Brands: map[string]email.Brand{"merchant-1": {Name: "Merchant One", Logo: email.Logo{URL: "https://merchant-one.example/logo.png"}}}})
 	must(t, err)
-	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: mail})
+	out, err := outbox.New(outbox.Config{Pool: pool, Schema: schema, Scope: "site", Email: mail, HoldMessage: hold})
 	must(t, err)
 	s := mount(t, inbox.Config{Pool: pool, Schema: schema, Producers: producers, Outbox: out, Contacts: contacts,
 		Unsubscribe: &inbox.Unsubscribe{BaseURL: unsubscribeAt, Secrets: []string{webhook.NewSecret()}}},
@@ -226,6 +226,83 @@ func TestWithdrawnNoticeIsNotEmailed(t *testing.T) {
 	s.mails(1)
 }
 
+func TestWithdrawalCancelsNoticeHeldAtClaim(t *testing.T) {
+	producer := inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant"},
+		Visibility: notify.VisibilityTenant, Rules: map[string]inbox.Rule{paymentFailed: {Email: true}}}
+	contacts := message.ContactsFunc(func(context.Context, message.Scope, []string) (map[string]message.Recipient, error) {
+		return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
+	})
+	readOnly := false
+	var s *sender
+	s = sendingWith(t, contacts, func(ctx context.Context, m outbox.DeliveryMessage) bool {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		store, err := s.inbox.Store(m.Scope)
+		must(t, err)
+		_, err = store.Marketing(ctx, m.UserID)
+		must(t, err)
+		return readOnly && m.Origin == producer.Origin
+	}, producer)
+	p := s.publisher("site", "billing")
+	n := failed(alice, "subscription:held:payment_method_failed")
+	publish(t, p, n)
+	readOnly = true
+	if got := s.send(); got != 1 {
+		t.Fatalf("claimed %d, want 1", got)
+	}
+	held, err := s.out.ListDeliveries(t.Context(), outbox.ListDeliveriesOptions{Status: outbox.StatusHeld})
+	must(t, err)
+	if len(held.Items) != 1 {
+		t.Fatalf("held %d emails, want 1", len(held.Items))
+	}
+	withdraw(t, p, withdrawal(alice, n.ID))
+	rows, err := s.out.ListDeliveries(t.Context(), outbox.ListDeliveriesOptions{})
+	must(t, err)
+	if items := s.list("alice", "").Items; len(items) != 0 || len(rows.Items) != 0 {
+		t.Fatalf("withdrawal left inbox items %+v or deliveries %+v", items, rows.Items)
+	}
+	s.mails(0)
+}
+
+func TestIneligibleBillingUpdateArrivesFirst(t *testing.T) {
+	const incident = "openrails.incident"
+	for _, tc := range []struct{ kind, severity string }{{paymentFailed, ""}, {incident, "critical"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			var lookups int
+			contacts := message.ContactsFunc(func(context.Context, message.Scope, []string) (map[string]message.Recipient, error) {
+				lookups++
+				return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
+			})
+			s := sendingWith(t, contacts, nil, inbox.Producer{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant"},
+				Visibility: notify.VisibilityTenant, Rules: map[string]inbox.Rule{tc.kind: {Email: true, Severity: tc.severity}}})
+			p := s.publisher("site", "billing")
+			first := failed(alice, "latest-first")
+			first.Kind, first.Severity = tc.kind, tc.severity
+			update := first
+			update.Sequence = next()
+			update.Data = json.RawMessage(`{"title":"Billing retry","email_eligible":false}`)
+			publish(t, p, update)
+			if lookups != 0 {
+				t.Fatalf("ineligible update looked up email contacts %d times", lookups)
+			}
+			publish(t, p, first)
+			items := s.list("alice", "").Items
+			if len(items) != 1 || !strings.Contains(string(items[0].Data), "Billing retry") {
+				t.Fatalf("expected the retry in the inbox, got %+v", items)
+			}
+			rows, err := s.out.ListDeliveries(t.Context(), outbox.ListDeliveriesOptions{})
+			must(t, err)
+			if len(rows.Items) != 0 {
+				t.Fatalf("ineligible update created deliveries: %+v", rows.Items)
+			}
+			withdraw(t, p, withdrawal(alice, update.ID))
+			if items := s.list("alice", "").Items; len(items) != 0 {
+				t.Fatalf("withdrawal left inbox items %+v", items)
+			}
+		})
+	}
+}
+
 func TestIncidentEmailsOncePerActiveCycle(t *testing.T) {
 	const kind = "openrails.incident"
 	var lookups int
@@ -233,7 +310,7 @@ func TestIncidentEmailsOncePerActiveCycle(t *testing.T) {
 		lookups++
 		return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
 	})
-	s := sendingWith(t, contacts, inbox.Producer{
+	s := sendingWith(t, contacts, nil, inbox.Producer{
 		Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
 		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
 		Rules: map[string]inbox.Rule{kind: {Email: true, Severity: "critical", LinkBaseURL: "https://shop.example/en/admin/billing"}},
@@ -286,7 +363,7 @@ func TestIncidentWithdrawnInEscalationBatchDoesNotEmail(t *testing.T) {
 	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, _ []string) (map[string]message.Recipient, error) {
 		return map[string]message.Recipient{alice: {Email: "alice@example.com"}}, nil
 	})
-	s := sendingWith(t, contacts, inbox.Producer{
+	s := sendingWith(t, contacts, nil, inbox.Producer{
 		Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant-1"},
 		Visibility: notify.VisibilityTenant, Webhook: &inbox.Webhook{Scope: "site", Secrets: []string{merchantSecret}},
 		Rules: map[string]inbox.Rule{kind: {Email: true, Severity: "critical"}},
@@ -462,7 +539,7 @@ func TestEachOriginsNoticesReadItsOwnDirectory(t *testing.T) {
 		return inbox.Producer{Name: name, Origin: notify.OriginScope{System: "openrails", Scope: scope},
 			Visibility: notify.VisibilityTenant, Rules: map[string]inbox.Rule{paymentFailed: {Email: true}}}
 	}
-	s := sendingWith(t, contacts, merchant("one", "merchant-1"), merchant("two", "merchant-2"))
+	s := sendingWith(t, contacts, nil, merchant("one", "merchant-1"), merchant("two", "merchant-2"))
 	publish(t, s.publisher("site", "one"), failed(alice, "subscription:20:payment_method_failed"))
 	publish(t, s.publisher("site", "two"), failed(alice, "subscription:21:payment_method_failed"), failed(bob, "subscription:22:payment_method_failed"))
 	if got := ids(s.list("bob", "")); len(got) != 1 {
@@ -714,9 +791,9 @@ func TestEraseUserTxErasesOutboxAtomicallyAndMultiScope(t *testing.T) {
 // Contacts.Recipients (defaulting Tenant to Origin.Scope when unset).
 func TestMultiMerchantContactsScopeAndIssuerPropagation(t *testing.T) {
 	directories := map[message.Scope]map[string]message.Recipient{
-		{Tenant: "merchant-1", Issuer: ""}:                                         {alice: {Email: "alice@default.example"}},
-		{Tenant: "merchant-2", Issuer: "https://auth.merchant-two.example"}:        {alice: {Email: "alice@issuer-two.example"}},
-		{Tenant: "group-uuid-3", Issuer: "https://auth.merchant-three.example"}:    {alice: {Email: "alice@issuer-three.example"}},
+		{Tenant: "merchant-1", Issuer: ""}:                                      {alice: {Email: "alice@default.example"}},
+		{Tenant: "merchant-2", Issuer: "https://auth.merchant-two.example"}:     {alice: {Email: "alice@issuer-two.example"}},
+		{Tenant: "group-uuid-3", Issuer: "https://auth.merchant-three.example"}: {alice: {Email: "alice@issuer-three.example"}},
 	}
 	var asked []message.Scope
 	contacts := message.ContactsFunc(func(_ context.Context, scope message.Scope, users []string) (map[string]message.Recipient, error) {
@@ -738,7 +815,7 @@ func TestMultiMerchantContactsScopeAndIssuerPropagation(t *testing.T) {
 		Visibility: notify.VisibilityTenant, Contacts: message.Scope{Tenant: "group-uuid-3", Issuer: "https://auth.merchant-three.example"},
 		Rules: map[string]inbox.Rule{paymentFailed: {Email: true}}}
 
-	s := sendingWith(t, contacts, p1, p2, p3)
+	s := sendingWith(t, contacts, nil, p1, p2, p3)
 	publish(t, s.publisher("site", "m1"), failed(alice, "sub:m1"))
 	publish(t, s.publisher("site", "m2"), failed(alice, "sub:m2"))
 	publish(t, s.publisher("site", "m3"), failed(alice, "sub:m3"))
@@ -789,9 +866,9 @@ func TestWildcardDeliveryRules(t *testing.T) {
 		Origin:     notify.OriginScope{System: "openrails", Scope: "merchant-1"},
 		Visibility: notify.VisibilityTenant,
 		Rules: map[string]inbox.Rule{
-			"openrails.*":                     {Email: true},
-			"openrails.promo.*":               {Email: true, Marketing: true},
-			"openrails.promo.transactional":   {Email: true},
+			"openrails.*":                   {Email: true},
+			"openrails.promo.*":             {Email: true, Marketing: true},
+			"openrails.promo.transactional": {Email: true},
 		},
 	}
 	catchAll := inbox.Producer{
@@ -803,7 +880,7 @@ func TestWildcardDeliveryRules(t *testing.T) {
 			"custom.promo.*": {Email: true, Marketing: true},
 		},
 	}
-	s := sendingWith(t, contacts, billing, catchAll)
+	s := sendingWith(t, contacts, nil, billing, catchAll)
 	pub := s.publisher("site", "billing")
 	pubAll := s.publisher("site", "catchall")
 

@@ -11,6 +11,7 @@ import (
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/notify"
+	"github.com/open-rails/user-intelligence/outbox"
 )
 
 func TestMatchRulePrecedence(t *testing.T) {
@@ -60,7 +61,7 @@ func TestSeverityRuleFiltersContactPreparation(t *testing.T) {
 		cfg: Config{Contacts: message.ContactsFunc(func(_ context.Context, _ message.Scope, ids []string) (map[string]message.Recipient, error) {
 			lookedUp = append(lookedUp, ids...)
 			return nil, nil
-		})},
+		}), Outbox: &outbox.Outbox{}},
 	}
 	var mutations []notify.Mutation
 	for _, severity := range []string{"", "high", "critical"} {
@@ -69,7 +70,7 @@ func TestSeverityRuleFiltersContactPreparation(t *testing.T) {
 			Recipient: notify.Recipient{ID: severity}, Data: []byte(`{"title":"Billing incident"}`),
 		}})
 	}
-	if _, err := in.prepare()(t.Context(), mutations); err != nil {
+	if _, err := in.prepare("site")(t.Context(), mutations); err != nil {
 		t.Fatal(err)
 	}
 	if len(lookedUp) != 1 || lookedUp[0] != "critical" {
@@ -80,11 +81,11 @@ func TestSeverityRuleFiltersContactPreparation(t *testing.T) {
 func TestComposeIncidentConsoleLink(t *testing.T) {
 	n := notify.Item{ID: "incident", Input: notify.Input{Kind: "openrails.incident", Recipient: notify.User(uuid.NewString()),
 		Data: []byte(`{"title":"Billing incident","body":"Check the provider.","link":"/ops/incidents?type=ledger.unbooked"}`)}}
-	m, _, live, err := compose(n, "https://shop.example/en/admin/billing")
+	m, _, live, err := compose(n, &Rule{LinkBaseURL: "https://shop.example/en/admin/billing"})
 	if err != nil || !live || m.Link == nil || m.Link.URL != "https://shop.example/en/admin/billing/ops/incidents?type=ledger.unbooked" {
 		t.Fatalf("embedded notice composed as %+v, live=%t, error=%v", m, live, err)
 	}
-	m, _, live, err = compose(n, "")
+	m, _, live, err = compose(n, &Rule{})
 	if err != nil || !live || m.Link != nil {
 		t.Fatalf("notice without a console base composed as %+v, live=%t, error=%v", m, live, err)
 	}

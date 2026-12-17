@@ -69,6 +69,7 @@ type claimed struct {
 	rawContent                                            []byte
 	rawGuardrails                                         []byte
 	content                                               content
+	held                                                  bool
 	attempts                                              int
 	prevDueAt                                             time.Time
 }
@@ -77,19 +78,85 @@ func (o *Outbox) scopeFiltered() bool {
 	return o.cfg.Scope != "" && !o.cfg.ProcessAllScopes
 }
 
+const claimColumns = "o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at"
+
 func (o *Outbox) claimQuery(now time.Time) (string, []any) {
 	if o.scopeFiltered() {
 		return `UPDATE ` + o.table + ` o SET status='sending',attempts=o.attempts+1,due_at=$2,updated_at=$1
 FROM (SELECT scope,id,due_at AS prev_due_at FROM ` + o.table + ` WHERE scope=$5 AND due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED) claimed
 WHERE o.scope=claimed.scope AND o.id=claimed.id
-RETURNING o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at`,
+RETURNING ` + claimColumns + `,false`,
 			[]any{now, now.Add(lease), batch, o.channels, o.cfg.Scope}
 	}
 	return `UPDATE ` + o.table + ` o SET status='sending',attempts=o.attempts+1,due_at=$2,updated_at=$1
 FROM (SELECT scope,id,due_at AS prev_due_at FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($4) ORDER BY due_at LIMIT $3 FOR UPDATE SKIP LOCKED) claimed
 WHERE o.scope=claimed.scope AND o.id=claimed.id
-RETURNING o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at`,
+RETURNING ` + claimColumns + `,false`,
 		[]any{now, now.Add(lease), batch, o.channels}
+}
+
+// claimWithHolds resolves holds without occupying a pool connection. The
+// update claims only rows whose due time still matches the evaluated snapshot.
+func (o *Outbox) claimWithHolds(ctx context.Context, now time.Time) ([]claimed, error) {
+	query := `SELECT scope,id::text,due_at,channel,COALESCE(message_id,''),category,COALESCE(user_id,''),
+COALESCE(content->'origin'->>'system',''),COALESCE(content->'origin'->>'scope','')
+FROM ` + o.table + ` WHERE due_at<=$1 AND channel=ANY($2)`
+	args := []any{now, o.channels, batch}
+	if o.scopeFiltered() {
+		query += ` AND scope=$4`
+		args = append(args, o.cfg.Scope)
+	}
+	rows, err := o.cfg.Pool.Query(ctx, query+` ORDER BY due_at,id LIMIT $3`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		msg DeliveryMessage
+		id  string
+		due time.Time
+	}
+	pending, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate, error) {
+		var c candidate
+		err := row.Scan(&c.msg.Scope, &c.id, &c.due, &c.msg.Channel, &c.msg.ID, &c.msg.Category, &c.msg.UserID, &c.msg.Origin.System, &c.msg.Origin.Scope)
+		return c, err
+	})
+	if err != nil || len(pending) == 0 {
+		return nil, err
+	}
+
+	scopes := make([]string, len(pending))
+	ids := make([]string, len(pending))
+	due := make([]time.Time, len(pending))
+	holds := make([]bool, len(pending))
+	for i, c := range pending {
+		scopes[i], ids[i], due[i] = c.msg.Scope, c.id, c.due
+		holds[i] = o.ShouldHold(ctx, c.msg)
+	}
+	now = o.cfg.Now().UTC()
+	return o.claim(ctx, `UPDATE `+o.table+` o
+SET status=CASE WHEN claimed.hold THEN 'held' ELSE 'sending' END,
+    due_at=CASE WHEN claimed.hold THEN NULL ELSE $2::timestamptz END,
+    attempts=o.attempts+CASE WHEN claimed.hold THEN 0 ELSE 1 END,updated_at=$1
+FROM (
+  SELECT q.scope,q.id,q.due_at AS prev_due_at,p.hold FROM `+o.table+` q
+  JOIN unnest($3::text[],$4::text[],$5::timestamptz[],$6::boolean[]) p(scope,id,due,hold)
+    ON q.scope=p.scope AND q.id=p.id::uuid AND q.due_at=p.due
+  FOR UPDATE OF q SKIP LOCKED
+) claimed
+WHERE o.scope=claimed.scope AND o.id=claimed.id
+RETURNING `+claimColumns+`,claimed.hold`, now, now.Add(lease), scopes, ids, due, holds)
+}
+
+func (o *Outbox) claim(ctx context.Context, query string, args ...any) ([]claimed, error) {
+	rows, err := o.cfg.Pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
+		var c claimed
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails, &c.prevDueAt, &c.held)
+		return c, err
+	})
 }
 
 func (o *Outbox) expireQuery(cutoff time.Time) (string, []any) {
@@ -113,20 +180,21 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	now := o.cfg.Now().UTC()
-	query, args := o.claimQuery(now)
-	rows, err := o.cfg.Pool.Query(ctx, query, args...)
-	if err != nil {
-		return 0, err
+	var sends []claimed
+	var err error
+	if o.cfg.HoldMessage == nil {
+		query, args := o.claimQuery(now)
+		sends, err = o.claim(ctx, query, args...)
+	} else {
+		sends, err = o.claimWithHolds(ctx, now)
 	}
-	sends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
-		var c claimed
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails, &c.prevDueAt)
-		return c, err
-	})
 	if err != nil {
 		return 0, err
 	}
 	for _, c := range sends {
+		if c.held {
+			continue
+		}
 		if err := json.Unmarshal(c.rawContent, &c.content); err != nil {
 			if markErr := o.markCorrupt(ctx, c); markErr != nil {
 				return len(sends), markErr

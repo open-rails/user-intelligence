@@ -134,6 +134,20 @@ func TestDirectEmailEndToEndHoldWithdrawReleaseAndLivemode(t *testing.T) {
 		t.Fatalf("livemode=false created outbox rows: %+v", allPage.Items)
 	}
 
+	must(t, pub.Publish(ctx, []hnotify.Publication{{
+		RecipientID: alice,
+		ID:          "inv:retry",
+		Sequence:    next(),
+		Kind:        "openrails.payment_failed",
+		Data:        json.RawMessage(`{"title":"Payment retry failed","email_eligible":false}`),
+		CreatedAt:   now,
+	}}))
+	allPage, err = de.Outbox().ListDeliveries(ctx, outbox.ListDeliveriesOptions{})
+	must(t, err)
+	if len(allPage.Items) != 0 {
+		t.Fatalf("email_eligible=false created outbox rows: %+v", allPage.Items)
+	}
+
 	// 4. New live Publish -> Release -> Process sends email with greeting & brand-from.
 	must(t, pub.Publish(ctx, []hnotify.Publication{{
 		RecipientID: alice,
