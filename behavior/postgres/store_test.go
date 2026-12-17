@@ -1155,3 +1155,39 @@ func TestApplyReadingStatesSetBasedMonotonicityAndIdempotency(t *testing.T) {
 		t.Fatalf("expected c2 hidden=false after explicit unhide, got %+v", afterUnhide.Items)
 	}
 }
+
+func TestIdentifySkipEventBackfill(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s, err := New(pool, Config{
+		Schema:            schema,
+		SkipEventBackfill: true,
+		Now:               func() time.Time { return now },
+	})
+	check(t, err)
+
+	_, err = s.Record(t.Context(), behavior.EventInput{
+		Scope:       "site-skip",
+		AnonymousID: vtokA,
+		Event:       behavior.KindContentViewed,
+		ItemID:      "g1",
+		OccurredAt:  now.Add(-time.Minute),
+	})
+	check(t, err)
+
+	n, err := s.Identify(t.Context(), "site-skip", alice, vtokA)
+	check(t, err)
+	if n != 0 {
+		t.Fatalf("Identify with SkipEventBackfill returned %d backfilled, want 0", n)
+	}
+	links, err := s.ListVisitorLinks(t.Context(), "site-skip", time.Time{})
+	check(t, err)
+	if len(links) != 1 {
+		t.Fatalf("expected 1 visitor link persisted, got %d", len(links))
+	}
+	events, err := s.ListByUser(t.Context(), "site-skip", alice, behavior.ListOptions{})
+	check(t, err)
+	if len(events) != 0 {
+		t.Fatalf("expected behavior_events row to remain unbackfilled, got %d items", len(events))
+	}
+}

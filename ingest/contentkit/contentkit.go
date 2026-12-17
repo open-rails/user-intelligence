@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -182,50 +181,16 @@ type HTTPEventSourceConfig struct {
 
 // HTTPEventSource fetches event pages from ContentKit's GET /v1/events endpoint.
 type HTTPEventSource struct {
-	baseURL          string
-	bearerToken      string
-	httpClient       *http.Client
-	maxResponseBytes int64
+	api *httpClient
 }
 
 // NewHTTPEventSource validates cfg and builds an HTTPEventSource with redirects disabled.
 func NewHTTPEventSource(cfg HTTPEventSourceConfig) (*HTTPEventSource, error) {
-	rawBase := strings.TrimSpace(cfg.BaseURL)
-	if rawBase == "" {
-		return nil, fmt.Errorf("%w: BaseURL is required", ErrInvalidConfig)
+	api, err := newHTTPClient(cfg.BaseURL, cfg.BearerToken, cfg.HTTPClient, cfg.Timeout, cfg.MaxResponseBytes)
+	if err != nil {
+		return nil, err
 	}
-	parsed, err := url.Parse(rawBase)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: BaseURL must be a valid http(s) URL", ErrInvalidConfig)
-	}
-
-	var hc http.Client
-	if cfg.HTTPClient != nil {
-		hc = *cfg.HTTPClient
-	}
-	if hc.Timeout <= 0 {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = DefaultHTTPTimeout
-		}
-		hc.Timeout = timeout
-	}
-	// Never follow redirects so Authorization headers cannot be leaked.
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	maxBytes := cfg.MaxResponseBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxResponseBytes
-	}
-
-	return &HTTPEventSource{
-		baseURL:          strings.TrimRight(rawBase, "/"),
-		bearerToken:      strings.TrimSpace(cfg.BearerToken),
-		httpClient:       &hc,
-		maxResponseBytes: maxBytes,
-	}, nil
+	return &HTTPEventSource{api: api}, nil
 }
 
 // ListEvents calls GET {BaseURL}/v1/events with optional after, limit, and repeated type query params.
@@ -243,53 +208,9 @@ func (s *HTTPEventSource) ListEvents(ctx context.Context, after string, limit in
 		}
 	}
 
-	endpoint := s.baseURL + "/v1/events"
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return EventPage{}, fmt.Errorf("contentkit: build events request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	if s.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+s.bearerToken)
-	}
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return EventPage{}, fmt.Errorf("contentkit: request events: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, s.maxResponseBytes+1))
-	if err != nil {
-		return EventPage{}, fmt.Errorf("contentkit: read events response: %w", err)
-	}
-	if int64(len(body)) > s.maxResponseBytes {
-		return EventPage{}, fmt.Errorf("contentkit: events response exceeds %d bytes", s.maxResponseBytes)
-	}
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return EventPage{}, &HTTPError{
-			StatusCode: resp.StatusCode,
-			Code:       "redirect_not_allowed",
-			Message:    "unexpected HTTP redirect from ContentKit events endpoint",
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code, msg := parseErrorBody(body)
-		return EventPage{}, &HTTPError{
-			StatusCode: resp.StatusCode,
-			Code:       code,
-			Message:    msg,
-		}
-	}
-
 	var page EventPage
-	if err := json.Unmarshal(body, &page); err != nil {
-		return EventPage{}, fmt.Errorf("contentkit: decode events page: %w", err)
+	if err := s.api.getJSON(ctx, "/v1/events", q, "events", &page); err != nil {
+		return EventPage{}, err
 	}
 	if page.Events == nil {
 		page.Events = []EventRecord{}
@@ -563,26 +484,28 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 		actions[ref] = act
 	}
 
-	unpubSink, supportsUnpublish := s.sink.(CatalogUnpublisher)
+	_, supportsUnpublish := s.sink.(CatalogUnpublisher)
 
 	var toUpsert []ContentRef
 	var toUnpublish []catalog.DeleteRef
 	var toDelete []catalog.DeleteRef
+	appendUnpublish := func(ref catalog.DeleteRef) {
+		if supportsUnpublish {
+			toUnpublish = append(toUnpublish, ref)
+		} else {
+			toDelete = append(toDelete, ref)
+		}
+	}
 	for _, ref := range order {
 		switch actions[ref] {
 		case actionUpsert:
 			toUpsert = append(toUpsert, ref)
 		case actionUnpublish:
-			delRef := catalog.DeleteRef{
+			appendUnpublish(catalog.DeleteRef{
 				System: s.system,
 				Type:   ref.Kind,
 				ID:     ref.ContentID,
-			}
-			if supportsUnpublish {
-				toUnpublish = append(toUnpublish, delRef)
-			} else {
-				toDelete = append(toDelete, delRef)
-			}
+			})
 		case actionDelete:
 			toDelete = append(toDelete, catalog.DeleteRef{
 				System: s.system,
@@ -592,103 +515,50 @@ func (s *CatalogSyncer) PollOnce(ctx context.Context) (SyncStats, error) {
 		}
 	}
 
+	var activeItems []catalog.Item
 	if len(toUpsert) > 0 {
 		items, err := s.hydrator.FetchCatalogItems(ctx, toUpsert)
 		if err != nil {
 			return stats, fmt.Errorf("contentkit: hydrate catalog items: %w", err)
 		}
 		foundActive := make(map[ContentRef]struct{}, len(items))
-		activeItems := make([]catalog.Item, 0, len(items))
+		activeItems = make([]catalog.Item, 0, len(items))
 		for i := range items {
 			if strings.TrimSpace(items[i].System) == "" {
 				items[i].System = s.system
 			}
 			ref := ContentRef{Kind: strings.TrimSpace(items[i].Type), ContentID: strings.TrimSpace(items[i].ID)}
+			foundActive[ref] = struct{}{}
 			if !items[i].Active {
-				delRef := catalog.DeleteRef{
+				appendUnpublish(catalog.DeleteRef{
 					System: items[i].System,
 					Type:   ref.Kind,
 					ID:     ref.ContentID,
-				}
-				if supportsUnpublish {
-					toUnpublish = append(toUnpublish, delRef)
-				} else {
-					toDelete = append(toDelete, delRef)
-				}
-				foundActive[ref] = struct{}{}
+				})
 				continue
 			}
-			foundActive[ref] = struct{}{}
 			activeItems = append(activeItems, items[i])
 		}
 		// Any ref requested for hydration that was omitted (deleted or no live
 		// published versions remaining) is unpublished/removed from the catalog.
 		for _, ref := range toUpsert {
 			if _, ok := foundActive[ref]; !ok {
-				delRef := catalog.DeleteRef{
+				appendUnpublish(catalog.DeleteRef{
 					System: s.system,
 					Type:   ref.Kind,
 					ID:     ref.ContentID,
-				}
-				if supportsUnpublish {
-					toUnpublish = append(toUnpublish, delRef)
-				} else {
-					toDelete = append(toDelete, delRef)
-				}
+				})
 			}
 		}
-		for start := 0; start < len(activeItems); start += catalog.MaxBatchSize {
-			end := start + catalog.MaxBatchSize
-			if end > len(activeItems) {
-				end = len(activeItems)
-			}
-			res, err := s.sink.UpsertCatalogItems(ctx, activeItems[start:end]...)
-			if err != nil {
-				return stats, fmt.Errorf("contentkit: upsert catalog items: %w", err)
-			}
-			if len(res.Rejected) > 0 {
-				return stats, fmt.Errorf("contentkit: upsert catalog items rejected %d item(s): index %d (%s): %s",
-					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-			}
-		}
-		stats.Upserted = len(activeItems)
 	}
 
-	if len(toUnpublish) > 0 {
-		for start := 0; start < len(toUnpublish); start += catalog.MaxBatchSize {
-			end := start + catalog.MaxBatchSize
-			if end > len(toUnpublish) {
-				end = len(toUnpublish)
-			}
-			res, err := unpubSink.UnpublishCatalogItems(ctx, toUnpublish[start:end]...)
-			if err != nil {
-				return stats, fmt.Errorf("contentkit: unpublish catalog items: %w", err)
-			}
-			if len(res.Rejected) > 0 {
-				return stats, fmt.Errorf("contentkit: unpublish catalog items rejected %d ref(s): index %d (%s): %s",
-					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-			}
-		}
-		stats.Unpublished = len(toUnpublish)
+	flushed, err := flushCatalogOps(ctx, s.sink, "", " catalog items", activeItems, toUnpublish, toDelete)
+	if err != nil {
+		return stats, err
 	}
-
-	if len(toDelete) > 0 {
-		for start := 0; start < len(toDelete); start += catalog.MaxBatchSize {
-			end := start + catalog.MaxBatchSize
-			if end > len(toDelete) {
-				end = len(toDelete)
-			}
-			res, err := s.sink.DeleteCatalogItems(ctx, toDelete[start:end]...)
-			if err != nil {
-				return stats, fmt.Errorf("contentkit: delete catalog items: %w", err)
-			}
-			if len(res.Rejected) > 0 {
-				return stats, fmt.Errorf("contentkit: delete catalog items rejected %d ref(s): index %d (%s): %s",
-					len(res.Rejected), res.Rejected[0].Index, res.Rejected[0].Code, res.Rejected[0].Message)
-			}
-		}
-		stats.Deleted = len(toDelete)
-	}
+	stats.Upserted = flushed.upserted
+	stats.Unpublished = flushed.unpublished
+	stats.Deleted = flushed.deleted
 
 	// Advance cursor ONLY after all hydration and sink writes succeed.
 	if page.NextCursor != "" && page.NextCursor != cursor {
