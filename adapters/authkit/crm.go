@@ -113,8 +113,18 @@ type Config struct {
 	// Required.
 	Scope string
 	// AppID is this deployment's application identifier (typically the site's
-	// AuthKit issuer). Reads show tenant-wide notices and this app's notices.
+	// AuthKit issuer). Inbox reads show tenant-wide notices and this app's
+	// notices; polls created and served via CRM are isolated to this AppID
+	// within Scope.
 	AppID string
+	// PollAnonymousCookieSecret optionally configures the HMAC-SHA256 signing
+	// secret (at least 16 bytes) used by PollsHandler to issue and verify
+	// HttpOnly anonymous voter cookies (or_poll_vid). When set, raw
+	// client-supplied anonymous_id values are ignored for voting, and
+	// cookieless votes fall back to a secret-keyed HMAC of the trusted client
+	// IP derived via ClientIPFromRequest (respecting TrustedProxies and
+	// DirectPeerIP).
+	PollAnonymousCookieSecret []byte
 	// Users resolves AuthKit accounts for inbox delivery filtering. Pass
 	// tenantClient.Users() or client.Users(). Required.
 	Users UserDirectory
@@ -176,17 +186,19 @@ type Config struct {
 // inbox/feedback, click-funnel journey tracking, and multi-select polls in one
 // PostgreSQL schema and tenant scope.
 type CRM struct {
-	in             *inbox.Inbox
-	behavior       *behaviorpg.Store
-	journey        *journeypg.Store
-	polls          *pollspg.Store
-	eventSchema    *behavior.Schema
-	eventRegistry  *behavior.SchemaRegistry
-	activityWriter activity.Writer
-	readingState   *activity.ReadingStateExtractor
-	scope          string
-	trustedProxies []netip.Prefix
-	log            *slog.Logger
+	in               *inbox.Inbox
+	behavior         *behaviorpg.Store
+	journey          *journeypg.Store
+	polls            *pollspg.Store
+	eventSchema      *behavior.Schema
+	eventRegistry    *behavior.SchemaRegistry
+	activityWriter   activity.Writer
+	readingState     *activity.ReadingStateExtractor
+	scope            string
+	appID            string
+	pollCookieSecret []byte
+	trustedProxies   []netip.Prefix
+	log              *slog.Logger
 }
 
 // New builds an AuthKit-backed User Intelligence CRM runtime. It neither
@@ -202,6 +214,14 @@ func New(cfg Config) (*CRM, error) {
 	if err != nil {
 		return nil, fmt.Errorf("user-intelligence/authkit: scope: %w", err)
 	}
+	appID, err := polls.ValidateAppID(cfg.AppID)
+	if err != nil {
+		return nil, fmt.Errorf("user-intelligence/authkit: app_id: %w", err)
+	}
+	if len(cfg.PollAnonymousCookieSecret) > 0 && len(cfg.PollAnonymousCookieSecret) < polls.MinAnonymousCookieSecretBytes {
+		return nil, fmt.Errorf("user-intelligence/authkit: PollAnonymousCookieSecret must be at least %d bytes", polls.MinAnonymousCookieSecretBytes)
+	}
+	pollCookieSecret := slices.Clone(cfg.PollAnonymousCookieSecret)
 	schema := resolveSchema(cfg.Schema)
 	log := cfg.Logger
 	if log == nil {
@@ -306,22 +326,28 @@ func New(cfg Config) (*CRM, error) {
 	}
 
 	return &CRM{
-		in:             in,
-		behavior:       behaviorStore,
-		journey:        journeyStore,
-		polls:          pollsStore,
-		eventSchema:    eventSchema,
-		eventRegistry:  eventRegistry,
-		activityWriter: activityWriter,
-		readingState:   readingState,
-		scope:          scope,
-		trustedProxies: trustedProxies,
-		log:            log,
+		in:               in,
+		behavior:         behaviorStore,
+		journey:          journeyStore,
+		polls:            pollsStore,
+		eventSchema:      eventSchema,
+		eventRegistry:    eventRegistry,
+		activityWriter:   activityWriter,
+		readingState:     readingState,
+		scope:            scope,
+		appID:            appID,
+		pollCookieSecret: pollCookieSecret,
+		trustedProxies:   trustedProxies,
+		log:              log,
 	}, nil
 }
 
 // Scope returns the tenant scope shared by inbox, feedback, journey, and polls.
 func (c *CRM) Scope() string { return c.scope }
+
+// AppID returns the per-site application identifier isolating app-scoped
+// notices and polls within Scope (empty when unset).
+func (c *CRM) AppID() string { return c.appID }
 
 // Inbox returns the underlying User Intelligence inbox runtime.
 func (c *CRM) Inbox() *inbox.Inbox { return c.in }
@@ -381,9 +407,50 @@ func (c *CRM) BehaviorHandler() http.Handler {
 
 // PollsHandler serves customer poll routes (GET /questions, GET /questions/{id},
 // POST /questions/{id}/vote), mounted with its prefix stripped behind optional
-// AuthKit verification and per-IP rate limits.
-func (c *CRM) PollsHandler() http.Handler {
-	return polls.Handler(c.polls, PollsIdentify(c.scope), polls.WithLogger(c.log))
+// AuthKit verification and per-IP rate limits. Polls are automatically isolated
+// to Config.AppID (when set). When Config.PollAnonymousCookieSecret is set,
+// anonymous guest voting is automatically hardened with HMAC-signed HttpOnly
+// cookies and a trusted-proxy IP fallback guard.
+func (c *CRM) PollsHandler(opts ...polls.HandlerOption) http.Handler {
+	baseOpts := make([]polls.HandlerOption, 0, 3+len(opts))
+	baseOpts = append(baseOpts, polls.WithLogger(c.log))
+	if len(c.pollCookieSecret) > 0 {
+		proxies := slices.Clone(c.trustedProxies)
+		baseOpts = append(baseOpts,
+			polls.WithAnonymousCookieSecret(c.pollCookieSecret),
+			polls.WithVoteClientIP(func(r *http.Request) string {
+				return ClientIPFromRequest(r, proxies)
+			}),
+		)
+	}
+	baseOpts = append(baseOpts, opts...)
+	return polls.Handler(c.polls, PollsIdentifyForApp(c.scope, c.appID), baseOpts...)
+}
+
+// PollsAdminHandler serves operator poll management routes (GET /questions,
+// POST /questions, GET /questions/{id}, POST /questions/{id}/publish,
+// POST /questions/{id}/close, DELETE /questions/{id}) pinned to this CRM's
+// Scope and AppID. Callers supply identify to enforce operator authentication
+// and authorization (returning polls.ErrUnauthenticated or polls.ErrForbidden).
+func (c *CRM) PollsAdminHandler(identify polls.Identify, opts ...polls.HandlerOption) http.Handler {
+	if identify == nil {
+		panic("user-intelligence/authkit: PollsAdminHandler needs an Identify function")
+	}
+	wrapped := func(r *http.Request) (polls.Viewer, error) {
+		v, err := identify(r)
+		if err != nil {
+			return polls.Viewer{}, err
+		}
+		v.Scope = c.scope
+		if c.appID != "" {
+			v.AppID = c.appID
+		}
+		return v, nil
+	}
+	baseOpts := make([]polls.HandlerOption, 0, 1+len(opts))
+	baseOpts = append(baseOpts, polls.WithLogger(c.log))
+	baseOpts = append(baseOpts, opts...)
+	return polls.AdminHandler(c.polls, wrapped, baseOpts...)
 }
 
 // Directory reports AuthKit accounts to notify: a live account is active, a
@@ -456,8 +523,15 @@ func BehaviorIdentify(scope string, trustedProxies []netip.Prefix) behavior.Iden
 // PollsIdentify returns a polls.Identify backed by optional AuthKit user
 // claims. Non-user credentials never attribute votes to a user.
 func PollsIdentify(scope string) polls.Identify {
+	return PollsIdentifyForApp(scope, "")
+}
+
+// PollsIdentifyForApp returns a polls.Identify backed by optional AuthKit user
+// claims and pinned to one per-site AppID within scope. Non-user credentials
+// never attribute votes to a user.
+func PollsIdentifyForApp(scope, appID string) polls.Identify {
 	return func(r *http.Request) (polls.Viewer, error) {
-		v := polls.Viewer{Scope: scope}
+		v := polls.Viewer{Scope: scope, AppID: appID}
 		if claims, ok := verify.ClaimsFromContext(r.Context()); ok && claims.IsUser() {
 			v.UserID = claims.UserID
 		}
@@ -612,6 +686,48 @@ func CountryFromRequest(r *http.Request, trustedProxies []netip.Prefix) string {
 	return ""
 }
 
+// ClientIPFromRequest extracts a normalized client IP address from r.
+// Proxy forwarding headers (CF-Connecting-IP, X-Forwarded-For, X-Real-IP) are
+// honored only when r.RemoteAddr matches trustedProxies; otherwise the direct
+// peer IP from r.RemoteAddr is returned. X-Forwarded-For is traversed
+// right-to-left skipping trusted proxy hops so clients cannot spoof their IP
+// by prepending headers.
+func ClientIPFromRequest(r *http.Request, trustedProxies []netip.Prefix) string {
+	if r == nil {
+		return ""
+	}
+	peerAddr, peerOK := parsePeerAddr(r.RemoteAddr)
+	if peerOK && isTrustedAddr(peerAddr, trustedProxies) {
+		if cf := parseHeaderAddr(r.Header.Get("CF-Connecting-IP")); cf.IsValid() {
+			return cf.String()
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			var fallback netip.Addr
+			for i := len(parts) - 1; i >= 0; i-- {
+				addr := parseHeaderAddr(parts[i])
+				if !addr.IsValid() {
+					continue
+				}
+				fallback = addr
+				if !isTrustedAddr(addr, trustedProxies) {
+					return addr.String()
+				}
+			}
+			if fallback.IsValid() {
+				return fallback.String()
+			}
+		}
+		if xri := parseHeaderAddr(r.Header.Get("X-Real-IP")); xri.IsValid() {
+			return xri.String()
+		}
+	}
+	if peerOK {
+		return peerAddr.String()
+	}
+	return ""
+}
+
 // DeviceClassFromUA classifies a User-Agent header into a coarse device class.
 // Raw User-Agent strings are never persisted.
 func DeviceClassFromUA(ua string) journey.DeviceClass {
@@ -644,16 +760,28 @@ func isNilUserDirectory(u UserDirectory) bool {
 	return false
 }
 
-func isTrustedPeer(remoteAddr string, trustedProxies []netip.Prefix) bool {
-	if len(trustedProxies) == 0 {
-		return false
-	}
+func parsePeerAddr(remoteAddr string) (netip.Addr, bool) {
 	host := strings.TrimSpace(remoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func parseHeaderAddr(raw string) netip.Addr {
+	addr, ok := parsePeerAddr(raw)
+	if !ok {
+		return netip.Addr{}
+	}
+	return addr
+}
+
+func isTrustedAddr(addr netip.Addr, trustedProxies []netip.Prefix) bool {
+	if len(trustedProxies) == 0 || !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap()
@@ -663,6 +791,14 @@ func isTrustedPeer(remoteAddr string, trustedProxies []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+func isTrustedPeer(remoteAddr string, trustedProxies []netip.Prefix) bool {
+	addr, ok := parsePeerAddr(remoteAddr)
+	if !ok {
+		return false
+	}
+	return isTrustedAddr(addr, trustedProxies)
 }
 
 func normalizeCountryHeader(raw string) string {

@@ -379,6 +379,67 @@ func TestPollsIdentifyWithHandler(t *testing.T) {
 	if store.lastVote.UserID != userID || len(store.lastVote.OptionIDs) != 2 {
 		t.Fatalf("unexpected vote input: %+v", store.lastVote)
 	}
+
+	// PollsIdentifyForApp stamps AppID on both anonymous and authenticated requests.
+	const appID = "https://site-a.example"
+	hApp := polls.Handler(store, PollsIdentifyForApp(scope, appID))
+	req = httptest.NewRequest(http.MethodGet, "/questions?anonymous_id=vis-app", nil)
+	w = httptest.NewRecorder()
+	hApp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || store.lastList.Scope != scope || store.lastList.AppID != appID || store.lastList.Viewer.AppID != appID {
+		t.Fatalf("PollsIdentifyForApp GET = status %d opts=%+v", w.Code, store.lastList)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/questions/poll-1/vote", strings.NewReader(`{"option_ids":["opt-1"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(verify.SetClaims(req.Context(), verify.Claims{Kind: verify.TokenUser, UserID: userID}))
+	w = httptest.NewRecorder()
+	hApp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || store.lastVote.Scope != scope || store.lastVote.AppID != appID || store.lastVote.UserID != userID {
+		t.Fatalf("PollsIdentifyForApp POST vote = status %d vote=%+v", w.Code, store.lastVote)
+	}
+}
+
+func TestClientIPFromRequest(t *testing.T) {
+	trusted, err := ParseTrustedProxies([]string{"10.244.0.0/16", "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		proxies    []netip.Prefix
+		cfIP       string
+		xff        string
+		xri        string
+		want       string
+	}{
+		{name: "untrusted peer ignores proxy headers", remoteAddr: "203.0.113.5:54321", proxies: trusted, cfIP: "198.51.100.1", xff: "198.51.100.2", want: "203.0.113.5"},
+		{name: "no trusted proxies returns direct peer", remoteAddr: "10.244.1.25:43210", proxies: nil, cfIP: "198.51.100.1", want: "10.244.1.25"},
+		{name: "trusted proxy uses CF-Connecting-IP", remoteAddr: "10.244.1.25:43210", proxies: trusted, cfIP: "198.51.100.9", xff: "203.0.113.99", want: "198.51.100.9"},
+		{name: "trusted proxy walks XFF right-to-left resisting spoofed prefix", remoteAddr: "10.244.1.25:43210", proxies: trusted, xff: "1.2.3.4, 198.51.100.42, 10.244.0.5", want: "198.51.100.42"},
+		{name: "trusted proxy uses X-Real-IP when CF and XFF absent", remoteAddr: "127.0.0.1:8080", proxies: trusted, xri: "::ffff:198.51.100.77", want: "198.51.100.77"},
+		{name: "trusted proxy falls back to peer when headers absent", remoteAddr: "10.244.1.25:43210", proxies: trusted, want: "10.244.1.25"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/vote", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.cfIP != "" {
+				req.Header.Set("CF-Connecting-IP", tc.cfIP)
+			}
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.xri != "" {
+				req.Header.Set("X-Real-IP", tc.xri)
+			}
+			if got := ClientIPFromRequest(req, tc.proxies); got != tc.want {
+				t.Errorf("ClientIPFromRequest() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestConfigValidation(t *testing.T) {
@@ -401,15 +462,19 @@ func TestConfigValidation(t *testing.T) {
 	if _, err := New(Config{Pool: dummyPool, Scope: "tenant", Users: stub, TrustedProxies: []string{"bad-cidr"}}); err == nil {
 		t.Error("New with invalid TrustedProxies succeeded, want error")
 	}
+	if _, err := New(Config{Pool: dummyPool, Scope: "tenant", Users: stub, PollAnonymousCookieSecret: []byte("too-short")}); err == nil {
+		t.Error("New with short PollAnonymousCookieSecret succeeded, want error")
+	}
 
 	// DirectPeerIP disables proxy trust even when TrustedProxies is populated.
 	surface, err := New(Config{
-		Pool:           dummyPool,
-		Scope:          "tenant-1",
-		AppID:          "https://site.example",
-		Users:          stub,
-		TrustedProxies: []string{"10.244.0.0/16"},
-		DirectPeerIP:   true,
+		Pool:                      dummyPool,
+		Scope:                     "tenant-1",
+		AppID:                     "https://site.example",
+		PollAnonymousCookieSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Users:                     stub,
+		TrustedProxies:            []string{"10.244.0.0/16"},
+		DirectPeerIP:              true,
 		Producers: []inbox.Producer{
 			{Name: "billing", Origin: notify.OriginScope{System: "openrails", Scope: "merchant"}, Visibility: notify.VisibilityTenant},
 			{Name: "content", Origin: notify.OriginScope{System: "contentkit", Scope: "site"}, Visibility: notify.VisibilityApp},
@@ -421,8 +486,8 @@ func TestConfigValidation(t *testing.T) {
 	if len(surface.trustedProxies) != 0 {
 		t.Fatalf("DirectPeerIP should leave trustedProxies empty, got %v", surface.trustedProxies)
 	}
-	if surface.Scope() != "tenant-1" {
-		t.Fatalf("Scope() = %q, want tenant-1", surface.Scope())
+	if surface.Scope() != "tenant-1" || surface.AppID() != "https://site.example" {
+		t.Fatalf("Scope/AppID = (%q, %q), want (tenant-1, https://site.example)", surface.Scope(), surface.AppID())
 	}
 	if _, err := surface.Publisher("billing"); err != nil {
 		t.Fatalf("Publisher(billing): %v", err)
@@ -435,6 +500,14 @@ func TestConfigValidation(t *testing.T) {
 	}
 	if surface.Handler() == nil || surface.BehaviorHandler() == nil || surface.PollsHandler() == nil {
 		t.Fatal("expected non-nil HTTP handlers")
+	}
+	adminH := surface.PollsAdminHandler(func(_ *http.Request) (polls.Viewer, error) {
+		return polls.Viewer{}, polls.ErrForbidden
+	})
+	wAdmin := httptest.NewRecorder()
+	adminH.ServeHTTP(wAdmin, httptest.NewRequest(http.MethodGet, "/questions", nil))
+	if wAdmin.Code != http.StatusForbidden {
+		t.Fatalf("forbidden PollsAdminHandler() status = %d, want 403", wAdmin.Code)
 	}
 
 	// Unauthenticated request to CRM.Handler() returns 401.

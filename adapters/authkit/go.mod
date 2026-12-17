@@ -7,7 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/authkit v1.67.0
 	github.com/open-rails/helpers v1.28.0
-	github.com/open-rails/user-intelligence v0.21.1-0.20261217033102-babd1ac1bd76
+	github.com/open-rails/user-intelligence v0.21.1-0.20261217181426-bbe65fd4302d
 )
 
 require (
