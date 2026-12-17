@@ -245,8 +245,8 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 			return Analytics{}, fmt.Errorf("%w: events schema: %v", ErrInvalid, err)
 		}
 		eventsTable = ename + ".behavior_events"
-	} else if o.journeyTable != "" {
-		eventsTable = strings.TrimSuffix(o.journeyTable, ".journey_events") + ".behavior_events"
+	} else if o.analyticsEventsTable != "" {
+		eventsTable = o.analyticsEventsTable
 	}
 
 	out := Analytics{

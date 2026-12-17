@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 )
 
 // Kind identifies a behavioral event type. Any lowercase snake_case or dotted
@@ -873,13 +873,7 @@ func Validate(in EventInput) (Event, error) {
 // EncodeEventCursor encodes a composite (occurred_at, id) keyset cursor bound
 // to scope and filterFingerprint as unpadded base64url JSON.
 func EncodeEventCursor(scope, filterFingerprint string, occurredAt time.Time, id string) string {
-	b, _ := json.Marshal(EventCursor{
-		Scope:  scope,
-		Filter: filterFingerprint,
-		At:     occurredAt.UTC(),
-		ID:     id,
-	})
-	return base64.RawURLEncoding.EncodeToString(b)
+	return cursor.Encode(scope, filterFingerprint, occurredAt, id)
 }
 
 // ValidateListEventsOptions validates and normalizes scope and opts for
@@ -967,22 +961,15 @@ func ValidateListEventsOptions(scope string, opts ListEventsOptions) (Normalized
 		limit = DefaultListLimit
 	}
 
-	fpRaw, _ := json.Marshal([]any{userID, events, subSys, subType, subID, surface, since, before})
-	filter := fmt.Sprintf("%x", sha256.Sum256(fpRaw))
+	filter := cursor.Fingerprint(userID, events, subSys, subType, subID, surface, since, before)
 
 	var cur *EventCursor
 	if rawCur := strings.TrimSpace(opts.Cursor); rawCur != "" {
-		if len(rawCur) > 1024 {
+		ks, derr := cursor.Decode(rawCur, scope, filter, 0, true)
+		if derr != nil {
 			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
 		}
-		decoded, derr := base64.RawURLEncoding.DecodeString(rawCur)
-		var c EventCursor
-		if derr != nil || json.Unmarshal(decoded, &c) != nil ||
-			c.Scope != scope || c.Filter != filter || c.At.IsZero() || uuid.Validate(c.ID) != nil {
-			return NormalizedListEventsOptions{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-		}
-		c.At = c.At.UTC()
-		cur = &c
+		cur = &EventCursor{Scope: ks.Scope, Filter: ks.Filter, At: ks.At, ID: ks.ID}
 	}
 
 	return NormalizedListEventsOptions{

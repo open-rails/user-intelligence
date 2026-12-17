@@ -4,8 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -67,75 +65,7 @@ type adminHTTPHandler struct {
 }
 
 func (h *adminHTTPHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.resolveViewer(w, r)
-	if !ok {
-		return
-	}
-	q := r.URL.Query()
-	var subj *Subject
-	subSys := strings.TrimSpace(q.Get("subject_system"))
-	subType := strings.TrimSpace(q.Get("subject_type"))
-	subID := strings.TrimSpace(q.Get("subject_id"))
-	if subSys != "" || subType != "" || subID != "" {
-		if subSys == "" || subType == "" || subID == "" {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "subject_system, subject_type, and subject_id must be provided together")
-			return
-		}
-		subj = &Subject{System: subSys, Type: subType, ID: subID}
-	}
-
-	includeClosed := true
-	if raw := strings.TrimSpace(q.Get("include_closed")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_closed must be true or false")
-			return
-		}
-		includeClosed = b
-	}
-	includeInactive := true
-	if raw := strings.TrimSpace(q.Get("include_inactive")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_inactive must be true or false")
-			return
-		}
-		includeInactive = b
-	}
-	var limit int
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > MaxListLimit {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
-			return
-		}
-		limit = n
-	}
-
-	_, _, month, err := ParseMonth(q.Get("month"))
-	if err != nil {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "month must be YYYY-MM")
-		return
-	}
-
-	page, err := h.adminStore.ListQuestions(r.Context(), ListQuestionsOptions{
-		Scope:           v.Scope,
-		Language:        q.Get("language"),
-		Subject:         subj,
-		IncludeClosed:   includeClosed,
-		IncludeInactive: includeInactive,
-		Month:           month,
-		Limit:           limit,
-		Cursor:          strings.TrimSpace(q.Get("cursor")),
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if page.Items == nil {
-		page.Items = []Question{}
-	}
-	writeJSON(w, http.StatusOK, page)
+	h.serveListQuestions(w, r, true)
 }
 
 func (h *adminHTTPHandler) createQuestion(w http.ResponseWriter, r *http.Request) {

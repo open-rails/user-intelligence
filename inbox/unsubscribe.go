@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/profiles"
+	uiwebhook "github.com/open-rails/user-intelligence/webhook"
 )
 
 const unsubscribeTokenV2 byte = 2
@@ -70,12 +71,8 @@ func newUnsubscriber(u Unsubscribe) (*unsubscriber, error) {
 		now:                   time.Now,
 	}
 	for _, s := range u.Secrets {
-		raw, ok := strings.CutPrefix(s, "whsec_")
-		if !ok {
-			return nil, errors.New("an unsubscribe secret is whsec_ and the base64 of 24-64 bytes")
-		}
-		key, err := base64.StdEncoding.DecodeString(raw)
-		if err != nil || len(key) < 24 || len(key) > 64 {
+		key, err := uiwebhook.ParseStandardSecret(s)
+		if err != nil {
 			return nil, errors.New("an unsubscribe secret is whsec_ and the base64 of 24-64 bytes")
 		}
 		out.keys = append(out.keys, key)
@@ -95,9 +92,8 @@ func (u *unsubscriber) link(scope, userID string) string {
 	return u.base + "/unsubscribe/" + base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(macV2(u.keys[0], payload))
 }
 
-// verify returns the scope, user, and optional issued-at timestamp a token
-// names, if a key signed it and (when MaxAge > 0) it has not expired. Legacy
-// v1 tokens without an issued-at timestamp remain valid when MaxAge == 0.
+// verify returns the scope, user, and issued-at timestamp a v2 token names,
+// if a key signed it and (when MaxAge > 0) it has not expired.
 func (u *unsubscriber) verify(token string) (scope, userID string, issuedAt time.Time, ok bool) {
 	p, s, found := strings.Cut(token, ".")
 	payload, err := base64.RawURLEncoding.DecodeString(p)
@@ -105,37 +101,20 @@ func (u *unsubscriber) verify(token string) (scope, userID string, issuedAt time
 	if !found || err != nil || serr != nil || len(sig) != 16 {
 		return "", "", time.Time{}, false
 	}
-	// Try versioned v2 payload: [version=2][8-byte unixMicro][16-byte uuid][scope].
-	if len(payload) > 1+8+16 && len(payload) <= 1+8+16+512 && payload[0] == unsubscribeTokenV2 {
-		for _, key := range u.keys {
-			if hmac.Equal(sig, macV2(key, payload)) {
-				ts := time.UnixMicro(int64(binary.BigEndian.Uint64(payload[1:9]))).UTC()
-				if u.maxAge > 0 && u.now().UTC().Sub(ts) > u.maxAge {
-					return "", "", time.Time{}, false
-				}
-				return string(payload[25:]), uuid.UUID(payload[9:25]).String(), ts, true
-			}
-		}
+	// Versioned v2 payload: [version=2][8-byte unixMicro][16-byte uuid][scope].
+	if len(payload) <= 1+8+16 || len(payload) > 1+8+16+512 || payload[0] != unsubscribeTokenV2 {
+		return "", "", time.Time{}, false
 	}
-	// Backwards-compatible legacy v1 payload: [16-byte uuid][scope].
-	if len(payload) > 16 && len(payload) <= 16+512 {
-		for _, key := range u.keys {
-			if hmac.Equal(sig, mac(key, payload)) {
-				if u.maxAge > 0 {
-					return "", "", time.Time{}, false
-				}
-				return string(payload[16:]), uuid.UUID(payload[:16]).String(), time.Time{}, true
+	for _, key := range u.keys {
+		if hmac.Equal(sig, macV2(key, payload)) {
+			ts := time.UnixMicro(int64(binary.BigEndian.Uint64(payload[1:9]))).UTC()
+			if u.maxAge > 0 && u.now().UTC().Sub(ts) > u.maxAge {
+				return "", "", time.Time{}, false
 			}
+			return string(payload[25:]), uuid.UUID(payload[9:25]).String(), ts, true
 		}
 	}
 	return "", "", time.Time{}, false
-}
-
-func mac(key, payload []byte) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write([]byte("user-intelligence unsubscribe\x00"))
-	h.Write(payload)
-	return h.Sum(nil)[:16]
 }
 
 func macV2(key, payload []byte) []byte {

@@ -6,8 +6,6 @@ package polls
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -16,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 )
 
 // Bounds enforced on poll questions, options, and votes.
@@ -331,8 +330,7 @@ func ParseMonth(raw string) (start, end time.Time, canonical string, err error) 
 // QuestionFilterFingerprint returns a deterministic SHA-256 fingerprint for
 // ListQuestions filter parameters so cursors cannot cross filters.
 func QuestionFilterFingerprint(language string, subject *Subject, includeClosed, includeInactive bool) string {
-	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive})
-	return fmt.Sprintf("%x", sha256.Sum256(b))
+	return cursor.Fingerprint(language, subject, includeClosed, includeInactive)
 }
 
 // QuestionFilterFingerprintForOptions returns a deterministic SHA-256
@@ -342,40 +340,23 @@ func QuestionFilterFingerprintForOptions(language string, subject *Subject, incl
 	if month == "" {
 		return QuestionFilterFingerprint(language, subject, includeClosed, includeInactive)
 	}
-	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive, month})
-	return fmt.Sprintf("%x", sha256.Sum256(b))
+	return cursor.Fingerprint(language, subject, includeClosed, includeInactive, month)
 }
 
 // EncodeQuestionCursor encodes a composite (live_at, id) keyset cursor bound to
 // scope and filterFingerprint as unpadded base64url JSON.
 func EncodeQuestionCursor(scope, filterFingerprint string, liveAt time.Time, id string) string {
-	b, _ := json.Marshal(QuestionCursor{
-		Scope:  scope,
-		Filter: filterFingerprint,
-		LiveAt: liveAt.UTC(),
-		ID:     id,
-	})
-	return base64.RawURLEncoding.EncodeToString(b)
+	return cursor.Encode(scope, filterFingerprint, liveAt, id)
 }
 
 // DecodeQuestionCursor decodes and verifies a poll keyset cursor against scope
 // and filterFingerprint.
 func DecodeQuestionCursor(raw, scope, filterFingerprint string) (QuestionCursor, error) {
-	if len(raw) > 1024 {
-		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-	}
-	b, err := base64.RawURLEncoding.DecodeString(raw)
+	ks, err := cursor.Decode(raw, scope, filterFingerprint, 0, true)
 	if err != nil {
 		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
 	}
-	var c QuestionCursor
-	if err := json.Unmarshal(b, &c); err != nil ||
-		c.Scope != scope || c.Filter != filterFingerprint ||
-		c.LiveAt.IsZero() || uuid.Validate(c.ID) != nil {
-		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-	}
-	c.LiveAt = c.LiveAt.UTC()
-	return c, nil
+	return QuestionCursor{Scope: ks.Scope, Filter: ks.Filter, LiveAt: ks.At, ID: ks.ID}, nil
 }
 
 // ValidateCreateQuestion checks in and returns its canonical copy.

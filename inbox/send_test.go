@@ -199,22 +199,18 @@ func TestNewUnsubscriberRequiresWhsecPrefixAndTokenVersions(t *testing.T) {
 		t.Fatalf("v2 verify = (%q, %q, %v, %t), want (site, %s, %v, true)", scope, gotUID, issuedAt, ok, uid, now)
 	}
 
-	// Backwards-compatible legacy v1 token verifies cleanly when MaxAge == 0.
+	// Legacy v1 unsigned-timestamp tokens are rejected unconditionally after the v2 hard-cut.
 	id := uuid.MustParse(uid)
 	v1Payload := append(id[:], "site"...)
-	v1Token := base64.RawURLEncoding.EncodeToString(v1Payload) + "." + base64.RawURLEncoding.EncodeToString(mac(u.keys[0], v1Payload))
-	scope, gotUID, issuedAt, ok = u.verify(v1Token)
-	if !ok || scope != "site" || gotUID != uid || !issuedAt.IsZero() {
-		t.Fatalf("v1 verify = (%q, %q, %v, %t), want (site, %s, zero, true)", scope, gotUID, issuedAt, ok, uid)
+	v1Token := base64.RawURLEncoding.EncodeToString(v1Payload) + "." + base64.RawURLEncoding.EncodeToString(macV2(u.keys[0], v1Payload))
+	if _, _, _, ok := u.verify(v1Token); ok {
+		t.Fatal("legacy v1 token accepted after hard-cut")
 	}
 
-	// MaxAge rejects expired v2 tokens and legacy v1 tokens without issuedAt.
+	// MaxAge accepts fresh v2 tokens and rejects expired ones.
 	u.maxAge = time.Hour
 	if _, _, _, ok := u.verify(token); !ok {
 		t.Fatal("fresh v2 token rejected under MaxAge")
-	}
-	if _, _, _, ok := u.verify(v1Token); ok {
-		t.Fatal("legacy v1 token accepted when MaxAge > 0")
 	}
 	now = now.Add(2 * time.Hour)
 	if _, _, _, ok := u.verify(token); ok {

@@ -17,6 +17,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/migratekit"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
@@ -515,7 +516,7 @@ func TestListRecipientsUsesPartialIndexes(t *testing.T) {
 	if err != nil || len(activePage.Items) != 50 {
 		t.Fatalf("active inbox len=%d err=%v, want 50", len(activePage.Items), err)
 	}
-	qVisible, argsVisible := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20}, cursor{})
+	qVisible, argsVisible := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20}, cursor.Keyset{})
 	planVisible := explainPlan(t, pool, qVisible, argsVisible...)
 	if !strings.Contains(planVisible, "notifications_visible_idx") {
 		t.Errorf("active inbox query did not use notifications_visible_idx:\n%s", planVisible)
@@ -526,7 +527,7 @@ func TestListRecipientsUsesPartialIndexes(t *testing.T) {
 	if err != nil || len(unreadPage.Items) != 20 {
 		t.Fatalf("unread inbox len=%d err=%v, want 20", len(unreadPage.Items), err)
 	}
-	qUnread, argsUnread := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20, UnreadOnly: true}, cursor{})
+	qUnread, argsUnread := s.listRecipientsQuery([]string{string(notify.AudienceUser)}, []string{alice}, notify.ListOptions{Limit: 20, UnreadOnly: true}, cursor.Keyset{})
 	planUnread := explainPlan(t, pool, qUnread, argsUnread...)
 	if !strings.Contains(planUnread, "notifications_unread_idx") {
 		t.Errorf("unread inbox query did not use notifications_unread_idx:\n%s", planUnread)

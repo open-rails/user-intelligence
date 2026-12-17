@@ -132,30 +132,38 @@ func TestMigrationUpgradeFrom0001AndAppErasedRecipientsPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err := New(pool, Config{Schema: schema, Scope: "tenant-a"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := t.Context()
-	// Seed: alice is BOTH app-erased (app-a) AND globally erased; bob is globally erased; carol is app-erased (app-a).
-	if err := s.EraseAppRecipient(ctx, notify.User(alice), "app-a"); err != nil {
+	// Seed pre-upgrade 0001 rows directly (simulating data written before the
+	// 0002/0003 migrations): alice is BOTH app-erased (app-a) AND globally
+	// erased; bob is globally erased; carol is app-erased (app-a).
+	ident := pgx.Identifier{schema}.Sanitize()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO `+ident+`.notification_recipients (scope, audience, recipient, erased_at)
+		VALUES
+			('tenant-a', 'user', $1, clock_timestamp()),
+			('tenant-a', 'user', $2, clock_timestamp()),
+			('tenant-a', 'user', $3, NULL)
+	`, alice, bob, carol); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EraseRecipient(ctx, notify.User(alice)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.EraseRecipient(ctx, notify.User(bob)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.EraseAppRecipient(ctx, notify.User(carol), "app-a"); err != nil {
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO `+ident+`.notification_app_erasures (scope, audience, recipient, app_id)
+		VALUES
+			('tenant-a', 'user', $1, 'app-a'),
+			('tenant-a', 'user', $2, 'app-a')
+	`, alice, carol); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2. Upgrade to 0002 and validate.
+	// 2. Upgrade to latest migrations (0002 + 0003) and validate.
 	if err := Migrate(ctx, pool, schema); err != nil {
 		t.Fatal(err)
 	}
 	if err := Validate(ctx, pool, schema); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(pool, Config{Schema: schema, Scope: "tenant-a"})
+	if err != nil {
 		t.Fatal(err)
 	}
 

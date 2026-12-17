@@ -2,8 +2,6 @@ package outbox
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 )
 
 // Record is one message on one channel, as the outbox keeps it. A sensitive
@@ -73,13 +71,6 @@ type DeliveryPage struct {
 	Items      []Record `json:"items"`
 	NextCursor string   `json:"next_cursor"`
 	HasMore    bool     `json:"has_more"`
-}
-
-type deliveryCursor struct {
-	Scope  string    `json:"s"`
-	Filter string    `json:"f"`
-	At     time.Time `json:"t"`
-	ID     string    `json:"id"`
 }
 
 func validDeliveryStatus(st string) bool {
@@ -158,21 +149,14 @@ func (o *Outbox) ListDeliveries(ctx context.Context, opts ListDeliveriesOptions)
 		return page, fmt.Errorf("%w: since must precede before", ErrInvalid)
 	}
 
-	fpRaw, _ := json.Marshal([]any{uid, ch, cat, st, since, before})
-	filter := fmt.Sprintf("%x", sha256.Sum256(fpRaw))
+	filter := cursor.Fingerprint(uid, ch, cat, st, since, before)
 
-	var cur *deliveryCursor
+	var cur *cursor.Keyset
 	if rawCur := strings.TrimSpace(opts.Cursor); rawCur != "" {
-		if len(rawCur) > 1024 {
+		c, derr := cursor.Decode(rawCur, o.cfg.Scope, filter, 0, true)
+		if derr != nil {
 			return page, fmt.Errorf("%w: invalid cursor", ErrInvalid)
 		}
-		b, derr := base64.RawURLEncoding.DecodeString(rawCur)
-		var c deliveryCursor
-		if derr != nil || json.Unmarshal(b, &c) != nil ||
-			c.Scope != o.cfg.Scope || c.Filter != filter || c.At.IsZero() || uuid.Validate(c.ID) != nil {
-			return page, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-		}
-		c.At = c.At.UTC()
 		cur = &c
 	}
 
@@ -222,8 +206,7 @@ WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(limit+1),
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[limit-1]
-		b, _ := json.Marshal(deliveryCursor{Scope: o.cfg.Scope, Filter: filter, At: last.CreatedAt.UTC(), ID: last.ID})
-		page.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		page.NextCursor = cursor.Encode(o.cfg.Scope, filter, last.CreatedAt, last.ID)
 		page.HasMore = true
 	}
 	if items == nil {
@@ -235,42 +218,18 @@ WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(limit+1),
 
 // List is a user's messages in this outbox's scope, newest first.
 func (o *Outbox) List(ctx context.Context, opts ListOptions) ([]Record, error) {
-	if o.cfg.Scope == "" {
-		return nil, errors.New("outbox: a scope is required")
-	}
 	if strings.TrimSpace(opts.UserID) == "" {
-		return nil, errors.New("outbox: a user ID is required")
+		return nil, fmt.Errorf("%w: a user ID is required", ErrInvalid)
 	}
-	if opts.Limit == 0 {
-		opts.Limit = 20
-	}
-	if opts.Limit < 1 || opts.Limit > 100 {
-		return nil, errors.New("outbox: limit is 1-100")
-	}
-	var before *time.Time
-	if !opts.Before.IsZero() {
-		before = &opts.Before
-	}
-	rows, err := o.readPool.Query(ctx, `SELECT id::text,coalesce(message_id,''),user_id,channel,category,classification,sensitive,coalesce(address,''),content,
-status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
-WHERE scope=$1 AND user_id=$2 AND ($3::timestamptz IS NULL OR created_at<$3) ORDER BY created_at DESC,id DESC LIMIT $4`,
-		o.cfg.Scope, canonicalUserID(opts.UserID), before, opts.Limit)
+	page, err := o.ListDeliveries(ctx, ListDeliveriesOptions{
+		UserID: opts.UserID,
+		Before: opts.Before,
+		Limit:  opts.Limit,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Record, error) {
-		var r Record
-		var data []byte
-		err := row.Scan(&r.ID, &r.MessageID, &r.UserID, &r.Channel, &r.Category, &r.Classification, &r.Sensitive, &r.Address, &data,
-			&r.Status, &r.Attempts, &r.Error, &r.SentAt, &r.OpenedAt, &r.OpenCount, &r.ClickedAt, &r.ClickCount, &r.CreatedAt)
-		if err == nil && data != nil {
-			var c content
-			if err = json.Unmarshal(data, &c); err == nil {
-				r.Title, r.Body, r.Fields, r.Link, r.Locale = c.Title, c.Body, c.Fields, c.Link, c.Locale
-			}
-		}
-		return r, err
-	})
+	return page.Items, nil
 }
 
 // EraseUser deletes a user's messages and suppression rows in this outbox's

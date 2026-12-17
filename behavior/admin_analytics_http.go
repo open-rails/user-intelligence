@@ -3,12 +3,11 @@ package behavior
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/open-rails/user-intelligence/internal/httpx"
 )
 
 // MaxAnalyticsWindow bounds explicit since..until windows on AdminAnalyticsHandler.
@@ -142,15 +141,7 @@ type adminAnalyticsHandler struct {
 
 func (h *adminAnalyticsHandler) resolveOperator(w http.ResponseWriter, r *http.Request) (Operator, bool) {
 	op, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
-		return Operator{}, false
-	case errors.Is(err, ErrForbidden):
-		replyError(w, http.StatusForbidden, CodeForbidden, "operator access required")
-		return Operator{}, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, ErrForbidden, func(opName string, e error) { h.internal(w, r, opName, e) }) {
 		return Operator{}, false
 	}
 	scope, err := ValidateScope(op.Scope)
@@ -223,67 +214,20 @@ func (h *adminAnalyticsHandler) eventUsage(w http.ResponseWriter, r *http.Reques
 
 func (h *adminAnalyticsHandler) parseAnalyticsQuery(r *http.Request, maxLimit int) (time.Time, time.Time, int, error) {
 	q := r.URL.Query()
-	rangeRaw := strings.ToLower(strings.TrimSpace(q.Get("range")))
-	sinceRaw := strings.TrimSpace(q.Get("since"))
-	untilRaw := strings.TrimSpace(q.Get("until"))
-
-	if rangeRaw != "" && (sinceRaw != "" || untilRaw != "") {
-		return time.Time{}, time.Time{}, 0, errors.New("range cannot be combined with since or until")
+	since, until, _, err := httpx.ParseWindow(q.Get("range"), q.Get("since"), q.Get("until"), h.now(), httpx.WindowSpec{
+		StartParam:   "since",
+		EndParam:     "until",
+		DefaultRange: "30d",
+		Allow24h:     true,
+		MaxRange:     MaxAnalyticsWindow,
+	})
+	if err != nil {
+		return time.Time{}, time.Time{}, 0, err
 	}
-
-	var since, until time.Time
-	if sinceRaw != "" || untilRaw != "" {
-		if sinceRaw != "" {
-			t, err := time.Parse(time.RFC3339Nano, sinceRaw)
-			if err != nil {
-				return time.Time{}, time.Time{}, 0, errors.New("since must be an RFC3339 timestamp")
-			}
-			since = t.UTC()
-		}
-		if untilRaw != "" {
-			t, err := time.Parse(time.RFC3339Nano, untilRaw)
-			if err != nil {
-				return time.Time{}, time.Time{}, 0, errors.New("until must be an RFC3339 timestamp")
-			}
-			until = t.UTC()
-		}
-		if !since.IsZero() && !until.IsZero() {
-			if !since.Before(until) {
-				return time.Time{}, time.Time{}, 0, errors.New("since must precede until")
-			}
-			if until.Sub(since) > MaxAnalyticsWindow {
-				return time.Time{}, time.Time{}, 0, errors.New("time range must not exceed 366 days")
-			}
-		}
-	} else {
-		if rangeRaw == "" {
-			rangeRaw = "30d"
-		}
-		var dur time.Duration
-		switch rangeRaw {
-		case "24h":
-			dur = 24 * time.Hour
-		case "7d":
-			dur = 7 * 24 * time.Hour
-		case "30d":
-			dur = 30 * 24 * time.Hour
-		case "90d":
-			dur = 90 * 24 * time.Hour
-		default:
-			return time.Time{}, time.Time{}, 0, errors.New("range must be one of 24h, 7d, 30d, 90d")
-		}
-		since = h.now().UTC().Add(-dur)
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, maxLimit)
+	if err != nil {
+		return time.Time{}, time.Time{}, 0, err
 	}
-
-	var limit int
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > maxLimit {
-			return time.Time{}, time.Time{}, 0, fmt.Errorf("limit must be 1-%d", maxLimit)
-		}
-		limit = n
-	}
-
 	return since, until, limit, nil
 }
 
@@ -300,6 +244,5 @@ func (h *adminAnalyticsHandler) fail(w http.ResponseWriter, r *http.Request, op 
 }
 
 func (h *adminAnalyticsHandler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.log.ErrorContext(r.Context(), "behavior admin analytics request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	replyError(w, http.StatusInternalServerError, CodeInternal, "behavior analytics request failed")
+	httpx.WriteInternalError(w, r, h.log, "behavior admin analytics request failed", op, "behavior analytics request failed", err)
 }

@@ -1,17 +1,14 @@
 package polls
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/open-rails/user-intelligence/internal/httpx"
 )
 
 // Viewer is who a polls HTTP request belongs to, as determined by the host.
@@ -121,17 +118,10 @@ type voteRequest struct {
 
 func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) {
 	v, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, ErrForbidden, func(op string, e error) { h.internal(w, r, op, e) }) {
 		return v, false
-	case errors.Is(err, ErrForbidden):
-		replyError(w, http.StatusForbidden, CodeForbidden, "operator access required")
-		return v, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
-		return v, false
-	case strings.TrimSpace(v.Scope) == "":
+	}
+	if strings.TrimSpace(v.Scope) == "" {
 		h.internal(w, r, "identify", errors.New("viewer has no scope"))
 		return v, false
 	}
@@ -164,6 +154,10 @@ func viewerRefFromRequest(v Viewer, anonymousParam string) ViewerRef {
 }
 
 func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
+	h.serveListQuestions(w, r, false)
+}
+
+func (h *httpHandler) serveListQuestions(w http.ResponseWriter, r *http.Request, admin bool) {
 	v, ok := h.resolveViewer(w, r)
 	if !ok {
 		return
@@ -180,23 +174,26 @@ func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
 		}
 		subj = &Subject{System: subSys, Type: subType, ID: subID}
 	}
-	var limit int
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > MaxListLimit {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
-			return
-		}
-		limit = n
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, MaxListLimit)
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
 	}
-	var includeClosed bool
-	if raw := strings.TrimSpace(q.Get("include_closed")); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_closed must be true or false")
+	includeClosed := admin
+	if b, err := httpx.ParseOptionalBool("include_closed", q.Get("include_closed")); err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	} else if b != nil {
+		includeClosed = *b
+	}
+	includeInactive := admin
+	if admin {
+		if b, err := httpx.ParseOptionalBool("include_inactive", q.Get("include_inactive")); err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 			return
+		} else if b != nil {
+			includeInactive = *b
 		}
-		includeClosed = v
 	}
 	_, _, month, err := ParseMonth(q.Get("month"))
 	if err != nil {
@@ -204,16 +201,20 @@ func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	page, err := h.store.ListQuestions(r.Context(), ListQuestionsOptions{
-		Scope:         v.Scope,
-		Language:      q.Get("language"),
-		Subject:       subj,
-		Viewer:        viewerRefFromRequest(v, anonymousIDFromRequest(r)),
-		IncludeClosed: includeClosed,
-		Month:         month,
-		Limit:         limit,
-		Cursor:        strings.TrimSpace(q.Get("cursor")),
-	})
+	opts := ListQuestionsOptions{
+		Scope:           v.Scope,
+		Language:        q.Get("language"),
+		Subject:         subj,
+		IncludeClosed:   includeClosed,
+		IncludeInactive: includeInactive,
+		Month:           month,
+		Limit:           limit,
+		Cursor:          strings.TrimSpace(q.Get("cursor")),
+	}
+	if !admin {
+		opts.Viewer = viewerRefFromRequest(v, anonymousIDFromRequest(r))
+	}
+	page, err := h.store.ListQuestions(r.Context(), opts)
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -305,33 +306,15 @@ func (h *httpHandler) vote(w http.ResponseWriter, r *http.Request) {
 }
 
 func requireJSON(w http.ResponseWriter, r *http.Request) bool {
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
-		replyError(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
-		return false
-	}
-	return true
+	return httpx.RequireJSON(w, r)
 }
 
 func (h *httpHandler) readBody(w http.ResponseWriter, r *http.Request, limit int64, tooLargeMsg string) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
-		replyError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, tooLargeMsg)
-		return nil, false
-	} else if err != nil {
-		h.internal(w, r, "read body", err)
-		return nil, false
-	}
-	return raw, true
+	return httpx.ReadBody(w, r, limit, tooLargeMsg, func(op string, err error) { h.internal(w, r, op, err) })
 }
 
 func decodeStrictJSON(w http.ResponseWriter, raw []byte, dst any) bool {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "malformed JSON request body")
-		return false
-	}
-	return true
+	return httpx.DecodeStrictJSON(w, raw, dst)
 }
 
 func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
@@ -354,26 +337,13 @@ func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (h *httpHandler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.log.ErrorContext(r.Context(), "polls request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	replyError(w, http.StatusInternalServerError, CodeInternal, "polls request failed")
+	httpx.WriteInternalError(w, r, h.log, "polls request failed", op, "polls request failed", err)
 }
 
 func replyError(w http.ResponseWriter, status int, code, message string) {
-	type errBody struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	writeJSON(w, status, struct {
-		Error errBody `json:"error"`
-	}{errBody{Code: code, Message: message}})
+	httpx.WriteError(w, status, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	httpx.WriteJSON(w, status, v)
 }
