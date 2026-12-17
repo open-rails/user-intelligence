@@ -7,11 +7,9 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/open-rails/migratekit v1.13.0
-	github.com/open-rails/user-intelligence v0.19.1
+	github.com/open-rails/user-intelligence v0.21.1-0.20261217033102-babd1ac1bd76
 	golang.org/x/sync v0.23.0
 )
-
-replace github.com/open-rails/user-intelligence => ../..
 
 require (
 	github.com/ClickHouse/ch-go v0.68.0 // indirect
