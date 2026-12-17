@@ -1317,6 +1317,17 @@ func (q *testQueryCounterTracer) TraceQueryStart(ctx context.Context, _ *pgx.Con
 func (q *testQueryCounterTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
 }
 
+func (q *testQueryCounterTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+func (q *testQueryCounterTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+	q.count.Add(1)
+}
+
+func (q *testQueryCounterTracer) TraceBatchEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
+}
+
 func (q *testQueryCounterTracer) Count() int64 {
 	return q.count.Load()
 }

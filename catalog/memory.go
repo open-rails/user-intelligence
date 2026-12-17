@@ -52,6 +52,13 @@ func (m *MemoryStore) WithNow(now func() time.Time) *MemoryStore {
 	return m
 }
 
+func (m *MemoryStore) nowLocked() time.Time {
+	if m.now != nil {
+		return m.now().UTC().Truncate(time.Microsecond)
+	}
+	return time.Now().UTC().Truncate(time.Microsecond)
+}
+
 func cloneItem(it Item) Item {
 	it.Aliases = slices.Clone(it.Aliases)
 	it.Tags = slices.Clone(it.Tags)
@@ -107,7 +114,10 @@ func (m *MemoryStore) Upsert(_ context.Context, scope string, items ...Item) err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now().UTC().Truncate(time.Microsecond)
+	if m.items == nil {
+		m.items = make(map[memItemKey]Item, len(valid))
+	}
+	now := m.nowLocked()
 	for _, it := range valid {
 		if it.UpdatedAt.IsZero() {
 			it.UpdatedAt = now
@@ -166,7 +176,7 @@ func (m *MemoryStore) SetActive(_ context.Context, scope string, active bool, re
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now().UTC().Truncate(time.Microsecond)
+	now := m.nowLocked()
 	for _, ref := range valid {
 		k := memItemKey{scope: scope, system: ref.System, kind: ref.Type, id: ref.ID}
 		if it, ok := m.items[k]; ok {
