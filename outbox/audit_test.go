@@ -119,7 +119,7 @@ func TestOutcomeAndErrorRedaction(t *testing.T) {
 func TestErrInvalidPhoneDoesNotLeakRawPhone(t *testing.T) {
 	o := &Outbox{smsMaxLength: DefaultSMSMaxLength, defaultLocale: "en"}
 	bad := "+1-415-555-0199"
-	_, err := o.addressed(ChannelSMS, message.Message{
+	_, _, _, err := o.addressedMeta(ChannelSMS, message.Message{
 		Category: "openrails.receipt",
 		Title:    "Receipt",
 		To:       message.Recipient{Phone: bad},

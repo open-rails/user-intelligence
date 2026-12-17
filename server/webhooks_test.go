@@ -281,8 +281,11 @@ func TestAuthKitWebhookEndToEnd(t *testing.T) {
 		if _, hasPhone := p.Traits["phone"]; hasPhone {
 			t.Fatalf("raw phone leaked into traits: %+v", p.Traits)
 		}
-		if p.Traits["username"] != "alice" || p.Traits["locale"] != "en-US" || p.Traits["email_verified"] != true || p.Traits["phone_verified"] != false || p.Traits["status"] != "active" || p.Traits["created_at"] != "2026-12-09T19:00:00Z" || p.Traits["has_email"] != true || p.Traits["has_phone"] != true {
+		if p.Traits["username"] != "alice" || p.Traits["locale"] != "en-US" || p.Traits["email_verified"] != true || p.Traits["phone_verified"] != false || p.Traits["account_status"] != "active" || p.Traits["created_at"] != "2026-12-09T19:00:00Z" || p.Traits["has_email"] != true || p.Traits["has_phone"] != true {
 			t.Fatalf("unexpected traits: %+v", p.Traits)
+		}
+		if _, hasLegacyStatus := p.Traits["status"]; hasLegacyStatus {
+			t.Fatalf("expected canonical account_status key, not status: %+v", p.Traits)
 		}
 	})
 

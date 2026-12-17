@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message/email"
 	"github.com/open-rails/helpers/smtp"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 const (
@@ -107,9 +108,9 @@ func isLoopbackHost(host string) bool {
 }
 
 func parseTrackingSecret(s string) ([]byte, error) {
-	if strings.HasPrefix(s, "whsec_") {
-		key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, "whsec_"))
-		if err != nil || len(key) < 24 || len(key) > 64 {
+	if strings.HasPrefix(s, webhook.SecretPrefix) {
+		key, err := webhook.ParseStandardSecret(s)
+		if err != nil {
 			return nil, errors.New("whsec_ secret must be base64 of 24-64 bytes")
 		}
 		return key, nil

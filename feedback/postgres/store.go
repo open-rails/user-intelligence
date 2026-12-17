@@ -5,19 +5,15 @@ package postgres
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/user-intelligence/feedback"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 )
 
@@ -116,13 +112,6 @@ ON CONFLICT (scope,id) DO NOTHING RETURNING `+columns,
 	return a, nil
 }
 
-type cursor struct {
-	Scope  string
-	Filter string
-	At     time.Time
-	ID     string
-}
-
 // List reads a newest-first page of the scope's answers, erased ones included
 // with blank text. A cursor belongs to its scope and filters.
 func (s *Store) List(ctx context.Context, o feedback.ListOptions) (feedback.Page, error) {
@@ -148,14 +137,11 @@ func (s *Store) List(ctx context.Context, o feedback.ListOptions) (feedback.Page
 	if !o.Since.IsZero() && !o.Before.IsZero() && !o.Since.Before(o.Before) {
 		return out, fmt.Errorf("%w: since must precede before", feedback.ErrInvalid)
 	}
-	filter := fingerprint(o)
-	var c cursor
+	filter := cursor.Fingerprint(o.CustomerID, o.Prompt, o.Subject, o.Since.UTC(), o.Before.UTC())
+	var c cursor.Keyset
 	if o.Cursor != "" {
-		if len(o.Cursor) > 1024 {
-			return out, fmt.Errorf("%w: cursor", feedback.ErrInvalid)
-		}
-		b, err := base64.RawURLEncoding.DecodeString(o.Cursor)
-		if err != nil || json.Unmarshal(b, &c) != nil || c.Scope != s.scope || c.Filter != filter || c.At.IsZero() || uuid.Validate(c.ID) != nil {
+		c, err = cursor.Decode(o.Cursor, s.scope, filter, 0, true)
+		if err != nil {
 			return out, fmt.Errorf("%w: cursor", feedback.ErrInvalid)
 		}
 	}
@@ -195,16 +181,10 @@ func (s *Store) List(ctx context.Context, o feedback.ListOptions) (feedback.Page
 	if len(out.Answers) > o.Limit {
 		out.Answers = out.Answers[:o.Limit]
 		last := out.Answers[o.Limit-1]
-		b, _ := json.Marshal(cursor{Scope: s.scope, Filter: filter, At: last.CreatedAt, ID: last.ID})
-		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		out.NextCursor = cursor.Encode(s.scope, filter, last.CreatedAt, last.ID)
 		out.HasMore = true
 	}
 	return out, nil
-}
-
-func fingerprint(o feedback.ListOptions) string {
-	b, _ := json.Marshal([]any{o.CustomerID, o.Prompt, o.Subject, o.Since.UTC(), o.Before.UTC()})
-	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
 // EraseCustomerTx blanks the text and clears the subject reference of every

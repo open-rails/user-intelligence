@@ -2,30 +2,28 @@ package openrails
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/open-rails/user-intelligence/internal/httpx"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // Standard Webhooks header names, secret prefix, and handler defaults matching
 // OpenRails' webhook signing format.
 const (
-	HeaderWebhookID        = "webhook-id"
-	HeaderWebhookTimestamp = "webhook-timestamp"
-	HeaderWebhookSignature = "webhook-signature"
+	HeaderWebhookID        = webhook.HeaderStandardID
+	HeaderWebhookTimestamp = webhook.HeaderStandardTimestamp
+	HeaderWebhookSignature = webhook.HeaderStandardSignature
 	HeaderScope            = "X-UI-Scope"
 
-	SecretPrefix        = "whsec_"
-	DefaultMaxSkew      = 5 * time.Minute
+	SecretPrefix        = webhook.SecretPrefix
+	DefaultMaxSkew      = webhook.DefaultMaxSkew
 	DefaultMaxBodyBytes = 1 << 20 // 1 MiB
 )
 
@@ -41,12 +39,8 @@ var (
 // ParseWebhookSecret validates and decodes an OpenRails Standard Webhooks
 // signing secret ("whsec_<base64(24-64 bytes)>").
 func ParseWebhookSecret(secret string) ([]byte, error) {
-	trimmed := strings.TrimSpace(secret)
-	if !strings.HasPrefix(trimmed, SecretPrefix) {
-		return nil, ErrInvalidSecret
-	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(trimmed, SecretPrefix))
-	if err != nil || len(key) < 24 || len(key) > 64 {
+	key, err := webhook.ParseStandardSecret(secret)
+	if err != nil {
 		return nil, ErrInvalidSecret
 	}
 	return key, nil
@@ -57,22 +51,7 @@ func ParseWebhookSecret(secret string) ([]byte, error) {
 // OpenRails' billing.SignStandardWebhook. Multiple secrets produce space-joined
 // signatures for rotation windows.
 func SignWebhook(msgID string, ts time.Time, body []byte, secrets ...string) string {
-	prefix := msgID + "." + strconv.FormatInt(ts.Unix(), 10) + "."
-	signed := make([]byte, 0, len(prefix)+len(body))
-	signed = append(signed, prefix...)
-	signed = append(signed, body...)
-
-	sigs := make([]string, 0, len(secrets))
-	for _, raw := range secrets {
-		key, err := ParseWebhookSecret(raw)
-		if err != nil {
-			continue
-		}
-		mac := hmac.New(sha256.New, key)
-		_, _ = mac.Write(signed)
-		sigs = append(sigs, "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
-	}
-	return strings.Join(sigs, " ")
+	return webhook.SignStandard(msgID, ts, body, secrets...)
 }
 
 // VerifyWebhook checks OpenRails Standard Webhooks headers and HMAC-SHA256
@@ -92,75 +71,23 @@ func VerifyWebhookAt(header http.Header, body []byte, secrets []string, now time
 }
 
 func parseSecrets(secrets []string) ([][]byte, error) {
-	keys := make([][]byte, 0, len(secrets))
-	for _, raw := range secrets {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		key, err := ParseWebhookSecret(raw)
-		if err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	if len(keys) == 0 {
+	keys, err := webhook.ParseStandardSecrets(secrets)
+	if err != nil {
 		return nil, ErrInvalidSecret
 	}
 	return keys, nil
 }
 
 func verifyWithKeys(header http.Header, body []byte, keys [][]byte, now time.Time, maxSkew time.Duration) error {
-	if maxSkew <= 0 {
-		maxSkew = DefaultMaxSkew
-	}
-	id := header.Get(HeaderWebhookID)
-	tsRaw := header.Get(HeaderWebhookTimestamp)
-	ts, err := strconv.ParseInt(tsRaw, 10, 64)
-	if err != nil || !validWebhookID(id) {
+	err := webhook.VerifyStandardKeys(header, body, keys, now, maxSkew)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, webhook.ErrStaleTimestamp):
+		return fmt.Errorf("%w: %v", ErrStaleTimestamp, err)
+	default:
 		return ErrInvalidSignature
 	}
-
-	var signatures [][]byte
-	for _, entry := range strings.Fields(header.Get(HeaderWebhookSignature)) {
-		if version, sig, ok := strings.Cut(entry, ","); ok && version == "v1" {
-			if got, err := base64.StdEncoding.DecodeString(sig); err == nil && len(got) == sha256.Size {
-				signatures = append(signatures, got)
-			}
-		}
-	}
-	if len(signatures) == 0 {
-		return ErrInvalidSignature
-	}
-
-	if d := now.Sub(time.Unix(ts, 0)); d > maxSkew || d < -maxSkew {
-		return fmt.Errorf("%w: %s from receiver clock", ErrStaleTimestamp, d.Round(time.Second))
-	}
-
-	prefix := []byte(id + "." + strconv.FormatInt(ts, 10) + ".")
-	for _, key := range keys {
-		mac := hmac.New(sha256.New, key)
-		_, _ = mac.Write(prefix)
-		_, _ = mac.Write(body)
-		expected := mac.Sum(nil)
-		for _, got := range signatures {
-			if subtle.ConstantTimeCompare(got, expected) == 1 {
-				return nil
-			}
-		}
-	}
-	return ErrInvalidSignature
-}
-
-func validWebhookID(id string) bool {
-	if id == "" || len(id) > 256 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] <= ' ' || id[i] > '~' {
-			return false
-		}
-	}
-	return true
 }
 
 // WebhookConfig configures NewWebhookHandler.
@@ -303,17 +230,9 @@ func NewWebhookHandler(cfg WebhookConfig) (http.Handler, error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	httpx.WriteJSON(w, status, payload)
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]string{
-			"code":    code,
-			"message": message,
-		},
-	})
+	httpx.WriteError(w, status, code, message)
 }

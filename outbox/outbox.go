@@ -172,20 +172,20 @@ type Config struct {
 
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
-	cfg           Config
-	readPool      *pgxpool.Pool
-	rawSchema     string
-	table         string
-	suppressions  string
-	journeyTable  string
-	eventsTable   string
-	tracker       *tracker
-	log           *slog.Logger
-	wake          chan struct{}
-	smsMaxLength  int
-	smsDomain     string
-	defaultLocale string
-	brandLocale   map[string]string
+	cfg                  Config
+	readPool             *pgxpool.Pool
+	rawSchema            string
+	table                string
+	suppressions         string
+	analyticsEventsTable string
+	eventsTable          string
+	tracker              *tracker
+	log                  *slog.Logger
+	wake                 chan struct{}
+	smsMaxLength         int
+	smsDomain            string
+	defaultLocale        string
+	brandLocale          map[string]string
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -284,35 +284,35 @@ func New(cfg Config) (*Outbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	var journeyTable string
+	var analyticsEventsTable string
 	eventsTable := name + ".behavior_events"
 	if cfg.JourneySchema != "" {
 		jname, err := pgmigrate.Identifier(cfg.JourneySchema)
 		if err != nil {
 			return nil, fmt.Errorf("outbox: journey schema: %w", err)
 		}
-		journeyTable = jname + ".journey_events"
 		eventsTable = jname + ".behavior_events"
+		analyticsEventsTable = eventsTable
 	}
 	readPool := cfg.ReadPool
 	if readPool == nil {
 		readPool = cfg.Pool
 	}
 	o := &Outbox{
-		cfg:           cfg,
-		readPool:      readPool,
-		rawSchema:     cfg.Schema,
-		table:         name + ".outbox",
-		suppressions:  name + ".suppressions",
-		journeyTable:  journeyTable,
-		eventsTable:   eventsTable,
-		tracker:       tr,
-		log:           cfg.Logger,
-		wake:          make(chan struct{}, 1),
-		smsMaxLength:  smsMaxLength,
-		smsDomain:     smsDomain,
-		defaultLocale: defaultLocale,
-		brandLocale:   brandLocale,
+		cfg:                  cfg,
+		readPool:             readPool,
+		rawSchema:            cfg.Schema,
+		table:                name + ".outbox",
+		suppressions:         name + ".suppressions",
+		analyticsEventsTable: analyticsEventsTable,
+		eventsTable:          eventsTable,
+		tracker:              tr,
+		log:                  cfg.Logger,
+		wake:                 make(chan struct{}, 1),
+		smsMaxLength:         smsMaxLength,
+		smsDomain:            smsDomain,
+		defaultLocale:        defaultLocale,
+		brandLocale:          brandLocale,
 	}
 	if o.log == nil {
 		o.log = slog.Default()
@@ -414,13 +414,6 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 
 func (o *Outbox) resolveLocale(msgLocale, brand string) string {
 	return locale.Resolve(msgLocale, o.brandLocale[brand], o.defaultLocale)
-}
-
-// addressed validates m, resolves its locale, enforces channel-specific safety
-// bounds, and keeps only channel's address in To.
-func (o *Outbox) addressed(channel string, m message.Message) (message.Message, error) {
-	out, _, _, err := o.addressedMeta(channel, m)
-	return out, err
 }
 
 // addressedMeta validates m, resolves its locale and classification, enforces

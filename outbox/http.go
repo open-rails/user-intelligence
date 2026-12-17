@@ -13,6 +13,7 @@ import (
 	"time"
 
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/internal/httpx"
 )
 
 // Error codes on the wire: {"error":{"code":…,"message":…}}.
@@ -224,17 +225,10 @@ type analyticsHandler struct {
 
 func (h *analyticsHandler) resolveOperator(w http.ResponseWriter, r *http.Request) (Operator, bool) {
 	op, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		replyJSONError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, ErrForbidden, func(opName string, e error) { h.internal(w, r, opName, e) }) {
 		return Operator{}, false
-	case errors.Is(err, ErrForbidden):
-		replyJSONError(w, http.StatusForbidden, CodeForbidden, "operator access required")
-		return Operator{}, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
-		return Operator{}, false
-	case !validScope(op.Scope):
+	}
+	if !validScope(op.Scope) {
 		h.internal(w, r, "identify", errors.New("operator has invalid scope"))
 		return Operator{}, false
 	}
@@ -298,14 +292,12 @@ func (h *analyticsHandler) deliveries(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.Before = t.UTC()
 	}
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 100 {
-			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-100")
-			return
-		}
-		opts.Limit = n
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
 	}
+	opts.Limit = limit
 
 	scoped, err := h.outbox.ForScope(op.Scope)
 	if err != nil {
@@ -463,54 +455,22 @@ func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions,
 		AttributionWindow: h.attributionWindow,
 		ConversionEvents:  h.conversionEvents,
 	}
-	rangeParam := strings.TrimSpace(q.Get("range"))
-	sinceParam := strings.TrimSpace(q.Get("since"))
-	beforeParam := strings.TrimSpace(q.Get("before"))
-	if rangeParam != "" && sinceParam != "" {
-		return SummaryOptions{}, errors.New("range and since cannot both be set")
+	since, before, _, err := httpx.ParseWindow(q.Get("range"), q.Get("since"), q.Get("before"), h.outbox.cfg.Now(), httpx.WindowSpec{
+		StartParam:        "since",
+		EndParam:          "before",
+		AllowRangeWithEnd: true,
+		AllowAll:          true,
+		MaxRange:          MaxSummaryRange,
+		TimeLayout:        time.RFC3339,
+	})
+	if err != nil {
+		return SummaryOptions{}, err
 	}
-	if rangeParam != "" {
-		now := h.outbox.cfg.Now().UTC()
-		switch rangeParam {
-		case "7d":
-			opts.Since = now.Add(-7 * 24 * time.Hour)
-		case "30d":
-			opts.Since = now.Add(-30 * 24 * time.Hour)
-		case "90d":
-			opts.Since = now.Add(-90 * 24 * time.Hour)
-		case "all":
-			opts.Since = now.Add(-MaxSummaryRange)
-		default:
-			return SummaryOptions{}, errors.New("range must be one of 7d, 30d, 90d, all")
-		}
-	}
-	if sinceParam != "" {
-		t, err := time.Parse(time.RFC3339, sinceParam)
-		if err != nil {
-			return SummaryOptions{}, errors.New("since must be an RFC3339 timestamp")
-		}
-		opts.Since = t.UTC()
-	}
-	if beforeParam != "" {
-		t, err := time.Parse(time.RFC3339, beforeParam)
-		if err != nil {
-			return SummaryOptions{}, errors.New("before must be an RFC3339 timestamp")
-		}
-		opts.Before = t.UTC()
-	}
-	if !opts.Since.IsZero() && !opts.Before.IsZero() {
-		if !opts.Since.Before(opts.Before) {
-			return SummaryOptions{}, errors.New("since must be before before")
-		}
-		if opts.Before.Sub(opts.Since) > MaxSummaryRange {
-			return SummaryOptions{}, errors.New("time range must not exceed 365 days")
-		}
-	}
-	if v := strings.TrimSpace(q.Get("attribution_window_days")); v != "" {
-		days, err := strconv.Atoi(v)
-		if err != nil || days < 1 || days > 90 {
-			return SummaryOptions{}, errors.New("attribution_window_days must be 1-90")
-		}
+	opts.Since = since
+	opts.Before = before
+	if days, err := httpx.ParseOptionalBoundedInt("attribution_window_days", q.Get("attribution_window_days"), 1, 90); err != nil {
+		return SummaryOptions{}, err
+	} else if days > 0 {
 		opts.AttributionWindow = time.Duration(days) * 24 * time.Hour
 	}
 	if v := strings.TrimSpace(q.Get("conversion_events")); v != "" {
@@ -530,37 +490,22 @@ func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions,
 		}
 		opts.ConversionEvents = events
 	}
-	if v := strings.TrimSpace(q.Get("recent_failures_limit")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > MaxRecentFailuresLimit {
-			return SummaryOptions{}, errors.New("recent_failures_limit must be 1-50")
-		}
+	if n, err := httpx.ParseOptionalBoundedInt("recent_failures_limit", q.Get("recent_failures_limit"), 1, MaxRecentFailuresLimit); err != nil {
+		return SummaryOptions{}, err
+	} else if n > 0 {
 		opts.RecentFailuresLimit = n
 	}
 	return opts, nil
 }
 
 func (h *analyticsHandler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.log.ErrorContext(r.Context(), "outbox analytics request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	replyJSONError(w, http.StatusInternalServerError, CodeInternal, "email analytics request failed")
+	httpx.WriteInternalError(w, r, h.log, "outbox analytics request failed", op, "email analytics request failed", err)
 }
 
 func replyJSONError(w http.ResponseWriter, status int, code, message string) {
-	type errBody struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	writeJSON(w, status, struct {
-		Error errBody `json:"error"`
-	}{Error: errBody{Code: code, Message: message}})
+	httpx.WriteError(w, status, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	httpx.WriteJSON(w, status, v)
 }

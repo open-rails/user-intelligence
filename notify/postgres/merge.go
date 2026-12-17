@@ -50,11 +50,6 @@ func (s *Store) MergeUserTx(ctx context.Context, tx pgx.Tx, sourceUserID, target
 		return notify.ErrRecipientErased
 	}
 
-	hasDiscord, err := s.hasDiscordColumnTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-
 	// Synchronize target's marketing flag to match the merged profile consent.
 	if _, err := tx.Exec(ctx,
 		`UPDATE `+s.recipients+` SET marketing=$4, marketing_set_at=clock_timestamp()
@@ -65,7 +60,7 @@ WHERE scope=$1 AND audience=$2 AND recipient=$3 AND (marketing<>$4 OR marketing_
 	}
 
 	// Preserve source's linked Discord snowflake on target when target has none.
-	if hasDiscord && tgtHeld.discordUserID == "" && srcHeld.discordUserID != "" {
+	if tgtHeld.discordUserID == "" && srcHeld.discordUserID != "" {
 		if _, err := tx.Exec(ctx,
 			`UPDATE `+s.recipients+` SET discord_user_id=$4
 WHERE scope=$1 AND audience=$2 AND recipient=$3 AND discord_user_id IS NULL`,
@@ -76,22 +71,12 @@ WHERE scope=$1 AND audience=$2 AND recipient=$3 AND discord_user_id IS NULL`,
 	}
 
 	// Fence source recipient and clear source's notifications.
-	if hasDiscord {
-		if _, err := tx.Exec(ctx,
-			`UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()), marketing=false, marketing_set_at=NULL, discord_user_id=NULL
+	if _, err := tx.Exec(ctx,
+		`UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()), marketing=false, marketing_set_at=NULL, discord_user_id=NULL
 WHERE scope=$1 AND audience=$2 AND recipient=$3`,
-			s.scope, src.Audience, src.ID,
-		); err != nil {
-			return fmt.Errorf("notify: fence merged source: %w", err)
-		}
-	} else {
-		if _, err := tx.Exec(ctx,
-			`UPDATE `+s.recipients+` SET erased_at=coalesce(erased_at,clock_timestamp()), marketing=false, marketing_set_at=NULL
-WHERE scope=$1 AND audience=$2 AND recipient=$3`,
-			s.scope, src.Audience, src.ID,
-		); err != nil {
-			return fmt.Errorf("notify: fence merged source: %w", err)
-		}
+		s.scope, src.Audience, src.ID,
+	); err != nil {
+		return fmt.Errorf("notify: fence merged source: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx,

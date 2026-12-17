@@ -41,14 +41,12 @@ type Config struct {
 // Store queries buying-funnel analytics over behavior_events and persists
 // operator-defined named click-funnels in journey_funnels.
 type Store struct {
-	pool         *pgxpool.Pool
-	readPool     *pgxpool.Pool
-	events       string
-	funnels      string
-	legacyEvents string
-	legacyLinks  string
-	log          *slog.Logger
-	now          func() time.Time
+	pool     *pgxpool.Pool
+	readPool *pgxpool.Pool
+	events   string
+	funnels  string
+	log      *slog.Logger
+	now      func() time.Time
 }
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -73,14 +71,12 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 		readPool = pool
 	}
 	return &Store{
-		pool:         pool,
-		readPool:     readPool,
-		events:       schema + `.behavior_events`,
-		funnels:      schema + `.journey_funnels`,
-		legacyEvents: schema + `.journey_events`,
-		legacyLinks:  schema + `.journey_visitor_links`,
-		log:          log,
-		now:          now,
+		pool:     pool,
+		readPool: readPool,
+		events:   schema + `.behavior_events`,
+		funnels:  schema + `.journey_funnels`,
+		log:      log,
+		now:      now,
 	}, nil
 }
 
@@ -645,77 +641,30 @@ func (s *Store) Timeline(ctx context.Context, p journey.TimelineParams) ([]journ
 	return out, nil
 }
 
-// EraseUser defensively deletes any remaining legacy journey_visitor_links and
-// journey_events rows for userID in scope if those legacy tables exist.
-// Primary event and visitor-link erasure lives in behavior/postgres.Store.
-func (s *Store) EraseUser(ctx context.Context, scope, userID string) error {
-	scope, err := journey.ValidateScope(scope)
-	if err != nil {
+// EraseUser validates scope and userID and succeeds as a no-op; journey reads
+// from behavior_events whose erasure is owned by behavior/postgres.Store.
+func (s *Store) EraseUser(_ context.Context, scope, userID string) error {
+	if _, err := journey.ValidateScope(scope); err != nil {
 		return err
 	}
-	uid, err := journey.ValidateUserID(userID)
-	if err != nil {
+	if _, err := journey.ValidateUserID(userID); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		_, err := s.eraseLegacyTx(ctx, tx, scope, uid)
-		return err
-	})
+	return nil
 }
 
-// EraseUserTx defensively deletes any remaining legacy journey_visitor_links
-// and journey_events rows for userID in scope inside the host's account-erasure
-// transaction if those legacy tables exist. Satisfies inbox.UserEraser.
-func (s *Store) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
+// EraseUserTx validates tx, scope, and userID and succeeds as a no-op; primary
+// event and visitor-link erasure lives in behavior/postgres.Store. Satisfies
+// inbox.UserEraser.
+func (s *Store) EraseUserTx(_ context.Context, tx pgx.Tx, scope, userID string) error {
 	if tx == nil {
 		return fmt.Errorf("%w: transaction required", journey.ErrInvalid)
 	}
-	scope, err := journey.ValidateScope(scope)
-	if err != nil {
+	if _, err := journey.ValidateScope(scope); err != nil {
 		return err
 	}
-	uid, err := journey.ValidateUserID(userID)
-	if err != nil {
+	if _, err := journey.ValidateUserID(userID); err != nil {
 		return err
 	}
-	_, err = s.eraseLegacyTx(ctx, tx, scope, uid)
-	return err
-}
-
-func (s *Store) eraseLegacyTx(ctx context.Context, tx pgx.Tx, scope, uid string) ([]string, error) {
-	var linksReg, eventsReg *string
-	if err := tx.QueryRow(ctx, `SELECT to_regclass($1)::text, to_regclass($2)::text`, s.legacyLinks, s.legacyEvents).Scan(&linksReg, &eventsReg); err != nil {
-		return nil, fmt.Errorf("journey: check legacy tables: %w", err)
-	}
-	var hashes []string
-	if linksReg != nil {
-		linkRows, err := tx.Query(ctx,
-			`DELETE FROM `+s.legacyLinks+` WHERE scope=$1 AND user_id=$2 RETURNING visitor_hash`,
-			scope, uid,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("journey: erase legacy visitor links: %w", err)
-		}
-		hashes, err = pgx.CollectRows(linkRows, pgx.RowTo[string])
-		if err != nil {
-			return nil, fmt.Errorf("journey: collect legacy erased visitor hashes: %w", err)
-		}
-	}
-	if eventsReg != nil {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM `+s.legacyEvents+` WHERE scope=$1 AND user_id=$2`,
-			scope, uid,
-		); err != nil {
-			return nil, fmt.Errorf("journey: erase legacy user data: %w", err)
-		}
-		if len(hashes) > 0 {
-			if _, err := tx.Exec(ctx,
-				`DELETE FROM `+s.legacyEvents+` WHERE scope=$1 AND visitor_hash = ANY($2::text[])`,
-				scope, hashes,
-			); err != nil {
-				return nil, fmt.Errorf("journey: erase legacy visitor data: %w", err)
-			}
-		}
-	}
-	return hashes, nil
+	return nil
 }
