@@ -208,18 +208,45 @@ func (o *Outbox) Process(ctx context.Context) (int, error) {
 	return len(sends), nil
 }
 
+const settleWhere = ` WHERE scope=$1 AND id=$2 AND attempts=$3 AND status='sending'`
+
+// settle records a terminal or retry outcome on a claimed sending row, using a
+// detached timeout context so outcomes still persist if ctx cancelled mid-send.
+func (o *Outbox) settle(ctx context.Context, c claimed, status string, dueAt *time.Time, errReason string, sent bool) error {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	now := o.cfg.Now().UTC()
+	var errArg *string
+	if errReason != "" {
+		s := boundedText(errReason)
+		errArg = &s
+	}
+	if sent {
+		_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='sent',due_at=NULL,sent_at=$4,error=NULL,updated_at=$4`+settleWhere,
+			c.scope, c.id, c.attempts, now)
+		return err
+	}
+	_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status=$4,due_at=$5,error=$6,updated_at=$7`+settleWhere,
+		c.scope, c.id, c.attempts, status, dueAt, errArg, now)
+	return err
+}
+
+// snooze returns a claimed row to queued at nextDue without consuming an attempt.
+func (o *Outbox) snooze(ctx context.Context, c claimed, nextDue time.Time) error {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	now := o.cfg.Now().UTC()
+	_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$4,attempts=GREATEST(attempts-1,0),updated_at=$5`+settleWhere,
+		c.scope, c.id, c.attempts, nextDue, now)
+	return err
+}
+
 // markCorrupt permanently fails a single row whose content JSON cannot be
 // decoded so it neither stalls healthy rows in the same batch nor loops
 // forever across leases.
 func (o *Outbox) markCorrupt(ctx context.Context, c claimed) error {
 	o.log.WarnContext(ctx, "outbox: corrupt queued content", "scope", c.scope, "id", c.id, "category", c.category, "channel", c.channel, "attempts", c.attempts)
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-	defer cancel()
-	now := o.cfg.Now().UTC()
-	_, err := o.cfg.Pool.Exec(sctx,
-		`UPDATE `+o.table+` SET status='failed',due_at=NULL,error=$4,updated_at=$5 WHERE scope=$1 AND id=$2 AND attempts=$3 AND status='sending'`,
-		c.scope, c.id, c.attempts, "corrupt content", now)
-	return err
+	return o.settle(ctx, c, StatusFailed, nil, "corrupt content", false)
 }
 
 // deliver sends one claimed row and settles it: suppressed if blocked by
@@ -239,14 +266,8 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	if supErr != nil {
 		return supErr
 	}
-	const where = ` WHERE scope=$1 AND id=$2 AND attempts=$3 AND status='sending'`
 	if suppressed {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-		defer cancel()
-		now := o.cfg.Now().UTC()
-		_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
-			c.scope, c.id, c.attempts, boundedText(supReason), now)
-		return err
+		return o.settle(ctx, c, StatusSuppressed, nil, supReason, false)
 	}
 
 	var policy *GuardrailPolicy
@@ -294,12 +315,7 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 			blockReason = reason
 		}
 		if blockReason != "" {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-			defer cancel()
-			now := o.cfg.Now().UTC()
-			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
-				c.scope, c.id, c.attempts, boundedText(blockReason), now)
-			return err
+			return o.settle(ctx, c, StatusSuppressed, nil, blockReason, false)
 		}
 	}
 
@@ -309,39 +325,23 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 			return aerr
 		}
 		if matched {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-			defer cancel()
-			now := o.cfg.Now().UTC()
-			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
-				c.scope, c.id, c.attempts, "aborted: abort_if_event", now)
-			return err
+			return o.settle(ctx, c, StatusAborted, nil, "aborted: abort_if_event", false)
 		}
 	}
 
 	if policy != nil && policy.QuietHours != nil && c.classification != ClassificationTransactional {
 		now := o.cfg.Now().UTC()
 		if inQuiet, nextAllowed := EvaluateQuietHours(now, userTZ, *policy.QuietHours); inQuiet {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-			defer cancel()
 			if policy.QuietHours.Action == QuietHoursActionAbort {
-				_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
-					c.scope, c.id, c.attempts, "aborted: quiet_hours", now)
-				return err
+				return o.settle(ctx, c, StatusAborted, nil, "aborted: quiet_hours", false)
 			}
-			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$4,attempts=GREATEST(attempts-1,0),updated_at=$5`+where,
-				c.scope, c.id, c.attempts, nextAllowed, now)
-			return err
+			return o.snooze(ctx, c, nextAllowed)
 		}
 	}
 
 	if o.cfg.MaxQueueAge > 0 && !c.prevDueAt.IsZero() {
-		now := o.cfg.Now().UTC()
-		if now.Sub(c.prevDueAt.UTC()) > o.cfg.MaxQueueAge {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-			defer cancel()
-			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='aborted',due_at=NULL,error=$4,updated_at=$5`+where,
-				c.scope, c.id, c.attempts, "aborted: max_queue_age", now)
-			return err
+		if o.cfg.Now().UTC().Sub(c.prevDueAt.UTC()) > o.cfg.MaxQueueAge {
+			return o.settle(ctx, c, StatusAborted, nil, "aborted: max_queue_age", false)
 		}
 	}
 
@@ -352,11 +352,7 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 			return rerr
 		}
 		if capped {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-			defer cancel()
-			_, err := o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$4,attempts=GREATEST(attempts-1,0),updated_at=$5`+where,
-				c.scope, c.id, c.attempts, snoozeUntil, now)
-			return err
+			return o.snooze(ctx, c, snoozeUntil)
 		}
 	}
 
@@ -396,25 +392,28 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 		}
 	}
 	err := sender.Send(sendCtx, m)
-	// The outcome is recorded even when ctx ended during the send.
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-	defer cancel()
 	now := o.cfg.Now().UTC()
 	switch {
 	case err == nil:
-		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='sent',due_at=NULL,sent_at=$4,error=NULL,updated_at=$4`+where, c.scope, c.id, c.attempts, now)
-		if err == nil && c.classification == ClassificationOutreach && uid != "" {
+		if serr := o.settle(ctx, c, StatusSent, nil, "", true); serr != nil {
+			return serr
+		}
+		if c.classification == ClassificationOutreach && uid != "" {
 			if rec, ok := o.cfg.Profiles.(ProactiveRecorder); ok {
+				sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+				defer cancel()
 				if _, rerr := rec.RecordProactiveSend(sctx, c.scope, uid, now); rerr != nil {
 					o.log.WarnContext(ctx, "outbox: record proactive send failed", "scope", c.scope, "id", c.id, "error", rerr)
 				}
 			}
 		}
-		return err
+		return nil
 	case errors.Is(err, ErrDiscordDMClosed):
 		o.log.InfoContext(ctx, "outbox: suppressing recipient after discord dm closed (50007)", "scope", c.scope, "category", c.category, "channel", c.channel, "attempts", c.attempts)
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		defer cancel()
 		if txErr := pgx.BeginFunc(sctx, o.cfg.Pool, func(tx pgx.Tx) error {
-			if _, uerr := tx.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+where,
+			if _, uerr := tx.Exec(sctx, `UPDATE `+o.table+` SET status='suppressed',due_at=NULL,error=$4,updated_at=$5`+settleWhere,
 				c.scope, c.id, c.attempts, ReasonDiscordDMClosed, now); uerr != nil {
 				return uerr
 			}
@@ -428,13 +427,10 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	case isPermanentError(err) || c.attempts >= o.cfg.MaxAttempts:
 		reason := boundedText(outcome(err))
 		o.log.WarnContext(ctx, "outbox: send failed", "scope", c.scope, "category", c.category, "channel", c.channel, "attempts", c.attempts, "error", reason)
-		_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='failed',due_at=NULL,error=$4,updated_at=$5`+where, c.scope, c.id, c.attempts, reason, now)
-		return err
+		return o.settle(ctx, c, StatusFailed, nil, reason, false)
 	}
-	reason := boundedText(outcome(err))
-	_, err = o.cfg.Pool.Exec(sctx, `UPDATE `+o.table+` SET status='queued',due_at=$6,error=$4,updated_at=$5`+where,
-		c.scope, c.id, c.attempts, reason, now, now.Add(backoff(c.attempts)))
-	return err
+	nextDue := now.Add(backoff(c.attempts))
+	return o.settle(ctx, c, StatusQueued, &nextDue, outcome(err), false)
 }
 
 // retain expires records now, then after every expireEvery plus jitter,

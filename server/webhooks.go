@@ -171,6 +171,17 @@ func (s *serverOpenRailsSink) RecordEvents(ctx context.Context, events ...behavi
 }
 
 func (s *serverOpenRailsSink) UpsertProfile(ctx context.Context, p client.ProfileUpsert) (profiles.Profile, error) {
+	if upserter, ok := s.profiles.(ProfileUpserter); ok {
+		traits := p.Traits
+		if traits == nil && p.Billing == nil && p.Consent == nil {
+			traits = map[string]any{}
+		}
+		return upserter.Upsert(ctx, s.scope, p.UserID, profiles.UpsertInput{
+			Traits:  traits,
+			Billing: p.Billing,
+			Consent: p.Consent,
+		})
+	}
 	var (
 		out profiles.Profile
 		err error

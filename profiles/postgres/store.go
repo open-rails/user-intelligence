@@ -172,6 +172,10 @@ func scanProfile(row pgx.Row, proactiveCutoff time.Time) (profiles.Profile, erro
 // statement. Returns profiles.ErrErased if the user's profile was previously
 // erased.
 func (s *Store) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	return s.upsert(ctx, nil, scope, userID, in, "upsert")
+}
+
+func (s *Store) upsert(ctx context.Context, tx pgx.Tx, scope, userID string, in profiles.UpsertInput, op string) (profiles.Profile, error) {
 	scope, err := profiles.ValidateScope(scope)
 	if err != nil {
 		return profiles.Profile{}, err
@@ -307,7 +311,7 @@ RETURNING ` + profileSelectCols
 			if in.Traits != nil && errors.As(qerr, &pgErr) && pgErr.Code == "23514" {
 				return profiles.Profile{}, fmt.Errorf("%w: merged traits exceed %d bytes", profiles.ErrInvalid, profiles.MaxTraitsBytes)
 			}
-			return profiles.Profile{}, fmt.Errorf("profiles: upsert: %w", qerr)
+			return profiles.Profile{}, fmt.Errorf("profiles: %s: %w", op, qerr)
 		}
 		if in.Traits != nil && len(p.Traits) > 0 {
 			raw, mErr := json.Marshal(p.Traits)
@@ -321,6 +325,22 @@ RETURNING ` + profileSelectCols
 		return p, nil
 	}
 
+	runInTx := func(tx pgx.Tx) (profiles.Profile, error) {
+		p, qerr := execOne(tx.QueryRow(ctx, query, args...))
+		if qerr != nil {
+			return profiles.Profile{}, qerr
+		}
+		if in.Consent != nil && s.onConsentTx != nil {
+			if cerr := s.onConsentTx(ctx, tx, scope, uid, p.Consent); cerr != nil {
+				return profiles.Profile{}, cerr
+			}
+		}
+		return p, nil
+	}
+
+	if tx != nil {
+		return runInTx(tx)
+	}
 	needTx := in.Traits != nil || (in.Consent != nil && s.onConsentTx != nil)
 	if !needTx {
 		return execOne(s.pool.QueryRow(ctx, query, args...))
@@ -328,17 +348,9 @@ RETURNING ` + profileSelectCols
 
 	var out profiles.Profile
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		p, qerr := execOne(tx.QueryRow(ctx, query, args...))
-		if qerr != nil {
-			return qerr
-		}
-		if in.Consent != nil && s.onConsentTx != nil {
-			if cerr := s.onConsentTx(ctx, tx, scope, uid, p.Consent); cerr != nil {
-				return cerr
-			}
-		}
-		out = p
-		return nil
+		var qerr error
+		out, qerr = runInTx(tx)
+		return qerr
 	})
 	if err != nil {
 		return profiles.Profile{}, err
@@ -350,129 +362,23 @@ RETURNING ` + profileSelectCols
 // scope (setting a trait value to nil removes that key). Returns profiles.ErrErased
 // if the user's profile was previously erased.
 func (s *Store) UpsertTraits(ctx context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error) {
-	scope, err := profiles.ValidateScope(scope)
-	if err != nil {
-		return profiles.Profile{}, err
+	if traits == nil {
+		traits = map[string]any{}
 	}
-	uid, err := profiles.ValidateUserID(userID)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	clean, err := profiles.ValidateTraits(traits)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	patchJSON := []byte("{}")
-	if len(clean) > 0 {
-		patchJSON, err = json.Marshal(clean)
-		if err != nil {
-			return profiles.Profile{}, fmt.Errorf("%w: marshal traits: %w", profiles.ErrInvalid, err)
-		}
-	}
-
-	now := s.now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-profiles.ProactiveWindow)
-
-	var out profiles.Profile
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		p, err := scanProfile(tx.QueryRow(ctx,
-			`INSERT INTO `+s.profiles+` (scope,user_id,traits,created_at,updated_at)
-VALUES ($1,$2,jsonb_strip_nulls($3::jsonb),$4,$4)
-ON CONFLICT (scope, user_id) DO UPDATE SET
-	traits = jsonb_strip_nulls(`+s.profiles+`.traits || $3::jsonb),
-	updated_at = $4
-WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols,
-			scope, uid, patchJSON, now,
-		), cutoff)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return profiles.ErrErased
-		}
-		if err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23514" {
-				return fmt.Errorf("%w: merged traits exceed %d bytes", profiles.ErrInvalid, profiles.MaxTraitsBytes)
-			}
-			return fmt.Errorf("profiles: upsert traits: %w", err)
-		}
-		if len(p.Traits) > 0 {
-			raw, mErr := json.Marshal(p.Traits)
-			if mErr != nil {
-				return fmt.Errorf("%w: marshal merged traits: %w", profiles.ErrInvalid, mErr)
-			}
-			if len(raw) > profiles.MaxTraitsBytes {
-				return fmt.Errorf("%w: merged traits exceed %d bytes", profiles.ErrInvalid, profiles.MaxTraitsBytes)
-			}
-		}
-		out = p
-		return nil
-	})
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	return out, nil
+	return s.upsert(ctx, nil, scope, userID, profiles.UpsertInput{Traits: traits}, "upsert traits")
 }
 
 // UpdateBilling updates the customer's billing snapshot in scope.
 // Returns profiles.ErrErased if the user's profile was previously erased.
 func (s *Store) UpdateBilling(ctx context.Context, scope, userID string, b profiles.Billing) (profiles.Profile, error) {
-	scope, err := profiles.ValidateScope(scope)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	uid, err := profiles.ValidateUserID(userID)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	b, err = profiles.ValidateBilling(b)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-
-	now := s.now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-profiles.ProactiveWindow)
-	billingUpdatedAt := now
-	if b.UpdatedAt != nil {
-		billingUpdatedAt = *b.UpdatedAt
-	}
-
-	p, err := scanProfile(s.pool.QueryRow(ctx,
-		`INSERT INTO `+s.profiles+` (
-	scope,user_id,billing_status,billing_plan_key,billing_active,billing_updated_at,created_at,updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
-ON CONFLICT (scope, user_id) DO UPDATE SET
-	billing_status = EXCLUDED.billing_status,
-	billing_plan_key = EXCLUDED.billing_plan_key,
-	billing_active = EXCLUDED.billing_active,
-	billing_updated_at = EXCLUDED.billing_updated_at,
-	updated_at = $7
-WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols,
-		scope, uid, b.Status, b.PlanKey, b.Active, billingUpdatedAt, now,
-	), cutoff)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return profiles.Profile{}, profiles.ErrErased
-	}
-	if err != nil {
-		return profiles.Profile{}, fmt.Errorf("profiles: update billing: %w", err)
-	}
-	return p, nil
+	return s.upsert(ctx, nil, scope, userID, profiles.UpsertInput{Billing: &b}, "update billing")
 }
 
 // SetConsent replaces the customer's per-channel and per-topic opt-in consent
 // flags in scope inside a transaction (invoking Config.OnConsentTx if set).
 // Returns profiles.ErrErased if the user's profile was erased.
 func (s *Store) SetConsent(ctx context.Context, scope, userID string, c profiles.Consent) (profiles.Profile, error) {
-	var out profiles.Profile
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var serr error
-		out, serr = s.SetConsentTx(ctx, tx, scope, userID, c)
-		return serr
-	})
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	return out, nil
+	return s.upsert(ctx, nil, scope, userID, profiles.UpsertInput{Consent: &c}, "set consent")
 }
 
 // SetConsentTx replaces the customer's per-channel and per-topic opt-in consent
@@ -482,62 +388,7 @@ func (s *Store) SetConsentTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if tx == nil {
 		return profiles.Profile{}, fmt.Errorf("%w: transaction required", profiles.ErrInvalid)
 	}
-	scope, err := profiles.ValidateScope(scope)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	uid, err := profiles.ValidateUserID(userID)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	c, err = profiles.ValidateConsent(c)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	topicsJSON := []byte("{}")
-	if len(c.Topics) > 0 {
-		topicsJSON, err = json.Marshal(c.Topics)
-		if err != nil {
-			return profiles.Profile{}, fmt.Errorf("%w: marshal consent topics: %w", profiles.ErrInvalid, err)
-		}
-	}
-
-	now := s.now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-profiles.ProactiveWindow)
-	consentedAt := now
-	if c.ConsentedAt != nil {
-		consentedAt = *c.ConsentedAt
-	}
-
-	p, err := scanProfile(tx.QueryRow(ctx,
-		`INSERT INTO `+s.profiles+` (
-	scope,user_id,consent_email_marketing,consent_sms_marketing,consent_discord_dm,consent_proactive_outreach,consent_topics,consented_at,consent_source,created_at,updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$10)
-ON CONFLICT (scope, user_id) DO UPDATE SET
-	consent_email_marketing = EXCLUDED.consent_email_marketing,
-	consent_sms_marketing = EXCLUDED.consent_sms_marketing,
-	consent_discord_dm = EXCLUDED.consent_discord_dm,
-	consent_proactive_outreach = EXCLUDED.consent_proactive_outreach,
-	consent_topics = EXCLUDED.consent_topics,
-	consented_at = EXCLUDED.consented_at,
-	consent_source = EXCLUDED.consent_source,
-	updated_at = $10
-WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols,
-		scope, uid, c.EmailMarketing, c.SMSMarketing, c.DiscordDM, c.ProactiveOutreach, topicsJSON, consentedAt, c.ConsentSource, now,
-	), cutoff)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return profiles.Profile{}, profiles.ErrErased
-	}
-	if err != nil {
-		return profiles.Profile{}, fmt.Errorf("profiles: set consent: %w", err)
-	}
-	if s.onConsentTx != nil {
-		if err := s.onConsentTx(ctx, tx, scope, uid, p.Consent); err != nil {
-			return profiles.Profile{}, err
-		}
-	}
-	return p, nil
+	return s.upsert(ctx, tx, scope, userID, profiles.UpsertInput{Consent: &c}, "set consent")
 }
 
 // RevokeChannelConsentTx clears one channel's marketing/opt-in consent flag
@@ -585,16 +436,7 @@ WHERE scope=$1 AND user_id=$2 AND erased_at IS NULL`,
 // Passing an empty string clears the stored timezone. Returns profiles.ErrErased
 // if the user's profile was previously erased.
 func (s *Store) SetTimezone(ctx context.Context, scope, userID, tz string) (profiles.Profile, error) {
-	var out profiles.Profile
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var serr error
-		out, serr = s.SetTimezoneTx(ctx, tx, scope, userID, tz)
-		return serr
-	})
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	return out, nil
+	return s.upsert(ctx, nil, scope, userID, profiles.UpsertInput{Timezone: &tz}, "set timezone")
 }
 
 // SetTimezoneTx validates and updates the customer's IANA timezone in scope
@@ -603,40 +445,7 @@ func (s *Store) SetTimezoneTx(ctx context.Context, tx pgx.Tx, scope, userID, tz 
 	if tx == nil {
 		return profiles.Profile{}, fmt.Errorf("%w: transaction required", profiles.ErrInvalid)
 	}
-	scope, err := profiles.ValidateScope(scope)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	uid, err := profiles.ValidateUserID(userID)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-	cleanTZ, err := profiles.ValidateTimezone(tz)
-	if err != nil {
-		return profiles.Profile{}, err
-	}
-
-	now := s.now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-profiles.ProactiveWindow)
-
-	p, err := scanProfile(tx.QueryRow(ctx,
-		`INSERT INTO `+s.profiles+` (
-	scope,user_id,timezone,created_at,updated_at
-) VALUES ($1,$2,$3,$4,$4)
-ON CONFLICT (scope, user_id) DO UPDATE SET
-	timezone = EXCLUDED.timezone,
-	updated_at = $4
-WHERE `+s.profiles+`.erased_at IS NULL
-RETURNING `+profileSelectCols,
-		scope, uid, cleanTZ, now,
-	), cutoff)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return profiles.Profile{}, profiles.ErrErased
-	}
-	if err != nil {
-		return profiles.Profile{}, fmt.Errorf("profiles: set timezone: %w", err)
-	}
-	return p, nil
+	return s.upsert(ctx, tx, scope, userID, profiles.UpsertInput{Timezone: &tz}, "set timezone")
 }
 
 // RecordProactiveSend records a proactive outreach send timestamp and updates
@@ -754,9 +563,26 @@ func (s *Store) GetTx(ctx context.Context, tx pgx.Tx, scope, userID string) (pro
 	return p, nil
 }
 
+type profileQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 // GetMany loads up to profiles.MaxGetMany customer profiles in scope, keyed by
 // canonical lowercase user ID. Missing users are omitted from the returned map.
 func (s *Store) GetMany(ctx context.Context, scope string, userIDs []string) (map[string]profiles.Profile, error) {
+	return s.getMany(ctx, s.readPool, scope, userIDs)
+}
+
+// GetManyTx loads up to profiles.MaxGetMany customer profiles in scope inside
+// tx, keyed by canonical lowercase user ID. Missing users are omitted.
+func (s *Store) GetManyTx(ctx context.Context, tx pgx.Tx, scope string, userIDs []string) (map[string]profiles.Profile, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("%w: transaction required", profiles.ErrInvalid)
+	}
+	return s.getMany(ctx, tx, scope, userIDs)
+}
+
+func (s *Store) getMany(ctx context.Context, q profileQuerier, scope string, userIDs []string) (map[string]profiles.Profile, error) {
 	scope, err := profiles.ValidateScope(scope)
 	if err != nil {
 		return nil, err
@@ -782,7 +608,7 @@ func (s *Store) GetMany(ctx context.Context, scope string, userIDs []string) (ma
 	}
 
 	cutoff := s.now().UTC().Truncate(time.Microsecond).Add(-profiles.ProactiveWindow)
-	rows, err := s.readPool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT `+profileSelectCols+` FROM `+s.profiles+` WHERE scope=$1 AND user_id = ANY($2::uuid[])`,
 		scope, dedup,
 	)

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 )
 
 // Channels a row is sent on.
@@ -170,6 +172,11 @@ type Config struct {
 	MaxQueueAge time.Duration
 }
 
+type notifyStoreCache struct {
+	mu     sync.RWMutex
+	stores map[string]*notifypg.Store
+}
+
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
 	cfg                  Config
@@ -186,6 +193,7 @@ type Outbox struct {
 	smsDomain            string
 	defaultLocale        string
 	brandLocale          map[string]string
+	notifyStores         *notifyStoreCache
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -313,6 +321,7 @@ func New(cfg Config) (*Outbox, error) {
 		smsDomain:            smsDomain,
 		defaultLocale:        defaultLocale,
 		brandLocale:          brandLocale,
+		notifyStores:         &notifyStoreCache{stores: map[string]*notifypg.Store{}},
 	}
 	if o.log == nil {
 		o.log = slog.Default()
@@ -348,6 +357,31 @@ func (o *Outbox) ForScope(scope string) (*Outbox, error) {
 	cp.cfg.Scope = scope
 	cp.cfg.Notices = nil
 	return &cp, nil
+}
+
+func (o *Outbox) notifyStore(scope string) (*notifypg.Store, error) {
+	if o.notifyStores != nil {
+		o.notifyStores.mu.RLock()
+		if s, ok := o.notifyStores.stores[scope]; ok {
+			o.notifyStores.mu.RUnlock()
+			return s, nil
+		}
+		o.notifyStores.mu.RUnlock()
+	}
+	s, err := notifypg.New(o.cfg.Pool, notifypg.Config{Schema: o.rawSchema, Scope: scope, ReadPool: o.readPool})
+	if err != nil {
+		return nil, err
+	}
+	if o.notifyStores != nil {
+		o.notifyStores.mu.Lock()
+		if existing, ok := o.notifyStores.stores[scope]; ok {
+			o.notifyStores.mu.Unlock()
+			return existing, nil
+		}
+		o.notifyStores.stores[scope] = s
+		o.notifyStores.mu.Unlock()
+	}
+	return s, nil
 }
 
 // content is what a queued row keeps of its message, and an inbox notice's
