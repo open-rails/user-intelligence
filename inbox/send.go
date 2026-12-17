@@ -233,33 +233,44 @@ func (in *Inbox) render(ctx context.Context, channel, resolvedLocale, fallbackLo
 // OpenRails marks a fact on a test PSP): shown, never sent. SMS, when set,
 // supplies a concise plain-text override for SMS delivery.
 type content struct {
-	Title    string          `json:"title"`
-	Body     string          `json:"body"`
-	SMS      string          `json:"sms"`
-	Fields   []message.Field `json:"fields"`
-	Link     json.RawMessage `json:"link"`
-	Locale   string          `json:"locale"`
-	Brand    string          `json:"brand"`
-	Livemode *bool           `json:"livemode"`
+	Title         string          `json:"title"`
+	Body          string          `json:"body"`
+	SMS           string          `json:"sms"`
+	Fields        []message.Field `json:"fields"`
+	Link          json.RawMessage `json:"link"`
+	Locale        string          `json:"locale"`
+	Brand         string          `json:"brand"`
+	Livemode      *bool           `json:"livemode"`
+	EmailEligible *bool           `json:"email_eligible"`
 }
 
 // noticePrefix starts the outbox message IDs of a notice's sends.
 func noticePrefix(itemID string) string { return "notice:" + itemID + ":" }
 
-type contactsKey struct{}
+type deliveryPreparationKey struct{}
+
+type preparedDelivery struct {
+	contacts   map[message.Scope]map[string]Recipient
+	heldEmails map[noticeKey]bool
+}
+
+type noticeKey struct {
+	origin    notify.Origin
+	recipient notify.Recipient
+	sequence  int64
+}
 
 type contactLookupKey struct {
 	scope  message.Scope
 	userID string
 }
 
-// prepare is the store's Prepare hook: it resolves Contacts.Recipients before
-// the applying transaction opens (and before row locks are taken), grouping by
-// each producer's message.Scope{Tenant, Issuer}.
-func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Context, error) {
+// prepare resolves contacts and email holds before opening the applying transaction.
+func (in *Inbox) prepare(scope string) func(context.Context, []notify.Mutation) (context.Context, error) {
 	return func(ctx context.Context, batch []notify.Mutation) (context.Context, error) {
 		users := map[message.Scope][]string{}
 		seen := map[contactLookupKey]bool{}
+		ready := preparedDelivery{heldEmails: map[noticeKey]bool{}}
 		for _, m := range batch {
 			if m.Withdrawn {
 				continue
@@ -269,9 +280,14 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 			if !ok {
 				continue
 			}
-			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence}, rule.LinkBaseURL)
+			_, _, live, err := compose(notify.Item{Input: m.Input, ProducerSequence: m.Sequence}, &rule)
 			if err != nil || !live {
 				continue
+			}
+			if rule.Email && in.cfg.Outbox.ShouldHold(ctx, outbox.DeliveryMessage{
+				Scope: scope, Channel: outbox.ChannelEmail, Category: m.Kind, UserID: m.Recipient.ID, Origin: origin,
+			}) {
+				ready.heldEmails[noticeKey{m.Origin, m.Recipient, m.Sequence}] = true
 			}
 			cs := in.contactScope(origin)
 			if key := (contactLookupKey{scope: cs, userID: m.Recipient.ID}); !seen[key] {
@@ -280,13 +296,14 @@ func (in *Inbox) prepare() func(context.Context, []notify.Mutation) (context.Con
 			}
 		}
 		if len(users) == 0 || (in.cfg.Contacts == nil && in.cfg.RecipientContacts == nil) {
-			return context.WithValue(ctx, contactsKey{}, map[message.Scope]map[string]Recipient{}), nil
+			return context.WithValue(ctx, deliveryPreparationKey{}, ready), nil
 		}
 		books, err := in.lookupRecipients(ctx, users)
 		if err != nil {
 			return ctx, fmt.Errorf("inbox: contacts: %w", err)
 		}
-		return context.WithValue(ctx, contactsKey{}, books), nil
+		ready.contacts = books
+		return context.WithValue(ctx, deliveryPreparationKey{}, ready), nil
 	}
 }
 
@@ -328,9 +345,8 @@ func (in *Inbox) lookupRecipients(ctx context.Context, users map[message.Scope][
 }
 
 // send is the store's Changed hook for scope: in the applying transaction it
-// queues each shown notice a rule names (using contacts resolved outside the
-// transaction by prepare), but one its producer marks livemode false, and
-// cancels the queued sends of each withdrawn one. Sends are queued in scope.
+// queues eligible sends for shown notices using the contacts prepared outside
+// the transaction. It cancels queued and held sends for withdrawn notices.
 func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Change) error {
 	return func(ctx context.Context, tx pgx.Tx, changes []postgres.Change) error {
 		scopedOutbox, err := in.cfg.Outbox.ForScope(scope)
@@ -346,6 +362,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			contactScope  message.Scope
 			marketing     bool
 			discordUserID string
+			key           noticeKey
 		}
 		var sends []pending
 		for _, c := range changes {
@@ -362,7 +379,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 			if !ok {
 				continue
 			}
-			m, smsBody, live, err := compose(n, rule.LinkBaseURL)
+			m, smsBody, live, err := compose(n, &rule)
 			if err != nil {
 				return err
 			}
@@ -381,20 +398,18 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 				contactScope:  in.contactScope(origin),
 				marketing:     c.Marketing,
 				discordUserID: c.DiscordUserID,
+				key:           noticeKey{n.Origin, n.Recipient, n.ProducerSequence},
 			})
 		}
 		if len(sends) == 0 {
 			return nil
 		}
-		books, ok := ctx.Value(contactsKey{}).(map[message.Scope]map[string]Recipient)
-		if !ok {
-			if in.cfg.Contacts != nil || in.cfg.RecipientContacts != nil {
-				return errors.New("inbox: contacts were not prepared outside the transaction")
-			}
-			books = map[message.Scope]map[string]Recipient{}
+		ready, ok := ctx.Value(deliveryPreparationKey{}).(preparedDelivery)
+		if !ok && (in.cfg.Contacts != nil || in.cfg.RecipientContacts != nil) {
+			return errors.New("inbox: contacts were not prepared outside the transaction")
 		}
 		for _, p := range sends {
-			to := books[p.contactScope][p.m.To.UserID]
+			to := ready.contacts[p.contactScope][p.m.To.UserID]
 			fallbackLoc := in.fallbackLocale(p.origin, p.m.Brand)
 			resolvedLoc := in.resolveLocale(to.Language, p.m.Locale, fallbackLoc)
 			classification := outbox.ClassificationTransactional
@@ -442,7 +457,7 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 					m.Unsubscribe = in.unsubscribe.link(scope, m.To.UserID)
 				}
 				m = outbox.WithClassification(m, classification)
-				if err := scopedOutbox.QueueTx(ctx, tx, outbox.ChannelEmail, m); err != nil {
+				if err := scopedOutbox.QueueNoticeTx(ctx, tx, outbox.ChannelEmail, m, p.origin, ready.heldEmails[p.key]); err != nil {
 					return err
 				}
 			}
@@ -510,14 +525,21 @@ func (in *Inbox) send(scope string) func(context.Context, pgx.Tx, []postgres.Cha
 
 // compose is the message a shown notice is sent as: its kind the category,
 // its data's title, body, fields, link, locale and brand the words; live
-// unless its data says livemode false. Content no sender can send is the
-// batch's own fault (hnotify.ErrInvalid).
-func compose(n notify.Item, linkBaseURL string) (_ message.Message, smsBody string, live bool, _ error) {
+// unless its data says livemode false. It removes email from the rule when
+// the producer marks the notice ineligible for email.
+func compose(n notify.Item, rule *Rule) (_ message.Message, smsBody string, live bool, _ error) {
 	var c content
-	if err := json.Unmarshal(n.Data, &c); err != nil {
+	err := json.Unmarshal(n.Data, &c)
+	if c.EmailEligible != nil && !*c.EmailEligible {
+		rule.Email = false
+		if !rule.SMS && !rule.DiscordDM {
+			return message.Message{}, "", false, nil
+		}
+	}
+	if err != nil {
 		return message.Message{}, "", false, fmt.Errorf("%w: a %s notice is sent: data must hold its title, body, fields and link: %v", hnotify.ErrInvalid, n.Kind, err)
 	}
-	link, err := deliveryLink(c.Link, linkBaseURL)
+	link, err := deliveryLink(c.Link, rule.LinkBaseURL)
 	if err != nil {
 		return message.Message{}, "", false, fmt.Errorf("%w: a %s notice has an invalid link: %v", hnotify.ErrInvalid, n.Kind, err)
 	}

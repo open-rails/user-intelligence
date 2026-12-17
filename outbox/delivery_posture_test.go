@@ -15,8 +15,81 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/helpers/smtp/smtptest"
+	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/outbox"
 )
+
+func TestMessageHoldAtAdmissionAndClaim(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	srv, sender := mail(t, smtptest.Options{})
+	billing := notify.OriginScope{System: "openrails", Scope: "merchant"}
+	readOnly := false
+	cfg := outbox.Config{Pool: pool, Schema: schema, Scope: "tenant", Email: sender,
+		HoldMessage: func(ctx context.Context, m outbox.DeliveryMessage) bool {
+			if m.Channel != outbox.ChannelEmail || m.Origin != billing {
+				return false
+			}
+			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			var hold bool
+			must(t, pool.QueryRow(ctx, "SELECT $1::boolean", readOnly).Scan(&hold))
+			return hold
+		},
+	}
+	admission, _ := newOutbox(t, cfg)
+	worker, err := outbox.New(cfg)
+	must(t, err)
+	queue := func(id string, origin notify.OriginScope) {
+		t.Helper()
+		msg := receipt(id)
+		hold := admission.ShouldHold(ctx, outbox.DeliveryMessage{Scope: "tenant", Channel: outbox.ChannelEmail, ID: id, Category: msg.Category, UserID: msg.To.UserID, Origin: origin})
+		must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			return admission.QueueNoticeTx(ctx, tx, outbox.ChannelEmail, msg, origin, hold)
+		}))
+	}
+	rows := func(status string) []outbox.Record {
+		t.Helper()
+		page, err := worker.ListDeliveries(ctx, outbox.ListDeliveriesOptions{Status: status})
+		must(t, err)
+		return page.Items
+	}
+	process := func(want int) {
+		t.Helper()
+		n, err := worker.Process(ctx)
+		must(t, err)
+		if n != want {
+			t.Fatalf("claimed %d, want %d", n, want)
+		}
+	}
+	queue("before_readonly", billing)
+	if got := rows(outbox.StatusQueued); len(got) != 1 {
+		t.Fatalf("expected one queued billing email, got %+v", got)
+	}
+	readOnly = true
+	queue("during_readonly", billing)
+	if got := rows(outbox.StatusHeld); len(got) != 1 {
+		t.Fatalf("expected one held billing email at admission, got %+v", got)
+	}
+	queue("unrelated", notify.OriginScope{System: "content", Scope: "merchant"})
+	queue("other_merchant", notify.OriginScope{System: "openrails", Scope: "other"})
+	process(3)
+	if got := rows(outbox.StatusHeld); len(got) != 2 || got[0].Attempts != 0 || got[1].Attempts != 0 {
+		t.Fatalf("expected two held billing emails with no delivery attempts, got %+v", got)
+	}
+	if got := srv.Wait(t, 2, 5*time.Second); len(got) != 2 {
+		t.Fatalf("expected both unrelated emails to go out, sent %d", len(got))
+	}
+	readOnly = false
+	process(0)
+	released, err := worker.ReleaseAll(ctx, "tenant", outbox.ReleaseFilter{})
+	must(t, err)
+	if released != 2 {
+		t.Fatalf("released %d, want 2", released)
+	}
+	process(2)
+	srv.Wait(t, 4, 5*time.Second)
+}
 
 func TestDeliveryModeHoldStaticAndDynamic(t *testing.T) {
 	ctx := t.Context()
