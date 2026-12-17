@@ -318,10 +318,13 @@ func (s *Store) CloseQuestionForApp(ctx context.Context, scope, appID, questionI
 		`WITH upd AS (
 	UPDATE `+s.questions+`
 	SET is_active = false,
+	    live_at = CASE
+	        WHEN (closes_at IS NULL OR closes_at > $3) AND $3 <= live_at THEN $3 - interval '1 microsecond'
+	        ELSE live_at
+	    END,
 	    closes_at = CASE
 	        WHEN closes_at IS NOT NULL AND closes_at <= $3 THEN closes_at
-	        WHEN $3 > live_at THEN $3
-	        ELSE closes_at
+	        ELSE $3
 	    END,
 	    updated_at = $3
 	WHERE `+where+`
