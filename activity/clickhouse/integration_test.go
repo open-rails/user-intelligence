@@ -785,7 +785,7 @@ func TestIntegration_SubjectExclusionsAndDiscoveryFlags(t *testing.T) {
 		nil,
 		WithRecommenderNow(func() time.Time { return now }),
 		WithRecommenderDomain("e.test"),
-		WithRecommenderLinks(func(_ context.Context, _ string, _ time.Time) ([]activity.Link, error) {
+		WithRecommenderUserLinks(func(_ context.Context, _, _ string) ([]activity.Link, error) {
 			return links, nil
 		}),
 	)

@@ -124,14 +124,6 @@ func WithRecommenderGatedDays(fn GatedDaysProvider) RecommenderOption {
 // indexed (scope, user_id) lookup instead of scanning every link in the scope.
 type UserLinksProvider func(ctx context.Context, scope, userID string) ([]activity.Link, error)
 
-// WithRecommenderLinks supplies anonymous->account subject links (e.g.
-// behavior/postgres.Store.ListVisitorLinks) for user affinity folding.
-func WithRecommenderLinks(fn LinksProvider) RecommenderOption {
-	return func(r *Recommender) {
-		r.links = fn
-	}
-}
-
 // WithRecommenderUserLinks supplies per-user anonymous->account subject links
 // (e.g. behavior/postgres.Store.ListVisitorLinksByUser). When set, single-actor
 // paths call it instead of scanning every visitor link in the scope.
@@ -304,11 +296,6 @@ func (r *Recommender) loadValues(ctx context.Context, scope string) (activity.Ta
 		return r.values(ctx, scope)
 	}
 	return activity.Defaults(), nil
-}
-
-func (r *Recommender) loadOutcomes(ctx context.Context, ch *Store, scope string, subjects []uuid.UUID, links []activity.Link, from, to time.Time) ([]activity.Outcome, error) {
-	out, _, _, err := r.loadOutcomesWithExclusions(ctx, ch, scope, subjects, links, from, to, false, false)
-	return out, err
 }
 
 func (r *Recommender) loadOutcomesWithExclusions(

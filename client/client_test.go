@@ -66,6 +66,51 @@ func (w *wireStore) Get(_ context.Context, scope, userID string) (profiles.Profi
 	return p, nil
 }
 
+func (w *wireStore) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	var (
+		p   profiles.Profile
+		err error
+	)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = w.UpsertTraits(ctx, scope, userID, in.Traits)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Billing != nil {
+		p, err = w.UpdateBilling(ctx, scope, userID, *in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Consent != nil {
+		p, err = w.SetConsent(ctx, scope, userID, *in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Timezone != nil {
+		cleanTZ, terr := profiles.ValidateTimezone(*in.Timezone)
+		if terr != nil {
+			return profiles.Profile{}, terr
+		}
+		w.mu.Lock()
+		k := scope + ":" + userID
+		if w.erased[k] {
+			w.mu.Unlock()
+			return profiles.Profile{}, profiles.ErrErased
+		}
+		p = w.profiles[k]
+		p.Scope = scope
+		p.UserID = userID
+		p.Timezone = cleanTZ
+		p.UpdatedAt = time.Now().UTC()
+		w.profiles[k] = p
+		w.mu.Unlock()
+	}
+	return p, nil
+}
+
 func (w *wireStore) UpsertTraits(_ context.Context, scope, userID string, traits map[string]any) (profiles.Profile, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -80,21 +80,6 @@ func (f *Filter) Normalize() (*Filter, error) {
 	return f.normalizeWithBounds(MaxFilterDepth, MaxFilterPredicates, MaxFilterJSONBytes)
 }
 
-// NormalizeWithLimits validates and canonicalizes f using custom depth and
-// predicate ceilings (e.g. when a host composes a forced tenant filter with a
-// validated user filter). A nil Filter returns (nil, nil).
-func (f *Filter) NormalizeWithLimits(maxDepth, maxPredicates int) (*Filter, error) {
-	if maxDepth <= 0 || maxPredicates <= 0 {
-		return nil, fmt.Errorf("%w: filter limits must be positive", ErrInvalid)
-	}
-	maxBytes := MaxFilterJSONBytes
-	if maxPredicates > MaxFilterPredicates {
-		scale := (maxPredicates + MaxFilterPredicates - 1) / MaxFilterPredicates
-		maxBytes = MaxFilterJSONBytes * scale
-	}
-	return f.normalizeWithBounds(maxDepth, maxPredicates, maxBytes)
-}
-
 // ComposeForcedFilters validates forced and user independently against the
 // standard filter bounds and composes them with AND using an internal depth
 // allowance of MaxFilterDepth+1 and predicate ceiling of 2*MaxFilterPredicates

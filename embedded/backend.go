@@ -46,39 +46,7 @@ func (e *Engine) UpsertProfileInput(ctx context.Context, scope, userID string, i
 	if err != nil {
 		return profiles.Profile{}, err
 	}
-	if upserter, ok := e.profiles.(ProfileUpserter); ok {
-		return upserter.Upsert(ctx, scope, uid, in)
-	}
-	var p profiles.Profile
-	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
-		p, err = e.profiles.UpsertTraits(ctx, scope, uid, in.Traits)
-		if err != nil {
-			return profiles.Profile{}, err
-		}
-	}
-	if in.Billing != nil {
-		p, err = e.profiles.UpdateBilling(ctx, scope, uid, *in.Billing)
-		if err != nil {
-			return profiles.Profile{}, err
-		}
-	}
-	if in.Consent != nil {
-		p, err = e.profiles.SetConsent(ctx, scope, uid, *in.Consent)
-		if err != nil {
-			return profiles.Profile{}, err
-		}
-	}
-	if in.Timezone != nil {
-		tzStore, ok := e.profiles.(ProfileTimezoneStore)
-		if !ok {
-			return profiles.Profile{}, fmt.Errorf("%w: profiles_timezone", ErrNotConfigured)
-		}
-		p, err = tzStore.SetTimezone(ctx, scope, uid, *in.Timezone)
-		if err != nil {
-			return profiles.Profile{}, err
-		}
-	}
-	return p, nil
+	return e.profiles.Upsert(ctx, scope, uid, in)
 }
 
 func (b *scopedBackend) UpsertProfile(ctx context.Context, profile client.ProfileUpsert) (profiles.Profile, error) {

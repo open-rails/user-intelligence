@@ -21,25 +21,6 @@ var (
 	requestNamespace = uuid.MustParse("9d4e7f12-3b6a-4c8d-a5e1-0f2b4c6d8e9a")
 )
 
-// IsContentActivity reports whether kind is one of the classic content activity
-// event families (open/view, progress, complete, reaction, favorite, hide,
-// search). Retained for compatibility; unified ClickHouse ingestion now routes
-// all valid events via FromBehaviorEventWithSchema.
-func IsContentActivity(kind behavior.Kind) bool {
-	switch strings.TrimSpace(string(kind)) {
-	case string(behavior.KindContentViewed), ActionOpen,
-		string(behavior.KindContentProgress), ActionProgress,
-		string(behavior.KindContentCompleted),
-		string(behavior.KindContentReacted), ActionReaction,
-		string(behavior.KindContentFavorited), ActionFavorite,
-		string(behavior.KindContentHidden), ActionHide,
-		string(behavior.KindSearchPerformed), ActionSearch:
-		return true
-	default:
-		return false
-	}
-}
-
 // SubjectUUID returns the ClickHouse subject UUID for an event or erasure.
 //
 // If userID parses as a nonzero UUID, it is returned verbatim so AuthKit and
@@ -103,12 +84,37 @@ func propKey(pm *behavior.PropertyMap, override, def string) string {
 	return def
 }
 
-// FromBehaviorEvent converts any valid behavior.EventInput into a unified
-// ClickHouse activity.Row using behavior.DefaultSchema(). Returns (Row{}, false)
-// when the event kind is invalid or both user and visitor identity are missing.
-func FromBehaviorEvent(ev behavior.EventInput, now time.Time) (Row, bool) {
-	row, _, ok := FromBehaviorEventWithSchema(nil, ev, now)
-	return row, ok
+// rowSource carries normalized event fields shared by FromBehaviorEventWithSchema
+// and FromValidatedEventWithSchema into buildRow.
+type rowSource struct {
+	rule              behavior.EventRule
+	eventID           string
+	scope             string
+	subject           uuid.UUID
+	userID            string
+	itemID            string
+	subj              *behavior.Subject
+	surface           string
+	value             *float64
+	valueCurrency     string
+	idempotencyKey    string
+	requestID         string
+	position          *int
+	resultCount       *int
+	signedIn          bool
+	country           string
+	deviceClass       string
+	path              string
+	productKey        string
+	checkoutSessionID string
+	utmSource         string
+	utmMedium         string
+	utmCampaign       string
+	referrer          string
+	affiliate         string
+	props             map[string]any
+	occurredAt        time.Time
+	now               time.Time
 }
 
 // FromBehaviorEventWithSchema converts any valid behavior.EventInput into a
@@ -134,12 +140,35 @@ func FromBehaviorEventWithSchema(schema *behavior.Schema, ev behavior.EventInput
 		return Row{}, behavior.EventRule{}, false
 	}
 
-	return buildRowFromParts(rule, "", scope, subject, ev.UserID, ev.ItemID, ev.Subject,
-		ev.Surface, ev.Value, ev.ValueCurrency, ev.IdempotencyKey, ev.RequestID,
-		ev.Position, ev.ResultCount, ev.SignedIn, ev.Country, ev.DeviceClass,
-		ev.Path, ev.ProductKey, ev.CheckoutSessionID,
-		ev.UTMSource, ev.UTMMedium, ev.UTMCampaign, ev.Referrer, ev.Affiliate,
-		behavior.StripPIIProperties(ev.Properties), ev.OccurredAt, now)
+	return buildRow(rowSource{
+		rule:              rule,
+		scope:             scope,
+		subject:           subject,
+		userID:            ev.UserID,
+		itemID:            ev.ItemID,
+		subj:              ev.Subject,
+		surface:           ev.Surface,
+		value:             ev.Value,
+		valueCurrency:     ev.ValueCurrency,
+		idempotencyKey:    ev.IdempotencyKey,
+		requestID:         ev.RequestID,
+		position:          ev.Position,
+		resultCount:       ev.ResultCount,
+		signedIn:          ev.SignedIn,
+		country:           ev.Country,
+		deviceClass:       ev.DeviceClass,
+		path:              ev.Path,
+		productKey:        ev.ProductKey,
+		checkoutSessionID: ev.CheckoutSessionID,
+		utmSource:         ev.UTMSource,
+		utmMedium:         ev.UTMMedium,
+		utmCampaign:       ev.UTMCampaign,
+		referrer:          ev.Referrer,
+		affiliate:         ev.Affiliate,
+		props:             behavior.StripPIIProperties(ev.Properties),
+		occurredAt:        ev.OccurredAt,
+		now:               now,
+	})
 }
 
 // FromValidatedEventWithSchema converts an already-validated behavior.Event
@@ -157,56 +186,54 @@ func FromValidatedEventWithSchema(schema *behavior.Schema, ev behavior.Event, no
 	if subject == uuid.Nil {
 		return Row{}, behavior.EventRule{}, false
 	}
-	return buildRowFromParts(rule, ev.ID, ev.Scope, subject, ev.UserID, ev.ItemID, ev.Subject,
-		ev.Surface, ev.Value, ev.ValueCurrency, ev.IdempotencyKey, ev.RequestID,
-		ev.Position, ev.ResultCount, ev.SignedIn, ev.Country, ev.DeviceClass,
-		ev.Path, ev.ProductKey, ev.CheckoutSessionID,
-		ev.UTMSource, ev.UTMMedium, ev.UTMCampaign, ev.Referrer, ev.Affiliate,
-		ev.Properties, ev.OccurredAt, now)
+	return buildRow(rowSource{
+		rule:              rule,
+		eventID:           ev.ID,
+		scope:             ev.Scope,
+		subject:           subject,
+		userID:            ev.UserID,
+		itemID:            ev.ItemID,
+		subj:              ev.Subject,
+		surface:           ev.Surface,
+		value:             ev.Value,
+		valueCurrency:     ev.ValueCurrency,
+		idempotencyKey:    ev.IdempotencyKey,
+		requestID:         ev.RequestID,
+		position:          ev.Position,
+		resultCount:       ev.ResultCount,
+		signedIn:          ev.SignedIn,
+		country:           ev.Country,
+		deviceClass:       ev.DeviceClass,
+		path:              ev.Path,
+		productKey:        ev.ProductKey,
+		checkoutSessionID: ev.CheckoutSessionID,
+		utmSource:         ev.UTMSource,
+		utmMedium:         ev.UTMMedium,
+		utmCampaign:       ev.UTMCampaign,
+		referrer:          ev.Referrer,
+		affiliate:         ev.Affiliate,
+		props:             ev.Properties,
+		occurredAt:        ev.OccurredAt,
+		now:               now,
+	})
 }
 
-func buildRowFromParts(
-	rule behavior.EventRule,
-	eventID string,
-	scope string,
-	subject uuid.UUID,
-	userID string,
-	itemID string,
-	subj *behavior.Subject,
-	surface string,
-	value *float64,
-	valueCurrency string,
-	idempotencyKey string,
-	requestID string,
-	position *int,
-	resultCount *int,
-	signedIn bool,
-	country string,
-	deviceClass string,
-	path string,
-	productKey string,
-	checkoutSessionID string,
-	utmSource string,
-	utmMedium string,
-	utmCampaign string,
-	referrer string,
-	affiliate string,
-	props map[string]any,
-	occurredAt time.Time,
-	now time.Time,
-) (Row, behavior.EventRule, bool) {
-	at := occurredAt.UTC()
+func buildRow(src rowSource) (Row, behavior.EventRule, bool) {
+	at := src.occurredAt.UTC()
 	if at.IsZero() {
-		if now.IsZero() {
+		if src.now.IsZero() {
 			at = time.Now().UTC()
 		} else {
-			at = now.UTC()
+			at = src.now.UTC()
 		}
 	}
+	eventID := src.eventID
 	if eventID == "" {
 		eventID = newActivityEventID()
 	}
 
+	rule := src.rule
+	props := src.props
 	action := rule.ResolvedAction()
 	pm := rule.PropertyMap
 	kCurrent := propKey(pm, pmField(pm, func(p *behavior.PropertyMap) string { return p.Current }), "current")
@@ -223,11 +250,11 @@ func buildRowFromParts(
 	kLanguage := propKey(pm, pmField(pm, func(p *behavior.PropertyMap) string { return p.Language }), "language")
 
 	var subSystem, contentKind, rawContentID string
-	if subj != nil {
-		subSystem = strings.TrimSpace(subj.System)
-		contentKind = strings.TrimSpace(subj.Type)
-		rawContentID = strings.TrimSpace(subj.ID)
-	} else if id := strings.TrimSpace(itemID); id != "" {
+	if src.subj != nil {
+		subSystem = strings.TrimSpace(src.subj.System)
+		contentKind = strings.TrimSpace(src.subj.Type)
+		rawContentID = strings.TrimSpace(src.subj.ID)
+	} else if id := strings.TrimSpace(src.itemID); id != "" {
 		subSystem = behavior.DefaultSubjectSystem
 		contentKind = behavior.DefaultSubjectType
 		rawContentID = id
@@ -235,11 +262,11 @@ func buildRowFromParts(
 	if pk := propString(props, "content_kind"); pk != "" && (contentKind == "" || contentKind == behavior.DefaultSubjectType) {
 		contentKind = pk
 	}
-	contentID := ContentUUID(scope, contentKind, rawContentID)
+	contentID := ContentUUID(src.scope, contentKind, rawContentID)
 
 	access := propString(props, "access")
 	if access == "" {
-		if strings.TrimSpace(userID) != "" || signedIn {
+		if strings.TrimSpace(src.userID) != "" || src.signedIn {
 			access = AccessAccount
 		} else {
 			access = AccessAnonymous
@@ -247,11 +274,11 @@ func buildRowFromParts(
 	}
 
 	var pos uint16
-	if position != nil && *position > 0 {
-		if *position > math.MaxUint16 {
+	if src.position != nil && *src.position > 0 {
+		if *src.position > math.MaxUint16 {
 			pos = math.MaxUint16
 		} else {
-			pos = uint16(*position)
+			pos = uint16(*src.position)
 		}
 	}
 
@@ -261,15 +288,15 @@ func buildRowFromParts(
 		furthest = length
 	}
 
-	currency := strings.ToUpper(strings.TrimSpace(valueCurrency))
+	currency := strings.ToUpper(strings.TrimSpace(src.valueCurrency))
 	if currency == "" {
 		currency = strings.ToUpper(propString(props, kCurrency))
 	}
 
 	var amount float64
 	hasAmount := false
-	if value != nil {
-		amount = *value
+	if src.value != nil {
+		amount = *src.value
 		hasAmount = true
 	} else if f, ok := propFloat64(props, kValue); ok {
 		amount = f
@@ -278,8 +305,8 @@ func buildRowFromParts(
 
 	val, hasVal := propInt8(props, kValue)
 	if !hasVal {
-		if value != nil {
-			val = clampInt8(math.Round(*value))
+		if src.value != nil {
+			val = clampInt8(math.Round(*src.value))
 			hasVal = true
 		} else if action == ActionFavorite || action == ActionHide {
 			val = 1
@@ -293,30 +320,30 @@ func buildRowFromParts(
 		}
 	}
 
-	reqIDTrimmed := strings.TrimSpace(requestID)
+	reqIDTrimmed := strings.TrimSpace(src.requestID)
 	reqUUID := RequestUUID(reqIDTrimmed)
 
-	dc := strings.ToLower(strings.TrimSpace(deviceClass))
+	dc := strings.ToLower(strings.TrimSpace(src.deviceClass))
 	if dc == behavior.DeviceUnknown {
 		dc = ""
 	}
 	meta := EventMeta{
 		SubjectSystem:     subSystem,
-		IdempotencyKey:    strings.TrimSpace(idempotencyKey),
-		ResultCount:       resultCount,
-		SignedIn:          signedIn,
-		Country:           strings.ToUpper(strings.TrimSpace(country)),
+		IdempotencyKey:    strings.TrimSpace(src.idempotencyKey),
+		ResultCount:       src.resultCount,
+		SignedIn:          src.signedIn,
+		Country:           strings.ToUpper(strings.TrimSpace(src.country)),
 		DeviceClass:       dc,
-		Path:              strings.TrimSpace(path),
-		ProductKey:        strings.TrimSpace(productKey),
-		CheckoutSessionID: strings.TrimSpace(checkoutSessionID),
-		UTMSource:         strings.TrimSpace(utmSource),
-		UTMMedium:         strings.TrimSpace(utmMedium),
-		UTMCampaign:       strings.TrimSpace(utmCampaign),
-		Referrer:          strings.TrimSpace(referrer),
-		Affiliate:         strings.TrimSpace(affiliate),
+		Path:              strings.TrimSpace(src.path),
+		ProductKey:        strings.TrimSpace(src.productKey),
+		CheckoutSessionID: strings.TrimSpace(src.checkoutSessionID),
+		UTMSource:         strings.TrimSpace(src.utmSource),
+		UTMMedium:         strings.TrimSpace(src.utmMedium),
+		UTMCampaign:       strings.TrimSpace(src.utmCampaign),
+		Referrer:          strings.TrimSpace(src.referrer),
+		Affiliate:         strings.TrimSpace(src.affiliate),
 	}
-	if strings.TrimSpace(userID) == "" && access != AccessAnonymous {
+	if strings.TrimSpace(src.userID) == "" && access != AccessAnonymous {
 		meta.Anon = true
 	}
 	if rawContentID != "" && rawContentID != contentID.String() {
@@ -325,12 +352,12 @@ func buildRowFromParts(
 	if reqIDTrimmed != "" && reqIDTrimmed != reqUUID.String() {
 		meta.RequestID = reqIDTrimmed
 	}
-	if hasAmount && amount == 0 && currency == "" && value != nil {
+	if hasAmount && amount == 0 && currency == "" && src.value != nil {
 		meta.HasValue = true
 	}
 
 	return Row{
-		Subject:     subject,
+		Subject:     src.subject,
 		At:          at,
 		Action:      action,
 		ContentKind: contentKind,
@@ -341,7 +368,7 @@ func buildRowFromParts(
 		Access:      access,
 		UTCOffset:   propInt16(props, "utc_offset"),
 		RequestID:   reqUUID,
-		Surface:     strings.TrimSpace(surface),
+		Surface:     strings.TrimSpace(src.surface),
 		Position:    pos,
 		ActiveMS:    propUint32(props, kActiveMS),
 		Furthest:    furthest,
@@ -351,7 +378,7 @@ func buildRowFromParts(
 		Value:       val,
 		Reason:      strings.ToLower(propString(props, kReason)),
 		Query:       propString(props, kQuery),
-		Results:     propUUIDSlice(props, kResults, scope, contentKind),
+		Results:     propUUIDSlice(props, kResults, src.scope, contentKind),
 		EventID:     eventID,
 		Event:       string(rule.Event),
 		Signal:      string(rule.Signal),
@@ -366,13 +393,6 @@ func pmField(pm *behavior.PropertyMap, fn func(*behavior.PropertyMap) string) st
 		return ""
 	}
 	return fn(pm)
-}
-
-// WithActivityWriter returns a behavior.HandlerOption that routes 100% of
-// validated browser POST /events straight into w using behavior.DefaultSchema()
-// (eliminating PostgreSQL behavior_events writes when ClickHouse is attached).
-func WithActivityWriter(w Writer) behavior.HandlerOption {
-	return WithActivityWriterSchema(w, nil)
 }
 
 // WithActivityWriterSchema returns a behavior.HandlerOption that routes 100% of
@@ -415,13 +435,6 @@ func WithActivityWriterRegistry(w Writer, reg *behavior.SchemaRegistry) behavior
 		w.Add(validated.Scope, row)
 		return true, nil
 	})
-}
-
-// WithReadingStateExtractor returns a behavior.HandlerOption that feeds
-// signed-in events whose resolved EventRule has ExtractReadingState == true
-// into rs using behavior.DefaultSchema().
-func WithReadingStateExtractor(rs *ReadingStateExtractor) behavior.HandlerOption {
-	return WithReadingStateExtractorSchema(rs, nil)
 }
 
 // WithReadingStateExtractorSchema returns a behavior.HandlerOption that feeds

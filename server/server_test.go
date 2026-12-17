@@ -148,6 +148,38 @@ func (m *memProfileStore) SetConsent(_ context.Context, scope, userID string, c 
 	return p, nil
 }
 
+func (m *memProfileStore) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	var (
+		p   profiles.Profile
+		err error
+	)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = m.UpsertTraits(ctx, scope, userID, in.Traits)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Billing != nil {
+		p, err = m.UpdateBilling(ctx, scope, userID, *in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Consent != nil {
+		p, err = m.SetConsent(ctx, scope, userID, *in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Timezone != nil {
+		p, err = m.SetTimezone(ctx, scope, userID, *in.Timezone)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	return p, nil
+}
+
 func (m *memProfileStore) EraseUser(_ context.Context, scope, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

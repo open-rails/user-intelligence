@@ -42,7 +42,6 @@ const DefaultMaxBodyBytes int64 = 1 << 20
 // single contract across standalone HTTP and in-process embedded runtimes.
 type (
 	ProfileStore         = embedded.ProfileStore
-	ProfileTimezoneStore = embedded.ProfileTimezoneStore
 	ProfileUpserter      = embedded.ProfileUpserter
 	BehaviorStore        = embedded.BehaviorStore
 	SearchAnalyticsStore = embedded.SearchAnalyticsStore
@@ -548,12 +547,12 @@ type discoveryHandler func(w http.ResponseWriter, r *http.Request, auth discover
 func (s *Server) guardDiscovery(endpoint string, next discoveryHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok, hasTok := bearerToken(r)
-		if hasTok && querytoken.IsQueryToken(tok) {
+		if parsed, isQT := querytoken.ParseToken(tok); hasTok && isQT {
 			if s.queryVerifier == nil {
 				replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "query tokens are not configured")
 				return
 			}
-			claims, err := s.queryVerifier.VerifyContext(r.Context(), tok)
+			claims, err := s.queryVerifier.VerifyParsedContext(r.Context(), parsed)
 			if err != nil {
 				msg := "invalid query token"
 				if errors.Is(err, querytoken.ErrExpired) {
