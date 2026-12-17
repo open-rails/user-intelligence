@@ -389,9 +389,9 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 
 	// Anonymous visitor votes on qPost.
 	voted, err := s.Vote(t.Context(), polls.VoteInput{
-		Scope:        "tenant-a",
-		QuestionID:   qPost.ID,
-		OptionIDs:    []string{qPost.Options[0].ID, qPost.Options[1].ID},
+		Scope:       "tenant-a",
+		QuestionID:  qPost.ID,
+		OptionIDs:   []string{qPost.Options[0].ID, qPost.Options[1].ID},
 		AnonymousID: "anon-visitor-token-1",
 	})
 	check(t, err)
@@ -401,9 +401,9 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 
 	// Another scope cannot vote on tenant-a's question.
 	if _, err := s.Vote(t.Context(), polls.VoteInput{
-		Scope:        "tenant-b",
-		QuestionID:   qPost.ID,
-		OptionIDs:    []string{qPost.Options[0].ID},
+		Scope:       "tenant-b",
+		QuestionID:  qPost.ID,
+		OptionIDs:   []string{qPost.Options[0].ID},
 		AnonymousID: "anon-visitor-token-1",
 	}); !errors.Is(err, polls.ErrNotFound) {
 		t.Fatalf("cross-scope vote: got %v, want ErrNotFound", err)
@@ -411,9 +411,9 @@ func TestAnonymousVisitorSubjectFilteringClosingAndScopes(t *testing.T) {
 
 	// Future poll rejects votes with ErrPollClosed.
 	if _, err := s.Vote(t.Context(), polls.VoteInput{
-		Scope:        "tenant-a",
-		QuestionID:   qFuture.ID,
-		OptionIDs:    []string{qFuture.Options[0].ID},
+		Scope:       "tenant-a",
+		QuestionID:  qFuture.ID,
+		OptionIDs:   []string{qFuture.Options[0].ID},
 		AnonymousID: "anon-visitor-token-1",
 	}); !errors.Is(err, polls.ErrPollClosed) {
 		t.Fatalf("future poll vote: got %v, want ErrPollClosed", err)
@@ -953,5 +953,206 @@ func TestEraseVisitorHashesTx(t *testing.T) {
 	}
 	if got.Options[0].VoteCount != 1 || got.Options[1].VoteCount != 0 || got.Options[2].VoteCount != 1 {
 		t.Fatalf("unexpected option counts after visitor hash erasure: %+v", got.Options)
+	}
+}
+
+func TestAppIDIsolationAndTenantWideErasure(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, func() time.Time { return now })
+
+	qA1, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Site A poll 1",
+		LiveAt:   now.Add(-2 * time.Hour),
+		Options:  []polls.OptionInput{{Label: "A1"}, {Label: "A2"}},
+	})
+	check(t, err)
+	qA2, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Site A poll 2",
+		LiveAt:   now.Add(-time.Hour),
+		Options:  []polls.OptionInput{{Label: "A3"}, {Label: "A4"}},
+	})
+	check(t, err)
+	qB, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-b.example",
+		Question: "Site B poll",
+		LiveAt:   now.Add(-30 * time.Minute),
+		Options:  []polls.OptionInput{{Label: "B1"}, {Label: "B2"}},
+	})
+	check(t, err)
+
+	if qA1.AppID != "https://site-a.example" || qB.AppID != "https://site-b.example" {
+		t.Fatalf("created questions missing AppID: a=%+v b=%+v", qA1, qB)
+	}
+
+	// ListQuestions with AppID isolates sites and binds pagination cursors to AppID.
+	pageA1, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
+		Scope: "tenant-1",
+		AppID: "https://site-a.example",
+		Limit: 1,
+	})
+	check(t, err)
+	if len(pageA1.Items) != 1 || pageA1.Items[0].ID != qA2.ID || !pageA1.HasMore {
+		t.Fatalf("site-a page 1 = %+v", pageA1)
+	}
+	// Replaying site-a cursor on site-b must fail with ErrInvalid.
+	if _, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{
+		Scope:  "tenant-1",
+		AppID:  "https://site-b.example",
+		Limit:  1,
+		Cursor: pageA1.NextCursor,
+	}); !errors.Is(err, polls.ErrInvalid) {
+		t.Fatalf("cross-app cursor: got %v, want ErrInvalid", err)
+	}
+	// Empty AppID preserves backwards-compatible tenant-wide listing.
+	allPage, err := s.ListQuestions(t.Context(), polls.ListQuestionsOptions{Scope: "tenant-1"})
+	check(t, err)
+	if len(allPage.Items) != 3 {
+		t.Fatalf("empty AppID list count = %d, want 3", len(allPage.Items))
+	}
+
+	// Cross-app GetQuestion, Vote, and CloseQuestionForApp return ErrNotFound.
+	if _, err := s.GetQuestion(t.Context(), "tenant-1", qB.ID, polls.ViewerRef{AppID: "https://site-a.example"}); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app GetQuestion: got %v, want ErrNotFound", err)
+	}
+	if _, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: qB.ID,
+		OptionIDs:  []string{qB.Options[0].ID},
+		UserID:     alice,
+	}); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app Vote: got %v, want ErrNotFound", err)
+	}
+	if _, err := s.CloseQuestionForApp(t.Context(), "tenant-1", "https://site-a.example", qB.ID); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app CloseQuestionForApp: got %v, want ErrNotFound", err)
+	}
+
+	// Alice votes on both site-a and site-b; tenant-wide EraseUserTx erases BOTH!
+	_, err = s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: qA1.ID,
+		OptionIDs:  []string{qA1.Options[0].ID},
+		UserID:     alice,
+	})
+	check(t, err)
+	_, err = s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-b.example",
+		QuestionID: qB.ID,
+		OptionIDs:  []string{qB.Options[0].ID},
+		UserID:     alice,
+	})
+	check(t, err)
+
+	check(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return s.EraseUserTx(t.Context(), tx, "tenant-1", alice)
+	}))
+	afterA, err := s.GetQuestion(t.Context(), "tenant-1", qA1.ID, polls.ViewerRef{AppID: "https://site-a.example", UserID: alice})
+	check(t, err)
+	afterB, err := s.GetQuestion(t.Context(), "tenant-1", qB.ID, polls.ViewerRef{AppID: "https://site-b.example", UserID: alice})
+	check(t, err)
+	if afterA.TotalVoters != 0 || afterB.TotalVoters != 0 {
+		t.Fatalf("EraseUserTx did not erase across apps: a=%d b=%d", afterA.TotalVoters, afterB.TotalVoters)
+	}
+}
+
+func TestPublishAndDeleteDraftQuestion(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, func() time.Time { return now })
+
+	// Create a draft saved 2 hours ago.
+	draft, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Draft poll to publish",
+		IsActive: polls.Bool(false),
+		LiveAt:   now.Add(-2 * time.Hour),
+		Options:  []polls.OptionInput{{Label: "Yes"}, {Label: "No"}},
+	})
+	check(t, err)
+	if draft.IsActive || draft.ClosesAt != nil {
+		t.Fatalf("expected draft state, got %+v", draft)
+	}
+
+	// Cross-app PublishQuestion fails with ErrNotFound.
+	if _, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-b.example", draft.ID); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app PublishQuestion: got %v, want ErrNotFound", err)
+	}
+
+	// PublishQuestion activates draft and advances past live_at to now.
+	published, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID)
+	check(t, err)
+	if !published.IsActive || !published.LiveAt.Equal(now) || !published.UpdatedAt.Equal(now) || len(published.Options) != 2 {
+		t.Fatalf("unexpected published question: %+v", published)
+	}
+
+	// Publishing an already-active poll fails with ErrNotDraft.
+	if _, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID); !errors.Is(err, polls.ErrNotDraft) {
+		t.Fatalf("re-publish active poll: got %v, want ErrNotDraft", err)
+	}
+	// Deleting an active poll fails with ErrNotDraft.
+	if err := s.DeleteDraftQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID); !errors.Is(err, polls.ErrNotDraft) {
+		t.Fatalf("delete active poll: got %v, want ErrNotDraft", err)
+	}
+
+	// Closing and attempting to publish fails with ErrNotDraft.
+	_, err = s.CloseQuestionForApp(t.Context(), "tenant-1", "https://site-a.example", draft.ID)
+	check(t, err)
+	if _, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID); !errors.Is(err, polls.ErrNotDraft) {
+		t.Fatalf("publish closed poll: got %v, want ErrNotDraft", err)
+	}
+
+	// Draft with future live_at keeps its scheduled live_at when published.
+	futureLive := now.Add(4 * time.Hour)
+	schedDraft, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Scheduled draft",
+		IsActive: polls.Bool(false),
+		LiveAt:   futureLive,
+		Options:  []polls.OptionInput{{Label: "1"}, {Label: "2"}},
+	})
+	check(t, err)
+	pubSched, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-a.example", schedDraft.ID)
+	check(t, err)
+	if !pubSched.IsActive || !pubSched.LiveAt.Equal(futureLive) {
+		t.Fatalf("scheduled draft publish altered live_at: got %+v want live_at=%v", pubSched, futureLive)
+	}
+
+	// Zero-vote draft can be soft-deleted via DeleteDraftQuestion.
+	delDraft, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Draft to delete",
+		IsActive: polls.Bool(false),
+		Options:  []polls.OptionInput{{Label: "A"}, {Label: "B"}},
+	})
+	check(t, err)
+	if err := s.DeleteDraftQuestion(t.Context(), "tenant-1", "https://site-b.example", delDraft.ID); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app delete draft: got %v, want ErrNotFound", err)
+	}
+	check(t, s.DeleteDraftQuestion(t.Context(), "tenant-1", "https://site-a.example", delDraft.ID))
+	if _, err := s.GetQuestion(t.Context(), "tenant-1", delDraft.ID, polls.ViewerRef{AppID: "https://site-a.example"}); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("deleted draft still visible: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestMigrationsChainLoad(t *testing.T) {
+	migs, err := chain.Load("crm")
+	check(t, err)
+	if len(migs) != 4 {
+		t.Fatalf("len(migs) = %d, want 4", len(migs))
+	}
+	last := migs[len(migs)-1]
+	if !strings.Contains(last.Content, "ADD COLUMN IF NOT EXISTS app_id") || !strings.Contains(last.Content, "poll_questions_scope_app_active_idx") {
+		t.Fatalf("unexpected 0004 migration SQL: %s", last.Content)
 	}
 }

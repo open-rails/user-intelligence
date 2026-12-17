@@ -39,10 +39,13 @@ type Store struct {
 	now       func() time.Time
 }
 
-// Compile-time checks that *Store satisfies polls.Store and polls.AdminStore.
+// Compile-time checks that *Store satisfies all polls store interfaces.
 var (
-	_ polls.Store      = (*Store)(nil)
-	_ polls.AdminStore = (*Store)(nil)
+	_ polls.Store             = (*Store)(nil)
+	_ polls.AdminStore        = (*Store)(nil)
+	_ polls.QuestionPublisher = (*Store)(nil)
+	_ polls.AppScopedCloser   = (*Store)(nil)
+	_ polls.DraftDeleter      = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -72,8 +75,8 @@ func New(pool *pgxpool.Pool, cfg Config) (*Store, error) {
 	}, nil
 }
 
-const questionColumns = `id::text,scope,question,language,max_choices,allow_vote_change,is_active,live_at,closes_at,subject_system,subject_type,subject_id,total_voters,created_at,updated_at`
-const aliasedQuestionColumns = `q.id::text,q.scope,q.question,q.language,q.max_choices,q.allow_vote_change,q.is_active,q.live_at,q.closes_at,q.subject_system,q.subject_type,q.subject_id,q.total_voters,q.created_at,q.updated_at`
+const questionColumns = `id::text,scope,app_id,question,language,max_choices,allow_vote_change,is_active,live_at,closes_at,subject_system,subject_type,subject_id,total_voters,created_at,updated_at`
+const aliasedQuestionColumns = `q.id::text,q.scope,q.app_id,q.question,q.language,q.max_choices,q.allow_vote_change,q.is_active,q.live_at,q.closes_at,q.subject_system,q.subject_type,q.subject_id,q.total_voters,q.created_at,q.updated_at`
 
 func (s *Store) optionsJSONSubquery(scopeExpr, qidExpr string) string {
 	return `COALESCE((
@@ -119,6 +122,7 @@ func scanHydratedQuestion(row pgx.Row, withChoices bool) (polls.Question, error)
 	dest := []any{
 		&q.ID,
 		&q.Scope,
+		&q.AppID,
 		&q.Question,
 		&q.Language,
 		&q.MaxChoices,
@@ -166,6 +170,7 @@ func scanQuestion(row pgx.Row) (polls.Question, error) {
 	err := row.Scan(
 		&q.ID,
 		&q.Scope,
+		&q.AppID,
 		&q.Question,
 		&q.Language,
 		&q.MaxChoices,
@@ -226,12 +231,12 @@ func (s *Store) CreateQuestion(ctx context.Context, in polls.CreateQuestionInput
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q, err := scanQuestion(tx.QueryRow(ctx,
 			`INSERT INTO `+s.questions+` (
-	scope,id,question,language,max_choices,allow_vote_change,is_active,
+	scope,app_id,id,question,language,max_choices,allow_vote_change,is_active,
 	live_at,closes_at,subject_system,subject_type,subject_id,created_at,updated_at
 ) VALUES (
-	$1,coalesce($2::uuid,uuidv7()),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13
+	$1,$2,coalesce($3::uuid,uuidv7()),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14
 ) RETURNING `+questionColumns,
-			in.Scope, idArg, in.Question, in.Language, in.MaxChoices, in.AllowVoteChange, *in.IsActive,
+			in.Scope, in.AppID, idArg, in.Question, in.Language, in.MaxChoices, in.AllowVoteChange, *in.IsActive,
 			liveAt, in.ClosesAt, subSys, subType, subID, now,
 		))
 		if err != nil {
@@ -282,7 +287,17 @@ RETURNING id::text,question_id::text,label,image_key,position`,
 // CloseQuestion marks a question inactive and closes it immediately, returning
 // the updated question with final counts in 1 round-trip.
 func (s *Store) CloseQuestion(ctx context.Context, scope, questionID string) (polls.Question, error) {
+	return s.CloseQuestionForApp(ctx, scope, "", questionID)
+}
+
+// CloseQuestionForApp marks a question inactive and closes it immediately,
+// enforcing app_id isolation when appID is non-empty.
+func (s *Store) CloseQuestionForApp(ctx context.Context, scope, appID, questionID string) (polls.Question, error) {
 	scope, err := polls.ValidateScope(scope)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	appID, err = polls.ValidateAppID(appID)
 	if err != nil {
 		return polls.Question{}, err
 	}
@@ -291,6 +306,13 @@ func (s *Store) CloseQuestion(ctx context.Context, scope, questionID string) (po
 		return polls.Question{}, err
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
+
+	args := []any{scope, qid, now}
+	where := `scope = $1 AND id = $2 AND deleted_at IS NULL`
+	if appID != "" {
+		args = append(args, appID)
+		where += ` AND app_id = $4`
+	}
 
 	closed, err := scanHydratedQuestion(s.pool.QueryRow(ctx,
 		`WITH upd AS (
@@ -302,12 +324,12 @@ func (s *Store) CloseQuestion(ctx context.Context, scope, questionID string) (po
 	        ELSE closes_at
 	    END,
 	    updated_at = $3
-	WHERE scope = $1 AND id = $2 AND deleted_at IS NULL
+	WHERE `+where+`
 	RETURNING `+questionColumns+`
 )
 SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id::uuid")+`
 FROM upd q`,
-		scope, qid, now,
+		args...,
 	), false)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return polls.Question{}, polls.ErrNotFound
@@ -316,6 +338,121 @@ FROM upd q`,
 		return polls.Question{}, fmt.Errorf("polls: close question: %w", err)
 	}
 	return closed, nil
+}
+
+// PublishQuestion transitions an unpublished draft (is_active=false AND
+// closes_at IS NULL AND deleted_at IS NULL) to active (is_active=true),
+// advancing live_at to now when live_at is in the past or at now while
+// preserving future scheduled live_at values. Enforces app_id when non-empty.
+// Returns polls.ErrNotFound if the question does not exist in scope/app, or
+// polls.ErrNotDraft if it is already active or closed.
+func (s *Store) PublishQuestion(ctx context.Context, scope, appID, questionID string) (polls.Question, error) {
+	scope, err := polls.ValidateScope(scope)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	appID, err = polls.ValidateAppID(appID)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	qid, err := polls.ValidateUUID("question_id", questionID)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	args := []any{scope, qid, now}
+	where := `scope = $1 AND id = $2 AND deleted_at IS NULL AND is_active = false AND closes_at IS NULL`
+	if appID != "" {
+		args = append(args, appID)
+		where += ` AND app_id = $4`
+	}
+
+	published, err := scanHydratedQuestion(s.pool.QueryRow(ctx,
+		`WITH upd AS (
+	UPDATE `+s.questions+`
+	SET is_active = true,
+	    live_at = CASE WHEN live_at <= $3 THEN $3 ELSE live_at END,
+	    updated_at = $3
+	WHERE `+where+`
+	RETURNING `+questionColumns+`
+)
+SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id::uuid")+`
+FROM upd q`,
+		args...,
+	), false)
+	if errors.Is(err, pgx.ErrNoRows) {
+		exists, checkErr := s.questionExists(ctx, scope, appID, qid)
+		if checkErr != nil {
+			return polls.Question{}, fmt.Errorf("polls: check publish target: %w", checkErr)
+		}
+		if exists {
+			return polls.Question{}, polls.ErrNotDraft
+		}
+		return polls.Question{}, polls.ErrNotFound
+	}
+	if err != nil {
+		return polls.Question{}, fmt.Errorf("polls: publish question: %w", err)
+	}
+	return published, nil
+}
+
+// DeleteDraftQuestion soft-deletes an unpublished zero-vote draft question
+// (is_active=false AND closes_at IS NULL AND total_voters = 0). Enforces
+// app_id when non-empty. Returns polls.ErrNotFound if missing or
+// polls.ErrNotDraft if active, closed, or already carrying votes.
+func (s *Store) DeleteDraftQuestion(ctx context.Context, scope, appID, questionID string) error {
+	scope, err := polls.ValidateScope(scope)
+	if err != nil {
+		return err
+	}
+	appID, err = polls.ValidateAppID(appID)
+	if err != nil {
+		return err
+	}
+	qid, err := polls.ValidateUUID("question_id", questionID)
+	if err != nil {
+		return err
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	args := []any{scope, qid, now}
+	where := `scope = $1 AND id = $2 AND deleted_at IS NULL AND is_active = false AND closes_at IS NULL AND total_voters = 0`
+	if appID != "" {
+		args = append(args, appID)
+		where += ` AND app_id = $4`
+	}
+
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE `+s.questions+` SET deleted_at = $3, updated_at = $3 WHERE `+where,
+		args...,
+	)
+	if err != nil {
+		return fmt.Errorf("polls: delete draft question: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	exists, checkErr := s.questionExists(ctx, scope, appID, qid)
+	if checkErr != nil {
+		return fmt.Errorf("polls: check delete draft target: %w", checkErr)
+	}
+	if exists {
+		return polls.ErrNotDraft
+	}
+	return polls.ErrNotFound
+}
+
+func (s *Store) questionExists(ctx context.Context, scope, appID, qid string) (bool, error) {
+	args := []any{scope, qid}
+	where := `scope = $1 AND id = $2 AND deleted_at IS NULL`
+	if appID != "" {
+		args = append(args, appID)
+		where += ` AND app_id = $3`
+	}
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM `+s.questions+` WHERE `+where+`)`, args...).Scan(&exists)
+	return exists, err
 }
 
 // GetQuestion returns one non-deleted question in scope with option counts,
@@ -333,33 +470,45 @@ func (s *Store) GetQuestion(ctx context.Context, scope, questionID string, viewe
 	if err != nil {
 		return polls.Question{}, err
 	}
+	appID, err := polls.ValidateAppID(viewer.AppID)
+	if err != nil {
+		return polls.Question{}, err
+	}
 
 	args := []any{scope, qid}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
 	choicesExpr := `'{}'::text[]`
 	if uid != "" {
-		args = append(args, uid)
+		uidArg := arg(uid)
 		choicesExpr = `COALESCE(ARRAY(
 	SELECT v.option_id::text
 	FROM ` + s.votes + ` v
 	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
-	WHERE v.scope = q.scope AND v.question_id = q.id AND v.user_id = $3
+	WHERE v.scope = q.scope AND v.question_id = q.id AND v.user_id = ` + uidArg + `
 	ORDER BY o.position ASC, o.id ASC
 ), '{}'::text[])`
 	} else if len(vhash) > 0 {
-		args = append(args, vhash)
+		vhashArg := arg(vhash)
 		choicesExpr = `COALESCE(ARRAY(
 	SELECT v.option_id::text
 	FROM ` + s.votes + ` v
 	JOIN ` + s.options + ` o ON o.scope = v.scope AND o.id = v.option_id
-	WHERE v.scope = q.scope AND v.question_id = q.id AND v.visitor_hash = $3
+	WHERE v.scope = q.scope AND v.question_id = q.id AND v.visitor_hash = ` + vhashArg + `
 	ORDER BY o.position ASC, o.id ASC
 ), '{}'::text[])`
+	}
+	where := `q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`
+	if appID != "" {
+		where += ` AND q.app_id=` + arg(appID)
 	}
 
 	q, err := scanHydratedQuestion(s.readPool.QueryRow(ctx,
 		`SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id")+`, `+choicesExpr+`
 FROM `+s.questions+` q
-WHERE q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`,
+WHERE `+where,
 		args...,
 	), true)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -377,6 +526,10 @@ WHERE q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`,
 func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptions) (polls.QuestionPage, error) {
 	page := polls.QuestionPage{Items: []polls.Question{}}
 	scope, err := polls.ValidateScope(opts.Scope)
+	if err != nil {
+		return page, err
+	}
+	appID, err := polls.ValidateAppID(opts.AppID)
 	if err != nil {
 		return page, err
 	}
@@ -404,7 +557,7 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 	if err != nil {
 		return page, err
 	}
-	fp := polls.QuestionFilterFingerprintForOptions(lang, subj, opts.IncludeClosed, opts.IncludeInactive, monthCanonical)
+	fp := polls.QuestionFilterFingerprintWithApp(appID, lang, subj, opts.IncludeClosed, opts.IncludeInactive, monthCanonical)
 	var cur *polls.QuestionCursor
 	if rawCur := opts.Cursor; rawCur != "" {
 		c, cerr := polls.DecodeQuestionCursor(rawCur, scope, fp)
@@ -421,6 +574,9 @@ func (s *Store) ListQuestions(ctx context.Context, opts polls.ListQuestionsOptio
 		return "$" + strconv.Itoa(len(args))
 	}
 	where := `scope=$1 AND deleted_at IS NULL`
+	if appID != "" {
+		where += ` AND app_id=` + arg(appID)
+	}
 	if !opts.IncludeInactive {
 		where += ` AND live_at<=` + arg(now)
 		if opts.IncludeClosed {
@@ -520,12 +676,18 @@ func (s *Store) Vote(ctx context.Context, in polls.VoteInput) (polls.Question, e
 
 	var updated polls.Question
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		loadArgs := []any{v.Scope, v.QuestionID}
+		loadWhere := `q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`
+		if v.AppID != "" {
+			loadArgs = append(loadArgs, v.AppID)
+			loadWhere += ` AND q.app_id=$3`
+		}
 		q, err := scanHydratedQuestion(tx.QueryRow(ctx,
 			`SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id")+`
 FROM `+s.questions+` q
-WHERE q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL
+WHERE `+loadWhere+`
 FOR NO KEY UPDATE OF q`,
-			v.Scope, v.QuestionID,
+			loadArgs...,
 		), false)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return polls.ErrNotFound

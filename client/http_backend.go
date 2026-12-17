@@ -510,6 +510,37 @@ func (b *httpBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.Dele
 	return b.do(ctx, http.MethodPost, path, true, nil, nil, nil)
 }
 
+func (b *httpBackend) ListCatalogIDs(ctx context.Context, query catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	q := url.Values{}
+	if sys := strings.TrimSpace(query.System); sys != "" {
+		q.Set("system", sys)
+	}
+	if itemType := strings.TrimSpace(query.ItemType); itemType != "" {
+		q.Set("item_type", itemType)
+	}
+	if afterID := strings.TrimSpace(query.AfterID); afterID != "" {
+		q.Set("after_id", afterID)
+	}
+	if query.Limit != 0 {
+		q.Set("limit", strconv.Itoa(query.Limit))
+	}
+	if query.IncludeUnpublished {
+		q.Set("include_unpublished", "true")
+	}
+	path := "/v1/catalog/items/ids"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out catalog.ListCatalogIDsResult
+	if err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out); err != nil {
+		return catalog.ListCatalogIDsResult{IDs: []string{}}, err
+	}
+	if out.IDs == nil {
+		out.IDs = []string{}
+	}
+	return out, nil
+}
+
 func (b *httpBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {
 	var out recommend.RankingsResult
 	err := b.do(ctx, http.MethodPost, "/v1/rankings", true, nil, query, &out)

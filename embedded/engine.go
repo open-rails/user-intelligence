@@ -213,22 +213,22 @@ type Deps struct {
 
 // Stores configures NewWithStores for in-memory tests or custom persistence.
 type Stores struct {
-	Profiles      ProfileStore
-	Behavior      BehaviorStore
-	Catalog       catalog.Store
-	Feedback      FeedbackStore
-	JourneyFunnel JourneyFunnelStore
-	Polls         polls.Store
-	PollsAdmin    polls.AdminStore
-	Recommend     recommend.Engine
-	Inbox          *inbox.Inbox
-	Outbox         *outbox.Outbox
-	Deliverability DeliverabilityStore
-	Outreach         OutreachDispatcher
-	ProfileMerger    ProfileMerger
-	Eraser           UserEraser
-	EventSchema      *behavior.Schema
-	EventRegistry    *behavior.SchemaRegistry
+	Profiles             ProfileStore
+	Behavior             BehaviorStore
+	Catalog              catalog.Store
+	Feedback             FeedbackStore
+	JourneyFunnel        JourneyFunnelStore
+	Polls                polls.Store
+	PollsAdmin           polls.AdminStore
+	Recommend            recommend.Engine
+	Inbox                *inbox.Inbox
+	Outbox               *outbox.Outbox
+	Deliverability       DeliverabilityStore
+	Outreach             OutreachDispatcher
+	ProfileMerger        ProfileMerger
+	Eraser               UserEraser
+	EventSchema          *behavior.Schema
+	EventRegistry        *behavior.SchemaRegistry
 	ActivityWriter       activity.Writer
 	ActivityEraser       activity.Eraser
 	ActivityEvents       activity.EventQueryStore
@@ -290,24 +290,24 @@ type Engine struct {
 	log      *slog.Logger
 	now      func() time.Time
 
-	profiles   ProfileStore
-	behavior   BehaviorStore
-	catalog    catalog.Store
-	feedback   FeedbackStore
-	journeyFun JourneyFunnelStore
-	polls      polls.Store
-	pollsAdmin polls.AdminStore
-	recommend  recommend.Engine
+	profiles          ProfileStore
+	behavior          BehaviorStore
+	catalog           catalog.Store
+	feedback          FeedbackStore
+	journeyFun        JourneyFunnelStore
+	polls             polls.Store
+	pollsAdmin        polls.AdminStore
+	recommend         recommend.Engine
 	discoveryCacheCfg recommend.CacheConfig
 	discoveryCache    *recommend.CachedEngine
-	inbox          *inbox.Inbox
-	outbox         *outbox.Outbox
-	deliverability DeliverabilityStore
-	outreach       OutreachDispatcher
-	merger         ProfileMerger
-	eraser         UserEraser
-	eventSchema    *behavior.Schema
-	eventRegistry  *behavior.SchemaRegistry
+	inbox             *inbox.Inbox
+	outbox            *outbox.Outbox
+	deliverability    DeliverabilityStore
+	outreach          OutreachDispatcher
+	merger            ProfileMerger
+	eraser            UserEraser
+	eventSchema       *behavior.Schema
+	eventRegistry     *behavior.SchemaRegistry
 	activityWriter    activity.Writer
 	activityEraser    activity.Eraser
 	activityEvents    activity.EventQueryStore
@@ -719,24 +719,24 @@ func newPostgresEngine(cfg Config, deps Deps, overrides Stores) (*Engine, error)
 // automatically.
 func NewWithStores(stores Stores, opts ...Option) (*Engine, error) {
 	e := &Engine{
-		log:        slog.Default(),
-		now:        time.Now,
-		profiles:   stores.Profiles,
-		behavior:   stores.Behavior,
-		catalog:    stores.Catalog,
-		feedback:   stores.Feedback,
-		journeyFun: stores.JourneyFunnel,
-		polls:      stores.Polls,
-		pollsAdmin: stores.PollsAdmin,
-		recommend:  stores.Recommend,
-		inbox:          stores.Inbox,
-		outbox:         stores.Outbox,
-		deliverability: stores.Deliverability,
-		outreach:       stores.Outreach,
-		merger:         stores.ProfileMerger,
-		eraser:         stores.Eraser,
-		eventSchema:    stores.EventSchema,
-		eventRegistry:  stores.EventRegistry,
+		log:               slog.Default(),
+		now:               time.Now,
+		profiles:          stores.Profiles,
+		behavior:          stores.Behavior,
+		catalog:           stores.Catalog,
+		feedback:          stores.Feedback,
+		journeyFun:        stores.JourneyFunnel,
+		polls:             stores.Polls,
+		pollsAdmin:        stores.PollsAdmin,
+		recommend:         stores.Recommend,
+		inbox:             stores.Inbox,
+		outbox:            stores.Outbox,
+		deliverability:    stores.Deliverability,
+		outreach:          stores.Outreach,
+		merger:            stores.ProfileMerger,
+		eraser:            stores.Eraser,
+		eventSchema:       stores.EventSchema,
+		eventRegistry:     stores.EventRegistry,
 		activityWriter:    stores.ActivityWriter,
 		activityEraser:    stores.ActivityEraser,
 		activityEvents:    stores.ActivityEvents,
@@ -883,6 +883,27 @@ func (e *Engine) ActivityEraser() activity.Eraser               { return e.activ
 func (e *Engine) ActivityEvents() activity.EventQueryStore      { return e.activityEvents }
 func (e *Engine) ReadingState() *activity.ReadingStateExtractor { return e.readingState }
 func (e *Engine) ReadingStateStore() activity.ReadingStateStore { return e.readingStateStore }
+
+// ListCatalogIDs returns a keyset-paginated page of catalog item IDs ordered
+// deterministically by id ASC for stale-item reconciliation.
+func (e *Engine) ListCatalogIDs(ctx context.Context, q catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	empty := catalog.ListCatalogIDsResult{IDs: []string{}}
+	if e.catalog == nil {
+		return empty, fmt.Errorf("%w: catalog", ErrNotConfigured)
+	}
+	lister, ok := e.catalog.(catalog.IDListStore)
+	if !ok || lister == nil {
+		return empty, fmt.Errorf("%w: catalog_ids", ErrNotConfigured)
+	}
+	res, err := lister.ListCatalogIDs(ctx, q)
+	if err != nil {
+		return empty, err
+	}
+	if res.IDs == nil {
+		res.IDs = []string{}
+	}
+	return res, nil
+}
 
 // Ready pings the underlying PostgreSQL pool (when configured) with a 3s bound.
 func (e *Engine) Ready(ctx context.Context) error {

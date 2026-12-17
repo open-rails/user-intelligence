@@ -58,8 +58,14 @@ export interface PollsAdminLabels {
   upToChoices: (maxChoices: number) => string
   voteChangesAllowed: string
   statsSummary: (voters: number, votes: number) => string
+  publishPoll: string
+  publishingPoll: string
+  publishFailed: string
   closePoll: string
   closingPoll: string
+  confirmClosePoll: string
+  cancelClosePoll: string
+  closeConfirmPrompt: string
   closeFailed: string
   pageSummary: (page: number, shown: number) => string
   perPage: string
@@ -118,8 +124,14 @@ const DEFAULT_LABELS: PollsAdminLabels = {
   upToChoices: (max) => `Up to ${max} choices`,
   voteChangesAllowed: "Vote changes",
   statsSummary: (voters, votes) => `${voters.toLocaleString()} voters · ${votes.toLocaleString()} votes`,
+  publishPoll: "Publish",
+  publishingPoll: "Publishing…",
+  publishFailed: "Failed to publish poll.",
   closePoll: "Close poll",
   closingPoll: "Closing…",
+  confirmClosePoll: "Confirm close",
+  cancelClosePoll: "Cancel",
+  closeConfirmPrompt: "Close this poll permanently?",
   closeFailed: "Failed to close poll.",
   pageSummary: (page, shown) => `Page ${page} · ${shown} shown`,
   perPage: "Per page",
@@ -149,6 +161,8 @@ export interface PollsAdminProps {
   pageSizeOptions?: readonly number[]
   /** Called after a poll is created. */
   onCreated?: (question: PollQuestion) => void
+  /** Called after a draft poll is published. */
+  onPublished?: (question: PollQuestion) => void
   /** Called after a poll is closed. */
   onClosed?: (question: PollQuestion) => void
   /** Called whenever a load or mutation fails. */
@@ -190,6 +204,7 @@ export function PollsAdmin({
   initialPageSize = 25,
   pageSizeOptions = DEFAULT_PAGE_SIZES,
   onCreated,
+  onPublished,
   onClosed,
   onError,
   appearance,
@@ -223,13 +238,17 @@ export function PollsAdmin({
   const [page, setPage] = useState<PollQuestionPage | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<InboxError | null>(null)
+  const [publishingId, setPublishingId] = useState<string | null>(null)
   const [closingId, setClosingId] = useState<string | null>(null)
+  const [confirmCloseId, setConfirmCloseId] = useState<string | null>(null)
 
   const createTask = useTask()
+  const publishTask = useTask()
   const closeTask = useTask()
 
   const onErrorRef = useRef(onError)
   const onCreatedRef = useRef(onCreated)
+  const onPublishedRef = useRef(onPublished)
   const onClosedRef = useRef(onClosed)
   useEffect(() => {
     onErrorRef.current = onError
@@ -237,6 +256,9 @@ export function PollsAdmin({
   useEffect(() => {
     onCreatedRef.current = onCreated
   }, [onCreated])
+  useEffect(() => {
+    onPublishedRef.current = onPublished
+  }, [onPublished])
   useEffect(() => {
     onClosedRef.current = onClosed
   }, [onClosed])
@@ -291,6 +313,10 @@ export function PollsAdmin({
   }, [createTask.error])
 
   useEffect(() => {
+    if (publishTask.error) onErrorRef.current?.(publishTask.error)
+  }, [publishTask.error])
+
+  useEffect(() => {
     if (closeTask.error) onErrorRef.current?.(closeTask.error)
   }, [closeTask.error])
 
@@ -323,7 +349,7 @@ export function PollsAdmin({
     }
 
     let closesAtIso: string | undefined
-    if (closesAt.trim() !== "") {
+    if (!saveAsDraft && closesAt.trim() !== "") {
       const parsed = new Date(closesAt)
       if (Number.isNaN(parsed.getTime())) {
         setValidationError(labels.errInvalidClosesAt)
@@ -359,8 +385,27 @@ export function PollsAdmin({
     })
   }
 
+  const handlePublish = (questionId: string) => {
+    if (publishTask.busy || closeTask.busy) return
+    closeTask.reset()
+    setConfirmCloseId(null)
+    setPublishingId(questionId)
+    void publishTask
+      .run(async () => {
+        const published = await client.publishQuestion(questionId)
+        triggerReload()
+        onPublishedRef.current?.(published)
+        return published
+      })
+      .finally(() => {
+        setPublishingId((cur) => (cur === questionId ? null : cur))
+      })
+  }
+
   const handleClose = (questionId: string) => {
-    if (closeTask.busy) return
+    if (closeTask.busy || publishTask.busy) return
+    publishTask.reset()
+    setConfirmCloseId(null)
     setClosingId(questionId)
     void closeTask
       .run(async () => {
@@ -375,7 +420,9 @@ export function PollsAdmin({
   }
 
   const formErrorText = validationError ?? createTask.error?.message ?? null
+  const publishErrorText = publishTask.error ? publishTask.error.message || labels.publishFailed : null
   const closeErrorText = closeTask.error ? closeTask.error.message || labels.closeFailed : null
+  const actionBusy = closeTask.busy || publishTask.busy
   const previewOptions = options.map((o) => o.trim()).filter((o) => o.length > 0)
   const previewMaxChoices = Math.max(1, Number.parseInt(maxChoices, 10) || 1)
   const root = rootProps(appearance, ["uii-admin", "uii-polls-admin", className].filter(Boolean).join(" "))
@@ -495,9 +542,9 @@ export function PollsAdmin({
                 id={`${idPrefix}-closes-at`}
                 type="datetime-local"
                 className="uii-input"
-                value={closesAt}
+                value={saveAsDraft ? "" : closesAt}
                 onChange={(e) => setClosesAt(e.target.value)}
-                disabled={createTask.busy}
+                disabled={createTask.busy || saveAsDraft}
               />
             </div>
           </div>
@@ -655,6 +702,12 @@ export function PollsAdmin({
           </div>
         </div>
 
+        {publishErrorText && (
+          <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-publish-error">
+            {publishErrorText}
+          </p>
+        )}
+
         {closeErrorText && (
           <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-close-error">
             {closeErrorText}
@@ -686,8 +739,11 @@ export function PollsAdmin({
               <div className="uii-admin-items">
                 {polls.map((poll) => {
                   const status = getPollStatus(poll)
+                  const isDraft = status === "draft"
                   const isClosed = status === "closed"
+                  const isPublishingThis = publishingId === poll.id && publishTask.busy
                   const isClosingThis = closingId === poll.id && closeTask.busy
+                  const isConfirmingClose = confirmCloseId === poll.id
                   const sortedOptions = [...poll.options].sort((a, b) => a.position - b.position)
                   return (
                     <article
@@ -716,16 +772,50 @@ export function PollsAdmin({
                             {labels.statsSummary(poll.total_voters, poll.total_votes)}
                           </p>
                         </div>
-                        {!isClosed && (
+                        {isDraft ? (
                           <button
                             type="button"
-                            className="uii-button uii-outline"
-                            disabled={closeTask.busy}
-                            onClick={() => handleClose(poll.id)}
+                            className="uii-button uii-primary"
+                            disabled={actionBusy}
+                            onClick={() => handlePublish(poll.id)}
                           >
-                            {isClosingThis ? labels.closingPoll : labels.closePoll}
+                            {isPublishingThis ? labels.publishingPoll : labels.publishPoll}
                           </button>
-                        )}
+                        ) : !isClosed ? (
+                          isConfirmingClose ? (
+                            <div className="uii-actions" data-uii="polls-admin-close-confirm">
+                              <span className="uii-analytics-sub">{labels.closeConfirmPrompt}</span>
+                              <button
+                                type="button"
+                                className="uii-button uii-destructive"
+                                disabled={actionBusy}
+                                onClick={() => handleClose(poll.id)}
+                              >
+                                {isClosingThis ? labels.closingPoll : labels.confirmClosePoll}
+                              </button>
+                              <button
+                                type="button"
+                                className="uii-button uii-outline"
+                                disabled={actionBusy}
+                                onClick={() => setConfirmCloseId(null)}
+                              >
+                                {labels.cancelClosePoll}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="uii-button uii-outline"
+                              disabled={actionBusy}
+                              onClick={() => {
+                                closeTask.reset()
+                                setConfirmCloseId(poll.id)
+                              }}
+                            >
+                              {isClosingThis ? labels.closingPoll : labels.closePoll}
+                            </button>
+                          )
+                        ) : null}
                       </div>
 
                       <ul className="uii-poll-results">

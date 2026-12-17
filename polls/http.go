@@ -1,6 +1,7 @@
 package polls
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -12,10 +13,14 @@ import (
 )
 
 // Viewer is who a polls HTTP request belongs to, as determined by the host.
-// UserID is optional for anonymous visitors who identify with anonymous_id.
+// UserID is optional for anonymous visitors. AppID optionally isolates polls
+// to one site/application within Scope. AnonymousID optionally supplies a
+// server-derived anonymous voter token (ignoring client-supplied anonymous_id).
 type Viewer struct {
-	Scope  string
-	UserID string
+	Scope       string
+	AppID       string
+	UserID      string
+	AnonymousID string
 }
 
 // Identify resolves the tenant scope and optional signed-in user ID for a
@@ -48,6 +53,8 @@ const (
 	CodeTooManyChoices  = "too_many_choices"
 	CodePollClosed      = "poll_closed"
 	CodeAlreadyVoted    = "already_voted"
+	CodeNotDraft        = "not_draft"
+	CodeNotImplemented  = "not_implemented"
 	CodeTooLarge        = "payload_too_large"
 	CodeUnsupported     = "unsupported_media_type"
 	CodeInternal        = "internal_error"
@@ -74,6 +81,79 @@ func WithNow(now func() time.Time) HandlerOption {
 	}
 }
 
+// WithAnonymousCookieSecret enables HMAC-SHA256 signed HttpOnly anonymous voter
+// cookies (default name "or_poll_vid", 1-year Max-Age, SameSite=Lax, Path=/).
+// When non-empty, secret must be at least MinAnonymousCookieSecretBytes (16)
+// bytes. Leaving secret empty is a no-op.
+//
+// Enabling signed cookies automatically ignores raw client-supplied
+// anonymous_id values unless WithTrustClientAnonymousID(true) is also set.
+func WithAnonymousCookieSecret(secret []byte) HandlerOption {
+	if len(secret) > 0 && len(secret) < MinAnonymousCookieSecretBytes {
+		panic("polls: WithAnonymousCookieSecret requires at least 16 bytes")
+	}
+	cp := bytes.Clone(secret)
+	return func(h *httpHandler) {
+		if len(cp) > 0 {
+			h.anonCookieSecret = cp
+		}
+	}
+}
+
+// WithAnonymousCookieName overrides the cookie name used for signed anonymous
+// voter tokens (default DefaultAnonymousCookieName, "or_poll_vid").
+func WithAnonymousCookieName(name string) HandlerOption {
+	name = strings.TrimSpace(name)
+	return func(h *httpHandler) {
+		if validCookieName(name) {
+			h.anonCookieName = name
+		}
+	}
+}
+
+// WithAnonymousCookieSecure forces the Secure attribute on issued anonymous
+// voter cookies. When omitted, Secure is set automatically on HTTPS requests
+// (r.TLS != nil or X-Forwarded-Proto: https).
+func WithAnonymousCookieSecure(secure bool) HandlerOption {
+	return func(h *httpHandler) {
+		h.anonCookieSecure = Bool(secure)
+	}
+}
+
+// WithTrustClientAnonymousID controls whether raw client-supplied anonymous_id
+// values (JSON body, X-Anonymous-Id header, or query param) are accepted for
+// anonymous guests. By default, client-supplied anonymous IDs are ignored
+// whenever WithAnonymousCookieSecret, WithVoteClientIP, or
+// WithAnonymousIPFallback(true) is configured, and accepted otherwise for
+// backwards compatibility.
+func WithTrustClientAnonymousID(trust bool) HandlerOption {
+	return func(h *httpHandler) {
+		h.trustClientAnon = Bool(trust)
+	}
+}
+
+// WithAnonymousIPFallback enables or disables deterministic HMAC/SHA-256 IP
+// fallback identity for cookieless anonymous votes (blocking stateless scripts
+// that drop cookies from stuffing votes from one IP). Raw IPs are never stored.
+// Enabled automatically when WithVoteClientIP is configured.
+func WithAnonymousIPFallback(enabled bool) HandlerOption {
+	return func(h *httpHandler) {
+		h.anonIPFallback = Bool(enabled)
+	}
+}
+
+// WithVoteClientIP configures the trusted client IP extractor used for
+// cookieless anonymous vote fallback. Setting this option automatically enables
+// anonymous IP fallback and disables trusting raw client-supplied anonymous_id
+// values unless overridden explicitly.
+func WithVoteClientIP(fn func(*http.Request) string) HandlerOption {
+	return func(h *httpHandler) {
+		if fn != nil {
+			h.voteClientIP = fn
+		}
+	}
+}
+
 // Handler serves the customer poll routes relative to where the host mounts it
 // (http.StripPrefix):
 //
@@ -87,7 +167,13 @@ func Handler(store Store, identify Identify, opts ...HandlerOption) http.Handler
 	if identify == nil {
 		panic("polls: Handler needs an Identify function")
 	}
-	h := &httpHandler{store: store, identify: identify, log: slog.Default(), now: time.Now}
+	h := &httpHandler{
+		store:          store,
+		identify:       identify,
+		log:            slog.Default(),
+		now:            time.Now,
+		anonCookieName: DefaultAnonymousCookieName,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(h)
@@ -104,10 +190,16 @@ func Handler(store Store, identify Identify, opts ...HandlerOption) http.Handler
 }
 
 type httpHandler struct {
-	store    Store
-	identify Identify
-	log      *slog.Logger
-	now      func() time.Time
+	store            Store
+	identify         Identify
+	log              *slog.Logger
+	now              func() time.Time
+	anonCookieSecret []byte
+	anonCookieName   string
+	anonCookieSecure *bool
+	trustClientAnon  *bool
+	anonIPFallback   *bool
+	voteClientIP     func(*http.Request) string
 }
 
 type voteRequest struct {
@@ -125,6 +217,12 @@ func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Vie
 		h.internal(w, r, "identify", errors.New("viewer has no scope"))
 		return v, false
 	}
+	if appID, err := ValidateAppID(v.AppID); err != nil {
+		h.internal(w, r, "identify", err)
+		return v, false
+	} else {
+		v.AppID = appID
+	}
 	if v.UserID != "" {
 		id, err := ValidateUserID(v.UserID)
 		if err != nil {
@@ -133,7 +231,39 @@ func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Vie
 		}
 		v.UserID = id
 	}
+	if strings.TrimSpace(v.AnonymousID) != "" {
+		tok, err := ValidateVisitorToken(v.AnonymousID)
+		if err != nil {
+			h.internal(w, r, "identify", err)
+			return v, false
+		}
+		v.AnonymousID = tok
+	}
 	return v, true
+}
+
+func (h *httpHandler) anonIPFallbackEnabled() bool {
+	if h.anonIPFallback != nil {
+		return *h.anonIPFallback
+	}
+	return h.voteClientIP != nil
+}
+
+func (h *httpHandler) trustClientAnonEnabled() bool {
+	if h.trustClientAnon != nil {
+		return *h.trustClientAnon
+	}
+	return len(h.anonCookieSecret) == 0 && !h.anonIPFallbackEnabled()
+}
+
+func (h *httpHandler) deriveRequestIPVisitorID(r *http.Request, scope, appID string) string {
+	var rawIP string
+	if h.voteClientIP != nil {
+		rawIP = h.voteClientIP(r)
+	} else {
+		rawIP = remoteAddrIP(r.RemoteAddr)
+	}
+	return deriveIPVisitorID(h.anonCookieSecret, scope, appID, rawIP)
 }
 
 func anonymousIDFromRequest(r *http.Request) string {
@@ -143,14 +273,81 @@ func anonymousIDFromRequest(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("anonymous_id"))
 }
 
-func viewerRefFromRequest(v Viewer, anonymousParam string) ViewerRef {
+func (h *httpHandler) viewerRefForRead(w http.ResponseWriter, r *http.Request, v Viewer) ViewerRef {
+	ref := ViewerRef{AppID: v.AppID}
 	if v.UserID != "" {
-		return ViewerRef{UserID: v.UserID}
+		ref.UserID = v.UserID
+		return ref
 	}
-	if tok := strings.TrimSpace(anonymousParam); tok != "" {
-		return ViewerRef{AnonymousID: tok}
+	if v.AnonymousID != "" {
+		ref.AnonymousID = v.AnonymousID
+		return ref
 	}
-	return ViewerRef{}
+	if len(h.anonCookieSecret) > 0 {
+		if vid, ok := readAnonymousCookie(r, h.anonCookieName, v.Scope, v.AppID, h.anonCookieSecret); ok {
+			ref.AnonymousID = vid
+			return ref
+		}
+		if vid, err := mintRandomVisitorID(); err == nil {
+			writeAnonymousCookie(w, r, h.anonCookieName, v.Scope, v.AppID, vid, h.anonCookieSecret, h.anonCookieSecure)
+		}
+		if h.trustClientAnonEnabled() {
+			ref.AnonymousID = anonymousIDFromRequest(r)
+		}
+		return ref
+	}
+	if h.anonIPFallbackEnabled() && !h.trustClientAnonEnabled() {
+		if ipVid := h.deriveRequestIPVisitorID(r, v.Scope, v.AppID); ipVid != "" {
+			ref.AnonymousID = ipVid
+		}
+		return ref
+	}
+	if h.trustClientAnonEnabled() {
+		ref.AnonymousID = anonymousIDFromRequest(r)
+	}
+	return ref
+}
+
+func (h *httpHandler) resolveAnonymousForVote(w http.ResponseWriter, r *http.Request, v Viewer, bodyAnonID string) (string, bool) {
+	if v.AnonymousID != "" {
+		return v.AnonymousID, true
+	}
+	if len(h.anonCookieSecret) > 0 {
+		if vid, ok := readAnonymousCookie(r, h.anonCookieName, v.Scope, v.AppID, h.anonCookieSecret); ok {
+			return vid, true
+		}
+		if h.anonIPFallbackEnabled() {
+			if ipVid := h.deriveRequestIPVisitorID(r, v.Scope, v.AppID); ipVid != "" {
+				writeAnonymousCookie(w, r, h.anonCookieName, v.Scope, v.AppID, ipVid, h.anonCookieSecret, h.anonCookieSecure)
+				return ipVid, true
+			}
+		}
+		vid, err := mintRandomVisitorID()
+		if err != nil {
+			h.internal(w, r, "mint_anonymous_cookie", err)
+			return "", false
+		}
+		writeAnonymousCookie(w, r, h.anonCookieName, v.Scope, v.AppID, vid, h.anonCookieSecret, h.anonCookieSecure)
+		return vid, true
+	}
+	if h.anonIPFallbackEnabled() {
+		if ipVid := h.deriveRequestIPVisitorID(r, v.Scope, v.AppID); ipVid != "" {
+			return ipVid, true
+		}
+	}
+	if h.trustClientAnonEnabled() {
+		anonID := strings.TrimSpace(bodyAnonID)
+		if anonID == "" {
+			anonID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
+		}
+		if anonID == "" {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or anonymous_id")
+			return "", false
+		}
+		return anonID, true
+	}
+	replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or verified anonymous session")
+	return "", false
 }
 
 func (h *httpHandler) listQuestions(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +400,7 @@ func (h *httpHandler) serveListQuestions(w http.ResponseWriter, r *http.Request,
 
 	opts := ListQuestionsOptions{
 		Scope:           v.Scope,
+		AppID:           v.AppID,
 		Language:        q.Get("language"),
 		Subject:         subj,
 		IncludeClosed:   includeClosed,
@@ -212,7 +410,7 @@ func (h *httpHandler) serveListQuestions(w http.ResponseWriter, r *http.Request,
 		Cursor:          strings.TrimSpace(q.Get("cursor")),
 	}
 	if !admin {
-		opts.Viewer = viewerRefFromRequest(v, anonymousIDFromRequest(r))
+		opts.Viewer = h.viewerRefForRead(w, r, v)
 	}
 	page, err := h.store.ListQuestions(r.Context(), opts)
 	if err != nil {
@@ -231,7 +429,7 @@ func (h *httpHandler) getQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, viewerRefFromRequest(v, anonymousIDFromRequest(r)))
+	q, err := h.store.GetQuestion(r.Context(), v.Scope, id, h.viewerRefForRead(w, r, v))
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -280,18 +478,15 @@ func (h *httpHandler) vote(w http.ResponseWriter, r *http.Request) {
 
 	in := VoteInput{
 		Scope:      v.Scope,
+		AppID:      v.AppID,
 		QuestionID: r.PathValue("id"),
 		OptionIDs:  optionIDs,
 	}
 	if v.UserID != "" {
 		in.UserID = v.UserID
 	} else {
-		anonID := strings.TrimSpace(req.AnonymousID)
-		if anonID == "" {
-			anonID = strings.TrimSpace(r.Header.Get(HeaderAnonymousID))
-		}
-		if anonID == "" {
-			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "vote requires authenticated user or anonymous_id")
+		anonID, ok := h.resolveAnonymousForVote(w, r, v, req.AnonymousID)
+		if !ok {
 			return
 		}
 		in.AnonymousID = anonID
@@ -325,6 +520,8 @@ func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 		replyError(w, http.StatusConflict, CodePollClosed, err.Error())
 	case errors.Is(err, ErrAlreadyVoted):
 		replyError(w, http.StatusConflict, CodeAlreadyVoted, err.Error())
+	case errors.Is(err, ErrNotDraft):
+		replyError(w, http.StatusConflict, CodeNotDraft, err.Error())
 	case errors.Is(err, ErrTooManyChoices):
 		replyError(w, http.StatusBadRequest, CodeTooManyChoices, err.Error())
 	case errors.Is(err, ErrInvalidOption):

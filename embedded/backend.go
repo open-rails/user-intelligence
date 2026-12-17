@@ -817,6 +817,11 @@ func (b *scopedBackend) UnpublishCatalogItem(ctx context.Context, ref catalog.De
 	return nil
 }
 
+func (b *scopedBackend) ListCatalogIDs(ctx context.Context, query catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	query.Scope = b.scope
+	return b.engine.ListCatalogIDs(ctx, query)
+}
+
 func (b *scopedBackend) Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error) {
 	if b.engine.recommend == nil {
 		return recommend.RankingsResult{}, fmt.Errorf("%w: intelligence", ErrNotConfigured)

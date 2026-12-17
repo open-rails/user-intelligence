@@ -397,6 +397,7 @@ func (s *Server) buildMux() {
 	mux.Handle("GET /v1/analytics/events/summary", s.guard(s.handleEventUsage, RoleService, RoleAdmin))
 
 	// Catalog metadata sync and discovery reads (rankings, recommend, search, similar).
+	mux.Handle("GET /v1/catalog/items/ids", s.guard(s.handleListCatalogIDs, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/catalog/items", s.guard(s.handleUpsertCatalogItems, RoleService, RoleAdmin))
 	mux.Handle("DELETE /v1/catalog/items", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/catalog/items/delete", s.guard(s.handleDeleteCatalogItems, RoleService, RoleAdmin))
@@ -2017,6 +2018,44 @@ func (s *Server) handleUnpublishCatalogItem(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListCatalogIDs(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if s.engine.Catalog() == nil {
+		s.handleNotConfigured("catalog")(w, r, key)
+		return
+	}
+	q := r.URL.Query()
+	req := catalog.ListCatalogIDsQuery{
+		System:   strings.TrimSpace(q.Get("system")),
+		ItemType: strings.TrimSpace(q.Get("item_type")),
+		AfterID:  strings.TrimSpace(q.Get("after_id")),
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > catalog.MaxListCatalogIDsLimit {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "limit must be 1-"+strconv.Itoa(catalog.MaxListCatalogIDsLimit))
+			return
+		}
+		req.Limit = n
+	}
+	if raw := strings.TrimSpace(q.Get("include_unpublished")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "include_unpublished must be true or false")
+			return
+		}
+		req.IncludeUnpublished = b
+	}
+	res, err := s.engine.Scope(key.scope).ListCatalogIDs(r.Context(), req)
+	if err != nil {
+		s.failCatalog(w, r, err)
+		return
+	}
+	if res.IDs == nil {
+		res.IDs = []string{}
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleRankings(w http.ResponseWriter, r *http.Request, auth discoveryAuth) {

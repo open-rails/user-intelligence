@@ -543,6 +543,9 @@ func (c wireCatalog) Browse(ctx context.Context, scope string, q catalog.BrowseQ
 func (c wireCatalog) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
 	return c.w.catalog.CountAndFacets(ctx, scope, q)
 }
+func (c wireCatalog) ListCatalogIDs(ctx context.Context, q catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	return c.w.catalog.ListCatalogIDs(ctx, q)
+}
 
 type wireFeedback struct{ w *wireStore }
 
@@ -779,6 +782,14 @@ func TestClientEndToEndWithServer(t *testing.T) {
 	}
 	if delRes, err := c.DeleteCatalogItems(ctx, catalog.DeleteRef{System: "contentkit", Type: "post", ID: "post_3"}); err != nil || delRes.Accepted != 1 || len(delRes.Rejected) != 0 {
 		t.Fatalf("DeleteCatalogItems: %+v, err=%v", delRes, err)
+	}
+	idPage1, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{System: "contentkit", ItemType: "post", Limit: 1})
+	if err != nil || !slices.Equal(idPage1.IDs, []string{"post_1"}) || !idPage1.HasMore || idPage1.NextAfterID != "post_1" {
+		t.Fatalf("ListCatalogIDs page 1: %+v, err=%v", idPage1, err)
+	}
+	idPage2, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{System: "contentkit", ItemType: "post", AfterID: idPage1.NextAfterID, Limit: 1})
+	if err != nil || !slices.Equal(idPage2.IDs, []string{"post_2"}) || idPage2.HasMore || idPage2.NextAfterID != "" {
+		t.Fatalf("ListCatalogIDs page 2: %+v, err=%v", idPage2, err)
 	}
 	rankings, err := c.Rankings(ctx, recommend.RankingsQuery{System: "contentkit", Type: "post", Limit: 10})
 	if err != nil || len(rankings.Items) != 2 || rankings.Items[0].ID != "post_1" {

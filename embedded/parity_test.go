@@ -43,13 +43,13 @@ const (
 // parityMemoryStore implements all server & embedded in-memory store contracts
 // so both embedded.NewWithStores and server.New run on identical semantics.
 type parityMemoryStore struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	profiles  map[string]profiles.Profile
-	erased    map[string]bool
-	behavior  []behavior.Event
-	behLinks  map[string]string // scope:hexhash -> userID
-	catalog   *catalog.MemoryStore
+	mu           sync.Mutex
+	now          func() time.Time
+	profiles     map[string]profiles.Profile
+	erased       map[string]bool
+	behavior     []behavior.Event
+	behLinks     map[string]string // scope:hexhash -> userID
+	catalog      *catalog.MemoryStore
 	feedback     []feedback.Answer
 	questions    map[string]polls.Question
 	suppressions []client.Suppression
@@ -791,6 +791,9 @@ func (c parityCatalog) Browse(ctx context.Context, scope string, q catalog.Brows
 func (c parityCatalog) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
 	return c.m.catalog.CountAndFacets(ctx, scope, q)
 }
+func (c parityCatalog) ListCatalogIDs(ctx context.Context, q catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	return c.m.catalog.ListCatalogIDs(ctx, q)
+}
 
 // --- Feedback ---
 
@@ -1435,25 +1438,25 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_1",
 			Title: "Mecha Dawn", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"all_ages"}},
-			Card:     map[string]any{"code": "mecha1"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			Card:        map[string]any{"code": "mecha1"},
 			PublishedAt: &tOld, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_2",
 			Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"studio-x"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"all_ages"}},
-			Card:     map[string]any{"code": "mecha2"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			Card:        map[string]any{"code": "mecha2"},
 			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_fantasy_1",
 			Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"studio-f"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"mature"}},
-			Card:     map[string]any{"code": "fantasy1"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"mature"}},
+			Card:        map[string]any{"code": "fantasy1"},
 			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
@@ -3449,5 +3452,133 @@ func TestEmbeddedRemoteParityReadingStateAndWebhooks(t *testing.T) {
 	// Verify c1 did NOT resurrect after Delete + Flush.
 	if slices.Contains(emb.afterDeleteIDs, c1.String()) {
 		t.Fatalf("c1 resurrected after DeleteReadingState + Flush: %+v", emb.afterDeleteIDs)
+	}
+}
+
+func TestParityListCatalogIDs(t *testing.T) {
+	type idParitySummary struct {
+		activePages        [][]string
+		filteredVideoIDs   []string
+		withUnpublishedIDs []string
+		invalidLimitErr    bool
+	}
+
+	runScenario := func(t *testing.T, mode string) idParitySummary {
+		t.Helper()
+		ctx := context.Background()
+		mem := newParityMemoryStore(func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) })
+		cat := parityCatalog{m: mem}
+
+		// Seed another scope to confirm strict tenant isolation.
+		if err := mem.catalog.Upsert(ctx, "other-scope",
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "id_00_other", Title: "Other", Active: true},
+		); err != nil {
+			t.Fatalf("seed other-scope: %v", err)
+		}
+
+		var c *client.Client
+		if mode == "embedded" {
+			eng, err := embedded.NewWithStores(embedded.Stores{Catalog: cat})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = eng.Close(ctx) })
+			c = eng.Scope(parityScope)
+		} else {
+			srv, err := server.New(server.Config{
+				Keys:    []server.APIKey{{Scope: parityScope, Role: server.RoleService, Secret: paritySvcKey}},
+				Catalog: cat,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			c, err = client.New(client.Config{BaseURL: ts.URL, APIKey: paritySvcKey, ExpectedScope: parityScope})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := c.UpsertCatalogItems(ctx,
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_03", Title: "Three", Active: true},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_01", Title: "One", Active: true},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_02", Title: "Two", Active: false},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_04", Title: "Four", Active: true},
+			catalog.Item{System: "contentkit", Type: "video", ID: "v_01", Title: "Video One", Active: true},
+		); err != nil {
+			t.Fatalf("UpsertCatalogItems: %v", err)
+		}
+
+		// Keyset paginate active gallery items 2 at a time.
+		var pages [][]string
+		afterID := ""
+		for {
+			res, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+				System:   "contentkit",
+				ItemType: "gallery",
+				AfterID:  afterID,
+				Limit:    2,
+			})
+			if err != nil {
+				t.Fatalf("ListCatalogIDs(after=%q): %v", afterID, err)
+			}
+			pages = append(pages, res.IDs)
+			if !res.HasMore {
+				if res.NextAfterID != "" {
+					t.Fatalf("expected empty NextAfterID when HasMore=false, got %q", res.NextAfterID)
+				}
+				break
+			}
+			afterID = res.NextAfterID
+		}
+
+		vidRes, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			System:   "contentkit",
+			ItemType: "video",
+		})
+		if err != nil {
+			t.Fatalf("ListCatalogIDs video: %v", err)
+		}
+
+		unpubRes, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			System:             "contentkit",
+			ItemType:           "gallery",
+			IncludeUnpublished: true,
+		})
+		if err != nil {
+			t.Fatalf("ListCatalogIDs include_unpublished: %v", err)
+		}
+
+		_, badErr := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			Limit: catalog.MaxListCatalogIDsLimit + 1,
+		})
+
+		return idParitySummary{
+			activePages:        pages,
+			filteredVideoIDs:   vidRes.IDs,
+			withUnpublishedIDs: unpubRes.IDs,
+			invalidLimitErr:    badErr != nil,
+		}
+	}
+
+	emb := runScenario(t, "embedded")
+	rem := runScenario(t, "remote")
+
+	if !reflect.DeepEqual(emb, rem) {
+		t.Fatalf("embedded vs remote ListCatalogIDs parity mismatch:\nembedded: %+v\nremote:   %+v", emb, rem)
+	}
+	wantPages := [][]string{{"g_01", "g_03"}, {"g_04"}}
+	if !reflect.DeepEqual(emb.activePages, wantPages) {
+		t.Fatalf("activePages = %v, want %v", emb.activePages, wantPages)
+	}
+	if !slices.Equal(emb.filteredVideoIDs, []string{"v_01"}) {
+		t.Fatalf("filteredVideoIDs = %v, want [v_01]", emb.filteredVideoIDs)
+	}
+	if !slices.Equal(emb.withUnpublishedIDs, []string{"g_01", "g_02", "g_03", "g_04"}) {
+		t.Fatalf("withUnpublishedIDs = %v, want [g_01 g_02 g_03 g_04]", emb.withUnpublishedIDs)
+	}
+	if !emb.invalidLimitErr {
+		t.Fatalf("expected invalid limit error")
 	}
 }

@@ -35,10 +35,18 @@ test("PollsAdmin handles auth states, preview, draft creation, language filter, 
   await expect(preview).toContainText("Vertical scroll")
   await expect(preview).toContainText("Page flip")
 
-  // Submit draft poll.
+  // Submit draft poll — draft renders "Publish" instead of "Close poll".
   await root.getByRole("button", { name: "Create poll" }).click()
   await expect(root.locator('[data-uii="polls-admin-item"]')).toHaveCount(1)
-  await expect(root.locator('[data-uii="polls-admin-item"]').first()).toHaveAttribute("data-status", "draft")
+  const draftItem = root.locator('[data-uii="polls-admin-item"]').first()
+  await expect(draftItem).toHaveAttribute("data-status", "draft")
+  await expect(draftItem.getByRole("button", { name: "Publish" })).toBeVisible()
+  await expect(draftItem.getByRole("button", { name: "Close poll" })).toHaveCount(0)
+
+  // Publish draft poll -> transitions to active and reveals "Close poll".
+  await draftItem.getByRole("button", { name: "Publish" }).click()
+  await expect(draftItem).toHaveAttribute("data-status", "active")
+  await expect(draftItem.getByRole("button", { name: "Close poll" })).toBeVisible()
 
   // Create two active polls (one English, one Japanese) so cursor pagination triggers with pageSize=2.
   await root.getByLabel("Question", { exact: true }).fill("Favorite genre?")
@@ -67,7 +75,13 @@ test("PollsAdmin handles auth states, preview, draft creation, language filter, 
   await expect(root.locator('[data-uii="polls-admin-item"]')).toHaveCount(1)
   await expect(root.locator('[data-uii="polls-admin-item"]').first()).toContainText("次の特集テーマは？")
 
-  // Inline error display when close fails.
+  // Clicking "Close poll" requires explicit confirmation (Cancel dismisses without closing).
+  await root.getByRole("button", { name: "Close poll" }).first().click()
+  await expect(root.locator('[data-uii="polls-admin-close-confirm"]')).toBeVisible()
+  await root.getByRole("button", { name: "Cancel" }).click()
+  await expect(root.locator('[data-uii="polls-admin-close-confirm"]')).toHaveCount(0)
+
+  // Inline error display when confirmed close fails.
   await page.route("**/api/admin/user-polls/questions/*/close", (route) =>
     route.fulfill({
       status: 500,
@@ -76,11 +90,13 @@ test("PollsAdmin handles auth states, preview, draft creation, language filter, 
     })
   )
   await root.getByRole("button", { name: "Close poll" }).first().click()
+  await root.getByRole("button", { name: "Confirm close" }).click()
   await expect(root.locator('[data-uii="polls-admin-close-error"]')).toContainText("simulated close failure")
 
-  // Unroute and close cleanly.
+  // Unroute and close cleanly via confirmation.
   await page.unroute("**/api/admin/user-polls/questions/*/close")
   await root.getByRole("button", { name: "Close poll" }).first().click()
+  await root.getByRole("button", { name: "Confirm close" }).click()
   await expect(root.locator('[data-uii="polls-admin-item"]').first()).toHaveAttribute("data-status", "closed")
   await expect(root.locator('[data-uii="polls-admin-close-error"]')).toHaveCount(0)
 })
