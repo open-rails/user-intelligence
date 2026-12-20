@@ -846,6 +846,11 @@
   border-radius: calc(var(--uii-radius) - 2px);
 }
 
+:where(.uii) .uii-admin-edit-form {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--uii-border);
+}
+
 :where(.uii) .uii-admin-poll-head {
   display: flex;
   flex-wrap: wrap;

@@ -54,6 +54,7 @@ const (
 	CodePollClosed      = "poll_closed"
 	CodeAlreadyVoted    = "already_voted"
 	CodeNotDraft        = "not_draft"
+	CodeNotClosed       = "not_closed"
 	CodeNotImplemented  = "not_implemented"
 	CodeTooLarge        = "payload_too_large"
 	CodeUnsupported     = "unsupported_media_type"
@@ -522,6 +523,8 @@ func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 		replyError(w, http.StatusConflict, CodeAlreadyVoted, err.Error())
 	case errors.Is(err, ErrNotDraft):
 		replyError(w, http.StatusConflict, CodeNotDraft, err.Error())
+	case errors.Is(err, ErrNotClosed):
+		replyError(w, http.StatusConflict, CodeNotClosed, err.Error())
 	case errors.Is(err, ErrTooManyChoices):
 		replyError(w, http.StatusBadRequest, CodeTooManyChoices, err.Error())
 	case errors.Is(err, ErrInvalidOption):

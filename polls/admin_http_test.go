@@ -24,6 +24,11 @@ type stubAdminStore struct {
 	deleteCalls []struct {
 		scope, appID, id string
 	}
+	updateCalls []UpdateQuestionInput
+	reopenCalls []struct {
+		scope, appID, id string
+		closesAt         *time.Time
+	}
 
 	createResult  Question
 	createErr     error
@@ -32,6 +37,10 @@ type stubAdminStore struct {
 	publishResult Question
 	publishErr    error
 	deleteErr     error
+	updateResult  Question
+	updateErr     error
+	reopenResult  Question
+	reopenErr     error
 }
 
 func (s *stubAdminStore) CreateQuestion(_ context.Context, in CreateQuestionInput) (Question, error) {
@@ -90,6 +99,28 @@ func (s *stubAdminStore) PublishQuestion(_ context.Context, scope, appID, questi
 func (s *stubAdminStore) DeleteDraftQuestion(_ context.Context, scope, appID, questionID string) error {
 	s.deleteCalls = append(s.deleteCalls, struct{ scope, appID, id string }{scope, appID, questionID})
 	return s.deleteErr
+}
+
+func (s *stubAdminStore) UpdateQuestion(_ context.Context, in UpdateQuestionInput) (Question, error) {
+	s.updateCalls = append(s.updateCalls, in)
+	if s.updateErr != nil {
+		return Question{}, s.updateErr
+	}
+	if _, err := ValidateUpdateQuestion(in); err != nil {
+		return Question{}, err
+	}
+	return s.updateResult, nil
+}
+
+func (s *stubAdminStore) ReopenQuestion(_ context.Context, scope, appID, questionID string, closesAt *time.Time) (Question, error) {
+	s.reopenCalls = append(s.reopenCalls, struct {
+		scope, appID, id string
+		closesAt         *time.Time
+	}{scope, appID, questionID, closesAt})
+	if s.reopenErr != nil {
+		return Question{}, s.reopenErr
+	}
+	return s.reopenResult, nil
 }
 
 func TestAdminHandlerListCreateGetClose(t *testing.T) {
@@ -441,5 +472,136 @@ func TestAdminHandlerFailsClosedWhenAppScopedCloseUnsupported(t *testing.T) {
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotImplemented || decodeErrCode(t, rr) != CodeNotImplemented {
 		t.Fatalf("expected 501 when QuestionPublisher unsupported, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, "/questions/"+testQID, strings.NewReader(`{"question":"Updated?"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotImplemented || decodeErrCode(t, rr) != CodeNotImplemented {
+		t.Fatalf("expected 501 when QuestionUpdater unsupported, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/reopen", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotImplemented || decodeErrCode(t, rr) != CodeNotImplemented {
+		t.Fatalf("expected 501 when QuestionReopener unsupported, got %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestAdminHandlerUpdateAndReopen(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	futureClose := now.Add(24 * time.Hour)
+	st := &stubAdminStore{
+		updateResult: Question{
+			ID:              testQID,
+			Scope:           "tenant-1",
+			AppID:           "https://site-a.example",
+			Question:        "Edited question?",
+			Language:        "ja",
+			MaxChoices:      2,
+			AllowVoteChange: true,
+			IsActive:        false,
+			Options:         []Option{},
+			ViewerChoices:   []string{},
+		},
+		reopenResult: Question{
+			ID:            testQID,
+			Scope:         "tenant-1",
+			AppID:         "https://site-a.example",
+			Question:      "Edited question?",
+			Language:      "ja",
+			MaxChoices:    2,
+			IsActive:      true,
+			LiveAt:        now,
+			ClosesAt:      nil,
+			Options:       []Option{},
+			ViewerChoices: []string{},
+		},
+	}
+	h := AdminHandler(st, func(_ *http.Request) (Viewer, error) {
+		return Viewer{Scope: "tenant-1", AppID: "https://site-a.example"}, nil
+	}, WithNow(func() time.Time { return now }))
+
+	// PATCH /questions/{id} forces Scope, AppID, QuestionID and decodes nullable closes_at.
+	body := `{"scope":"spoofed","app_id":"https://site-b.example","question":"Edited question?","language":"ja","allow_vote_change":true,"closes_at":null}`
+	req := httptest.NewRequest(http.MethodPatch, "/questions/"+testQID, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PATCH /questions/{id}: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.updateCalls) != 1 {
+		t.Fatalf("expected 1 update call, got %d", len(st.updateCalls))
+	}
+	call := st.updateCalls[0]
+	if call.Scope != "tenant-1" || call.AppID != "https://site-a.example" || call.QuestionID != testQID {
+		t.Fatalf("update call did not force Scope/AppID/QuestionID: %+v", call)
+	}
+	if !call.ClosesAt.Set || call.ClosesAt.Value != nil {
+		t.Fatalf("expected ClosesAt explicitly cleared, got %+v", call.ClosesAt)
+	}
+
+	// PATCH with ErrNotDraft returns 409 not_draft; ErrNotFound returns 404.
+	st.updateErr = ErrNotDraft
+	req = httptest.NewRequest(http.MethodPatch, "/questions/"+testQID, strings.NewReader(`{"options":[{"label":"A"},{"label":"B"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusConflict || decodeErrCode(t, rr) != CodeNotDraft {
+		t.Fatalf("PATCH ErrNotDraft: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	st.updateErr = ErrNotFound
+	req = httptest.NewRequest(http.MethodPatch, "/questions/"+testQID, strings.NewReader(`{"question":"X?"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound || decodeErrCode(t, rr) != CodeNotFound {
+		t.Fatalf("PATCH ErrNotFound: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	st.updateErr = nil
+
+	// POST /questions/{id}/reopen works with empty body (no Content-Type required).
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/reopen", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /reopen empty body: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.reopenCalls) != 1 || st.reopenCalls[0].scope != "tenant-1" || st.reopenCalls[0].appID != "https://site-a.example" || st.reopenCalls[0].closesAt != nil {
+		t.Fatalf("unexpected reopenCalls: %+v", st.reopenCalls)
+	}
+
+	// POST /questions/{id}/reopen accepts optional closes_at JSON body.
+	reopenBody, _ := json.Marshal(map[string]any{"closes_at": futureClose})
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/reopen", bytes.NewReader(reopenBody))
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /reopen with closes_at: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(st.reopenCalls) != 2 || st.reopenCalls[1].closesAt == nil || !st.reopenCalls[1].closesAt.Equal(futureClose) {
+		t.Fatalf("expected futureClose in reopenCalls[1], got %+v", st.reopenCalls)
+	}
+
+	// POST /reopen maps ErrNotClosed -> 409 not_closed and ErrNotFound -> 404 not_found.
+	st.reopenErr = ErrNotClosed
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/reopen", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusConflict || decodeErrCode(t, rr) != CodeNotClosed {
+		t.Fatalf("reopen ErrNotClosed: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	st.reopenErr = ErrNotFound
+	req = httptest.NewRequest(http.MethodPost, "/questions/"+testQID+"/reopen", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound || decodeErrCode(t, rr) != CodeNotFound {
+		t.Fatalf("reopen ErrNotFound: status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }

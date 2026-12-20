@@ -46,6 +46,8 @@ var (
 	_ polls.QuestionPublisher = (*Store)(nil)
 	_ polls.AppScopedCloser   = (*Store)(nil)
 	_ polls.DraftDeleter      = (*Store)(nil)
+	_ polls.QuestionUpdater   = (*Store)(nil)
+	_ polls.QuestionReopener  = (*Store)(nil)
 )
 
 // New binds an existing pool; it neither migrates nor opens connections.
@@ -444,6 +446,226 @@ func (s *Store) DeleteDraftQuestion(ctx context.Context, scope, appID, questionI
 		return polls.ErrNotDraft
 	}
 	return polls.ErrNotFound
+}
+
+// UpdateQuestion updates an existing non-deleted poll question atomically in a
+// single transaction. Metadata fields (Question, Language, AllowVoteChange,
+// ClosesAt) may be edited subject to state invariants; Options and MaxChoices
+// may only be edited on unpublished zero-vote drafts so live or voted polls
+// never corrupt existing vote records.
+func (s *Store) UpdateQuestion(ctx context.Context, in polls.UpdateQuestionInput) (polls.Question, error) {
+	in, err := polls.ValidateUpdateQuestion(in)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	var updated polls.Question
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		loadArgs := []any{in.Scope, in.QuestionID}
+		loadWhere := `q.scope=$1 AND q.id=$2 AND q.deleted_at IS NULL`
+		if in.AppID != "" {
+			loadArgs = append(loadArgs, in.AppID)
+			loadWhere += ` AND q.app_id=$3`
+		}
+		q, err := scanHydratedQuestion(tx.QueryRow(ctx,
+			`SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id")+`
+FROM `+s.questions+` q
+WHERE `+loadWhere+`
+FOR NO KEY UPDATE OF q`,
+			loadArgs...,
+		), false)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return polls.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("polls: load question for update: %w", err)
+		}
+
+		isDraft := !q.IsActive && q.ClosesAt == nil && q.TotalVoters == 0
+		if (in.Options != nil || in.MaxChoices != nil) && !isDraft {
+			return polls.ErrNotDraft
+		}
+
+		question := q.Question
+		if in.Question != nil {
+			question = *in.Question
+		}
+		language := q.Language
+		if in.Language != nil {
+			language = *in.Language
+		}
+		allowVoteChange := q.AllowVoteChange
+		if in.AllowVoteChange != nil {
+			allowVoteChange = *in.AllowVoteChange
+		}
+		maxChoices := q.MaxChoices
+		if in.MaxChoices != nil {
+			maxChoices = *in.MaxChoices
+		}
+		optCount := len(q.Options)
+		if in.Options != nil {
+			optCount = len(in.Options)
+		}
+		if maxChoices < 1 || maxChoices > optCount {
+			return fmt.Errorf("%w: max_choices must be between 1 and %d", polls.ErrInvalid, optCount)
+		}
+
+		closesAt := q.ClosesAt
+		if in.ClosesAt.Set {
+			if in.ClosesAt.Value == nil {
+				if !q.IsActive && q.ClosesAt != nil {
+					return fmt.Errorf("%w: cannot clear closes_at on a closed poll; reopen instead", polls.ErrInvalid)
+				}
+				closesAt = nil
+			} else {
+				if !q.IsActive && q.ClosesAt == nil {
+					return fmt.Errorf("%w: cannot set closes_at on a draft poll", polls.ErrInvalid)
+				}
+				if !in.ClosesAt.Value.After(q.LiveAt) {
+					return fmt.Errorf("%w: closes_at must be after live_at", polls.ErrInvalid)
+				}
+				c := *in.ClosesAt.Value
+				closesAt = &c
+			}
+		}
+
+		updArgs := []any{in.Scope, in.QuestionID, question, language, maxChoices, allowVoteChange, closesAt, now}
+		updWhere := `scope=$1 AND id=$2 AND deleted_at IS NULL`
+		if in.AppID != "" {
+			updArgs = append(updArgs, in.AppID)
+			updWhere += ` AND app_id=$9`
+		}
+		res, err := scanQuestion(tx.QueryRow(ctx,
+			`UPDATE `+s.questions+`
+SET question=$3, language=$4, max_choices=$5, allow_vote_change=$6, closes_at=$7, updated_at=$8
+WHERE `+updWhere+`
+RETURNING `+questionColumns,
+			updArgs...,
+		))
+		if err != nil {
+			return fmt.Errorf("polls: update question: %w", err)
+		}
+
+		if in.Options != nil {
+			if _, err := tx.Exec(ctx, `DELETE FROM `+s.options+` WHERE scope=$1 AND question_id=$2`, in.Scope, in.QuestionID); err != nil {
+				return fmt.Errorf("polls: replace options delete: %w", err)
+			}
+			optIDs := make([]*string, len(in.Options))
+			optPositions := make([]int, len(in.Options))
+			optLabels := make([]string, len(in.Options))
+			optImageKeys := make([]string, len(in.Options))
+			for i, o := range in.Options {
+				if o.ID != "" {
+					id := o.ID
+					optIDs[i] = &id
+				}
+				optPositions[i] = i
+				optLabels[i] = o.Label
+				optImageKeys[i] = o.ImageKey
+			}
+			optRows, err := tx.Query(ctx,
+				`INSERT INTO `+s.options+` (scope,id,question_id,position,label,image_key)
+SELECT $1, coalesce(v.id, uuidv7()), $2, v.pos, v.label, v.image_key
+FROM unnest($3::uuid[], $4::int[], $5::text[], $6::text[]) AS v(id, pos, label, image_key)
+RETURNING id::text,question_id::text,label,image_key,position`,
+				res.Scope, res.ID, optIDs, optPositions, optLabels, optImageKeys,
+			)
+			if err != nil {
+				return fmt.Errorf("polls: replace options insert: %w", err)
+			}
+			opts, err := pgx.CollectRows(optRows, func(row pgx.CollectableRow) (polls.Option, error) {
+				var opt polls.Option
+				err := row.Scan(&opt.ID, &opt.QuestionID, &opt.Label, &opt.ImageKey, &opt.Position)
+				return opt, err
+			})
+			if err != nil {
+				return fmt.Errorf("polls: scan replaced options: %w", err)
+			}
+			res.Options = opts
+		} else {
+			res.Options = q.Options
+		}
+		finalizeQuestionStats(&res)
+		updated = res
+		return nil
+	})
+	if err != nil {
+		return polls.Question{}, err
+	}
+	return updated, nil
+}
+
+// ReopenQuestion transitions a closed poll (closes_at IS NOT NULL AND
+// (is_active = false OR closes_at <= now)) back to active (is_active = true),
+// clearing closes_at if it is in the past or setting an optional future
+// closes_at. Enforces app_id when non-empty. Returns polls.ErrNotFound if
+// missing or polls.ErrNotClosed if the poll is a draft or already open.
+func (s *Store) ReopenQuestion(ctx context.Context, scope, appID, questionID string, closesAt *time.Time) (polls.Question, error) {
+	scope, err := polls.ValidateScope(scope)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	appID, err = polls.ValidateAppID(appID)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	qid, err := polls.ValidateUUID("question_id", questionID)
+	if err != nil {
+		return polls.Question{}, err
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	var closesArg *time.Time
+	if closesAt != nil {
+		if closesAt.IsZero() {
+			return polls.Question{}, fmt.Errorf("%w: closes_at must be nonzero when set", polls.ErrInvalid)
+		}
+		c := closesAt.UTC().Truncate(time.Microsecond)
+		if !c.After(now) {
+			return polls.Question{}, fmt.Errorf("%w: closes_at must be in the future", polls.ErrInvalid)
+		}
+		closesArg = &c
+	}
+
+	args := []any{scope, qid, now, closesArg}
+	where := `scope = $1 AND id = $2 AND deleted_at IS NULL AND closes_at IS NOT NULL AND (is_active = false OR closes_at <= $3)`
+	if appID != "" {
+		args = append(args, appID)
+		where += ` AND app_id = $5`
+	}
+
+	reopened, err := scanHydratedQuestion(s.pool.QueryRow(ctx,
+		`WITH upd AS (
+	UPDATE `+s.questions+`
+	SET is_active = true,
+	    closes_at = CASE
+	        WHEN $4::timestamptz IS NOT NULL THEN $4::timestamptz
+	        WHEN closes_at IS NOT NULL AND closes_at <= $3 THEN NULL
+	        ELSE closes_at
+	    END,
+	    updated_at = $3
+	WHERE `+where+`
+	RETURNING `+questionColumns+`
+)
+SELECT `+aliasedQuestionColumns+`, `+s.optionsJSONSubquery("q.scope", "q.id::uuid")+`
+FROM upd q`,
+		args...,
+	), false)
+	if errors.Is(err, pgx.ErrNoRows) {
+		exists, checkErr := s.questionExists(ctx, scope, appID, qid)
+		if checkErr != nil {
+			return polls.Question{}, fmt.Errorf("polls: check reopen target: %w", checkErr)
+		}
+		if exists {
+			return polls.Question{}, polls.ErrNotClosed
+		}
+		return polls.Question{}, polls.ErrNotFound
+	}
+	if err != nil {
+		return polls.Question{}, fmt.Errorf("polls: reopen question: %w", err)
+	}
+	return reopened, nil
 }
 
 func (s *Store) questionExists(ctx context.Context, scope, appID, qid string) (bool, error) {

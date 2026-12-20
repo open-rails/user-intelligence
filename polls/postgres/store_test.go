@@ -1145,6 +1145,157 @@ func TestPublishAndDeleteDraftQuestion(t *testing.T) {
 	}
 }
 
+func TestUpdateAndReopenQuestion(t *testing.T) {
+	pool, schema := database(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	s := newStore(t, pool, schema, func() time.Time { return now })
+
+	// 1. Draft poll: editing title, language, allow_vote_change, max_choices, and options succeeds.
+	draft, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Original draft?",
+		Language: "en",
+		IsActive: polls.Bool(false),
+		Options:  []polls.OptionInput{{Label: "A"}, {Label: "B"}},
+	})
+	check(t, err)
+
+	newTitle := "Updated draft?"
+	newLang := "ja"
+	newMax := 2
+	// Cross-app update returns ErrNotFound.
+	if _, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-b.example",
+		QuestionID: draft.ID,
+		Question:   &newTitle,
+	}); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app UpdateQuestion: got %v, want ErrNotFound", err)
+	}
+
+	// Setting closes_at on a draft is rejected so drafts cannot accidentally become closed.
+	futureClose := now.Add(24 * time.Hour)
+	if _, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: draft.ID,
+		ClosesAt:   polls.TimeValue(&futureClose),
+	}); !errors.Is(err, polls.ErrInvalid) {
+		t.Fatalf("draft closes_at update: got %v, want ErrInvalid", err)
+	}
+
+	editedDraft, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:           "tenant-1",
+		AppID:           "https://site-a.example",
+		QuestionID:      draft.ID,
+		Question:        &newTitle,
+		Language:        &newLang,
+		MaxChoices:      &newMax,
+		AllowVoteChange: polls.Bool(true),
+		Options:         []polls.OptionInput{{Label: "One"}, {Label: "Two"}, {Label: "Three"}},
+	})
+	check(t, err)
+	if editedDraft.Question != "Updated draft?" || editedDraft.Language != "ja" || editedDraft.MaxChoices != 2 || !editedDraft.AllowVoteChange || len(editedDraft.Options) != 3 {
+		t.Fatalf("unexpected edited draft: %+v", editedDraft)
+	}
+
+	// Reopening a draft fails with ErrNotClosed.
+	if _, err := s.ReopenQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID, nil); !errors.Is(err, polls.ErrNotClosed) {
+		t.Fatalf("reopen draft: got %v, want ErrNotClosed", err)
+	}
+
+	// 2. Publish and vote on the poll -> options/max_choices locked (ErrNotDraft), metadata editable.
+	live, err := s.PublishQuestion(t.Context(), "tenant-1", "https://site-a.example", draft.ID)
+	check(t, err)
+	voted, err := s.Vote(t.Context(), polls.VoteInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: live.ID,
+		OptionIDs:  []string{live.Options[0].ID},
+		UserID:     alice,
+	})
+	check(t, err)
+	if voted.TotalVoters != 1 {
+		t.Fatalf("expected 1 voter, got %d", voted.TotalVoters)
+	}
+
+	if _, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: live.ID,
+		Options:    []polls.OptionInput{{Label: "X"}, {Label: "Y"}},
+	}); !errors.Is(err, polls.ErrNotDraft) {
+		t.Fatalf("edit live options: got %v, want ErrNotDraft", err)
+	}
+
+	liveTitle := "Live edited title?"
+	editedLive, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: live.ID,
+		Question:   &liveTitle,
+		ClosesAt:   polls.TimeValue(&futureClose),
+	})
+	check(t, err)
+	if editedLive.Question != liveTitle || editedLive.ClosesAt == nil || !editedLive.ClosesAt.Equal(futureClose) || editedLive.TotalVoters != 1 {
+		t.Fatalf("unexpected edited live poll: %+v", editedLive)
+	}
+
+	// Clearing closes_at on an active poll succeeds.
+	clearedLive, err := s.UpdateQuestion(t.Context(), polls.UpdateQuestionInput{
+		Scope:      "tenant-1",
+		AppID:      "https://site-a.example",
+		QuestionID: live.ID,
+		ClosesAt:   polls.TimeValue(nil),
+	})
+	check(t, err)
+	if clearedLive.ClosesAt != nil {
+		t.Fatalf("expected cleared closes_at, got %v", clearedLive.ClosesAt)
+	}
+
+	// Reopening an already-active poll fails with ErrNotClosed.
+	if _, err := s.ReopenQuestion(t.Context(), "tenant-1", "https://site-a.example", live.ID, nil); !errors.Is(err, polls.ErrNotClosed) {
+		t.Fatalf("reopen active poll: got %v, want ErrNotClosed", err)
+	}
+
+	// 3. Close the poll, then reopen it: is_active=true, past closes_at cleared, votes preserved.
+	closed, err := s.CloseQuestionForApp(t.Context(), "tenant-1", "https://site-a.example", live.ID)
+	check(t, err)
+	if closed.IsActive || closed.ClosesAt == nil {
+		t.Fatalf("expected closed poll, got %+v", closed)
+	}
+
+	// Cross-app reopen returns ErrNotFound.
+	if _, err := s.ReopenQuestion(t.Context(), "tenant-1", "https://site-b.example", live.ID, nil); !errors.Is(err, polls.ErrNotFound) {
+		t.Fatalf("cross-app reopen: got %v, want ErrNotFound", err)
+	}
+
+	reopened, err := s.ReopenQuestion(t.Context(), "tenant-1", "https://site-a.example", live.ID, nil)
+	check(t, err)
+	if !reopened.IsActive || reopened.ClosesAt != nil || reopened.TotalVoters != 1 || reopened.Options[0].VoteCount != 1 {
+		t.Fatalf("unexpected reopened poll: %+v", reopened)
+	}
+
+	// 4. Time-expired poll (is_active=true, closes_at <= now) can also be reopened with a new closes_at.
+	pastClose := now.Add(-time.Minute)
+	expired, err := s.CreateQuestion(t.Context(), polls.CreateQuestionInput{
+		Scope:    "tenant-1",
+		AppID:    "https://site-a.example",
+		Question: "Expired poll?",
+		IsActive: polls.Bool(true),
+		LiveAt:   now.Add(-2 * time.Hour),
+		ClosesAt: &pastClose,
+		Options:  []polls.OptionInput{{Label: "Yes"}, {Label: "No"}},
+	})
+	check(t, err)
+	reopenedExp, err := s.ReopenQuestion(t.Context(), "tenant-1", "https://site-a.example", expired.ID, &futureClose)
+	check(t, err)
+	if !reopenedExp.IsActive || reopenedExp.ClosesAt == nil || !reopenedExp.ClosesAt.Equal(futureClose) {
+		t.Fatalf("unexpected reopened expired poll: %+v", reopenedExp)
+	}
+}
+
 func TestMigrationsChainLoad(t *testing.T) {
 	migs, err := chain.Load("crm")
 	check(t, err)
