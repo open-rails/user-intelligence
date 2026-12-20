@@ -44,6 +44,16 @@ func (q *queryCounterTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _
 
 func (q *queryCounterTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {}
 
+func (q *queryCounterTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+func (q *queryCounterTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+	q.count.Add(1)
+}
+
+func (q *queryCounterTracer) TraceBatchEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {}
+
 func (q *queryCounterTracer) Count() int64 {
 	return q.count.Load()
 }

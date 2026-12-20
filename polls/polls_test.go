@@ -2,6 +2,7 @@ package polls
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -208,5 +209,134 @@ func TestParseMonthAndFilterFingerprint(t *testing.T) {
 	fpWithMonth := QuestionFilterFingerprintForOptions("en", nil, true, false, "2026-09")
 	if fpWithMonth == fpNoMonth {
 		t.Fatal("month filter did not change cursor fingerprint")
+	}
+
+	if got := QuestionFilterFingerprintWithApp("", "en", nil, true, false, "2026-09"); got != fpWithMonth {
+		t.Fatalf("empty appID fingerprint mismatch: got %q want %q", got, fpWithMonth)
+	}
+	fpAppA := QuestionFilterFingerprintWithApp("https://site-a.example", "en", nil, true, false, "2026-09")
+	fpAppB := QuestionFilterFingerprintWithApp("https://site-b.example", "en", nil, true, false, "2026-09")
+	if fpAppA == fpWithMonth || fpAppA == fpAppB {
+		t.Fatalf("appID did not isolate cursor fingerprints: empty=%q a=%q b=%q", fpWithMonth, fpAppA, fpAppB)
+	}
+}
+
+func TestValidateAppID(t *testing.T) {
+	if got, err := ValidateAppID("   "); err != nil || got != "" {
+		t.Fatalf("empty AppID: got=%q err=%v", got, err)
+	}
+	if got, err := ValidateAppID(" https://site-a.example "); err != nil || got != "https://site-a.example" {
+		t.Fatalf("trimmed AppID: got=%q err=%v", got, err)
+	}
+	for name, bad := range map[string]string{
+		"too long":     strings.Repeat("a", MaxAppIDBytes+1),
+		"nul byte":     "site\x00a",
+		"invalid utf8": string([]byte{0xff, 0xfe}),
+	} {
+		if _, err := ValidateAppID(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateAppID(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, err := ValidateCreateQuestion(CreateQuestionInput{
+			Scope:    "tenant",
+			AppID:    bad,
+			Question: "Q?",
+			Options:  []OptionInput{{Label: "A"}, {Label: "B"}},
+		}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateCreateQuestion(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, err := ValidateVote(VoteInput{
+			Scope:      "tenant",
+			AppID:      bad,
+			QuestionID: testQID,
+			OptionIDs:  []string{testOpt1},
+			UserID:     testUserA,
+		}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateVote(%s): got %v, want ErrInvalid", name, err)
+		}
+		if _, _, err := ValidateViewerRef("tenant", ViewerRef{AppID: bad}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateViewerRef(%s): got %v, want ErrInvalid", name, err)
+		}
+	}
+}
+
+func TestValidateUpdateQuestionAndOptionalTime(t *testing.T) {
+	// OptionalTime unmarshaling: omitted vs null vs timestamp.
+	var omitted UpdateQuestionInput
+	if err := json.Unmarshal([]byte(`{"question":"New title?"}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted closes_at: %v", err)
+	}
+	if omitted.ClosesAt.Set {
+		t.Fatalf("expected ClosesAt.Set=false when omitted")
+	}
+
+	var cleared UpdateQuestionInput
+	if err := json.Unmarshal([]byte(`{"closes_at":null}`), &cleared); err != nil {
+		t.Fatalf("unmarshal null closes_at: %v", err)
+	}
+	if !cleared.ClosesAt.Set || cleared.ClosesAt.Value != nil {
+		t.Fatalf("expected ClosesAt.Set=true, Value=nil; got %+v", cleared.ClosesAt)
+	}
+
+	var stamped UpdateQuestionInput
+	if err := json.Unmarshal([]byte(`{"closes_at":"2026-12-31T23:59:59Z"}`), &stamped); err != nil {
+		t.Fatalf("unmarshal timestamp closes_at: %v", err)
+	}
+	if !stamped.ClosesAt.Set || stamped.ClosesAt.Value == nil || stamped.ClosesAt.Value.Year() != 2026 {
+		t.Fatalf("expected timestamp ClosesAt, got %+v", stamped.ClosesAt)
+	}
+
+	// Empty update rejected.
+	if _, err := ValidateUpdateQuestion(UpdateQuestionInput{
+		Scope:      "site-main",
+		QuestionID: testQID,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty update: got %v, want ErrInvalid", err)
+	}
+
+	// Valid partial update normalizes fields.
+	qText := "  Updated question?  "
+	lang := " ja "
+	mc := 2
+	closes := time.Date(2026, 12, 31, 12, 0, 0, 500, time.FixedZone("JST", 9*3600))
+	got, err := ValidateUpdateQuestion(UpdateQuestionInput{
+		Scope:           " site-main ",
+		QuestionID:      testQID,
+		Question:        &qText,
+		Language:        &lang,
+		MaxChoices:      &mc,
+		AllowVoteChange: Bool(true),
+		ClosesAt:        TimeValue(&closes),
+		Options: []OptionInput{
+			{Label: " First "},
+			{Label: " Second "},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ValidateUpdateQuestion valid: %v", err)
+	}
+	if got.Scope != "site-main" || *got.Question != "Updated question?" || *got.Language != "ja" || *got.MaxChoices != 2 || !*got.AllowVoteChange {
+		t.Fatalf("unexpected normalized update: %+v", got)
+	}
+	if got.ClosesAt.Value == nil || got.ClosesAt.Value.Location() != time.UTC || got.ClosesAt.Value.Nanosecond() != 0 {
+		t.Fatalf("closes_at not normalized to UTC microsecond: %+v", got.ClosesAt.Value)
+	}
+	if len(got.Options) != 2 || got.Options[0].Label != "First" || got.Options[1].Label != "Second" {
+		t.Fatalf("unexpected normalized options: %+v", got.Options)
+	}
+
+	// Reject invalid cases: empty question, empty options slice, max_choices > len(options), bad language.
+	emptyQ := "   "
+	badLang := "english_bad!"
+	tooMany := 3
+	for name, in := range map[string]UpdateQuestionInput{
+		"empty question": {Scope: "s", QuestionID: testQID, Question: &emptyQ},
+		"empty options":  {Scope: "s", QuestionID: testQID, Options: []OptionInput{}},
+		"one option":     {Scope: "s", QuestionID: testQID, Options: []OptionInput{{Label: "Only one"}}},
+		"max > options":  {Scope: "s", QuestionID: testQID, MaxChoices: &tooMany, Options: []OptionInput{{Label: "A"}, {Label: "B"}}},
+		"bad language":   {Scope: "s", QuestionID: testQID, Language: &badLang},
+	} {
+		if _, err := ValidateUpdateQuestion(in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: got %v, want ErrInvalid", name, err)
+		}
 	}
 }

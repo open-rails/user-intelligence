@@ -24,6 +24,7 @@ export interface PollOption {
 export interface PollQuestion {
   id: string
   scope: string
+  app_id?: string
   question: string
   language: string
   max_choices: number
@@ -110,6 +111,15 @@ export interface CreatePollQuestionInput {
   options: CreatePollOptionInput[]
 }
 
+export interface UpdatePollQuestionInput {
+  question?: string
+  language?: string
+  max_choices?: number
+  allow_vote_change?: boolean
+  closes_at?: string | null
+  options?: CreatePollOptionInput[]
+}
+
 export type PollsAdminClientOptions = BaseClientOptions
 
 export interface PollsAdminClient {
@@ -119,8 +129,14 @@ export interface PollsAdminClient {
   getQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Creates a single-select or multi-select poll question (2-20 options). */
   createQuestion(input: CreatePollQuestionInput, signal?: AbortSignal): Promise<PollQuestion>
+  /** Updates an existing poll question (metadata on any poll; options/max_choices on drafts). */
+  updateQuestion(questionId: string, input: UpdatePollQuestionInput, signal?: AbortSignal): Promise<PollQuestion>
+  /** Publishes an unpublished draft poll question and returns the live question. */
+  publishQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Closes a poll question immediately and returns its final tallies. */
   closeQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
+  /** Reopens a closed poll question and returns the active question. */
+  reopenQuestion(questionId: string, signal?: AbortSignal): Promise<PollQuestion>
   /** Calls listener when refresh() is triggered. */
   subscribe(listener: () => void): () => void
   /** Tells every mounted admin view on this client to reload. */
@@ -252,7 +268,9 @@ export function createPollsClient(options: PollsClientOptions): PollsClient {
 
 /**
  * Creates a browser/Node operator client for polls.AdminHandler
- * (GET /questions, POST /questions, GET /questions/{id}, POST /questions/{id}/close).
+ * (GET /questions, POST /questions, GET /questions/{id}, PATCH /questions/{id},
+ * POST /questions/{id}/publish, POST /questions/{id}/close,
+ * POST /questions/{id}/reopen).
  */
 export function createPollsAdminClient(options: PollsAdminClientOptions): PollsAdminClient {
   const base = options.baseUrl.replace(/\/+$/, "")
@@ -336,8 +354,20 @@ export function createPollsAdminClient(options: PollsAdminClientOptions): PollsA
       return request<PollQuestion>("POST", "/questions", { signal, body: input })
     },
 
+    updateQuestion(questionId, input, signal) {
+      return request<PollQuestion>("PATCH", `/questions/${encodeURIComponent(questionId)}`, { signal, body: input })
+    },
+
+    publishQuestion(questionId, signal) {
+      return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/publish`, { signal })
+    },
+
     closeQuestion(questionId, signal) {
       return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/close`, { signal })
+    },
+
+    reopenQuestion(questionId, signal) {
+      return request<PollQuestion>("POST", `/questions/${encodeURIComponent(questionId)}/reopen`, { signal })
     },
 
     subscribe(listener) {

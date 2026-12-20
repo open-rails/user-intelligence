@@ -15,7 +15,6 @@ import (
 	"github.com/open-rails/helpers/message"
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/notify"
-	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/profiles"
 )
 
@@ -312,77 +311,81 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		}
 	}
 
-	// Step 3: Enforce suppressions ledger (external channels).
-	if ch != ChannelInbox {
-		suppressed, supReason, serr := o.isSuppressedLedger(ctx, scope, ch, cls, false, uid, addr)
-		if serr != nil {
-			return DispatchResult{}, serr
+	// Step 3-5: Evaluate in-memory proactive caps first, then run all applicable
+	// PostgreSQL pre-checks (suppression ledger, channel & global frequency caps,
+	// PG abort_if_event) in 1 combined round-trip.
+	if cls == ClassificationOutreach && hasProfile && policy != nil {
+		if policy.ProactiveCooldown > 0 && profile.LastProactiveAt != nil {
+			if now.Before(profile.LastProactiveAt.Add(policy.ProactiveCooldown)) {
+				return DispatchResult{
+					Decision:      DecisionSuppressed,
+					Reason:        profiles.ReasonCooldownActive,
+					ExperimentKey: expKey,
+				}, nil
+			}
 		}
-		if suppressed {
+		if policy.MaxProactive30d > 0 && profile.ProactiveCount30d >= policy.MaxProactive30d {
 			return DispatchResult{
 				Decision:      DecisionSuppressed,
-				Reason:        supReason,
+				Reason:        profiles.ReasonMonthlyCapReached,
 				ExperimentKey: expKey,
 			}, nil
 		}
 	}
 
-	// Step 4: Enforce per-channel & global rolling frequency caps + profile
-	// proactive cooldown & 30d cap (always bypassed for transactional).
-	if cls != ClassificationTransactional {
-		if cls == ClassificationOutreach && hasProfile && policy != nil {
-			if policy.ProactiveCooldown > 0 && profile.LastProactiveAt != nil {
-				if now.Before(profile.LastProactiveAt.Add(policy.ProactiveCooldown)) {
-					return DispatchResult{
-						Decision:      DecisionSuppressed,
-						Reason:        profiles.ReasonCooldownActive,
-						ExperimentKey: expKey,
-					}, nil
-				}
-			}
-			if policy.MaxProactive30d > 0 && profile.ProactiveCount30d >= policy.MaxProactive30d {
+	var chCap FrequencyCap
+	var hasChCap bool
+	var globalCap *FrequencyCap
+	if cls != ClassificationTransactional && policy != nil {
+		if c, ok := policy.ChannelCaps[ch]; ok && ch != ChannelInbox {
+			chCap, hasChCap = c, true
+		}
+		globalCap = policy.GlobalCap
+	}
+	var pgAbortRule *AbortIfEvent
+	if policy != nil && policy.AbortIfEvent != nil && o.cfg.AbortEvents == nil {
+		pgAbortRule = policy.AbortIfEvent
+	}
+
+	pre, perr := o.runDispatchPrechecks(ctx, scope, ch, uid, addr, now, ch != ChannelInbox, hasChCap, chCap, globalCap, pgAbortRule)
+	if perr != nil {
+		return DispatchResult{}, perr
+	}
+	if ch != ChannelInbox {
+		for _, reason := range pre.suppressionReasons {
+			if SuppressionBlocks(cls, false, reason) {
 				return DispatchResult{
 					Decision:      DecisionSuppressed,
-					Reason:        profiles.ReasonMonthlyCapReached,
+					Reason:        reason,
 					ExperimentKey: expKey,
 				}, nil
 			}
 		}
-		if policy != nil {
-			if chCap, ok := policy.ChannelCaps[ch]; ok && ch != ChannelInbox {
-				cnt, cerr := o.countRecentSends(ctx, scope, uid, ch, now.Add(-chCap.Window))
-				if cerr != nil {
-					return DispatchResult{}, cerr
-				}
-				if cnt >= int64(chCap.MaxSends) {
-					return DispatchResult{
-						Decision:      DecisionSuppressed,
-						Reason:        "frequency_cap:" + ch,
-						ExperimentKey: expKey,
-					}, nil
-				}
-			}
-			if policy.GlobalCap != nil {
-				cnt, cerr := o.countRecentSends(ctx, scope, uid, "", now.Add(-policy.GlobalCap.Window))
-				if cerr != nil {
-					return DispatchResult{}, cerr
-				}
-				if cnt >= int64(policy.GlobalCap.MaxSends) {
-					return DispatchResult{
-						Decision:      DecisionSuppressed,
-						Reason:        "frequency_cap:global",
-						ExperimentKey: expKey,
-					}, nil
-				}
-			}
-		}
+	}
+	if hasChCap && pre.channelCount >= int64(chCap.MaxSends) {
+		return DispatchResult{
+			Decision:      DecisionSuppressed,
+			Reason:        "frequency_cap:" + ch,
+			ExperimentKey: expKey,
+		}, nil
+	}
+	if globalCap != nil && pre.globalCount >= int64(globalCap.MaxSends) {
+		return DispatchResult{
+			Decision:      DecisionSuppressed,
+			Reason:        "frequency_cap:global",
+			ExperimentKey: expKey,
+		}, nil
 	}
 
-	// Step 5: Evaluate AbortIfEvent immediately against behavior_events.
+	// Step 5: Evaluate AbortIfEvent (external AbortEvents checker or PG result above).
 	if policy != nil && policy.AbortIfEvent != nil {
-		matched, aerr := o.hasAbortEvent(ctx, scope, uid, *policy.AbortIfEvent)
-		if aerr != nil {
-			return DispatchResult{}, aerr
+		matched := pre.abortMatched
+		if o.cfg.AbortEvents != nil {
+			var aerr error
+			matched, aerr = o.hasAbortEvent(ctx, scope, uid, *policy.AbortIfEvent)
+			if aerr != nil {
+				return DispatchResult{}, aerr
+			}
 		}
 		if matched {
 			if ch == ChannelInbox {
@@ -518,81 +521,105 @@ func checkDispatchConsent(p profiles.Profile, channel, classification, topic str
 	}
 }
 
-func (o *Outbox) isSuppressedLedger(ctx context.Context, scope, channel, classification string, sensitive bool, uid, address string) (bool, string, error) {
-	destHash := HashDestination(scope, channel, address)
-	if uid == "" && len(destHash) == 0 {
-		return false, "", nil
+type dispatchPrecheckResult struct {
+	suppressionReasons []string
+	channelCount       int64
+	globalCount        int64
+	abortMatched       bool
+}
+
+// runDispatchPrechecks folds suppression ledger lookup, channel frequency cap,
+// global frequency cap, and PostgreSQL abort_if_event into 1 SQL round-trip.
+func (o *Outbox) runDispatchPrechecks(
+	ctx context.Context,
+	scope, ch, uid, addr string,
+	now time.Time,
+	checkSup bool,
+	hasChCap bool, chCap FrequencyCap,
+	globalCap *FrequencyCap,
+	abortRule *AbortIfEvent,
+) (dispatchPrecheckResult, error) {
+	var destHash []byte
+	if checkSup {
+		destHash = HashDestination(scope, ch, addr)
+		if uid == "" && len(destHash) == 0 {
+			checkSup = false
+		}
 	}
-	args := []any{scope, channel}
+	checkAbort := abortRule != nil && len(abortRule.Events) > 0 && uid != ""
+	if checkAbort {
+		if _, err := uuid.Parse(uid); err != nil {
+			checkAbort = false
+		}
+	}
+	if !checkSup && !hasChCap && globalCap == nil && !checkAbort {
+		return dispatchPrecheckResult{}, nil
+	}
+
+	args := []any{scope}
 	arg := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	var match string
-	switch {
-	case uid != "" && len(destHash) > 0:
-		match = `(user_id=` + arg(uid) + ` OR destination_hash=` + arg(destHash) + `)`
-	case uid != "":
-		match = `user_id=` + arg(uid)
-	default:
-		match = `destination_hash=` + arg(destHash)
+	uidArg := ""
+	if uid != "" {
+		uidArg = arg(uid)
 	}
-	rows, err := o.cfg.Pool.Query(ctx,
-		`SELECT reason FROM `+o.suppressions+`
-WHERE scope=$1 AND channel=$2 AND lifted_at IS NULL AND `+match+`
-ORDER BY CASE reason
-	WHEN 'spam_complaint' THEN 1
-	WHEN 'hard_bounce' THEN 2
-	WHEN 'discord_dm_closed' THEN 3
-	WHEN 'sms_stop' THEN 4
-	WHEN 'unsubscribe' THEN 5
-	ELSE 6
-END, created_at DESC`,
-		args...,
-	)
-	if err != nil {
-		return false, "", fmt.Errorf("outbox: check suppressions ledger: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var reason string
-		if err := rows.Scan(&reason); err != nil {
-			return false, "", fmt.Errorf("outbox: scan suppression: %w", err)
-		}
-		if SuppressionBlocks(classification, sensitive, reason) {
-			return true, reason, nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return false, "", fmt.Errorf("outbox: iterate suppressions: %w", err)
-	}
-	return false, "", nil
-}
 
-func (o *Outbox) countRecentSends(ctx context.Context, scope, uid, channel string, since time.Time) (int64, error) {
-	var (
-		cnt int64
-		err error
-	)
-	if channel != "" {
-		err = o.cfg.Pool.QueryRow(ctx,
-			`SELECT count(*)::bigint FROM `+o.table+`
-WHERE scope=$1 AND user_id=$2 AND channel=$3 AND classification <> 'transactional'
-  AND ((status='sent' AND sent_at >= $4) OR (status IN ('queued','sending','held') AND created_at >= $4))`,
-			scope, uid, channel, since.UTC(),
-		).Scan(&cnt)
-	} else {
-		err = o.cfg.Pool.QueryRow(ctx,
-			`SELECT count(*)::bigint FROM `+o.table+`
-WHERE scope=$1 AND user_id=$2 AND classification <> 'transactional'
-  AND ((status='sent' AND sent_at >= $3) OR (status IN ('queued','sending','held') AND created_at >= $3))`,
-			scope, uid, since.UTC(),
-		).Scan(&cnt)
+	supExpr := `'{}'::text[]`
+	if checkSup {
+		chArg := arg(ch)
+		var match string
+		switch {
+		case uid != "" && len(destHash) > 0:
+			match = `(user_id=` + uidArg + ` OR destination_hash=` + arg(destHash) + `)`
+		case uid != "":
+			match = `user_id=` + uidArg
+		default:
+			match = `destination_hash=` + arg(destHash)
+		}
+		supExpr = `COALESCE(ARRAY(SELECT reason FROM ` + o.suppressions + ` WHERE scope=$1 AND channel=` + chArg + ` AND lifted_at IS NULL AND ` + match + ` ` + suppressionOrderSQL + `), '{}'::text[])`
 	}
-	if err != nil {
-		return 0, fmt.Errorf("outbox: count frequency cap sends: %w", err)
+
+	chCapExpr := `0::bigint`
+	if hasChCap {
+		sinceArg := arg(now.Add(-chCap.Window).UTC())
+		chCapExpr = `(SELECT count(*)::bigint FROM ` + o.table + ` WHERE scope=$1 AND user_id=` + uidArg + ` AND channel=` + arg(ch) + ` AND classification <> 'transactional' AND ((status='sent' AND sent_at >= ` + sinceArg + `) OR (status IN ('queued','sending','held') AND created_at >= ` + sinceArg + `)))`
 	}
-	return cnt, nil
+
+	globalCapExpr := `0::bigint`
+	if globalCap != nil {
+		sinceArg := arg(now.Add(-globalCap.Window).UTC())
+		globalCapExpr = `(SELECT count(*)::bigint FROM ` + o.table + ` WHERE scope=$1 AND user_id=` + uidArg + ` AND classification <> 'transactional' AND ((status='sent' AND sent_at >= ` + sinceArg + `) OR (status IN ('queued','sending','held') AND created_at >= ` + sinceArg + `)))`
+	}
+
+	abortExpr := `false`
+	if checkAbort {
+		kinds := make([]string, len(abortRule.Events))
+		for i, k := range abortRule.Events {
+			kinds[i] = string(k)
+		}
+		where := `scope=$1 AND user_id=` + uidArg + `::uuid AND kind = ANY(` + arg(kinds) + `::text[]) AND occurred_at >= ` + arg(abortRule.Since.UTC())
+		if abortRule.SubjectSystem != "" {
+			where += ` AND subject_system=` + arg(abortRule.SubjectSystem)
+		}
+		if abortRule.SubjectType != "" {
+			where += ` AND subject_type=` + arg(abortRule.SubjectType)
+		}
+		if abortRule.SubjectID != "" {
+			where += ` AND subject_id=` + arg(abortRule.SubjectID)
+		}
+		abortExpr = `EXISTS(SELECT 1 FROM ` + o.eventsTable + ` WHERE ` + where + `)`
+	}
+
+	var res dispatchPrecheckResult
+	if err := o.cfg.Pool.QueryRow(ctx,
+		`SELECT `+supExpr+`, `+chCapExpr+`, `+globalCapExpr+`, `+abortExpr,
+		args...,
+	).Scan(&res.suppressionReasons, &res.channelCount, &res.globalCount, &res.abortMatched); err != nil {
+		return dispatchPrecheckResult{}, fmt.Errorf("outbox: dispatch prechecks: %w", err)
+	}
+	return res, nil
 }
 
 func (o *Outbox) hasAbortEvent(ctx context.Context, scope, uid string, rule AbortIfEvent) (bool, error) {
@@ -636,7 +663,7 @@ func (o *Outbox) hasAbortEvent(ctx context.Context, scope, uid string, rule Abor
 }
 
 func (o *Outbox) lookupDiscordUserID(ctx context.Context, scope, uid string) (string, error) {
-	store, err := notifypg.New(o.cfg.Pool, notifypg.Config{Schema: o.rawSchema, Scope: scope})
+	store, err := o.notifyStore(scope)
 	if err != nil {
 		return "", fmt.Errorf("outbox: init notify store for discord lookup: %w", err)
 	}
@@ -659,7 +686,7 @@ func (o *Outbox) deliverInbox(ctx context.Context, scope, uid string, m message.
 	if pubID == "" {
 		pubID = uuid.NewString()
 	}
-	store, err := notifypg.New(o.cfg.Pool, notifypg.Config{Schema: o.rawSchema, Scope: scope})
+	store, err := o.notifyStore(scope)
 	if err != nil {
 		return "", fmt.Errorf("outbox: init notify store for inbox dispatch: %w", err)
 	}
@@ -889,7 +916,8 @@ func (o *Outbox) IsSuppressedLedger(ctx context.Context, scope, channel, classif
 	if !ValidClassification(classification) {
 		return false, "", fmt.Errorf("%w: invalid classification %q", ErrInvalid, classification)
 	}
-	return o.isSuppressedLedger(ctx, scope, channel, classification, sensitive, canonicalUserID(userID), address)
+	uid := canonicalUserID(userID)
+	return o.querySuppressionLedger(ctx, scope, channel, classification, sensitive, uid, HashDestination(scope, channel, address))
 }
 
 // MergeUserTx atomically migrates active suppressions and outbox history in

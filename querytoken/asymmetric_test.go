@@ -724,4 +724,17 @@ func TestAsymmetricSystemClaimEndpointSimilarAnd512IDMLDSA(t *testing.T) {
 	if claims.ForcedFilters == nil || len(claims.ForcedFilters.IDIn) != catalog.MaxFilterInValues {
 		t.Fatalf("expected %d IDIn values, got %+v", catalog.MaxFilterInValues, claims.ForcedFilters)
 	}
+
+	// Single-pass ParseToken + VerifyParsedContext returns identical claims without re-decoding header.
+	parsed, ok := querytoken.ParseToken(tok)
+	if !ok {
+		t.Fatal("ParseToken(ML-DSA-65) = false, want true")
+	}
+	parsedClaims, err := verifier.VerifyParsedContext(t.Context(), parsed)
+	if err != nil {
+		t.Fatalf("VerifyParsedContext: %v", err)
+	}
+	if parsedClaims.UserID != claims.UserID || parsedClaims.Scope != claims.Scope || parsedClaims.System != claims.System {
+		t.Fatalf("VerifyParsedContext mismatch: got %+v want %+v", parsedClaims, claims)
+	}
 }

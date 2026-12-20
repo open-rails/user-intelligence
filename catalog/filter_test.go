@@ -269,3 +269,37 @@ func TestFilterIDInCaseSensitivityAnd512Cap(t *testing.T) {
 		t.Fatal("512-entry IDIn Matches failed")
 	}
 }
+
+func TestFilterNormalizeIdempotentSinglePass(t *testing.T) {
+	raw := &Filter{
+		And: []*Filter{
+			{FacetEq: &FacetEq{Key: "rating", Value: " All_Ages "}},
+			{TagIn: []string{"Sci-Fi", "Mecha"}},
+		},
+	}
+	norm1, err := raw.Normalize()
+	if err != nil {
+		t.Fatalf("Normalize 1: %v", err)
+	}
+	if !norm1.normalized {
+		t.Fatal("expected normalized=true after first Normalize()")
+	}
+	norm2, err := norm1.Normalize()
+	if err != nil {
+		t.Fatalf("Normalize 2: %v", err)
+	}
+	if norm2 != norm1 {
+		t.Fatal("expected second Normalize() on already-normalized Filter to return the exact same pointer in O(1)")
+	}
+	composed, err := ComposeForcedFilters(&Filter{FacetEq: &FacetEq{Key: "site", Value: "main"}}, norm1)
+	if err != nil {
+		t.Fatalf("ComposeForcedFilters: %v", err)
+	}
+	if !composed.normalized || !composed.composed {
+		t.Fatalf("expected composed+normalized flags set: composed=%v normalized=%v", composed.composed, composed.normalized)
+	}
+	composed2, err := composed.Normalize()
+	if err != nil || composed2 != composed {
+		t.Fatalf("expected composed Normalize() to short-circuit: err=%v same=%v", err, composed2 == composed)
+	}
+}

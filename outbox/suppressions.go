@@ -255,41 +255,21 @@ ON CONFLICT DO NOTHING`,
 	}
 
 	// Both userID and destinationHash were supplied and one of the partial unique
-	// indexes already had an active row; ensure the other key is also covered.
-	var hasUser bool
-	if err := tx.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM `+o.suppressions+` WHERE scope=$1 AND channel=$2 AND user_id=$3 AND reason=$4 AND lifted_at IS NULL)`,
-		scope, channel, uid, reason,
-	).Scan(&hasUser); err != nil {
-		return fmt.Errorf("outbox: check user suppression: %w", err)
-	}
-	if !hasUser {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO `+o.suppressions+` (scope,channel,user_id,destination_hash,reason,source,created_at)
-VALUES ($1,$2,$3,NULL,$4,$5,$6)
-ON CONFLICT DO NOTHING`,
-			scope, channel, uid, reason, source, now,
-		); err != nil {
-			return fmt.Errorf("outbox: suppress user: %w", err)
-		}
-	}
-
-	var hasDest bool
-	if err := tx.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM `+o.suppressions+` WHERE scope=$1 AND channel=$2 AND destination_hash=$3 AND reason=$4 AND lifted_at IS NULL)`,
-		scope, channel, destHash, reason,
-	).Scan(&hasDest); err != nil {
-		return fmt.Errorf("outbox: check destination suppression: %w", err)
-	}
-	if !hasDest {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO `+o.suppressions+` (scope,channel,user_id,destination_hash,reason,source,created_at)
-VALUES ($1,$2,NULL,$3,$4,$5,$6)
-ON CONFLICT DO NOTHING`,
-			scope, channel, destHash, reason, source, now,
-		); err != nil {
-			return fmt.Errorf("outbox: suppress destination: %w", err)
-		}
+	// indexes already had an active row; ensure both keys are covered in 1 RT.
+	if _, err := tx.Exec(ctx,
+		`WITH u AS (
+	INSERT INTO `+o.suppressions+` (scope,channel,user_id,destination_hash,reason,source,created_at)
+	VALUES ($1,$2,$3,NULL,$5,$6,$7)
+	ON CONFLICT DO NOTHING
+), d AS (
+	INSERT INTO `+o.suppressions+` (scope,channel,user_id,destination_hash,reason,source,created_at)
+	VALUES ($1,$2,NULL,$4,$5,$6,$7)
+	ON CONFLICT DO NOTHING
+)
+SELECT 1`,
+		scope, channel, uid, destHash, reason, source, now,
+	); err != nil {
+		return fmt.Errorf("outbox: suppress partial keys: %w", err)
 	}
 	return nil
 }
@@ -367,6 +347,58 @@ func (o *Outbox) IsSuppressed(ctx context.Context, scope, channel, classificatio
 	return suppressed, reason, err
 }
 
+const suppressionOrderSQL = `ORDER BY CASE reason
+	WHEN 'spam_complaint' THEN 1
+	WHEN 'hard_bounce' THEN 2
+	WHEN 'discord_dm_closed' THEN 3
+	WHEN 'sms_stop' THEN 4
+	WHEN 'unsubscribe' THEN 5
+	ELSE 6
+END, created_at DESC`
+
+func (o *Outbox) querySuppressionLedger(ctx context.Context, scope, channel, classification string, sensitive bool, uid string, destHash []byte) (bool, string, error) {
+	if uid == "" && len(destHash) == 0 {
+		return false, "", nil
+	}
+	args := []any{scope, channel}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	var match string
+	switch {
+	case uid != "" && len(destHash) > 0:
+		match = `(user_id=` + arg(uid) + ` OR destination_hash=` + arg(destHash) + `)`
+	case uid != "":
+		match = `user_id=` + arg(uid)
+	default:
+		match = `destination_hash=` + arg(destHash)
+	}
+	rows, err := o.cfg.Pool.Query(ctx,
+		`SELECT reason FROM `+o.suppressions+`
+WHERE scope=$1 AND channel=$2 AND lifted_at IS NULL AND `+match+`
+`+suppressionOrderSQL,
+		args...,
+	)
+	if err != nil {
+		return false, "", fmt.Errorf("outbox: check suppressions: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var reason string
+		if err := rows.Scan(&reason); err != nil {
+			return false, "", fmt.Errorf("outbox: scan suppression: %w", err)
+		}
+		if SuppressionBlocks(classification, sensitive, reason) {
+			return true, reason, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, "", fmt.Errorf("outbox: iterate suppressions: %w", err)
+	}
+	return false, "", nil
+}
+
 // isSuppressedWithProfile performs the same evaluation as IsSuppressed and also
 // returns the already-loaded customer profile (if fetched for consent checks)
 // so deliver() can reuse it for outreach/quiet-hours guardrails without a
@@ -390,50 +422,10 @@ func (o *Outbox) isSuppressedWithProfile(ctx context.Context, scope, channel, cl
 	uid := canonicalUserID(userID)
 	destHash := HashDestination(scope, channel, address)
 
-	if uid != "" || len(destHash) > 0 {
-		args := []any{scope, channel}
-		arg := func(v any) string {
-			args = append(args, v)
-			return "$" + strconv.Itoa(len(args))
-		}
-		var match string
-		switch {
-		case uid != "" && len(destHash) > 0:
-			match = `(user_id=` + arg(uid) + ` OR destination_hash=` + arg(destHash) + `)`
-		case uid != "":
-			match = `user_id=` + arg(uid)
-		default:
-			match = `destination_hash=` + arg(destHash)
-		}
-		rows, err := o.cfg.Pool.Query(ctx,
-			`SELECT reason FROM `+o.suppressions+`
-WHERE scope=$1 AND channel=$2 AND lifted_at IS NULL AND `+match+`
-ORDER BY CASE reason
-	WHEN 'spam_complaint' THEN 1
-	WHEN 'hard_bounce' THEN 2
-	WHEN 'discord_dm_closed' THEN 3
-	WHEN 'sms_stop' THEN 4
-	WHEN 'unsubscribe' THEN 5
-	ELSE 6
-END, created_at DESC`,
-			args...,
-		)
-		if err != nil {
-			return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: check suppressions: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var reason string
-			if err := rows.Scan(&reason); err != nil {
-				return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: scan suppression: %w", err)
-			}
-			if SuppressionBlocks(classification, sensitive, reason) {
-				return true, reason, profiles.Profile{}, false, nil
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return false, "", profiles.Profile{}, false, fmt.Errorf("outbox: iterate suppressions: %w", err)
-		}
+	if blocked, reason, err := o.querySuppressionLedger(ctx, scope, channel, classification, sensitive, uid, destHash); err != nil {
+		return false, "", profiles.Profile{}, false, err
+	} else if blocked {
+		return true, reason, profiles.Profile{}, false, nil
 	}
 
 	if (classification == ClassificationMarketing || classification == ClassificationOutreach) && o.cfg.Profiles != nil && uid != "" {

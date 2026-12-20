@@ -5,8 +5,8 @@
 package polls
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/internal/cursor"
 )
 
 // Bounds enforced on poll questions, options, and votes.
@@ -23,6 +24,7 @@ const (
 	MinOptions           = 2
 	MaxOptions           = 20
 	MaxScopeBytes        = 512
+	MaxAppIDBytes        = 512
 	MaxQuestionLength    = 1000
 	MaxOptionLabelLength = 256
 	MaxImageKeyBytes     = 512
@@ -51,6 +53,10 @@ var (
 	ErrInvalidOption = errors.New("polls: invalid option for question")
 	// ErrAlreadyVoted indicates the viewer already voted on a poll that disallows vote changes.
 	ErrAlreadyVoted = errors.New("polls: viewer has already voted")
+	// ErrNotDraft indicates an operation requires an unpublished draft poll.
+	ErrNotDraft = errors.New("polls: question is not a draft")
+	// ErrNotClosed indicates an operation requires a closed poll.
+	ErrNotClosed = errors.New("polls: question is not closed")
 )
 
 // Subject is an optional reference into another system, such as
@@ -80,6 +86,7 @@ type Option struct {
 type Question struct {
 	ID              string     `json:"id"`
 	Scope           string     `json:"scope"`
+	AppID           string     `json:"app_id,omitempty"`
 	Question        string     `json:"question"`
 	Language        string     `json:"language"`
 	MaxChoices      int        `json:"max_choices"`
@@ -121,6 +128,7 @@ type OptionInput struct {
 type CreateQuestionInput struct {
 	ID              string        `json:"id,omitempty"`
 	Scope           string        `json:"scope"`
+	AppID           string        `json:"app_id,omitempty"`
 	Question        string        `json:"question"`
 	Language        string        `json:"language,omitempty"`
 	MaxChoices      int           `json:"max_choices,omitempty"`
@@ -135,16 +143,71 @@ type CreateQuestionInput struct {
 // Bool returns a pointer to v for optional boolean inputs such as IsActive.
 func Bool(v bool) *bool { return &v }
 
-// ViewerRef identifies whose selections to populate in Question.ViewerChoices.
+// OptionalTime distinguishes an omitted JSON field from explicit null or a timestamp.
+type OptionalTime struct {
+	Set   bool
+	Value *time.Time
+}
+
+// TimeValue constructs a set OptionalTime (pass nil to represent explicit JSON null).
+func TimeValue(t *time.Time) OptionalTime {
+	return OptionalTime{Set: true, Value: t}
+}
+
+// UnmarshalJSON marks the field as present and decodes either null or an RFC3339 timestamp.
+func (o *OptionalTime) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var t time.Time
+	if err := json.Unmarshal(trimmed, &t); err != nil {
+		return err
+	}
+	o.Value = &t
+	return nil
+}
+
+// MarshalJSON encodes an unset or nil OptionalTime as null, otherwise as RFC3339.
+func (o OptionalTime) MarshalJSON() ([]byte, error) {
+	if !o.Set || o.Value == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(*o.Value)
+}
+
+// UpdateQuestionInput updates an existing poll question.
+// Metadata fields (Question, Language, AllowVoteChange, ClosesAt) may be
+// updated on non-deleted polls subject to state invariants. Structural fields
+// (Options, MaxChoices) may only be updated on unpublished zero-vote drafts so
+// live or voted polls never corrupt existing vote records.
+type UpdateQuestionInput struct {
+	Scope           string        `json:"scope"`
+	AppID           string        `json:"app_id,omitempty"`
+	QuestionID      string        `json:"question_id,omitempty"`
+	Question        *string       `json:"question,omitempty"`
+	Language        *string       `json:"language,omitempty"`
+	MaxChoices      *int          `json:"max_choices,omitempty"`
+	AllowVoteChange *bool         `json:"allow_vote_change,omitempty"`
+	ClosesAt        OptionalTime  `json:"closes_at,omitempty"`
+	Options         []OptionInput `json:"options,omitempty"`
+}
+
+// ViewerRef identifies whose selections to populate in Question.ViewerChoices,
+// and optionally scopes question reads to one AppID within a tenant scope.
 // Set at most one of UserID or AnonymousID; leaving both empty yields empty ViewerChoices.
 type ViewerRef struct {
 	UserID      string
 	AnonymousID string
+	AppID       string
 }
 
 // ListQuestionsOptions filters ListQuestions.
 type ListQuestionsOptions struct {
 	Scope           string
+	AppID           string
 	Language        string
 	Subject         *Subject
 	Viewer          ViewerRef
@@ -178,6 +241,7 @@ type QuestionCursor struct {
 // Specify either UserID (authenticated) or AnonymousID (anonymous), never both.
 type VoteInput struct {
 	Scope       string   `json:"scope"`
+	AppID       string   `json:"app_id,omitempty"`
 	QuestionID  string   `json:"question_id"`
 	OptionIDs   []string `json:"option_ids"`
 	UserID      string   `json:"user_id,omitempty"`
@@ -188,6 +252,7 @@ type VoteInput struct {
 // Raw VisitorToken is hashed into VisitorHash (32-byte SHA-256) and discarded.
 type ValidatedVote struct {
 	Scope       string
+	AppID       string
 	QuestionID  string
 	OptionIDs   []string
 	UserID      string
@@ -227,6 +292,19 @@ func ValidateScope(scope string) (string, error) {
 		return "", fmt.Errorf("%w: scope must be 1-%d valid UTF-8 bytes", ErrInvalid, MaxScopeBytes)
 	}
 	return scope, nil
+}
+
+// ValidateAppID validates and trims an optional per-site application identifier.
+// Empty/whitespace input returns "", nil.
+func ValidateAppID(appID string) (string, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return "", nil
+	}
+	if len(appID) > MaxAppIDBytes || !utf8.ValidString(appID) || strings.ContainsRune(appID, 0) {
+		return "", fmt.Errorf("%w: app_id must be at most %d valid UTF-8 bytes", ErrInvalid, MaxAppIDBytes)
+	}
+	return appID, nil
 }
 
 // ValidateUUID validates and canonicalizes a nonzero UUID string.
@@ -286,6 +364,9 @@ func ValidateSubject(s *Subject) (*Subject, error) {
 // ValidateViewerRef validates an optional ViewerRef for read operations and
 // returns canonical (userID, visitorHash).
 func ValidateViewerRef(scope string, v ViewerRef) (string, []byte, error) {
+	if _, err := ValidateAppID(v.AppID); err != nil {
+		return "", nil, err
+	}
 	uidRaw := strings.TrimSpace(v.UserID)
 	tokRaw := strings.TrimSpace(v.AnonymousID)
 	if uidRaw != "" && tokRaw != "" {
@@ -331,8 +412,7 @@ func ParseMonth(raw string) (start, end time.Time, canonical string, err error) 
 // QuestionFilterFingerprint returns a deterministic SHA-256 fingerprint for
 // ListQuestions filter parameters so cursors cannot cross filters.
 func QuestionFilterFingerprint(language string, subject *Subject, includeClosed, includeInactive bool) string {
-	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive})
-	return fmt.Sprintf("%x", sha256.Sum256(b))
+	return cursor.Fingerprint(language, subject, includeClosed, includeInactive)
 }
 
 // QuestionFilterFingerprintForOptions returns a deterministic SHA-256
@@ -342,40 +422,34 @@ func QuestionFilterFingerprintForOptions(language string, subject *Subject, incl
 	if month == "" {
 		return QuestionFilterFingerprint(language, subject, includeClosed, includeInactive)
 	}
-	b, _ := json.Marshal([]any{language, subject, includeClosed, includeInactive, month})
-	return fmt.Sprintf("%x", sha256.Sum256(b))
+	return cursor.Fingerprint(language, subject, includeClosed, includeInactive, month)
+}
+
+// QuestionFilterFingerprintWithApp returns a deterministic SHA-256 fingerprint
+// binding cursors to an optional appID in addition to all list filters. When
+// appID is empty it matches QuestionFilterFingerprintForOptions for cursor
+// compatibility.
+func QuestionFilterFingerprintWithApp(appID, language string, subject *Subject, includeClosed, includeInactive bool, month string) string {
+	if appID == "" {
+		return QuestionFilterFingerprintForOptions(language, subject, includeClosed, includeInactive, month)
+	}
+	return cursor.Fingerprint(appID, language, subject, includeClosed, includeInactive, month)
 }
 
 // EncodeQuestionCursor encodes a composite (live_at, id) keyset cursor bound to
 // scope and filterFingerprint as unpadded base64url JSON.
 func EncodeQuestionCursor(scope, filterFingerprint string, liveAt time.Time, id string) string {
-	b, _ := json.Marshal(QuestionCursor{
-		Scope:  scope,
-		Filter: filterFingerprint,
-		LiveAt: liveAt.UTC(),
-		ID:     id,
-	})
-	return base64.RawURLEncoding.EncodeToString(b)
+	return cursor.Encode(scope, filterFingerprint, liveAt, id)
 }
 
 // DecodeQuestionCursor decodes and verifies a poll keyset cursor against scope
 // and filterFingerprint.
 func DecodeQuestionCursor(raw, scope, filterFingerprint string) (QuestionCursor, error) {
-	if len(raw) > 1024 {
-		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-	}
-	b, err := base64.RawURLEncoding.DecodeString(raw)
+	ks, err := cursor.Decode(raw, scope, filterFingerprint, 0, true)
 	if err != nil {
 		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
 	}
-	var c QuestionCursor
-	if err := json.Unmarshal(b, &c); err != nil ||
-		c.Scope != scope || c.Filter != filterFingerprint ||
-		c.LiveAt.IsZero() || uuid.Validate(c.ID) != nil {
-		return QuestionCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalid)
-	}
-	c.LiveAt = c.LiveAt.UTC()
-	return c, nil
+	return QuestionCursor{Scope: ks.Scope, Filter: ks.Filter, LiveAt: ks.At, ID: ks.ID}, nil
 }
 
 // ValidateCreateQuestion checks in and returns its canonical copy.
@@ -384,6 +458,9 @@ func DecodeQuestionCursor(raw, scope, filterFingerprint string) (QuestionCursor,
 func ValidateCreateQuestion(in CreateQuestionInput) (CreateQuestionInput, error) {
 	var err error
 	if in.Scope, err = ValidateScope(in.Scope); err != nil {
+		return CreateQuestionInput{}, err
+	}
+	if in.AppID, err = ValidateAppID(in.AppID); err != nil {
 		return CreateQuestionInput{}, err
 	}
 	if in.ID != "" {
@@ -460,10 +537,99 @@ func ValidateCreateQuestion(in CreateQuestionInput) (CreateQuestionInput, error)
 	return in, nil
 }
 
+// ValidateUpdateQuestion checks in and returns its canonical copy.
+func ValidateUpdateQuestion(in UpdateQuestionInput) (UpdateQuestionInput, error) {
+	var err error
+	if in.Scope, err = ValidateScope(in.Scope); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.AppID, err = ValidateAppID(in.AppID); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.QuestionID, err = ValidateUUID("question_id", in.QuestionID); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.Question == nil && in.Language == nil && in.MaxChoices == nil &&
+		in.AllowVoteChange == nil && !in.ClosesAt.Set && in.Options == nil {
+		return UpdateQuestionInput{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	if in.Question != nil {
+		q := strings.TrimSpace(*in.Question)
+		if q == "" || !utf8.ValidString(q) || strings.ContainsRune(q, 0) || utf8.RuneCountInString(q) > MaxQuestionLength {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: question must be 1-%d characters", ErrInvalid, MaxQuestionLength)
+		}
+		in.Question = &q
+	}
+	if in.Language != nil {
+		lang, lerr := ValidateLanguage(*in.Language)
+		if lerr != nil || lang == "" {
+			if lerr != nil {
+				return UpdateQuestionInput{}, lerr
+			}
+			return UpdateQuestionInput{}, fmt.Errorf("%w: language must be non-empty", ErrInvalid)
+		}
+		in.Language = &lang
+	}
+	if in.AllowVoteChange != nil {
+		in.AllowVoteChange = Bool(*in.AllowVoteChange)
+	}
+	if in.ClosesAt.Set && in.ClosesAt.Value != nil {
+		if in.ClosesAt.Value.IsZero() {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: closes_at must be nonzero when set", ErrInvalid)
+		}
+		c := in.ClosesAt.Value.UTC().Truncate(time.Microsecond)
+		in.ClosesAt = TimeValue(&c)
+	}
+	if in.Options != nil {
+		if len(in.Options) < MinOptions || len(in.Options) > MaxOptions {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: options must have %d-%d choices", ErrInvalid, MinOptions, MaxOptions)
+		}
+		opts := make([]OptionInput, len(in.Options))
+		seenIDs := make(map[string]struct{}, len(in.Options))
+		for i, opt := range in.Options {
+			if opt.ID != "" {
+				opt.ID, err = ValidateUUID("option ID", opt.ID)
+				if err != nil {
+					return UpdateQuestionInput{}, err
+				}
+				if _, dup := seenIDs[opt.ID]; dup {
+					return UpdateQuestionInput{}, fmt.Errorf("%w: duplicate option ID %q", ErrInvalid, opt.ID)
+				}
+				seenIDs[opt.ID] = struct{}{}
+			}
+			opt.Label = strings.TrimSpace(opt.Label)
+			if opt.Label == "" || !utf8.ValidString(opt.Label) || strings.ContainsRune(opt.Label, 0) || utf8.RuneCountInString(opt.Label) > MaxOptionLabelLength {
+				return UpdateQuestionInput{}, fmt.Errorf("%w: option %d label must be 1-%d characters", ErrInvalid, i, MaxOptionLabelLength)
+			}
+			opt.ImageKey = strings.TrimSpace(opt.ImageKey)
+			if opt.ImageKey != "" && (len(opt.ImageKey) > MaxImageKeyBytes || !utf8.ValidString(opt.ImageKey) || strings.ContainsRune(opt.ImageKey, 0)) {
+				return UpdateQuestionInput{}, fmt.Errorf("%w: option %d image_key exceeds %d bytes or is invalid UTF-8", ErrInvalid, i, MaxImageKeyBytes)
+			}
+			opts[i] = opt
+		}
+		in.Options = opts
+	}
+	if in.MaxChoices != nil {
+		mc := *in.MaxChoices
+		if mc < 1 {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: max_choices must be at least 1", ErrInvalid)
+		}
+		if in.Options != nil && mc > len(in.Options) {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: max_choices must be between 1 and %d", ErrInvalid, len(in.Options))
+		}
+		in.MaxChoices = &mc
+	}
+	return in, nil
+}
+
 // ValidateVote checks in, deduplicates OptionIDs preserving order, validates
 // actor identity (UserID XOR VisitorToken), and hashes VisitorToken server-side.
 func ValidateVote(in VoteInput) (ValidatedVote, error) {
 	scope, err := ValidateScope(in.Scope)
+	if err != nil {
+		return ValidatedVote{}, err
+	}
+	appID, err := ValidateAppID(in.AppID)
 	if err != nil {
 		return ValidatedVote{}, err
 	}
@@ -518,6 +684,7 @@ func ValidateVote(in VoteInput) (ValidatedVote, error) {
 
 	return ValidatedVote{
 		Scope:       scope,
+		AppID:       appID,
 		QuestionID:  qid,
 		OptionIDs:   dedup,
 		UserID:      userID,

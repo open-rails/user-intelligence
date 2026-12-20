@@ -6,9 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -122,35 +122,73 @@ func (s *Store) apply(ctx context.Context, tx pgx.Tx, batch []notify.Mutation, l
 			return !slices.ContainsFunc(batch, func(m notify.Mutation) bool { return m.Recipient == r })
 		})
 	}
-	state := map[notify.Recipient]held{}
-	for _, r := range locked {
-		if state[r], err = s.lock(ctx, tx, r); err != nil {
-			return err
-		}
+	state, err := s.lockMany(ctx, tx, locked)
+	if err != nil {
+		return err
 	}
 	fences, err := s.appFences(ctx, tx, locked)
 	if err != nil {
 		return err
 	}
-	var changes []Change
+	active := make([]notify.Mutation, 0, len(batch))
 	for _, in := range batch {
 		if state[in.Recipient].erased || in.Visibility == notify.VisibilityApp && fences[appFence{in.Recipient, in.AppID}] {
 			continue
 		}
-		c, err := s.applyOne(ctx, tx, in)
-		if err != nil {
-			return err
-		}
-		if c != nil {
-			c.Marketing = state[in.Recipient].marketing
-			c.DiscordUserID = state[in.Recipient].discordUserID
-			changes = append(changes, *c)
-		}
+		active = append(active, in)
+	}
+	changes, err := s.applyBatch(ctx, tx, active, state)
+	if err != nil {
+		return err
 	}
 	if s.changed == nil || len(changes) == 0 {
 		return nil
 	}
 	return s.changed(ctx, tx, changes)
+}
+
+// lockMany ensures recipient rows exist and takes row-level FOR UPDATE locks on
+// all canonical recipients in deterministic (audience, recipient) order in 2
+// round-trips regardless of batch size.
+func (s *Store) lockMany(ctx context.Context, tx pgx.Tx, locked []notify.Recipient) (map[notify.Recipient]held, error) {
+	state := make(map[notify.Recipient]held, len(locked))
+	if len(locked) == 0 {
+		return state, nil
+	}
+	audiences := make([]string, len(locked))
+	ids := make([]string, len(locked))
+	for i, r := range locked {
+		audiences[i], ids[i] = string(r.Audience), r.ID
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO `+s.recipients+`(scope,audience,recipient)
+SELECT $1, a, r FROM unnest($2::text[], $3::uuid[]) AS t(a, r)
+ON CONFLICT DO NOTHING`,
+		s.scope, audiences, ids,
+	); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT audience, recipient::text, erased_at IS NOT NULL, marketing, coalesce(discord_user_id,'')
+FROM `+s.recipients+`
+WHERE scope=$1 AND (audience, recipient) IN (SELECT * FROM unnest($2::text[], $3::uuid[]))
+ORDER BY audience, recipient
+FOR UPDATE`,
+		s.scope, audiences, ids,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r notify.Recipient
+		var h held
+		if err := rows.Scan(&r.Audience, &r.ID, &h.erased, &h.marketing, &h.discordUserID); err != nil {
+			return nil, err
+		}
+		state[r] = h
+	}
+	return state, rows.Err()
 }
 
 type appFence struct {
@@ -211,85 +249,431 @@ func mutationHash(in notify.Mutation) ([]byte, error) {
 	return digest[:], nil
 }
 
-// applyOne applies one bound mutation and returns the change it made to what
-// its recipient is shown, nil for none.
-func (s *Store) applyOne(ctx context.Context, tx pgx.Tx, in notify.Mutation) (*Change, error) {
-	key := []any{s.scope, in.Recipient.Audience, in.Recipient.ID, in.Origin.System, in.Origin.Scope, in.Origin.ID}
-	const identity = `scope=$1 AND audience=$2 AND recipient=$3 AND source=$4 AND source_scope=$5 AND source_id=$6`
-	var id string
-	var sequence int64
-	var previousHash []byte
-	var visibility notify.Visibility
-	var appID string
-	var previousKind, previousSeverity string
-	var withdrawn, alerted bool
-	err := tx.QueryRow(ctx, `SELECT id,producer_revision,producer_hash,visibility,app_id,withdrawn,kind,severity,severity_alerted FROM `+s.table+` WHERE `+identity+` FOR UPDATE`, key...).
-		Scan(&id, &sequence, &previousHash, &visibility, &appID, &withdrawn, &previousKind, &previousSeverity, &alerted)
-	found := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+type notifKey struct {
+	audience    notify.Audience
+	recipient   string
+	source      string
+	sourceScope string
+	sourceID    string
+}
+
+func compareNotifKey(a, b notifKey) int {
+	if c := strings.Compare(string(a.audience), string(b.audience)); c != 0 {
+		return c
 	}
-	digest, err := mutationHash(in)
+	if c := strings.Compare(a.recipient, b.recipient); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.source, b.source); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.sourceScope, b.sourceScope); c != 0 {
+		return c
+	}
+	return strings.Compare(a.sourceID, b.sourceID)
+}
+
+type notifRow struct {
+	key              notifKey
+	existedInDB      bool
+	id               string
+	sequence         int64
+	hash             []byte
+	visibility       notify.Visibility
+	appID            string
+	withdrawn        bool
+	kind             string
+	data             json.RawMessage
+	createdAt        time.Time
+	status           notify.Status
+	severity         string
+	actionRequested  bool
+	sourceSubject    string
+	alerted          bool
+	dirty            bool
+	fullUpdate       bool
+	revisionDelta    int64
+	clearReadAt      bool
+	clearDismissedAt bool
+}
+
+// applyBatch loads all existing rows for active in 1 FOR UPDATE query, applies
+// the mutation state machine in memory in input order, and flushes all inserts
+// and updates via unnest in 1-2 round-trips.
+func (s *Store) applyBatch(ctx context.Context, tx pgx.Tx, active []notify.Mutation, state map[notify.Recipient]held) ([]Change, error) {
+	if len(active) == 0 {
+		return nil, nil
+	}
+	digests := make([][]byte, len(active))
+	keys := make([]notifKey, len(active))
+	uniqueKeys := make([]notifKey, 0, len(active))
+	for i, in := range active {
+		d, err := mutationHash(in)
+		if err != nil {
+			return nil, err
+		}
+		digests[i] = d
+		k := notifKey{
+			audience:    in.Recipient.Audience,
+			recipient:   in.Recipient.ID,
+			source:      in.Origin.System,
+			sourceScope: in.Origin.Scope,
+			sourceID:    in.Origin.ID,
+		}
+		keys[i] = k
+		uniqueKeys = append(uniqueKeys, k)
+	}
+	slices.SortFunc(uniqueKeys, compareNotifKey)
+	uniqueKeys = slices.Compact(uniqueKeys)
+
+	// Load and lock all existing matching rows in deterministic order (1 RT).
+	rowsByKey, err := s.loadExistingForUpdate(ctx, tx, uniqueKeys)
 	if err != nil {
 		return nil, err
 	}
-	shown := &Change{Item: notify.Item{Input: in.Input, ProducerSequence: in.Sequence}}
-	origin := notify.OriginScope{System: in.Origin.System, Scope: in.Origin.Scope}
-	alerts := !in.Withdrawn && s.alertOnSeverity != nil && s.alertOnSeverity(origin, in.Kind, in.Severity)
-	if !found {
-		createdAt, data := in.CreatedAt, in.Data
-		if in.Withdrawn {
-			// A withdrawal of a notice never published is its tombstone.
-			createdAt, data = time.Now().UTC(), json.RawMessage(`{}`)
+
+	var changes []Change
+	for i, in := range active {
+		k := keys[i]
+		digest := digests[i]
+		st := state[in.Recipient]
+		origin := notify.OriginScope{System: in.Origin.System, Scope: in.Origin.Scope}
+		alerts := !in.Withdrawn && s.alertOnSeverity != nil && s.alertOnSeverity(origin, in.Kind, in.Severity)
+
+		r, found := rowsByKey[k]
+		if !found {
+			createdAt, data := in.CreatedAt, in.Data
+			if in.Withdrawn {
+				// A withdrawal of a notice never published is its tombstone.
+				createdAt, data = time.Now().UTC(), json.RawMessage(`{}`)
+			}
+			r = &notifRow{
+				key:             k,
+				id:              rand.Text(),
+				sequence:        in.Sequence,
+				hash:            digest,
+				visibility:      in.Visibility,
+				appID:           in.AppID,
+				withdrawn:       in.Withdrawn,
+				kind:            in.Kind,
+				data:            data,
+				createdAt:       createdAt,
+				status:          in.Status,
+				severity:        in.Severity,
+				actionRequested: in.ActionRequested,
+				sourceSubject:   in.Origin.Subject,
+				alerted:         alerts,
+				dirty:           true,
+			}
+			rowsByKey[k] = r
+			if !in.Withdrawn {
+				changes = append(changes, Change{
+					Item:          notify.Item{ID: r.id, Input: in.Input, ProducerSequence: in.Sequence},
+					Marketing:     st.marketing,
+					DiscordUserID: st.discordUserID,
+				})
+			}
+			continue
 		}
-		shown.Item.ID = rand.Text()
-		_, err = tx.Exec(ctx, `INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
-id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn,severity_alerted)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
-			append(key, shown.Item.ID, in.Kind, data, createdAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, in.Visibility, in.AppID, in.Sequence, digest, in.Withdrawn, alerts)...)
-		if err != nil || in.Withdrawn {
+
+		if r.visibility != in.Visibility || r.appID != in.AppID {
+			return nil, fmt.Errorf("%w: origin visibility differs", hnotify.ErrConflict)
+		}
+		switch {
+		case r.sequence >= in.Sequence:
+			// A replay or a delayed older change: the stored state stands.
+		case bytes.Equal(r.hash, digest):
+			// The same state again: only the fence moves; the recipient's state stays.
+			r.sequence = in.Sequence
+			r.dirty = true
+		case in.Withdrawn:
+			wasWithdrawn := r.withdrawn
+			r.sequence = in.Sequence
+			r.hash = digest
+			r.withdrawn = true
+			r.kind = ""
+			r.data = json.RawMessage(`{}`)
+			r.severity = ""
+			r.alerted = false
+			r.sourceSubject = ""
+			r.status = ""
+			r.actionRequested = false
+			r.dirty = true
+			r.fullUpdate = true
+			r.revisionDelta++
+			r.clearReadAt = true
+			r.clearDismissedAt = true
+			if !wasWithdrawn {
+				changes = append(changes, Change{
+					Item:          notify.Item{ID: r.id, Input: in.Input, ProducerSequence: in.Sequence},
+					Withdrawn:     true,
+					Marketing:     st.marketing,
+					DiscordUserID: st.discordUserID,
+				})
+			}
+		default:
+			wasWithdrawn := r.withdrawn
+			// A row written before severity tracking can already be at the alerting severity.
+			prevAlerted := !wasWithdrawn && (r.alerted || (s.alertOnSeverity != nil && s.alertOnSeverity(origin, r.kind, r.severity)))
+			r.sequence = in.Sequence
+			r.hash = digest
+			r.kind = in.Kind
+			r.data = in.Data
+			r.createdAt = in.CreatedAt
+			r.status = in.Status
+			r.severity = in.Severity
+			r.actionRequested = in.ActionRequested
+			r.sourceSubject = in.Origin.Subject
+			r.withdrawn = false
+			r.alerted = prevAlerted || alerts
+			r.dirty = true
+			r.fullUpdate = true
+			r.revisionDelta++
+			if wasWithdrawn || !s.quietUpdates {
+				r.clearReadAt = true
+			}
+			if wasWithdrawn {
+				r.clearDismissedAt = true
+			}
+			if wasWithdrawn || (alerts && !prevAlerted) {
+				changes = append(changes, Change{
+					Item:          notify.Item{ID: r.id, Input: in.Input, ProducerSequence: in.Sequence},
+					Marketing:     st.marketing,
+					DiscordUserID: st.discordUserID,
+				})
+			}
+		}
+	}
+
+	var inserts, seqUpdates, fullUpdates []*notifRow
+	for _, k := range uniqueKeys {
+		r := rowsByKey[k]
+		if r == nil || !r.dirty {
+			continue
+		}
+		switch {
+		case !r.existedInDB:
+			inserts = append(inserts, r)
+		case r.fullUpdate:
+			fullUpdates = append(fullUpdates, r)
+		default:
+			seqUpdates = append(seqUpdates, r)
+		}
+	}
+
+	if err := s.flushInserts(ctx, tx, inserts); err != nil {
+		return nil, err
+	}
+	if err := s.flushSeqUpdates(ctx, tx, seqUpdates); err != nil {
+		return nil, err
+	}
+	if err := s.flushFullUpdates(ctx, tx, fullUpdates); err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
+func (s *Store) loadExistingForUpdate(ctx context.Context, tx pgx.Tx, uniqueKeys []notifKey) (map[notifKey]*notifRow, error) {
+	audiences := make([]string, len(uniqueKeys))
+	recipients := make([]string, len(uniqueKeys))
+	sources := make([]string, len(uniqueKeys))
+	sourceScopes := make([]string, len(uniqueKeys))
+	sourceIDs := make([]string, len(uniqueKeys))
+	for i, k := range uniqueKeys {
+		audiences[i] = string(k.audience)
+		recipients[i] = k.recipient
+		sources[i] = k.source
+		sourceScopes[i] = k.sourceScope
+		sourceIDs[i] = k.sourceID
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT audience, recipient::text, source, source_scope, source_id,
+       id, producer_revision, producer_hash, visibility, app_id,
+       withdrawn, kind, severity, severity_alerted
+FROM `+s.table+`
+WHERE scope=$1 AND (audience, recipient, source, source_scope, source_id) IN (
+    SELECT * FROM unnest($2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[])
+)
+ORDER BY audience, recipient, source, source_scope, source_id
+FOR UPDATE`,
+		s.scope, audiences, recipients, sources, sourceScopes, sourceIDs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[notifKey]*notifRow, len(uniqueKeys))
+	for rows.Next() {
+		r := &notifRow{existedInDB: true}
+		if err := rows.Scan(
+			&r.key.audience, &r.key.recipient, &r.key.source, &r.key.sourceScope, &r.key.sourceID,
+			&r.id, &r.sequence, &r.hash, &r.visibility, &r.appID,
+			&r.withdrawn, &r.kind, &r.severity, &r.alerted,
+		); err != nil {
 			return nil, err
 		}
-		return shown, nil
+		out[r.key] = r
 	}
-	if visibility != in.Visibility || appID != in.AppID {
-		return nil, fmt.Errorf("%w: origin visibility differs", hnotify.ErrConflict)
+	return out, rows.Err()
+}
+
+func (s *Store) flushInserts(ctx context.Context, tx pgx.Tx, rows []*notifRow) error {
+	if len(rows) == 0 {
+		return nil
 	}
-	shown.Item.ID = id
-	switch {
-	case sequence >= in.Sequence:
-		// A replay or a delayed older change: the stored state stands.
-		return nil, nil
-	case bytes.Equal(previousHash, digest):
-		// The same state again: only the fence moves; the recipient's state stays.
-		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7 WHERE `+identity, append(key, in.Sequence)...)
-		return nil, err
-	case in.Withdrawn:
-		// The tombstone keeps only the sequence fence, never the content.
-		_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,withdrawn=true,
-kind='',data='{}',severity='',severity_alerted=false,source_subject='',status='',action_requested=false,resolved_at=NULL,read_at=NULL,dismissed_at=NULL,
-updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity, append(key, in.Sequence, digest)...)
-		if err != nil || withdrawn {
-			return nil, err
+	n := len(rows)
+	audiences := make([]string, n)
+	recipients := make([]string, n)
+	sources := make([]string, n)
+	sourceScopes := make([]string, n)
+	sourceIDs := make([]string, n)
+	ids := make([]string, n)
+	kinds := make([]string, n)
+	datas := make([]string, n)
+	createdAts := make([]time.Time, n)
+	statuses := make([]string, n)
+	severities := make([]string, n)
+	actionReqs := make([]bool, n)
+	sourceSubjects := make([]string, n)
+	visibilities := make([]string, n)
+	appIDs := make([]string, n)
+	revs := make([]int64, n)
+	hashes := make([][]byte, n)
+	withdrawns := make([]bool, n)
+	alerteds := make([]bool, n)
+	rowRevs := make([]int64, n)
+	for i, r := range rows {
+		audiences[i] = string(r.key.audience)
+		recipients[i] = r.key.recipient
+		sources[i] = r.key.source
+		sourceScopes[i] = r.key.sourceScope
+		sourceIDs[i] = r.key.sourceID
+		ids[i] = r.id
+		kinds[i] = r.kind
+		datas[i] = string(r.data)
+		createdAts[i] = r.createdAt
+		statuses[i] = string(r.status)
+		severities[i] = r.severity
+		actionReqs[i] = r.actionRequested
+		sourceSubjects[i] = r.sourceSubject
+		visibilities[i] = string(r.visibility)
+		appIDs[i] = r.appID
+		revs[i] = r.sequence
+		hashes[i] = r.hash
+		withdrawns[i] = r.withdrawn
+		alerteds[i] = r.alerted
+		rowRevs[i] = 1 + r.revisionDelta
+	}
+	_, err := tx.Exec(ctx,
+		`INSERT INTO `+s.table+`(scope,audience,recipient,source,source_scope,source_id,
+id,kind,data,created_at,status,severity,action_requested,source_subject,visibility,app_id,producer_revision,producer_hash,withdrawn,severity_alerted,revision)
+SELECT $1, audience, recipient, source, source_scope, source_id,
+       id, kind, data, created_at, status, severity, action_requested, source_subject, visibility, app_id, producer_revision, producer_hash, withdrawn, severity_alerted, revision
+FROM unnest(
+    $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[],
+    $7::text[], $8::text[], $9::jsonb[], $10::timestamptz[], $11::text[],
+    $12::text[], $13::boolean[], $14::text[], $15::text[], $16::text[],
+    $17::bigint[], $18::bytea[], $19::boolean[], $20::boolean[], $21::bigint[]
+) AS v(audience, recipient, source, source_scope, source_id,
+       id, kind, data, created_at, status,
+       severity, action_requested, source_subject, visibility, app_id,
+       producer_revision, producer_hash, withdrawn, severity_alerted, revision)`,
+		s.scope, audiences, recipients, sources, sourceScopes, sourceIDs,
+		ids, kinds, datas, createdAts, statuses,
+		severities, actionReqs, sourceSubjects, visibilities, appIDs,
+		revs, hashes, withdrawns, alerteds, rowRevs,
+	)
+	return err
+}
+
+func (s *Store) flushSeqUpdates(ctx context.Context, tx pgx.Tx, rows []*notifRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	ids := make([]string, len(rows))
+	revs := make([]int64, len(rows))
+	for i, r := range rows {
+		ids[i] = r.id
+		revs[i] = r.sequence
+	}
+	_, err := tx.Exec(ctx,
+		`UPDATE `+s.table+` AS t SET producer_revision=v.rev
+FROM unnest($2::text[], $3::bigint[]) AS v(id, rev)
+WHERE t.scope=$1 AND t.id=v.id`,
+		s.scope, ids, revs,
+	)
+	return err
+}
+
+func (s *Store) flushFullUpdates(ctx context.Context, tx pgx.Tx, rows []*notifRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	n := len(rows)
+	ids := make([]string, n)
+	revs := make([]int64, n)
+	hashes := make([][]byte, n)
+	kinds := make([]string, n)
+	datas := make([]string, n)
+	createdAts := make([]*time.Time, n)
+	statuses := make([]string, n)
+	severities := make([]string, n)
+	actionReqs := make([]bool, n)
+	sourceSubjects := make([]string, n)
+	withdrawns := make([]bool, n)
+	alerteds := make([]bool, n)
+	clearRead := make([]bool, n)
+	clearDismissed := make([]bool, n)
+	revDeltas := make([]int64, n)
+	for i, r := range rows {
+		ids[i] = r.id
+		revs[i] = r.sequence
+		hashes[i] = r.hash
+		kinds[i] = r.kind
+		datas[i] = string(r.data)
+		if !r.withdrawn {
+			t := r.createdAt
+			createdAts[i] = &t
 		}
-		shown.Withdrawn = true
-		return shown, nil
+		statuses[i] = string(r.status)
+		severities[i] = r.severity
+		actionReqs[i] = r.actionRequested
+		sourceSubjects[i] = r.sourceSubject
+		withdrawns[i] = r.withdrawn
+		alerteds[i] = r.alerted
+		clearRead[i] = r.clearReadAt
+		clearDismissed[i] = r.clearDismissedAt
+		revDeltas[i] = r.revisionDelta
 	}
-	// A publication after a withdrawal is a new notice; one over a shown notice
-	// is an update, unread again unless the host keeps updates quiet.
-	readAt := `NULL`
-	if s.quietUpdates {
-		readAt = `CASE WHEN withdrawn THEN NULL ELSE read_at END`
-	}
-	// A row written before severity tracking can already be at the alerting severity.
-	alerted = !withdrawn && (alerted || (s.alertOnSeverity != nil && s.alertOnSeverity(origin, previousKind, previousSeverity)))
-	_, err = tx.Exec(ctx, `UPDATE `+s.table+` SET producer_revision=$7,producer_hash=$8,
-kind=$9,data=$10,created_at=$11,status=$12,severity=$13,action_requested=$14,source_subject=$15,
-read_at=`+readAt+`,dismissed_at=CASE WHEN withdrawn THEN NULL ELSE dismissed_at END,
-withdrawn=false,severity_alerted=$16,resolved_at=NULL,updated_at=clock_timestamp(),revision=revision+1 WHERE `+identity,
-		append(key, in.Sequence, digest, in.Kind, in.Data, in.CreatedAt, in.Status, in.Severity, in.ActionRequested, in.Origin.Subject, alerted || alerts)...)
-	if err != nil || (!withdrawn && (!alerts || alerted)) {
-		return nil, err
-	}
-	return shown, nil
+	_, err := tx.Exec(ctx,
+		`UPDATE `+s.table+` AS t SET
+    producer_revision = v.producer_revision,
+    producer_hash = v.producer_hash,
+    kind = v.kind,
+    data = v.data,
+    created_at = COALESCE(v.created_at, t.created_at),
+    status = v.status,
+    severity = v.severity,
+    action_requested = v.action_requested,
+    source_subject = v.source_subject,
+    read_at = CASE WHEN v.clear_read THEN NULL ELSE t.read_at END,
+    dismissed_at = CASE WHEN v.clear_dismissed THEN NULL ELSE t.dismissed_at END,
+    withdrawn = v.withdrawn,
+    severity_alerted = v.severity_alerted,
+    resolved_at = NULL,
+    updated_at = clock_timestamp(),
+    revision = t.revision + v.rev_delta
+FROM unnest(
+    $2::text[], $3::bigint[], $4::bytea[], $5::text[], $6::jsonb[],
+    $7::timestamptz[], $8::text[], $9::text[], $10::boolean[], $11::text[],
+    $12::boolean[], $13::boolean[], $14::boolean[], $15::boolean[], $16::bigint[]
+) AS v(id, producer_revision, producer_hash, kind, data,
+       created_at, status, severity, action_requested, source_subject,
+       withdrawn, severity_alerted, clear_read, clear_dismissed, rev_delta)
+WHERE t.scope = $1 AND t.id = v.id`,
+		s.scope, ids, revs, hashes, kinds, datas,
+		createdAts, statuses, severities, actionReqs, sourceSubjects,
+		withdrawns, alerteds, clearRead, clearDismissed, revDeltas,
+	)
+	return err
 }

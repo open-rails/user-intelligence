@@ -53,17 +53,23 @@ type Filter struct {
 	NumRange  *NumRange `json:"num_range,omitempty"`
 	KindIn    []string  `json:"kind_in,omitempty"`
 	TagIn     []string  `json:"tag_in,omitempty"`
-	CreatorIn []string  `json:"creator_in,omitempty"`
-	IDIn      []string  `json:"id_in,omitempty"`
-	composed  bool
+	CreatorIn  []string  `json:"creator_in,omitempty"`
+	IDIn       []string  `json:"id_in,omitempty"`
+	composed   bool
+	normalized bool
 }
 
 // Normalize validates and canonicalizes f against the standard filter bounds
 // (MaxFilterDepth, MaxFilterPredicates, MaxFilterInValues, MaxFilterJSONBytes).
 // Filters constructed via ComposeForcedFilters carry an internal allowance of
 // MaxFilterDepth+1 and 2*MaxFilterPredicates. A nil Filter returns (nil, nil).
+// Already-normalized filters return immediately in O(1) without re-walking or
+// re-marshaling.
 func (f *Filter) Normalize() (*Filter, error) {
-	if f != nil && f.composed {
+	if f == nil || f.normalized {
+		return f, nil
+	}
+	if f.composed {
 		norm, err := f.normalizeWithBounds(MaxFilterDepth+1, 2*MaxFilterPredicates, 2*MaxFilterJSONBytes)
 		if err != nil {
 			return nil, err
@@ -72,21 +78,6 @@ func (f *Filter) Normalize() (*Filter, error) {
 		return norm, nil
 	}
 	return f.normalizeWithBounds(MaxFilterDepth, MaxFilterPredicates, MaxFilterJSONBytes)
-}
-
-// NormalizeWithLimits validates and canonicalizes f using custom depth and
-// predicate ceilings (e.g. when a host composes a forced tenant filter with a
-// validated user filter). A nil Filter returns (nil, nil).
-func (f *Filter) NormalizeWithLimits(maxDepth, maxPredicates int) (*Filter, error) {
-	if maxDepth <= 0 || maxPredicates <= 0 {
-		return nil, fmt.Errorf("%w: filter limits must be positive", ErrInvalid)
-	}
-	maxBytes := MaxFilterJSONBytes
-	if maxPredicates > MaxFilterPredicates {
-		scale := (maxPredicates + MaxFilterPredicates - 1) / MaxFilterPredicates
-		maxBytes = MaxFilterJSONBytes * scale
-	}
-	return f.normalizeWithBounds(maxDepth, maxPredicates, maxBytes)
 }
 
 // ComposeForcedFilters validates forced and user independently against the
@@ -165,6 +156,7 @@ func (f *Filter) normalizeWithBounds(maxDepth, maxPredicates, maxJSONBytes int) 
 	if len(raw) > maxJSONBytes {
 		return nil, fmt.Errorf("%w: filter JSON exceeds %d bytes", ErrInvalid, maxJSONBytes)
 	}
+	norm.normalized = true
 	return norm, nil
 }
 
@@ -224,7 +216,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 			}
 			children[i] = c
 		}
-		return &Filter{And: children}, nil
+		return &Filter{And: children, normalized: true}, nil
 
 	case f.Or != nil:
 		if len(f.Or) == 0 {
@@ -238,14 +230,14 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 			}
 			children[i] = c
 		}
-		return &Filter{Or: children}, nil
+		return &Filter{Or: children, normalized: true}, nil
 
 	case f.Not != nil:
 		inner, err := normalizeFilterNode(f.Not, depth+1, maxDepth, predicates, maxPredicates)
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{Not: inner}, nil
+		return &Filter{Not: inner, normalized: true}, nil
 
 	case f.FacetEq != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -259,7 +251,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if v == "" || len(v) > MaxFacetValueBytes || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
 			return nil, fmt.Errorf("%w: facet_eq value must be 1-%d valid UTF-8 bytes without NUL", ErrInvalid, MaxFacetValueBytes)
 		}
-		return &Filter{FacetEq: &FacetEq{Key: k, Value: v}}, nil
+		return &Filter{FacetEq: &FacetEq{Key: k, Value: v}, normalized: true}, nil
 
 	case f.FacetIn != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -273,7 +265,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{FacetIn: &FacetIn{Key: k, Values: vals}}, nil
+		return &Filter{FacetIn: &FacetIn{Key: k, Values: vals}, normalized: true}, nil
 
 	case f.NumRange != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -320,7 +312,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 				return nil, fmt.Errorf("%w: num_range min/max bounds are empty", ErrInvalid)
 			}
 		}
-		return &Filter{NumRange: out}, nil
+		return &Filter{NumRange: out, normalized: true}, nil
 
 	case f.KindIn != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -330,7 +322,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{KindIn: vals}, nil
+		return &Filter{KindIn: vals, normalized: true}, nil
 
 	case f.TagIn != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -340,7 +332,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{TagIn: vals}, nil
+		return &Filter{TagIn: vals, normalized: true}, nil
 
 	case f.CreatorIn != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -350,7 +342,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{CreatorIn: vals}, nil
+		return &Filter{CreatorIn: vals, normalized: true}, nil
 
 	case f.IDIn != nil:
 		if err := bumpPredicates(predicates, maxPredicates); err != nil {
@@ -360,7 +352,7 @@ func normalizeFilterNode(f *Filter, depth, maxDepth int, predicates *int, maxPre
 		if err != nil {
 			return nil, err
 		}
-		return &Filter{IDIn: vals}, nil
+		return &Filter{IDIn: vals, normalized: true}, nil
 
 	default:
 		return nil, fmt.Errorf("%w: unsupported filter node", ErrInvalid)
@@ -474,28 +466,19 @@ func (f *Filter) Matches(it Item) bool {
 
 	case f.FacetEq != nil:
 		vals := it.Facets[f.FacetEq.Key]
-		target := strings.ToLower(strings.TrimSpace(f.FacetEq.Value))
+		target := f.FacetEq.Value
+		if !f.normalized {
+			target = strings.ToLower(strings.TrimSpace(target))
+		}
 		for _, v := range vals {
-			if strings.ToLower(strings.TrimSpace(v)) == target {
+			if v == target || strings.ToLower(strings.TrimSpace(v)) == target {
 				return true
 			}
 		}
 		return false
 
 	case f.FacetIn != nil:
-		vals := it.Facets[f.FacetIn.Key]
-		if len(vals) == 0 || len(f.FacetIn.Values) == 0 {
-			return false
-		}
-		for _, v := range vals {
-			nv := strings.ToLower(strings.TrimSpace(v))
-			for _, want := range f.FacetIn.Values {
-				if nv == strings.ToLower(strings.TrimSpace(want)) {
-					return true
-				}
-			}
-		}
-		return false
+		return matchLowerSlice(it.Facets[f.FacetIn.Key], f.FacetIn.Values, f.normalized)
 
 	case f.NumRange != nil:
 		if it.NumericFacets == nil {
@@ -529,29 +512,17 @@ func (f *Filter) Matches(it Item) bool {
 		return slices.Contains(f.KindIn, it.Type)
 
 	case len(f.TagIn) > 0:
-		for _, tag := range it.Tags {
-			nt := strings.ToLower(strings.TrimSpace(tag))
-			for _, want := range f.TagIn {
-				if nt == strings.ToLower(strings.TrimSpace(want)) {
-					return true
-				}
-			}
-		}
-		return false
+		return matchLowerSlice(it.Tags, f.TagIn, f.normalized)
 
 	case len(f.CreatorIn) > 0:
-		for _, creator := range it.Creators {
-			nc := strings.ToLower(strings.TrimSpace(creator))
-			for _, want := range f.CreatorIn {
-				if nc == strings.ToLower(strings.TrimSpace(want)) {
-					return true
-				}
-			}
-		}
-		return false
+		return matchLowerSlice(it.Creators, f.CreatorIn, f.normalized)
 
 	case len(f.IDIn) > 0:
 		target := strings.TrimSpace(it.ID)
+		if f.normalized {
+			_, found := slices.BinarySearch(f.IDIn, target)
+			return found
+		}
 		for _, want := range f.IDIn {
 			if target == strings.TrimSpace(want) {
 				return true
@@ -562,4 +533,33 @@ func (f *Filter) Matches(it Item) bool {
 	default:
 		return false
 	}
+}
+
+func matchLowerSlice(have, wants []string, normalized bool) bool {
+	if len(have) == 0 || len(wants) == 0 {
+		return false
+	}
+	if normalized {
+		for _, v := range have {
+			if _, ok := slices.BinarySearch(wants, v); ok {
+				return true
+			}
+			nv := strings.ToLower(strings.TrimSpace(v))
+			if nv != v {
+				if _, ok := slices.BinarySearch(wants, nv); ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, v := range have {
+		nv := strings.ToLower(strings.TrimSpace(v))
+		for _, want := range wants {
+			if nv == strings.ToLower(strings.TrimSpace(want)) {
+				return true
+			}
+		}
+	}
+	return false
 }

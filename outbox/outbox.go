@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/open-rails/user-intelligence/internal/locale"
 	"github.com/open-rails/user-intelligence/internal/pgmigrate"
 	"github.com/open-rails/user-intelligence/notify"
+	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 )
 
 // Channels a row is sent on.
@@ -170,22 +172,28 @@ type Config struct {
 	MaxQueueAge time.Duration
 }
 
+type notifyStoreCache struct {
+	mu     sync.RWMutex
+	stores map[string]*notifypg.Store
+}
+
 // Outbox is a configured outbox, safe for concurrent use.
 type Outbox struct {
-	cfg           Config
-	readPool      *pgxpool.Pool
-	rawSchema     string
-	table         string
-	suppressions  string
-	journeyTable  string
-	eventsTable   string
-	tracker       *tracker
-	log           *slog.Logger
-	wake          chan struct{}
-	smsMaxLength  int
-	smsDomain     string
-	defaultLocale string
-	brandLocale   map[string]string
+	cfg                  Config
+	readPool             *pgxpool.Pool
+	rawSchema            string
+	table                string
+	suppressions         string
+	analyticsEventsTable string
+	eventsTable          string
+	tracker              *tracker
+	log                  *slog.Logger
+	wake                 chan struct{}
+	smsMaxLength         int
+	smsDomain            string
+	defaultLocale        string
+	brandLocale          map[string]string
+	notifyStores         *notifyStoreCache
 	// channels are those with a sender: the only ones Process claims.
 	channels []string
 }
@@ -284,35 +292,36 @@ func New(cfg Config) (*Outbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	var journeyTable string
+	var analyticsEventsTable string
 	eventsTable := name + ".behavior_events"
 	if cfg.JourneySchema != "" {
 		jname, err := pgmigrate.Identifier(cfg.JourneySchema)
 		if err != nil {
 			return nil, fmt.Errorf("outbox: journey schema: %w", err)
 		}
-		journeyTable = jname + ".journey_events"
 		eventsTable = jname + ".behavior_events"
+		analyticsEventsTable = eventsTable
 	}
 	readPool := cfg.ReadPool
 	if readPool == nil {
 		readPool = cfg.Pool
 	}
 	o := &Outbox{
-		cfg:           cfg,
-		readPool:      readPool,
-		rawSchema:     cfg.Schema,
-		table:         name + ".outbox",
-		suppressions:  name + ".suppressions",
-		journeyTable:  journeyTable,
-		eventsTable:   eventsTable,
-		tracker:       tr,
-		log:           cfg.Logger,
-		wake:          make(chan struct{}, 1),
-		smsMaxLength:  smsMaxLength,
-		smsDomain:     smsDomain,
-		defaultLocale: defaultLocale,
-		brandLocale:   brandLocale,
+		cfg:                  cfg,
+		readPool:             readPool,
+		rawSchema:            cfg.Schema,
+		table:                name + ".outbox",
+		suppressions:         name + ".suppressions",
+		analyticsEventsTable: analyticsEventsTable,
+		eventsTable:          eventsTable,
+		tracker:              tr,
+		log:                  cfg.Logger,
+		wake:                 make(chan struct{}, 1),
+		smsMaxLength:         smsMaxLength,
+		smsDomain:            smsDomain,
+		defaultLocale:        defaultLocale,
+		brandLocale:          brandLocale,
+		notifyStores:         &notifyStoreCache{stores: map[string]*notifypg.Store{}},
 	}
 	if o.log == nil {
 		o.log = slog.Default()
@@ -348,6 +357,31 @@ func (o *Outbox) ForScope(scope string) (*Outbox, error) {
 	cp.cfg.Scope = scope
 	cp.cfg.Notices = nil
 	return &cp, nil
+}
+
+func (o *Outbox) notifyStore(scope string) (*notifypg.Store, error) {
+	if o.notifyStores != nil {
+		o.notifyStores.mu.RLock()
+		if s, ok := o.notifyStores.stores[scope]; ok {
+			o.notifyStores.mu.RUnlock()
+			return s, nil
+		}
+		o.notifyStores.mu.RUnlock()
+	}
+	s, err := notifypg.New(o.cfg.Pool, notifypg.Config{Schema: o.rawSchema, Scope: scope, ReadPool: o.readPool})
+	if err != nil {
+		return nil, err
+	}
+	if o.notifyStores != nil {
+		o.notifyStores.mu.Lock()
+		if existing, ok := o.notifyStores.stores[scope]; ok {
+			o.notifyStores.mu.Unlock()
+			return existing, nil
+		}
+		o.notifyStores.stores[scope] = s
+		o.notifyStores.mu.Unlock()
+	}
+	return s, nil
 }
 
 // content is what a queued row keeps of its message, and an inbox notice's
@@ -414,13 +448,6 @@ func (c *channel) Send(ctx context.Context, m message.Message) error {
 
 func (o *Outbox) resolveLocale(msgLocale, brand string) string {
 	return locale.Resolve(msgLocale, o.brandLocale[brand], o.defaultLocale)
-}
-
-// addressed validates m, resolves its locale, enforces channel-specific safety
-// bounds, and keeps only channel's address in To.
-func (o *Outbox) addressed(channel string, m message.Message) (message.Message, error) {
-	out, _, _, err := o.addressedMeta(channel, m)
-	return out, err
 }
 
 // addressedMeta validates m, resolves its locale and classification, enforces

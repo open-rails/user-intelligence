@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
 	"strconv"
 	"time"
@@ -14,6 +13,7 @@ import (
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/helpers/notify/webhook"
 	"github.com/open-rails/user-intelligence/feedback"
+	"github.com/open-rails/user-intelligence/internal/httpx"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/outbox"
@@ -165,14 +165,10 @@ type handler struct {
 // viewer answers 401 or 500 itself when it returns false.
 func (h *handler) viewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) {
 	v, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		reply(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, nil, func(op string, e error) { h.internal(w, r, op, e) }) {
 		return v, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
-		return v, false
-	case v.Scope == "":
+	}
+	if v.Scope == "" {
 		h.internal(w, r, "identify", errors.New("viewer has no scope"))
 		return v, false
 	}
@@ -285,16 +281,13 @@ func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
-		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
+	if !httpx.RequireJSON(w, r) {
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxFeedbackBytes))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
-		reply(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "feedback exceeds its bound")
-		return
-	} else if err != nil {
+	raw, ok := httpx.ReadBody(w, r, MaxFeedbackBytes, "feedback exceeds its bound", func(_ string, err error) {
 		h.internal(w, r, "read feedback", err)
+	})
+	if !ok {
 		return
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -304,7 +297,7 @@ func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
 		Subject *feedback.Subject `json:"subject"`
 		Text    string            `json:"text"`
 	}
-	if err = dec.Decode(&in); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+	if err := dec.Decode(&in); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		reply(w, http.StatusBadRequest, CodeInvalidRequest, "body must be {\"prompt\", \"subject\", \"text\"}")
 		return
 	}
@@ -346,8 +339,7 @@ func (h *handler) publish(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusForbidden, CodeForbidden, "not a remote producer")
 		return
 	}
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
-		reply(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
+	if !httpx.RequireJSON(w, r) {
 		return
 	}
 	// Headers first: an unsigned or stale request is refused before its body
@@ -419,27 +411,13 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (h *handler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.inbox.log.ErrorContext(r.Context(), "inbox request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	reply(w, http.StatusInternalServerError, CodeInternal, "the inbox failed")
+	httpx.WriteInternalError(w, r, h.inbox.log, "inbox request failed", op, "the inbox failed", err)
 }
 
 func reply(w http.ResponseWriter, status int, code, message string) {
-	type body struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	writeJSON(w, status, struct {
-		Error body `json:"error"`
-	}{body{code, message}})
+	httpx.WriteError(w, status, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	// Producers' HTML stays as sent: escaping would inflate it six-fold.
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	httpx.WriteJSON(w, status, v)
 }

@@ -43,13 +43,13 @@ const (
 // parityMemoryStore implements all server & embedded in-memory store contracts
 // so both embedded.NewWithStores and server.New run on identical semantics.
 type parityMemoryStore struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	profiles  map[string]profiles.Profile
-	erased    map[string]bool
-	behavior  []behavior.Event
-	behLinks  map[string]string // scope:hexhash -> userID
-	catalog   map[string]catalog.Item
+	mu           sync.Mutex
+	now          func() time.Time
+	profiles     map[string]profiles.Profile
+	erased       map[string]bool
+	behavior     []behavior.Event
+	behLinks     map[string]string // scope:hexhash -> userID
+	catalog      *catalog.MemoryStore
 	feedback     []feedback.Answer
 	questions    map[string]polls.Question
 	suppressions []client.Suppression
@@ -64,7 +64,7 @@ func newParityMemoryStore(now func() time.Time) *parityMemoryStore {
 		profiles:   map[string]profiles.Profile{},
 		erased:     map[string]bool{},
 		behLinks:   map[string]string{},
-		catalog:    map[string]catalog.Item{},
+		catalog:    catalog.NewMemoryStore().WithNow(now),
 		questions:  map[string]polls.Question{},
 		delivUsers: map[string]string{},
 	}
@@ -176,6 +176,38 @@ func (m *parityMemoryStore) SetTimezone(_ context.Context, scope, userID, tz str
 	p.Timezone = cleanTZ
 	p.UpdatedAt = now
 	m.profiles[k] = p
+	return p, nil
+}
+
+func (m *parityMemoryStore) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	var (
+		p   profiles.Profile
+		err error
+	)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = m.UpsertTraits(ctx, scope, userID, in.Traits)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Billing != nil {
+		p, err = m.UpdateBilling(ctx, scope, userID, *in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Consent != nil {
+		p, err = m.SetConsent(ctx, scope, userID, *in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Timezone != nil {
+		p, err = m.SetTimezone(ctx, scope, userID, *in.Timezone)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
 	return p, nil
 }
 
@@ -732,221 +764,35 @@ func (m *parityMemoryStore) RunPruner(ctx context.Context, _ time.Duration) erro
 
 type parityCatalog struct{ m *parityMemoryStore }
 
-func (c parityCatalog) key(scope, system, itemType, id string) string {
-	return scope + "|" + system + "|" + itemType + "|" + id
+func (c parityCatalog) Upsert(ctx context.Context, scope string, items ...catalog.Item) error {
+	return c.m.catalog.Upsert(ctx, scope, items...)
 }
-
-func (c parityCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	now := c.m.now().UTC()
-	for _, raw := range items {
-		v, err := catalog.ValidateItem(raw)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		v.UpdatedAt = now
-		c.m.catalog[c.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
+func (c parityCatalog) Delete(ctx context.Context, scope string, refs ...catalog.DeleteRef) error {
+	return c.m.catalog.Delete(ctx, scope, refs...)
 }
-
-func (c parityCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		delete(c.m.catalog, c.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
+func (c parityCatalog) SetActive(ctx context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
+	return c.m.catalog.SetActive(ctx, scope, active, refs...)
 }
-
-func (c parityCatalog) SetActive(_ context.Context, scope string, active bool, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	now := c.m.now().UTC()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		k := c.key(scope, r.System, r.Type, r.ID)
-		if it, ok := c.m.catalog[k]; ok {
-			it.Active = active
-			it.UpdatedAt = now
-			c.m.catalog[k] = it
-		}
-	}
-	return nil
+func (c parityCatalog) Get(ctx context.Context, scope, system, itemType, id string) (catalog.Item, error) {
+	return c.m.catalog.Get(ctx, scope, system, itemType, id)
 }
-
-func (c parityCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	it, ok := c.m.catalog[c.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
+func (c parityCatalog) List(ctx context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
+	return c.m.catalog.List(ctx, scope, filter)
 }
-
-func compareCatalogOrder(a, b catalog.Item) int {
-	// published_at DESC NULLS LAST, updated_at DESC, system ASC, type ASC, id ASC
-	switch {
-	case a.PublishedAt != nil && b.PublishedAt == nil:
-		return -1
-	case a.PublishedAt == nil && b.PublishedAt != nil:
-		return 1
-	case a.PublishedAt != nil && b.PublishedAt != nil:
-		if !a.PublishedAt.Equal(*b.PublishedAt) {
-			if a.PublishedAt.After(*b.PublishedAt) {
-				return -1
-			}
-			return 1
-		}
-	}
-	if !a.UpdatedAt.Equal(b.UpdatedAt) {
-		if a.UpdatedAt.After(b.UpdatedAt) {
-			return -1
-		}
-		return 1
-	}
-	if a.System != b.System {
-		if a.System < b.System {
-			return -1
-		}
-		return 1
-	}
-	if a.Type != b.Type {
-		if a.Type < b.Type {
-			return -1
-		}
-		return 1
-	}
-	if a.ID != b.ID {
-		if a.ID < b.ID {
-			return -1
-		}
-		return 1
-	}
-	return 0
+func (c parityCatalog) ListByIDs(ctx context.Context, scope string, ids []string, filter catalog.ListFilter) ([]catalog.Item, error) {
+	return c.m.catalog.ListByIDs(ctx, scope, ids, filter)
 }
-
-func (c parityCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return catalog.ItemPage{}, err
-	}
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{}, err
-	}
-	fp := catalog.ListFilterFingerprint(f)
-	var curItem *catalog.Item
-	if f.Cursor != "" {
-		dec, derr := catalog.DecodeListCursor(f.Cursor, scope, fp)
-		if derr != nil {
-			return catalog.ItemPage{}, derr
-		}
-		curItem = &catalog.Item{
-			PublishedAt: dec.PublishedAt,
-			UpdatedAt:   dec.UpdatedAt,
-			System:      dec.System,
-			Type:        dec.Type,
-			ID:          dec.ID,
-		}
-	}
-	c.m.mu.Lock()
-	defer c.m.mu.Unlock()
-	out := []catalog.Item{}
-	for _, it := range c.m.catalog {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if f.Filter != nil && !f.Filter.Matches(it) {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.Creators) > 0 {
-			ok := false
-			for _, cr := range f.Creators {
-				if slices.Contains(it.Creators, cr) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
-			ok := false
-			for _, tier := range it.AccessTiers {
-				if slices.Contains(f.AllowedAccessTiers, tier) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
-			continue
-		}
-		if curItem != nil && compareCatalogOrder(it, *curItem) <= 0 {
-			continue
-		}
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool { return compareCatalogOrder(out[i], out[j]) < 0 })
-	page := catalog.ItemPage{Items: []catalog.Item{}}
-	if len(out) > f.Limit {
-		page.HasMore = true
-		out = out[:f.Limit]
-		page.NextCursor = catalog.EncodeListCursor(scope, fp, out[len(out)-1])
-	}
-	page.Items = append(page.Items, out...)
-	return page, nil
+func (c parityCatalog) ListKinds(ctx context.Context, scope, system string) ([]string, error) {
+	return c.m.catalog.ListKinds(ctx, scope, system)
+}
+func (c parityCatalog) Browse(ctx context.Context, scope string, q catalog.BrowseQuery) (catalog.BrowseResult, error) {
+	return c.m.catalog.Browse(ctx, scope, q)
+}
+func (c parityCatalog) CountAndFacets(ctx context.Context, scope string, q catalog.BrowseQuery) (int, map[string][]catalog.FacetCount, error) {
+	return c.m.catalog.CountAndFacets(ctx, scope, q)
+}
+func (c parityCatalog) ListCatalogIDs(ctx context.Context, q catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	return c.m.catalog.ListCatalogIDs(ctx, q)
 }
 
 // --- Feedback ---
@@ -1592,25 +1438,25 @@ func runClientParitySuite(t *testing.T, c *client.Client, fixedNow time.Time) pa
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_1",
 			Title: "Mecha Dawn", Tags: []string{"mecha", "sci-fi"}, Creators: []string{"studio-x"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"all_ages"}},
-			Card:     map[string]any{"code": "mecha1"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			Card:        map[string]any{"code": "mecha1"},
 			PublishedAt: &tOld, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_mecha_2",
 			Title: "Dragon Tales", Tags: []string{"mecha"}, Creators: []string{"studio-x"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"all_ages"}},
-			Card:     map[string]any{"code": "mecha2"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"all_ages"}},
+			Card:        map[string]any{"code": "mecha2"},
 			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
 			System: "contentkit", Type: "gallery", ID: "g_fantasy_1",
 			Title: "Dragon Tales", Tags: []string{"fantasy"}, Creators: []string{"studio-f"},
-			Language: "en",
-			Facets:   map[string][]string{"rating": {"mature"}},
-			Card:     map[string]any{"code": "fantasy1"},
+			Language:    "en",
+			Facets:      map[string][]string{"rating": {"mature"}},
+			Card:        map[string]any{"code": "fantasy1"},
 			PublishedAt: &tNew, Active: true,
 		},
 		catalog.Item{
@@ -3606,5 +3452,133 @@ func TestEmbeddedRemoteParityReadingStateAndWebhooks(t *testing.T) {
 	// Verify c1 did NOT resurrect after Delete + Flush.
 	if slices.Contains(emb.afterDeleteIDs, c1.String()) {
 		t.Fatalf("c1 resurrected after DeleteReadingState + Flush: %+v", emb.afterDeleteIDs)
+	}
+}
+
+func TestParityListCatalogIDs(t *testing.T) {
+	type idParitySummary struct {
+		activePages        [][]string
+		filteredVideoIDs   []string
+		withUnpublishedIDs []string
+		invalidLimitErr    bool
+	}
+
+	runScenario := func(t *testing.T, mode string) idParitySummary {
+		t.Helper()
+		ctx := context.Background()
+		mem := newParityMemoryStore(func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) })
+		cat := parityCatalog{m: mem}
+
+		// Seed another scope to confirm strict tenant isolation.
+		if err := mem.catalog.Upsert(ctx, "other-scope",
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "id_00_other", Title: "Other", Active: true},
+		); err != nil {
+			t.Fatalf("seed other-scope: %v", err)
+		}
+
+		var c *client.Client
+		if mode == "embedded" {
+			eng, err := embedded.NewWithStores(embedded.Stores{Catalog: cat})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = eng.Close(ctx) })
+			c = eng.Scope(parityScope)
+		} else {
+			srv, err := server.New(server.Config{
+				Keys:    []server.APIKey{{Scope: parityScope, Role: server.RoleService, Secret: paritySvcKey}},
+				Catalog: cat,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			c, err = client.New(client.Config{BaseURL: ts.URL, APIKey: paritySvcKey, ExpectedScope: parityScope})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := c.UpsertCatalogItems(ctx,
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_03", Title: "Three", Active: true},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_01", Title: "One", Active: true},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_02", Title: "Two", Active: false},
+			catalog.Item{System: "contentkit", Type: "gallery", ID: "g_04", Title: "Four", Active: true},
+			catalog.Item{System: "contentkit", Type: "video", ID: "v_01", Title: "Video One", Active: true},
+		); err != nil {
+			t.Fatalf("UpsertCatalogItems: %v", err)
+		}
+
+		// Keyset paginate active gallery items 2 at a time.
+		var pages [][]string
+		afterID := ""
+		for {
+			res, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+				System:   "contentkit",
+				ItemType: "gallery",
+				AfterID:  afterID,
+				Limit:    2,
+			})
+			if err != nil {
+				t.Fatalf("ListCatalogIDs(after=%q): %v", afterID, err)
+			}
+			pages = append(pages, res.IDs)
+			if !res.HasMore {
+				if res.NextAfterID != "" {
+					t.Fatalf("expected empty NextAfterID when HasMore=false, got %q", res.NextAfterID)
+				}
+				break
+			}
+			afterID = res.NextAfterID
+		}
+
+		vidRes, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			System:   "contentkit",
+			ItemType: "video",
+		})
+		if err != nil {
+			t.Fatalf("ListCatalogIDs video: %v", err)
+		}
+
+		unpubRes, err := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			System:             "contentkit",
+			ItemType:           "gallery",
+			IncludeUnpublished: true,
+		})
+		if err != nil {
+			t.Fatalf("ListCatalogIDs include_unpublished: %v", err)
+		}
+
+		_, badErr := c.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+			Limit: catalog.MaxListCatalogIDsLimit + 1,
+		})
+
+		return idParitySummary{
+			activePages:        pages,
+			filteredVideoIDs:   vidRes.IDs,
+			withUnpublishedIDs: unpubRes.IDs,
+			invalidLimitErr:    badErr != nil,
+		}
+	}
+
+	emb := runScenario(t, "embedded")
+	rem := runScenario(t, "remote")
+
+	if !reflect.DeepEqual(emb, rem) {
+		t.Fatalf("embedded vs remote ListCatalogIDs parity mismatch:\nembedded: %+v\nremote:   %+v", emb, rem)
+	}
+	wantPages := [][]string{{"g_01", "g_03"}, {"g_04"}}
+	if !reflect.DeepEqual(emb.activePages, wantPages) {
+		t.Fatalf("activePages = %v, want %v", emb.activePages, wantPages)
+	}
+	if !slices.Equal(emb.filteredVideoIDs, []string{"v_01"}) {
+		t.Fatalf("filteredVideoIDs = %v, want [v_01]", emb.filteredVideoIDs)
+	}
+	if !slices.Equal(emb.withUnpublishedIDs, []string{"g_01", "g_02", "g_03", "g_04"}) {
+		t.Fatalf("withUnpublishedIDs = %v, want [g_01 g_02 g_03 g_04]", emb.withUnpublishedIDs)
+	}
+	if !emb.invalidLimitErr {
+		t.Fatalf("expected invalid limit error")
 	}
 }

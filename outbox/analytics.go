@@ -124,20 +124,21 @@ type Analytics struct {
 	RecentFailures     []FailureSummary    `json:"recent_failures"`
 }
 
-// AnalyticsTotals aggregates all outbox records in the query window.
-type AnalyticsTotals struct {
-	Queued              int64              `json:"queued"`
-	Sending             int64              `json:"sending"`
-	Sent                int64              `json:"sent"`
-	Failed              int64              `json:"failed"`
-	UniqueUsers         int64              `json:"unique_users"`
-	TrackableSent       int64              `json:"trackable_sent"`
-	Opened              int64              `json:"opened"`
-	TotalOpens          int64              `json:"total_opens"`
-	OpenRate            float64            `json:"open_rate"`
-	Clicked             int64              `json:"clicked"`
-	TotalClicks         int64              `json:"total_clicks"`
-	ClickRate           float64            `json:"click_rate"`
+// AnalyticsMetrics holds the shared delivery, engagement, conversion, and
+// holdout lift metrics embedded in both AnalyticsTotals and CategoryAnalytics.
+type AnalyticsMetrics struct {
+	Queued                    int64              `json:"queued"`
+	Sending                   int64              `json:"sending"`
+	Sent                      int64              `json:"sent"`
+	Failed                    int64              `json:"failed"`
+	UniqueUsers               int64              `json:"unique_users"`
+	TrackableSent             int64              `json:"trackable_sent"`
+	Opened                    int64              `json:"opened"`
+	TotalOpens                int64              `json:"total_opens"`
+	OpenRate                  float64            `json:"open_rate"`
+	Clicked                   int64              `json:"clicked"`
+	TotalClicks               int64              `json:"total_clicks"`
+	ClickRate                 float64            `json:"click_rate"`
 	Converted                 int64              `json:"converted"`
 	ConvertedAfterClick       int64              `json:"converted_after_click"`
 	ConversionRate            float64            `json:"conversion_rate"`
@@ -150,32 +151,16 @@ type AnalyticsTotals struct {
 	IncrementalRevenuePerUser map[string]float64 `json:"incremental_revenue_per_user,omitempty"`
 }
 
+// AnalyticsTotals aggregates all outbox records in the query window.
+type AnalyticsTotals struct {
+	AnalyticsMetrics
+}
+
 // CategoryAnalytics aggregates one (category, channel) pair.
 type CategoryAnalytics struct {
-	Category            string             `json:"category"`
-	Channel             string             `json:"channel"`
-	Queued              int64              `json:"queued"`
-	Sending             int64              `json:"sending"`
-	Sent                int64              `json:"sent"`
-	Failed              int64              `json:"failed"`
-	UniqueUsers         int64              `json:"unique_users"`
-	TrackableSent       int64              `json:"trackable_sent"`
-	Opened              int64              `json:"opened"`
-	TotalOpens          int64              `json:"total_opens"`
-	OpenRate            float64            `json:"open_rate"`
-	Clicked             int64              `json:"clicked"`
-	TotalClicks         int64              `json:"total_clicks"`
-	ClickRate           float64            `json:"click_rate"`
-	Converted                 int64              `json:"converted"`
-	ConvertedAfterClick       int64              `json:"converted_after_click"`
-	ConversionRate            float64            `json:"conversion_rate"`
-	AttributedRevenue         map[string]float64 `json:"attributed_revenue,omitempty"`
-	HoldoutUsers              int64              `json:"holdout_users,omitempty"`
-	HoldoutConverted          int64              `json:"holdout_converted,omitempty"`
-	HoldoutConversionRate     float64            `json:"holdout_conversion_rate,omitempty"`
-	HoldoutRevenue            map[string]float64 `json:"holdout_revenue,omitempty"`
-	IncrementalConversionLift float64            `json:"incremental_conversion_lift,omitempty"`
-	IncrementalRevenuePerUser map[string]float64 `json:"incremental_revenue_per_user,omitempty"`
+	Category string `json:"category"`
+	Channel  string `json:"channel"`
+	AnalyticsMetrics
 }
 
 // FailureSummary groups recent delivery failures by category, channel, and
@@ -245,8 +230,8 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 			return Analytics{}, fmt.Errorf("%w: events schema: %v", ErrInvalid, err)
 		}
 		eventsTable = ename + ".behavior_events"
-	} else if o.journeyTable != "" {
-		eventsTable = strings.TrimSuffix(o.journeyTable, ".journey_events") + ".behavior_events"
+	} else if o.analyticsEventsTable != "" {
+		eventsTable = o.analyticsEventsTable
 	}
 
 	out := Analytics{
@@ -299,7 +284,9 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 			WHEN o.user_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 			THEN o.user_id::uuid
 		END AS user_uuid,
+		o.error,
 		o.created_at,
+		o.updated_at,
 		o.sent_at,
 		o.opened_at,
 		o.open_count,
@@ -314,13 +301,47 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		attrQuery = o.cfg.Attribution
 	}
 
-	var (
-		attrCTEs  string
-		convUsers []string
-		convTimes []time.Time
-		convVals  []*float64
-		convCurrs []string
+	var attrCTEs string
+	attributedAndHoldoutCTEs := func(winArg string) string {
+		return `,
+attributed AS (
+	SELECT
+		s.id AS outbox_id,
+		s.category,
+		s.channel,
+		s.user_id,
+		(s.clicked_at IS NOT NULL AND c.occurred_at >= s.clicked_at) AS after_click,
+		c.value,
+		c.currency
+	FROM conversions c
+	JOIN LATERAL (
+		SELECT o2.id
+		FROM ` + o.table + ` o2
+		WHERE o2.scope = $1
+		  AND o2.status = 'sent'
+		  AND NOT o2.sensitive
+		  AND o2.user_id = c.user_id
+		  AND o2.sent_at <= c.occurred_at
+		  AND c.occurred_at <= o2.sent_at + make_interval(secs => ` + winArg + `)
+		ORDER BY o2.sent_at DESC, o2.id DESC
+		LIMIT 1
+	) lt ON true
+	JOIN scoped s ON s.id = lt.id
+),
+holdout_convs AS (
+	SELECT c.user_id, c.value, c.currency
+	FROM conversions c
+	WHERE EXISTS (
+		SELECT 1 FROM scoped hr
+		WHERE hr.status = 'suppressed_holdout'
+		  AND NOT hr.sensitive
+		  AND hr.user_id = c.user_id
+		  AND hr.created_at <= c.occurred_at
+		  AND c.occurred_at <= hr.created_at + make_interval(secs => ` + winArg + `)
 	)
+)`
+	}
+
 	switch {
 	case attrQuery != nil:
 		out.AttributionEnabled = true
@@ -338,10 +359,10 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 		if err != nil {
 			return Analytics{}, fmt.Errorf("outbox: attribution query: %w", err)
 		}
-		convUsers = make([]string, 0, len(events))
-		convTimes = make([]time.Time, 0, len(events))
-		convVals = make([]*float64, 0, len(events))
-		convCurrs = make([]string, 0, len(events))
+		convUsers := make([]string, 0, len(events))
+		convTimes := make([]time.Time, 0, len(events))
+		convVals := make([]*float64, 0, len(events))
+		convCurrs := make([]string, 0, len(events))
 		for _, ev := range events {
 			uid := canonicalUserID(ev.UserID)
 			if uid == "" || ev.OccurredAt.IsZero() {
@@ -373,31 +394,7 @@ func (o *Outbox) Summary(ctx context.Context, opts SummaryOptions) (Analytics, e
 conversions AS (
 	SELECT u AS user_id, t AS occurred_at, v AS value, c AS currency
 	FROM unnest(` + usersArg + `::text[], ` + timesArg + `::timestamptz[], ` + valsArg + `::double precision[], ` + currsArg + `::text[]) AS x(u, t, v, c)
-),
-attributed AS (
-	SELECT
-		s.id AS outbox_id,
-		s.category,
-		s.channel,
-		s.user_id,
-		(s.clicked_at IS NOT NULL AND c.occurred_at >= s.clicked_at) AS after_click,
-		c.value,
-		c.currency
-	FROM conversions c
-	JOIN LATERAL (
-		SELECT o2.id
-		FROM ` + o.table + ` o2
-		WHERE o2.scope = $1
-		  AND o2.status = 'sent'
-		  AND NOT o2.sensitive
-		  AND o2.user_id = c.user_id
-		  AND o2.sent_at <= c.occurred_at
-		  AND c.occurred_at <= o2.sent_at + make_interval(secs => ` + winArg + `)
-		ORDER BY o2.sent_at DESC, o2.id DESC
-		LIMIT 1
-	) lt ON true
-	JOIN scoped s ON s.id = lt.id
-)`
+)` + attributedAndHoldoutCTEs(winArg)
 	case eventsTable != "":
 		out.AttributionEnabled = true
 		eventsArg := arg(convEvents)
@@ -406,10 +403,10 @@ attributed AS (
 eligible_users AS (
 	SELECT
 		user_uuid,
-		min(sent_at) AS min_sent_at,
-		max(sent_at) AS max_sent_at
+		min(CASE WHEN status = 'sent' THEN sent_at ELSE created_at END) AS min_at,
+		max(CASE WHEN status = 'sent' THEN sent_at ELSE created_at END) AS max_at
 	FROM scoped
-	WHERE status = 'sent' AND NOT sensitive AND user_uuid IS NOT NULL
+	WHERE status IN ('sent', 'suppressed_holdout') AND NOT sensitive AND user_uuid IS NOT NULL
 	GROUP BY user_uuid
 ),
 conversions AS (
@@ -422,37 +419,13 @@ conversions AS (
 	JOIN ` + eventsTable + ` e
 	  ON e.scope = $1
 	 AND e.user_id = eu.user_uuid
-	 AND e.occurred_at >= eu.min_sent_at
-	 AND e.occurred_at <= eu.max_sent_at + make_interval(secs => ` + winArg + `)
+	 AND e.occurred_at >= eu.min_at
+	 AND e.occurred_at <= eu.max_at + make_interval(secs => ` + winArg + `)
 	 AND (
 	     e.kind = ANY(` + eventsArg + `::text[])
 	     OR (e.kind = 'checkout_paid' AND COALESCE(e.properties->>'event_type', '') = ANY(` + eventsArg + `::text[]))
 	 )
-),
-attributed AS (
-	SELECT
-		s.id AS outbox_id,
-		s.category,
-		s.channel,
-		s.user_id,
-		(s.clicked_at IS NOT NULL AND c.occurred_at >= s.clicked_at) AS after_click,
-		c.value,
-		c.currency
-	FROM conversions c
-	JOIN LATERAL (
-		SELECT o2.id
-		FROM ` + o.table + ` o2
-		WHERE o2.scope = $1
-		  AND o2.status = 'sent'
-		  AND NOT o2.sensitive
-		  AND o2.user_id = c.user_id
-		  AND o2.sent_at <= c.occurred_at
-		  AND c.occurred_at <= o2.sent_at + make_interval(secs => ` + winArg + `)
-		ORDER BY o2.sent_at DESC, o2.id DESC
-		LIMIT 1
-	) lt ON true
-	JOIN scoped s ON s.id = lt.id
-)`
+)` + attributedAndHoldoutCTEs(winArg)
 	default:
 		attrCTEs = `,
 attributed AS (
@@ -465,9 +438,14 @@ attributed AS (
 		NULL::double precision AS value,
 		''::text AS currency
 	WHERE false
+),
+holdout_convs AS (
+	SELECT NULL::text AS user_id, NULL::double precision AS value, ''::text AS currency
+	WHERE false
 )`
 	}
 
+	limitArg := arg(failLimit)
 	aggQuery := scopedCTE + attrCTEs + `,
 delivery AS (
 	SELECT
@@ -518,6 +496,33 @@ rev_agg AS (
 		jsonb_object_agg(currency, revenue) AS attributed_revenue
 	FROM rev_by_curr
 	GROUP BY is_total, category, channel
+),
+holdout_summary AS (
+	SELECT
+		(SELECT COUNT(DISTINCT user_id)::bigint FROM holdout_convs) AS holdout_converted,
+		(SELECT jsonb_object_agg(currency, rev) FROM (
+			SELECT currency, SUM(value)::double precision AS rev
+			FROM holdout_convs
+			WHERE value IS NOT NULL
+			GROUP BY currency
+		) r) AS holdout_revenue
+),
+recent_failures AS (
+	SELECT COALESCE(jsonb_agg(jsonb_build_object(
+		'category', f.category,
+		'channel', f.channel,
+		'error', f.error,
+		'count', f.count,
+		'last_failed_at', f.last_failed_at
+	)), '[]'::jsonb) AS items
+	FROM (
+		SELECT category, channel, COALESCE(error, 'failed') AS error, COUNT(*)::bigint AS count, MAX(updated_at) AS last_failed_at
+		FROM scoped
+		WHERE status = 'failed'
+		GROUP BY category, channel, COALESCE(error, 'failed')
+		ORDER BY last_failed_at DESC, count DESC, category ASC
+		LIMIT ` + limitArg + `
+	) f
 )
 SELECT
 	d.is_total,
@@ -537,12 +542,17 @@ SELECT
 	d.total_clicks,
 	COALESCE(cc.converted, 0)::bigint AS converted,
 	COALESCE(cc.converted_after_click, 0)::bigint AS converted_after_click,
-	ra.attributed_revenue
+	ra.attributed_revenue,
+	CASE WHEN d.is_total THEN hs.holdout_converted ELSE 0 END AS holdout_converted,
+	CASE WHEN d.is_total THEN hs.holdout_revenue ELSE NULL END AS holdout_revenue,
+	CASE WHEN d.is_total THEN rf.items ELSE NULL END AS recent_failures
 FROM delivery d
 LEFT JOIN conv_counts cc
   ON cc.is_total = d.is_total AND cc.category = d.category AND cc.channel = d.channel
 LEFT JOIN rev_agg ra
   ON ra.is_total = d.is_total AND ra.category = d.category AND ra.channel = d.channel
+CROSS JOIN holdout_summary hs
+CROSS JOIN recent_failures rf
 ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel ASC`
 
 	rows, err := o.readPool.Query(ctx, aggQuery, args...)
@@ -554,6 +564,9 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 	var (
 		totalEligibleUsers int64
 		totalHoldoutUsers  int64
+		holdoutConverted   int64
+		holdoutRevRaw      []byte
+		recentFailuresRaw  []byte
 	)
 
 	for rows.Next() {
@@ -576,6 +589,9 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 			converted     int64
 			convClick     int64
 			revRaw        []byte
+			rowHConv      int64
+			rowHRev       []byte
+			rowFailures   []byte
 		)
 		if err := rows.Scan(
 			&isTotal, &category, &channel,
@@ -583,6 +599,7 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 			&uniqueUsers, &eligibleUsers, &holdoutUsers, &trackableSent,
 			&opened, &totalOpens, &clicked, &totalClicks,
 			&converted, &convClick, &revRaw,
+			&rowHConv, &rowHRev, &rowFailures,
 		); err != nil {
 			return Analytics{}, err
 		}
@@ -595,36 +612,7 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 				attrRev = nil
 			}
 		}
-		openRate := safeRate(opened, trackableSent)
-		clickRate := safeRate(clicked, trackableSent)
-		convRate := safeRate(converted, eligibleUsers)
-		if isTotal {
-			totalEligibleUsers = eligibleUsers
-			totalHoldoutUsers = holdoutUsers
-			out.Totals = AnalyticsTotals{
-				Queued:              queued,
-				Sending:             sending,
-				Sent:                sent,
-				Failed:              failed,
-				UniqueUsers:         uniqueUsers,
-				TrackableSent:       trackableSent,
-				Opened:              opened,
-				TotalOpens:          totalOpens,
-				OpenRate:            openRate,
-				Clicked:             clicked,
-				TotalClicks:         totalClicks,
-				ClickRate:           clickRate,
-				Converted:           converted,
-				ConvertedAfterClick: convClick,
-				ConversionRate:      convRate,
-				AttributedRevenue:   attrRev,
-				HoldoutUsers:        holdoutUsers,
-			}
-			continue
-		}
-		out.Categories = append(out.Categories, CategoryAnalytics{
-			Category:            category,
-			Channel:             channel,
+		metrics := AnalyticsMetrics{
 			Queued:              queued,
 			Sending:             sending,
 			Sent:                sent,
@@ -633,32 +621,47 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 			TrackableSent:       trackableSent,
 			Opened:              opened,
 			TotalOpens:          totalOpens,
-			OpenRate:            openRate,
+			OpenRate:            safeRate(opened, trackableSent),
 			Clicked:             clicked,
 			TotalClicks:         totalClicks,
-			ClickRate:           clickRate,
+			ClickRate:           safeRate(clicked, trackableSent),
 			Converted:           converted,
 			ConvertedAfterClick: convClick,
-			ConversionRate:      convRate,
+			ConversionRate:      safeRate(converted, eligibleUsers),
 			AttributedRevenue:   attrRev,
+		}
+		if isTotal {
+			totalEligibleUsers = eligibleUsers
+			totalHoldoutUsers = holdoutUsers
+			holdoutConverted = rowHConv
+			holdoutRevRaw = rowHRev
+			recentFailuresRaw = rowFailures
+			metrics.HoldoutUsers = holdoutUsers
+			out.Totals = AnalyticsTotals{AnalyticsMetrics: metrics}
+			continue
+		}
+		out.Categories = append(out.Categories, CategoryAnalytics{
+			Category:         category,
+			Channel:          channel,
+			AnalyticsMetrics: metrics,
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return Analytics{}, err
 	}
 
-	// Holdout incremental lift calculation when suppressed_holdout rows exist.
 	if totalHoldoutUsers > 0 && out.AttributionEnabled {
-		hConverted, hRev, herr := o.computeHoldoutAttribution(
-			ctx, out.Since, out.Before, ch, cat, expKey, window,
-			attrQuery != nil, eventsTable, convEvents,
-			convUsers, convTimes, convVals, convCurrs,
-		)
-		if herr != nil {
-			return Analytics{}, herr
+		var hRev map[string]float64
+		if len(holdoutRevRaw) > 0 {
+			if err := json.Unmarshal(holdoutRevRaw, &hRev); err != nil {
+				return Analytics{}, fmt.Errorf("outbox: decode holdout_revenue: %w", err)
+			}
+			if len(hRev) == 0 {
+				hRev = nil
+			}
 		}
-		out.Totals.HoldoutConverted = hConverted
-		out.Totals.HoldoutConversionRate = safeRate(hConverted, totalHoldoutUsers)
+		out.Totals.HoldoutConverted = holdoutConverted
+		out.Totals.HoldoutConversionRate = safeRate(holdoutConverted, totalHoldoutUsers)
 		out.Totals.HoldoutRevenue = hRev
 		out.Totals.IncrementalConversionLift = out.Totals.ConversionRate - out.Totals.HoldoutConversionRate
 		if len(out.Totals.AttributedRevenue) > 0 || len(hRev) > 0 {
@@ -683,55 +686,18 @@ ORDER BY d.is_total DESC, d.sent DESC, d.failed DESC, d.category ASC, d.channel 
 		}
 	}
 
-	// Recent delivery failures breakdown (grouped by category, channel, error).
-	failArgs := []any{o.cfg.Scope}
-	farg := func(v any) string {
-		failArgs = append(failArgs, v)
-		return "$" + strconv.Itoa(len(failArgs))
-	}
-	fwhere := `scope = $1 AND status = 'failed'`
-	if out.Since != nil {
-		fwhere += ` AND created_at >= ` + farg(*out.Since)
-	}
-	if out.Before != nil {
-		fwhere += ` AND created_at < ` + farg(*out.Before)
-	}
-	if ch != "" {
-		fwhere += ` AND channel = ` + farg(ch)
-	}
-	if cat != "" {
-		fwhere += ` AND category = ` + farg(cat)
-	}
-	if expKey != "" {
-		fwhere += ` AND experiment_key = ` + farg(expKey)
-	}
-	limitArg := farg(failLimit)
-	failQuery := `SELECT category, channel, COALESCE(error, 'failed') AS error, COUNT(*)::bigint AS count, MAX(updated_at) AS last_failed_at
-FROM ` + o.table + `
-WHERE ` + fwhere + `
-GROUP BY category, channel, COALESCE(error, 'failed')
-ORDER BY last_failed_at DESC, count DESC, category ASC
-LIMIT ` + limitArg
-
-	frows, err := o.readPool.Query(ctx, failQuery, failArgs...)
-	if err != nil {
-		return Analytics{}, err
-	}
-	defer frows.Close()
-
-	for frows.Next() {
-		var f FailureSummary
-		if err := frows.Scan(&f.Category, &f.Channel, &f.Error, &f.Count, &f.LastFailedAt); err != nil {
-			return Analytics{}, err
+	if len(recentFailuresRaw) > 0 {
+		var failures []FailureSummary
+		if err := json.Unmarshal(recentFailuresRaw, &failures); err != nil {
+			return Analytics{}, fmt.Errorf("outbox: decode recent_failures: %w", err)
 		}
-		f.Error = sanitizeErrorText(f.Error)
-		if f.Error == "" {
-			f.Error = "failed"
+		for i := range failures {
+			failures[i].Error = sanitizeErrorText(failures[i].Error)
+			if failures[i].Error == "" {
+				failures[i].Error = "failed"
+			}
 		}
-		out.RecentFailures = append(out.RecentFailures, f)
-	}
-	if err := frows.Err(); err != nil {
-		return Analytics{}, err
+		out.RecentFailures = failures
 	}
 
 	return out, nil
@@ -766,143 +732,4 @@ func safeRate(num, denom int64) float64 {
 		return 0
 	}
 	return float64(num) / float64(denom)
-}
-
-func (o *Outbox) computeHoldoutAttribution(
-	ctx context.Context,
-	since, before *time.Time,
-	ch, cat, expKey string,
-	window time.Duration,
-	useCustom bool,
-	eventsTable string,
-	convEvents []string,
-	convUsers []string,
-	convTimes []time.Time,
-	convVals []*float64,
-	convCurrs []string,
-) (int64, map[string]float64, error) {
-	args := []any{o.cfg.Scope}
-	arg := func(v any) string {
-		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
-	}
-	where := `o.scope = $1 AND o.status = 'suppressed_holdout' AND NOT o.sensitive AND o.user_id IS NOT NULL`
-	if since != nil {
-		where += ` AND o.created_at >= ` + arg(*since)
-	}
-	if before != nil {
-		where += ` AND o.created_at < ` + arg(*before)
-	}
-	if ch != "" {
-		where += ` AND o.channel = ` + arg(ch)
-	}
-	if cat != "" {
-		where += ` AND o.category = ` + arg(cat)
-	}
-	if expKey != "" {
-		where += ` AND o.experiment_key = ` + arg(expKey)
-	}
-	winArg := arg(window.Seconds())
-
-	var query string
-	if useCustom {
-		usersArg := arg(convUsers)
-		timesArg := arg(convTimes)
-		valsArg := arg(convVals)
-		currsArg := arg(convCurrs)
-		query = `WITH holdout_rows AS MATERIALIZED (
-	SELECT o.user_id, o.created_at
-	FROM ` + o.table + ` o
-	WHERE ` + where + `
-),
-conversions AS (
-	SELECT u AS user_id, t AS occurred_at, v AS value, c AS currency
-	FROM unnest(` + usersArg + `::text[], ` + timesArg + `::timestamptz[], ` + valsArg + `::double precision[], ` + currsArg + `::text[]) AS x(u, t, v, c)
-),
-holdout_convs AS (
-	SELECT c.user_id, c.value, c.currency
-	FROM conversions c
-	WHERE EXISTS (
-		SELECT 1 FROM holdout_rows hr
-		WHERE hr.user_id = c.user_id
-		  AND hr.created_at <= c.occurred_at
-		  AND c.occurred_at <= hr.created_at + make_interval(secs => ` + winArg + `)
-	)
-)
-SELECT
-	(SELECT COUNT(DISTINCT user_id)::bigint FROM holdout_convs) AS holdout_converted,
-	(SELECT jsonb_object_agg(currency, rev) FROM (
-		SELECT currency, SUM(value)::double precision AS rev
-		FROM holdout_convs
-		WHERE value IS NOT NULL
-		GROUP BY currency
-	) r) AS holdout_revenue`
-	} else {
-		eventsArg := arg(convEvents)
-		query = `WITH holdout_rows AS MATERIALIZED (
-	SELECT
-		o.user_id,
-		CASE
-			WHEN o.user_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-			THEN o.user_id::uuid
-		END AS user_uuid,
-		o.created_at
-	FROM ` + o.table + ` o
-	WHERE ` + where + `
-),
-holdout_users AS (
-	SELECT user_uuid, min(created_at) AS min_at, max(created_at) AS max_at
-	FROM holdout_rows
-	WHERE user_uuid IS NOT NULL
-	GROUP BY user_uuid
-),
-holdout_convs AS (
-	SELECT
-		e.user_id::text AS user_id,
-		e.value,
-		COALESCE(NULLIF(e.value_currency, ''), 'UNKNOWN') AS currency
-	FROM holdout_users hu
-	JOIN ` + eventsTable + ` e
-	  ON e.scope = $1
-	 AND e.user_id = hu.user_uuid
-	 AND e.occurred_at >= hu.min_at
-	 AND e.occurred_at <= hu.max_at + make_interval(secs => ` + winArg + `)
-	 AND (
-	     e.kind = ANY(` + eventsArg + `::text[])
-	     OR (e.kind = 'checkout_paid' AND COALESCE(e.properties->>'event_type', '') = ANY(` + eventsArg + `::text[]))
-	 )
-	WHERE EXISTS (
-		SELECT 1 FROM holdout_rows hr
-		WHERE hr.user_uuid = e.user_id
-		  AND hr.created_at <= e.occurred_at
-		  AND e.occurred_at <= hr.created_at + make_interval(secs => ` + winArg + `)
-	)
-)
-SELECT
-	(SELECT COUNT(DISTINCT user_id)::bigint FROM holdout_convs) AS holdout_converted,
-	(SELECT jsonb_object_agg(currency, rev) FROM (
-		SELECT currency, SUM(value)::double precision AS rev
-		FROM holdout_convs
-		WHERE value IS NOT NULL
-		GROUP BY currency
-	) r) AS holdout_revenue`
-	}
-
-	var (
-		converted int64
-		revRaw    []byte
-	)
-	if err := o.readPool.QueryRow(ctx, query, args...).Scan(&converted, &revRaw); err != nil {
-		return 0, nil, fmt.Errorf("outbox: compute holdout attribution: %w", err)
-	}
-	var rev map[string]float64
-	if len(revRaw) > 0 {
-		if err := json.Unmarshal(revRaw, &rev); err != nil {
-			return 0, nil, fmt.Errorf("outbox: decode holdout_revenue: %w", err)
-		}
-		if len(rev) == 0 {
-			rev = nil
-		}
-	}
-	return converted, rev, nil
 }

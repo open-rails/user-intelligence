@@ -43,6 +43,7 @@ export {
   type AdminPollListOptions,
   type CreatePollOptionInput,
   type CreatePollQuestionInput,
+  type UpdatePollQuestionInput,
   type PollListOptions,
   type PollOption,
   type PollQuestion,

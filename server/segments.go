@@ -1,26 +1,24 @@
 package server
 
 import (
-	"context"
+	"errors"
 	"net/http"
 
+	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/profiles"
 )
 
 // ProfileSegmentStore is an optional interface implemented by ProfileStore
 // backends (including *profiles/postgres.Store) that support paginated cohort
 // queries over POST /v1/segments/query.
-type ProfileSegmentStore interface {
-	QuerySegments(ctx context.Context, scope string, q profiles.SegmentQuery) (profiles.SegmentPage, error)
-}
+type ProfileSegmentStore = embedded.ProfileSegmentStore
 
 func (s *Server) registerSegmentRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/segments/query", s.guard(s.handleQuerySegments, RoleService, RoleAdmin))
 }
 
 func (s *Server) handleQuerySegments(w http.ResponseWriter, r *http.Request, key compiledKey) {
-	segStore, ok := s.profiles.(ProfileSegmentStore)
-	if !ok || segStore == nil {
+	if _, ok := s.engine.Profiles().(ProfileSegmentStore); !ok || s.engine.Profiles() == nil {
 		s.handleNotConfigured("segments")(w, r, key)
 		return
 	}
@@ -35,8 +33,12 @@ func (s *Server) handleQuerySegments(w http.ResponseWriter, r *http.Request, key
 	if !decodeStrictJSON(w, raw, &query) {
 		return
 	}
-	page, err := segStore.QuerySegments(r.Context(), key.scope, query)
+	page, err := s.engine.Scope(key.scope).QuerySegments(r.Context(), query)
 	if err != nil {
+		if errors.Is(err, embedded.ErrNotConfigured) {
+			s.handleNotConfigured("segments")(w, r, key)
+			return
+		}
 		s.failProfiles(w, r, err)
 		return
 	}

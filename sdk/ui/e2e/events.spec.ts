@@ -28,7 +28,7 @@ test("unified event tracker records anonymous events and stitches them via useEv
 
   const anonId = await page.getByTestId("events-anonymous-id").textContent()
   expect(anonId).toBeTruthy()
-  expect(await page.evaluate(() => sessionStorage.getItem("openrails.ui.anonymous_id"))).toBe(anonId)
+  expect(await page.evaluate(() => localStorage.getItem("openrails.ui.anonymous_id"))).toBe(anonId)
 
   // Track both structured content engagement and passive funnel events while signed out.
   const tracked = await page.evaluate(() =>
@@ -77,9 +77,9 @@ test("unified event tracker records anonymous events and stitches them via useEv
     product_key: "pro",
   })
 
-  // resetAnonymousId rotates sessionStorage to a fresh anonymous_id.
+  // resetAnonymousId rotates localStorage to a fresh anonymous_id.
   const nextAnonId = await page.evaluate(() => window.uii.events.resetAnonymousId())
   expect(nextAnonId).toBeTruthy()
   expect(nextAnonId).not.toBe(anonId)
-  expect(await page.evaluate(() => sessionStorage.getItem("openrails.ui.anonymous_id"))).toBe(nextAnonId)
+  expect(await page.evaluate(() => localStorage.getItem("openrails.ui.anonymous_id"))).toBe(nextAnonId)
 })

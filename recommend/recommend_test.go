@@ -3,7 +3,10 @@ package recommend_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -22,115 +25,10 @@ const (
 	testBobID   = "7a8b9c0d-1e2f-4a3b-8c5d-6e7f8a9b0c1d"
 )
 
-type memCatalog struct {
-	items map[string]catalog.Item
-}
+type memCatalog = catalog.MemoryStore
 
 func newMemCatalog() *memCatalog {
-	return &memCatalog{items: map[string]catalog.Item{}}
-}
-
-func (m *memCatalog) key(scope, system, kind, id string) string {
-	return scope + "|" + system + "|" + kind + "|" + id
-}
-
-func (m *memCatalog) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	for _, it := range items {
-		v, err := catalog.ValidateItem(it)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
-}
-
-func (m *memCatalog) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	for _, r := range refs {
-		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
-}
-
-func (m *memCatalog) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	it, ok := m.items[m.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
-}
-
-func (m *memCatalog) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{Items: []catalog.Item{}}, err
-	}
-	out := []catalog.Item{}
-	for _, it := range m.items {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.Creators) > 0 {
-			ok := false
-			for _, c := range f.Creators {
-				if slices.Contains(it.Creators, c) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if len(f.AllowedAccessTiers) > 0 && len(it.AccessTiers) > 0 {
-			ok := false
-			for _, tier := range it.AccessTiers {
-				if slices.Contains(f.AllowedAccessTiers, tier) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		if f.Country != "" && slices.Contains(it.BlockedCountries, f.Country) {
-			continue
-		}
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	hasMore := false
-	if len(out) > f.Limit {
-		out = out[:f.Limit]
-		hasMore = true
-	}
-	return catalog.ItemPage{Items: out, HasMore: hasMore}, nil
+	return catalog.NewMemoryStore()
 }
 
 type memBehavior struct {
@@ -378,8 +276,12 @@ func TestValidationErrors(t *testing.T) {
 	if _, err := eng.Recommend(t.Context(), testScope, recommend.RecommendQuery{UserID: "not-a-uuid"}); !errors.Is(err, recommend.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for bad user ID, got %v", err)
 	}
-	// Window > 90d is capped rather than errored.
-	q, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{Window: 365 * 24 * time.Hour})
+	// Window of 365d is preserved without clamping; > 366d is capped rather than errored.
+	qYear, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{Window: 365 * 24 * time.Hour})
+	if err != nil || qYear.Window != 365*24*time.Hour {
+		t.Fatalf("ValidateRankingsQuery 365d: window=%v err=%v", qYear.Window, err)
+	}
+	q, err := recommend.ValidateRankingsQuery(recommend.RankingsQuery{Window: 400 * 24 * time.Hour})
 	if err != nil || q.Window != recommend.MaxRankingsWindow {
 		t.Fatalf("ValidateRankingsQuery cap: window=%v err=%v", q.Window, err)
 	}
@@ -721,28 +623,28 @@ func TestBaselineWithEventSchemaWeightsSignFromValueAndExclude(t *testing.T) {
 	// Positive custom_vote (+1) on scifi, negative custom_vote (-1) on horror.
 	beh.add(behavior.EventInput{
 		Scope: testScope, Event: "custom_vote", UserID: testAliceID,
-		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_loved"},
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_loved"},
 		Properties: map[string]any{"score": 1}, OccurredAt: now.Add(-10 * time.Minute),
 	})
 	beh.add(behavior.EventInput{
 		Scope: testScope, Event: "custom_vote", UserID: testAliceID,
-		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_disliked"},
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_disliked"},
 		Properties: map[string]any{"score": -1}, OccurredAt: now.Add(-9 * time.Minute),
 	})
 	// Mute g_muted (muted=1), mute then unmute g_unmuted (muted=1 -> muted=0).
 	beh.add(behavior.EventInput{
 		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
-		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_muted"},
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_muted"},
 		Properties: map[string]any{"muted": 1}, OccurredAt: now.Add(-8 * time.Minute),
 	})
 	beh.add(behavior.EventInput{
 		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
-		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
 		Properties: map[string]any{"muted": 1}, OccurredAt: now.Add(-7 * time.Minute),
 	})
 	beh.add(behavior.EventInput{
 		Scope: testScope, Event: "custom_mute", UserID: testAliceID,
-		Subject: &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_unmuted"},
 		Properties: map[string]any{"muted": 0}, OccurredAt: now.Add(-6 * time.Minute),
 	})
 
@@ -970,5 +872,435 @@ func TestBaselinePaginationSortBrowseAllTimeAndSimilar(t *testing.T) {
 		System: "contentkit", Type: "gallery", ID: "does-not-exist",
 	}); !errors.Is(err, recommend.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing seed, got %v", err)
+	}
+}
+
+type lexicalPageStubCatalog struct {
+	*memCatalog
+	hits  []catalog.LexicalSearchHit
+	calls []catalog.LexicalSearchQuery
+}
+
+func (l *lexicalPageStubCatalog) SearchLexical(_ context.Context, _ string, q catalog.LexicalSearchQuery) ([]catalog.LexicalSearchHit, error) {
+	l.calls = append(l.calls, q)
+	limit := q.Limit
+	if limit <= 0 || limit > len(l.hits) {
+		limit = len(l.hits)
+	}
+	return append([]catalog.LexicalSearchHit(nil), l.hits[:limit]...), nil
+}
+
+func (l *lexicalPageStubCatalog) SearchLexicalPage(_ context.Context, _ string, q catalog.LexicalSearchQuery) (catalog.LexicalSearchResult, error) {
+	l.calls = append(l.calls, q)
+	excluded := make(map[string]struct{}, len(q.ExcludeIDs))
+	for _, id := range q.ExcludeIDs {
+		excluded[id] = struct{}{}
+	}
+	matched := make([]catalog.LexicalSearchHit, 0, len(l.hits))
+	for _, h := range l.hits {
+		if _, skip := excluded[h.Item.ID]; skip {
+			continue
+		}
+		if q.System != "" && h.Item.System != q.System {
+			continue
+		}
+		if q.Type != "" && h.Item.Type != q.Type {
+			continue
+		}
+		if q.Language != "" && h.Item.Language != q.Language {
+			continue
+		}
+		matched = append(matched, h)
+	}
+
+	var total int
+	var facetCounts map[string][]catalog.FacetCount
+	if !q.NoCount {
+		total = len(matched)
+		if len(q.FacetsRequested) > 0 {
+			facetCounts = make(map[string][]catalog.FacetCount, len(q.FacetsRequested))
+			for _, fk := range q.FacetsRequested {
+				if fk == "language" {
+					counts := map[string]int{}
+					for _, h := range matched {
+						if h.Item.Language != "" {
+							counts[h.Item.Language]++
+						}
+					}
+					out := make([]catalog.FacetCount, 0, len(counts))
+					for v, c := range counts {
+						out = append(out, catalog.FacetCount{Value: v, Count: c})
+					}
+					sort.Slice(out, func(i, j int) bool {
+						if out[i].Count != out[j].Count {
+							return out[i].Count > out[j].Count
+						}
+						return out[i].Value < out[j].Value
+					})
+					facetCounts[fk] = out
+				}
+			}
+		}
+	}
+
+	hashSeed := func(seed, id string) uint64 {
+		sum := sha256.Sum256([]byte(seed + ":" + id))
+		return binary.BigEndian.Uint64(sum[:8])
+	}
+
+	sort.SliceStable(matched, func(i, j int) bool {
+		a, b := matched[i], matched[j]
+		switch q.Sort {
+		case recommend.SortNewest:
+			at, bt := time.Time{}, time.Time{}
+			if a.Item.PublishedAt != nil {
+				at = *a.Item.PublishedAt
+			}
+			if b.Item.PublishedAt != nil {
+				bt = *b.Item.PublishedAt
+			}
+			if !at.Equal(bt) {
+				return at.After(bt)
+			}
+			return a.Item.ID > b.Item.ID
+		case recommend.SortOldest:
+			at, bt := time.Time{}, time.Time{}
+			if a.Item.PublishedAt != nil {
+				at = *a.Item.PublishedAt
+			}
+			if b.Item.PublishedAt != nil {
+				bt = *b.Item.PublishedAt
+			}
+			if !at.Equal(bt) {
+				return at.Before(bt)
+			}
+			return a.Item.ID < b.Item.ID
+		case recommend.SortTitle:
+			if a.Item.Title != b.Item.Title {
+				return a.Item.Title < b.Item.Title
+			}
+			return a.Item.ID < b.Item.ID
+		case "numeric:pages:desc":
+			av, bv := a.Item.NumericFacets["pages"], b.Item.NumericFacets["pages"]
+			if av != bv {
+				return av > bv
+			}
+			return a.Item.ID > b.Item.ID
+		case recommend.SortRandom:
+			ha, hb := hashSeed(q.RandomSeed, a.Item.ID), hashSeed(q.RandomSeed, b.Item.ID)
+			if ha != hb {
+				return ha < hb
+			}
+			return a.Item.ID < b.Item.ID
+		default: // relevance
+			if a.Score != b.Score {
+				return a.Score > b.Score
+			}
+			return a.Item.ID < b.Item.ID
+		}
+	})
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = catalog.DefaultListLimit
+	}
+	start := q.Offset
+	if start >= len(matched) {
+		return catalog.LexicalSearchResult{
+			Hits:        []catalog.LexicalSearchHit{},
+			Total:       total,
+			FacetCounts: facetCounts,
+		}, nil
+	}
+	end := min(start+limit, len(matched))
+	return catalog.LexicalSearchResult{
+		Hits:        append([]catalog.LexicalSearchHit(nil), matched[start:end]...),
+		Total:       total,
+		FacetCounts: facetCounts,
+	}, nil
+}
+
+func TestSearchLexicalPageSQLSortedAndDeepPagination(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const totalItems = 1500
+
+	baseCat := newMemCatalog()
+	hits := make([]catalog.LexicalSearchHit, 0, totalItems)
+	for i := 0; i < totalItems; i++ {
+		pub := now.Add(-time.Duration(totalItems-i) * time.Minute)
+		lang := "en"
+		if i%2 == 1 {
+			lang = "ja"
+		}
+		item := catalog.Item{
+			System:        "contentkit",
+			Type:          "gallery",
+			ID:            fmt.Sprintf("g_%04d", i),
+			Title:         fmt.Sprintf("Dragon %04d", totalItems-1-i),
+			Language:      lang,
+			NumericFacets: map[string]float64{"pages": float64(i + 1)},
+			PublishedAt:   &pub,
+			Active:        true,
+		}
+		// Relevance decreases with i (g_0000 highest relevance, g_1499 lowest relevance),
+		// while PublishedAt and pages increase with i (g_1499 newest & largest).
+		hits = append(hits, catalog.LexicalSearchHit{
+			Item:   item,
+			Score:  1.0 - float64(i)*0.0005,
+			Reason: "lexical_match",
+		})
+	}
+
+	beh := &memBehavior{}
+	// Record popularity for g_0500 and g_0501, plus seen/hidden state for Alice.
+	for range 5 {
+		beh.add(behavior.EventInput{
+			Scope:      testScope,
+			Event:      behavior.KindContentFavorited,
+			UserID:     testBobID,
+			Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_0500"},
+			OccurredAt: now.Add(-2 * time.Hour),
+		})
+	}
+	beh.add(behavior.EventInput{
+		Scope:      testScope,
+		Event:      behavior.KindContentViewed,
+		UserID:     testAliceID,
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_1499"},
+		OccurredAt: now.Add(-1 * time.Hour),
+	})
+	beh.add(behavior.EventInput{
+		Scope:      testScope,
+		Event:      behavior.KindContentHidden,
+		UserID:     testAliceID,
+		Subject:    &behavior.Subject{System: "contentkit", Type: "gallery", ID: "g_1498"},
+		Value:      behavior.Float64(1),
+		OccurredAt: now.Add(-1 * time.Hour),
+	})
+
+	stub := &lexicalPageStubCatalog{memCatalog: baseCat, hits: hits}
+	eng := recommend.NewBaseline(stub, beh, recommend.WithNow(func() time.Time { return now }))
+
+	// 1. SQL-pushed newest sort: page 1 sees g_1499 first (even though g_1499 had lowest relevance),
+	//    page 43 (Offset=1008) works past 1,000, and last page (Offset=1488) terminates cleanly.
+	p1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System:          "contentkit",
+		Type:            "gallery",
+		Query:           "Dragon",
+		Sort:            recommend.SortNewest,
+		Limit:           24,
+		Offset:          0,
+		FacetsRequested: []string{"language"},
+	})
+	if err != nil {
+		t.Fatalf("Search newest p1: %v", err)
+	}
+	if p1.Total != totalItems || !p1.HasMore || len(p1.Items) != 24 || p1.Items[0].ID != "g_1499" || p1.Items[23].ID != "g_1476" {
+		t.Fatalf("newest p1 unexpected: total=%d hasMore=%v len=%d first=%s last=%s", p1.Total, p1.HasMore, len(p1.Items), p1.Items[0].ID, p1.Items[len(p1.Items)-1].ID)
+	}
+	if len(p1.FacetCounts["language"]) != 2 || p1.FacetCounts["language"][0].Count != 750 || p1.FacetCounts["language"][1].Count != 750 {
+		t.Fatalf("newest p1 facets unexpected: %+v", p1.FacetCounts)
+	}
+
+	p43, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System:          "contentkit",
+		Type:            "gallery",
+		Query:           "Dragon",
+		Sort:            recommend.SortNewest,
+		Limit:           24,
+		Offset:          1008,
+		FacetsRequested: []string{"language"},
+	})
+	if err != nil {
+		t.Fatalf("Search newest p43: %v", err)
+	}
+	if p43.Total != totalItems || !p43.HasMore || len(p43.Items) != 24 || p43.Items[0].ID != "g_0491" || p43.Items[23].ID != "g_0468" {
+		t.Fatalf("newest p43 unexpected: total=%d hasMore=%v len=%d first=%s", p43.Total, p43.HasMore, len(p43.Items), p43.Items[0].ID)
+	}
+
+	pLast, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System: "contentkit",
+		Type:   "gallery",
+		Query:  "Dragon",
+		Sort:   recommend.SortNewest,
+		Limit:  24,
+		Offset: 1488,
+	})
+	if err != nil {
+		t.Fatalf("Search newest last page: %v", err)
+	}
+	if pLast.Total != totalItems || pLast.HasMore || len(pLast.Items) != 12 || pLast.Items[0].ID != "g_0011" || pLast.Items[11].ID != "g_0000" {
+		t.Fatalf("newest last page unexpected: total=%d hasMore=%v len=%d", pLast.Total, pLast.HasMore, len(pLast.Items))
+	}
+
+	// 2. SQL-pushed ExcludeSeen + ExcludeHidden + explicit ExcludeIDs are pushed into SQL ExcludeIDs.
+	exclRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System:        "contentkit",
+		Type:          "gallery",
+		Query:         "Dragon",
+		Sort:          recommend.SortNewest,
+		UserID:        testAliceID,
+		ExcludeSeen:   true,
+		ExcludeHidden: true,
+		ExcludeIDs:    []string{"g_1497"},
+		Limit:         5,
+	})
+	if err != nil {
+		t.Fatalf("Search newest excluded: %v", err)
+	}
+	if exclRes.Total != totalItems-3 || len(exclRes.Items) != 5 || exclRes.Items[0].ID != "g_1496" {
+		t.Fatalf("excluded newest unexpected: total=%d first=%s", exclRes.Total, exclRes.Items[0].ID)
+	}
+
+	// 3. SQL-pushed oldest, title, numeric:pages:desc, and deterministic seeded random.
+	oldRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Dragon", Sort: recommend.SortOldest, Limit: 3, Offset: 1005,
+	})
+	if err != nil || oldRes.Total != totalItems || len(oldRes.Items) != 3 || oldRes.Items[0].ID != "g_1005" {
+		t.Fatalf("oldest offset=1005 unexpected: %+v err=%v", oldRes, err)
+	}
+	titleRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Dragon", Sort: recommend.SortTitle, Limit: 3,
+	})
+	if err != nil || titleRes.Total != totalItems || titleRes.Items[0].ID != "g_1499" {
+		t.Fatalf("title sort unexpected: %+v err=%v", titleRes, err)
+	}
+	numRes, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Dragon", Sort: "numeric:pages:desc", Limit: 3, Offset: 1000,
+	})
+	if err != nil || numRes.Total != totalItems || numRes.Items[0].ID != "g_0499" {
+		t.Fatalf("numeric:pages:desc offset=1000 unexpected: %+v err=%v", numRes, err)
+	}
+	rand1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Dragon", Sort: recommend.SortRandom, RandomSeed: "fixed-seed", Limit: 10, Offset: 1010,
+	})
+	rand2, err2 := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		Query: "Dragon", Sort: recommend.SortRandom, RandomSeed: "fixed-seed", Limit: 10, Offset: 1010,
+	})
+	if err != nil || err2 != nil || rand1.Total != totalItems || len(rand1.Items) != 10 {
+		t.Fatalf("random sort err=%v err2=%v total=%d len=%d", err, err2, rand1.Total, len(rand1.Items))
+	}
+	for i := range rand1.Items {
+		if rand1.Items[i].ID != rand2.Items[i].ID {
+			t.Fatalf("random sort not deterministic at %d", i)
+		}
+	}
+
+	// 4. Scored mode (relevance): fixed candidate limit (1000), invariant Total=1500 across pages,
+	//    and seamless tail backfill past offset 1000 with zero duplicates across boundary pages.
+	stub.calls = nil
+	seenAcrossBoundary := map[string]int{}
+	for _, offset := range []int{0, 24, 48, 960, 984, 1008, 1032, 1488} {
+		res, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+			System:          "contentkit",
+			Type:            "gallery",
+			Query:           "Dragon",
+			Sort:            recommend.SortRelevance,
+			Limit:           24,
+			Offset:          offset,
+			FacetsRequested: []string{"language"},
+		})
+		if err != nil {
+			t.Fatalf("relevance offset=%d: %v", offset, err)
+		}
+		if res.Total != totalItems {
+			t.Fatalf("relevance offset=%d: Total = %d, want invariant %d", offset, res.Total, totalItems)
+		}
+		wantLen := min(24, totalItems-offset)
+		if len(res.Items) != wantLen {
+			t.Fatalf("relevance offset=%d: len(Items) = %d, want %d", offset, len(res.Items), wantLen)
+		}
+		wantHasMore := offset+wantLen < totalItems
+		if res.HasMore != wantHasMore {
+			t.Fatalf("relevance offset=%d: HasMore = %v, want %v", offset, res.HasMore, wantHasMore)
+		}
+		if offset >= 960 && offset <= 1032 {
+			for _, it := range res.Items {
+				if prev, dup := seenAcrossBoundary[it.ID]; dup {
+					t.Fatalf("duplicate item %s across relevance boundary pages (offsets %d and %d)", it.ID, prev, offset)
+				}
+				seenAcrossBoundary[it.ID] = offset
+			}
+		}
+	}
+	// Verify every primary scored-pool query used fixed Limit=1000 and Offset=0 (never scaled by q.Offset),
+	// and backfill queries used Sort=newest + NoCount=true.
+	primaryCount := 0
+	backfillCount := 0
+	for _, call := range stub.calls {
+		if call.NoCount {
+			backfillCount++
+			if call.Sort != recommend.SortNewest {
+				t.Fatalf("backfill query Sort = %q, want %q", call.Sort, recommend.SortNewest)
+			}
+			if len(call.ExcludeIDs) != catalog.MaxListLimit {
+				t.Fatalf("backfill ExcludeIDs len = %d, want %d", len(call.ExcludeIDs), catalog.MaxListLimit)
+			}
+		} else {
+			primaryCount++
+			if call.Limit != catalog.MaxListLimit || call.Offset != 0 {
+				t.Fatalf("primary relevance query Limit=%d Offset=%d, want Limit=%d Offset=0", call.Limit, call.Offset, catalog.MaxListLimit)
+			}
+		}
+	}
+	if primaryCount != 8 || backfillCount != 4 {
+		t.Fatalf("call breakdown primary=%d backfill=%d, want primary=8 backfill=4 (offsets 984, 1008, 1032, 1488)", primaryCount, backfillCount)
+	}
+
+	// 5. Scored mode (popular_week): boosts popular item g_0500 to top, invariant Total=1500, zero duplicates across pages.
+	pop1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System: "contentkit", Type: "gallery", Query: "Dragon", Sort: recommend.SortPopularWeek, Limit: 24, Offset: 0,
+	})
+	pop2, err2 := eng.Search(t.Context(), testScope, recommend.SearchQuery{
+		System: "contentkit", Type: "gallery", Query: "Dragon", Sort: recommend.SortPopularWeek, Limit: 24, Offset: 24,
+	})
+	if err != nil || err2 != nil {
+		t.Fatalf("popular_week err=%v err2=%v", err, err2)
+	}
+	if pop1.Total != totalItems || pop2.Total != totalItems {
+		t.Fatalf("popular_week totals = %d, %d; want %d", pop1.Total, pop2.Total, totalItems)
+	}
+	if pop1.Items[0].ID != "g_0500" {
+		t.Fatalf("popular_week top item = %s, want g_0500", pop1.Items[0].ID)
+	}
+	popSeen := map[string]bool{}
+	for _, it := range append(append([]recommend.RankedItem(nil), pop1.Items...), pop2.Items...) {
+		if popSeen[it.ID] {
+			t.Fatalf("duplicate item %s across popular_week pages 1 and 2", it.ID)
+		}
+		popSeen[it.ID] = true
+	}
+}
+
+func TestLegacyLexicalSearcherFixedCandidateLimit(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cat := newMemCatalog()
+	hits := make([]catalog.LexicalSearchHit, 120)
+	for i := range hits {
+		hits[i] = catalog.LexicalSearchHit{
+			Item:   catalog.Item{System: "contentkit", Type: "gallery", ID: fmt.Sprintf("leg_%03d", i), Title: "Legacy Match", Active: true},
+			Score:  1.0 - float64(i)*0.001,
+			Reason: "lexical_match",
+		}
+	}
+	lexCat := &lexicalStubCatalog{memCatalog: cat, hits: hits}
+	eng := recommend.NewBaseline(lexCat, nil, recommend.WithNow(func() time.Time { return now }))
+
+	res1, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "Legacy", Limit: 24, Offset: 0})
+	if err != nil {
+		t.Fatalf("legacy Search p1: %v", err)
+	}
+	if lexCat.lastQ.Limit != catalog.MaxListLimit {
+		t.Fatalf("p1 legacy SearchLexical Limit = %d, want fixed %d", lexCat.lastQ.Limit, catalog.MaxListLimit)
+	}
+	res2, err := eng.Search(t.Context(), testScope, recommend.SearchQuery{Query: "Legacy", Limit: 24, Offset: 72})
+	if err != nil {
+		t.Fatalf("legacy Search p4: %v", err)
+	}
+	if lexCat.lastQ.Limit != catalog.MaxListLimit {
+		t.Fatalf("p4 legacy SearchLexical Limit = %d, want fixed %d", lexCat.lastQ.Limit, catalog.MaxListLimit)
+	}
+	if res1.Total != 120 || res2.Total != 120 {
+		t.Fatalf("legacy Search Total jumped: p1=%d p4=%d, want 120", res1.Total, res2.Total)
 	}
 }

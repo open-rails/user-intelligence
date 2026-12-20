@@ -85,14 +85,14 @@ func TestStoreCRUDAndFilters(t *testing.T) {
 			Active:      true,
 		},
 		catalog.Item{
-			System:      "contentkit",
-			Type:        "gallery",
-			ID:          "gal_3",
-			Title:       "Archived Draft",
-			Tags:        []string{"Sci-Fi"},
-			Creators:    []string{"Rin"},
-			Language:    "en",
-			Active:      false,
+			System:   "contentkit",
+			Type:     "gallery",
+			ID:       "gal_3",
+			Title:    "Archived Draft",
+			Tags:     []string{"Sci-Fi"},
+			Creators: []string{"Rin"},
+			Language: "en",
+			Active:   false,
 		},
 	); err != nil {
 		t.Fatalf("Upsert: %v", err)
@@ -202,14 +202,14 @@ func TestStoreSearchFacets(t *testing.T) {
 	t1 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
 	if err := st.Upsert(ctx, "site-f",
 		catalog.Item{
-			System:           "contentkit",
-			Type:             "gallery",
-			ID:               "free_global",
-			Title:            "Free Global",
-			Language:         "en",
-			Creators:         []string{"rin"},
-			PublishedAt:      &t1,
-			Active:           true,
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "free_global",
+			Title:       "Free Global",
+			Language:    "en",
+			Creators:    []string{"rin"},
+			PublishedAt: &t1,
+			Active:      true,
 		},
 		catalog.Item{
 			System:           "contentkit",
@@ -224,15 +224,15 @@ func TestStoreSearchFacets(t *testing.T) {
 			Active:           true,
 		},
 		catalog.Item{
-			System:           "contentkit",
-			Type:             "gallery",
-			ID:               "vip_only",
-			Title:            "VIP Only",
-			Language:         "en",
-			Creators:         []string{"nova"},
-			AccessTiers:      []string{"vip"},
-			PublishedAt:      &t1,
-			Active:           true,
+			System:      "contentkit",
+			Type:        "gallery",
+			ID:          "vip_only",
+			Title:       "VIP Only",
+			Language:    "en",
+			Creators:    []string{"nova"},
+			AccessTiers: []string{"vip"},
+			PublishedAt: &t1,
+			Active:      true,
 		},
 	); err != nil {
 		t.Fatalf("Upsert: %v", err)
@@ -1317,6 +1317,17 @@ func (q *testQueryCounterTracer) TraceQueryStart(ctx context.Context, _ *pgx.Con
 func (q *testQueryCounterTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
 }
 
+func (q *testQueryCounterTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+
+func (q *testQueryCounterTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
+	q.count.Add(1)
+}
+
+func (q *testQueryCounterTracer) TraceBatchEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
+}
+
 func (q *testQueryCounterTracer) Count() int64 {
 	return q.count.Load()
 }
@@ -1659,7 +1670,47 @@ func TestStorePGroongaReadReplicaFallback(t *testing.T) {
 		})
 	})
 
-	t.Run("non-PGroonga error on readPool does not latch or retry on primary", func(t *testing.T) {
+	t.Run("non-fallback SQL error on readPool does not latch or retry on primary", func(t *testing.T) {
+		st, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := st.loadSearchCapabilities(ctx); err != nil {
+			t.Fatalf("loadSearchCapabilities: %v", err)
+		}
+
+		var readAttempts, primaryAttempts atomic.Int64
+		sqlErr := fmt.Errorf("catalog: lexical search: %w", &pgconn.PgError{
+			Severity: "ERROR",
+			Code:     "42P01",
+			Message:  `relation "missing_table" does not exist`,
+		})
+		st.searchLexicalOnPoolFn = func(ctx context.Context, pool *pgxpool.Pool, scope string, q catalog.LexicalSearchQuery, normQ string, caps searchCapabilities) ([]catalog.LexicalSearchHit, error) {
+			if pool == readPool {
+				readAttempts.Add(1)
+				return nil, sqlErr
+			}
+			primaryAttempts.Add(1)
+			return st.searchLexicalOnPool(ctx, pool, scope, q, normQ, caps)
+		}
+
+		_, err = st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err == nil {
+			t.Fatalf("expected non-fallback SQL error to propagate")
+		}
+		if st.pgroongaForcePrimary.Load() {
+			t.Fatalf("non-PGroonga error must not flip pgroongaForcePrimary")
+		}
+		if st.replicaInCooldown() {
+			t.Fatalf("non-fallback SQL error must not trip replica cooldown")
+		}
+		if readAttempts.Load() != 1 || primaryAttempts.Load() != 0 {
+			t.Fatalf("expected 1 read attempt and 0 primary attempts, got read=%d primary=%d",
+				readAttempts.Load(), primaryAttempts.Load())
+		}
+	})
+
+	t.Run("transient replica error on readPool retries on primary and trips cooldown without latching PGroonga", func(t *testing.T) {
 		st, err := New(primaryPool, Config{Schema: schema, ReadPool: readPool})
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1683,15 +1734,21 @@ func TestStorePGroongaReadReplicaFallback(t *testing.T) {
 			return st.searchLexicalOnPool(ctx, pool, scope, q, normQ, caps)
 		}
 
-		_, err = st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
-		if err == nil {
-			t.Fatalf("expected statement timeout error to propagate")
+		hits, err := st.SearchLexical(ctx, "rr-site", catalog.LexicalSearchQuery{Query: "Starlight", Limit: 10})
+		if err != nil {
+			t.Fatalf("expected transient replica timeout to retry on primary, got err: %v", err)
+		}
+		if len(hits) != 1 || hits[0].Item.ID != "gal_star" {
+			t.Fatalf("unexpected retry hits: %+v", hits)
 		}
 		if st.pgroongaForcePrimary.Load() {
-			t.Fatalf("non-PGroonga error must not flip pgroongaForcePrimary")
+			t.Fatalf("transient replica error must not permanently flip pgroongaForcePrimary")
 		}
-		if readAttempts.Load() != 1 || primaryAttempts.Load() != 0 {
-			t.Fatalf("expected 1 read attempt and 0 primary attempts, got read=%d primary=%d",
+		if !st.replicaInCooldown() {
+			t.Fatalf("transient replica error must trip replica cooldown")
+		}
+		if readAttempts.Load() != 1 || primaryAttempts.Load() != 1 {
+			t.Fatalf("expected 1 read attempt and 1 primary retry, got read=%d primary=%d",
 				readAttempts.Load(), primaryAttempts.Load())
 		}
 	})
@@ -1740,5 +1797,212 @@ func TestStoreMigration0007ExtendedStatistics(t *testing.T) {
 		if !slices.Contains(kinds, wantKind) {
 			t.Fatalf("extended stats stxkind = %v, missing %q", kinds, wantKind)
 		}
+	}
+}
+
+func TestStoreGatherCandidatesUnionAll(t *testing.T) {
+	ctx := t.Context()
+	st, _, _ := testStore(t)
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	p1 := now.Add(-1 * time.Hour)
+	p2 := now.Add(-2 * time.Hour)
+	p3 := now.Add(-3 * time.Hour)
+	p4 := now.Add(-4 * time.Hour)
+
+	if err := st.Upsert(ctx, "gather-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_creator", Title: "By Nova", Creators: []string{"nova"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p3, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_tag", Title: "SciFi Tale", Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p2, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_co", Title: "CoEngaged", Facets: map[string][]string{"rating": {"all_ages"}, "parody": {"touhou"}}, PublishedAt: &p4, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_newest", Title: "Newest", Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_mature", Title: "Filtered Out", Creators: []string{"nova"}, Tags: []string{"sci-fi"}, Facets: map[string][]string{"rating": {"mature"}}, PublishedAt: &p1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_excluded", Title: "Excluded", Creators: []string{"nova"}, Facets: map[string][]string{"rating": {"all_ages"}}, PublishedAt: &p1, Active: true},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	items, err := st.GatherCandidates(ctx, "gather-site", catalog.CandidateQuery{
+		System:     "contentkit",
+		ExcludeIDs: []string{"g_excluded"},
+		Filter:     &catalog.Filter{FacetEq: &catalog.FacetEq{Key: "rating", Value: "all_ages"}},
+		Branches: []catalog.CandidateBranch{
+			{IDs: []string{"g_co", "g_creator", "g_mature"}},
+			{Creators: []string{"nova"}, Limit: 10},
+			{ExtraFilter: &catalog.Filter{TagIn: []string{"sci-fi"}}, Limit: 10},
+			{Limit: 1}, // newest branch -> g_newest
+		},
+	})
+	if err != nil {
+		t.Fatalf("GatherCandidates: %v", err)
+	}
+
+	gotIDs := make([]string, len(items))
+	for i, it := range items {
+		gotIDs[i] = it.ID
+	}
+	slices.Sort(gotIDs)
+	want := []string{"g_co", "g_creator", "g_newest", "g_tag"}
+	if !slices.Equal(gotIDs, want) {
+		t.Fatalf("GatherCandidates IDs = %v, want %v", gotIDs, want)
+	}
+}
+
+func TestStoreSearchLexicalPageSQLSortFacetsAndOffset(t *testing.T) {
+	ctx := t.Context()
+	st, _, _ := testStore(t)
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	t1 := now.Add(-4 * time.Hour)
+	t2 := now.Add(-3 * time.Hour)
+	t3 := now.Add(-2 * time.Hour)
+	t4 := now.Add(-1 * time.Hour)
+
+	if err := st.Upsert(ctx, "page-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_1", Title: "Dragon Alpha", Language: "en", NumericFacets: map[string]float64{"pages": 10}, PublishedAt: &t1, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_2", Title: "Dragon Delta", Language: "ja", NumericFacets: map[string]float64{"pages": 40}, PublishedAt: &t2, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_3", Title: "Dragon Beta", Language: "en", NumericFacets: map[string]float64{"pages": 25}, PublishedAt: &t3, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_4", Title: "Dragon Gamma", Language: "ja", NumericFacets: map[string]float64{"pages": 60}, PublishedAt: &t4, Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_other", Title: "Cooking Guide", Language: "en", NumericFacets: map[string]float64{"pages": 100}, PublishedAt: &t4, Active: true},
+	); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	// SQL-pushed newest sort with offset + facets + exact Total.
+	res, err := st.SearchLexicalPage(ctx, "page-site", catalog.LexicalSearchQuery{
+		System:          "contentkit",
+		Type:            "gallery",
+		Query:           "Dragon",
+		Sort:            "newest",
+		Limit:           2,
+		Offset:          1,
+		FacetsRequested: []string{"language"},
+	})
+	if err != nil {
+		t.Fatalf("SearchLexicalPage newest: %v", err)
+	}
+	if res.Total != 4 {
+		t.Fatalf("Total = %d, want 4", res.Total)
+	}
+	if len(res.Hits) != 2 || res.Hits[0].Item.ID != "g_3" || res.Hits[1].Item.ID != "g_2" {
+		t.Fatalf("newest page offset=1 hits = %+v, want [g_3 g_2]", res.Hits)
+	}
+	if len(res.FacetCounts["language"]) != 2 {
+		t.Fatalf("expected 2 language facet counts, got %+v", res.FacetCounts["language"])
+	}
+
+	// SQL-pushed numeric sort + ExcludeIDs.
+	numRes, err := st.SearchLexicalPage(ctx, "page-site", catalog.LexicalSearchQuery{
+		System:     "contentkit",
+		Type:       "gallery",
+		Query:      "Dragon",
+		Sort:       "numeric:pages:desc",
+		ExcludeIDs: []string{"g_4"},
+		Limit:      2,
+	})
+	if err != nil {
+		t.Fatalf("SearchLexicalPage numeric: %v", err)
+	}
+	if numRes.Total != 3 || len(numRes.Hits) != 2 || numRes.Hits[0].Item.ID != "g_2" || numRes.Hits[1].Item.ID != "g_3" {
+		t.Fatalf("numeric sort unexpected: %+v", numRes)
+	}
+
+	// Seeded random is deterministic across repeated calls.
+	r1, err := st.SearchLexicalPage(ctx, "page-site", catalog.LexicalSearchQuery{
+		System:     "contentkit",
+		Query:      "Dragon",
+		Sort:       "random",
+		RandomSeed: "seed-123",
+		Limit:      4,
+	})
+	if err != nil {
+		t.Fatalf("SearchLexicalPage random 1: %v", err)
+	}
+	r2, err := st.SearchLexicalPage(ctx, "page-site", catalog.LexicalSearchQuery{
+		System:     "contentkit",
+		Query:      "Dragon",
+		Sort:       "random",
+		RandomSeed: "seed-123",
+		Limit:      4,
+	})
+	if err != nil {
+		t.Fatalf("SearchLexicalPage random 2: %v", err)
+	}
+	if r1.Total != 4 || len(r1.Hits) != 4 || len(r2.Hits) != 4 {
+		t.Fatalf("random counts mismatch: %d vs %d", len(r1.Hits), len(r2.Hits))
+	}
+	for i := range r1.Hits {
+		if r1.Hits[i].Item.ID != r2.Hits[i].Item.ID {
+			t.Fatalf("seeded random not deterministic at %d: %s vs %s", i, r1.Hits[i].Item.ID, r2.Hits[i].Item.ID)
+		}
+	}
+}
+
+func TestStoreListCatalogIDsKeysetAndFilters(t *testing.T) {
+	ctx := t.Context()
+	st, _, _ := testStore(t)
+
+	if err := st.Upsert(ctx, "ids-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "id_03", Title: "Three", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "id_01", Title: "One", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "id_02", Title: "Two", Active: false},
+		catalog.Item{System: "contentkit", Type: "video", ID: "id_04", Title: "Four", Active: true},
+		catalog.Item{System: "other", Type: "gallery", ID: "id_05", Title: "Five", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert ids-site: %v", err)
+	}
+	if err := st.Upsert(ctx, "other-site",
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "id_00", Title: "Other Scope", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert other-site: %v", err)
+	}
+
+	// Page through active gallery items in contentkit with Limit=1.
+	p1, err := st.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+		Scope:    "ids-site",
+		System:   "contentkit",
+		ItemType: "gallery",
+		Limit:    1,
+	})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs page 1: %v", err)
+	}
+	if !slices.Equal(p1.IDs, []string{"id_01"}) || !p1.HasMore || p1.NextAfterID != "id_01" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	p2, err := st.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+		Scope:    "ids-site",
+		System:   "contentkit",
+		ItemType: "gallery",
+		AfterID:  p1.NextAfterID,
+		Limit:    1,
+	})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs page 2: %v", err)
+	}
+	if !slices.Equal(p2.IDs, []string{"id_03"}) || p2.HasMore || p2.NextAfterID != "" {
+		t.Fatalf("page 2 = %+v", p2)
+	}
+
+	// IncludeUnpublished returns inactive id_02 as well.
+	allGal, err := st.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{
+		Scope:              "ids-site",
+		System:             "contentkit",
+		ItemType:           "gallery",
+		IncludeUnpublished: true,
+	})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs include unpublished: %v", err)
+	}
+	if !slices.Equal(allGal.IDs, []string{"id_01", "id_02", "id_03"}) || allGal.HasMore {
+		t.Fatalf("include unpublished = %+v", allGal)
+	}
+
+	// Cross-system/type query deduplicates cleanly via DISTINCT and excludes other-site.
+	scopeAll, err := st.ListCatalogIDs(ctx, catalog.ListCatalogIDsQuery{Scope: "ids-site"})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs scope all: %v", err)
+	}
+	if !slices.Equal(scopeAll.IDs, []string{"id_01", "id_03", "id_04", "id_05"}) {
+		t.Fatalf("scope all = %+v", scopeAll)
 	}
 }

@@ -6,6 +6,7 @@ import type {
   PollQuestion,
   PollQuestionPage,
   PollsAdminClient,
+  UpdatePollQuestionInput,
 } from "../polls-client.js"
 import { useTask } from "../react/task.js"
 import { RefreshIcon } from "./shared.js"
@@ -58,9 +59,25 @@ export interface PollsAdminLabels {
   upToChoices: (maxChoices: number) => string
   voteChangesAllowed: string
   statsSummary: (voters: number, votes: number) => string
+  publishPoll: string
+  publishingPoll: string
+  publishFailed: string
+  editPoll: string
+  editTitle: string
+  saveChanges: string
+  savingChanges: string
+  cancelEdit: string
+  editFailed: string
+  editOptionsLockedHint: string
   closePoll: string
   closingPoll: string
+  confirmClosePoll: string
+  cancelClosePoll: string
+  closeConfirmPrompt: string
   closeFailed: string
+  reopenPoll: string
+  reopeningPoll: string
+  reopenFailed: string
   pageSummary: (page: number, shown: number) => string
   perPage: string
   firstPage: string
@@ -118,9 +135,25 @@ const DEFAULT_LABELS: PollsAdminLabels = {
   upToChoices: (max) => `Up to ${max} choices`,
   voteChangesAllowed: "Vote changes",
   statsSummary: (voters, votes) => `${voters.toLocaleString()} voters · ${votes.toLocaleString()} votes`,
+  publishPoll: "Publish",
+  publishingPoll: "Publishing…",
+  publishFailed: "Failed to publish poll.",
+  editPoll: "Edit",
+  editTitle: "Edit poll",
+  saveChanges: "Save changes",
+  savingChanges: "Saving…",
+  cancelEdit: "Cancel",
+  editFailed: "Failed to update poll.",
+  editOptionsLockedHint: "Options and max choices can only be edited while a poll is a draft.",
   closePoll: "Close poll",
   closingPoll: "Closing…",
+  confirmClosePoll: "Confirm close",
+  cancelClosePoll: "Cancel",
+  closeConfirmPrompt: "Close this poll?",
   closeFailed: "Failed to close poll.",
+  reopenPoll: "Reopen",
+  reopeningPoll: "Reopening…",
+  reopenFailed: "Failed to reopen poll.",
   pageSummary: (page, shown) => `Page ${page} · ${shown} shown`,
   perPage: "Per page",
   firstPage: "First page",
@@ -149,8 +182,14 @@ export interface PollsAdminProps {
   pageSizeOptions?: readonly number[]
   /** Called after a poll is created. */
   onCreated?: (question: PollQuestion) => void
+  /** Called after a poll is updated. */
+  onUpdated?: (question: PollQuestion) => void
+  /** Called after a draft poll is published. */
+  onPublished?: (question: PollQuestion) => void
   /** Called after a poll is closed. */
   onClosed?: (question: PollQuestion) => void
+  /** Called after a closed poll is reopened. */
+  onReopened?: (question: PollQuestion) => void
   /** Called whenever a load or mutation fails. */
   onError?: (error: InboxError) => void
   appearance?: InboxAppearance
@@ -177,6 +216,14 @@ function formatLoadError(error: InboxError, labels: PollsAdminLabels): string {
   return error.message || labels.loadFailed
 }
 
+function toDateTimeLocalValue(iso: string | null): string {
+  if (!iso) return ""
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ""
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 /**
  * Operator poll management console: create single- or multi-select polls
  * (including draft mode and live voter preview), filter by language and status,
@@ -190,7 +237,10 @@ export function PollsAdmin({
   initialPageSize = 25,
   pageSizeOptions = DEFAULT_PAGE_SIZES,
   onCreated,
+  onUpdated,
+  onPublished,
   onClosed,
+  onReopened,
   onError,
   appearance,
   labels: customLabels,
@@ -223,14 +273,32 @@ export function PollsAdmin({
   const [page, setPage] = useState<PollQuestionPage | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<InboxError | null>(null)
+  const [publishingId, setPublishingId] = useState<string | null>(null)
   const [closingId, setClosingId] = useState<string | null>(null)
+  const [reopeningId, setReopeningId] = useState<string | null>(null)
+  const [confirmCloseId, setConfirmCloseId] = useState<string | null>(null)
+
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editQuestion, setEditQuestion] = useState("")
+  const [editLanguage, setEditLanguage] = useState(initialLang)
+  const [editMaxChoices, setEditMaxChoices] = useState("1")
+  const [editAllowVoteChange, setEditAllowVoteChange] = useState(false)
+  const [editClosesAt, setEditClosesAt] = useState("")
+  const [editOptions, setEditOptions] = useState<string[]>([])
+  const [editValidationError, setEditValidationError] = useState<string | null>(null)
 
   const createTask = useTask()
+  const updateTask = useTask()
+  const publishTask = useTask()
   const closeTask = useTask()
+  const reopenTask = useTask()
 
   const onErrorRef = useRef(onError)
   const onCreatedRef = useRef(onCreated)
+  const onUpdatedRef = useRef(onUpdated)
+  const onPublishedRef = useRef(onPublished)
   const onClosedRef = useRef(onClosed)
+  const onReopenedRef = useRef(onReopened)
   useEffect(() => {
     onErrorRef.current = onError
   }, [onError])
@@ -238,8 +306,17 @@ export function PollsAdmin({
     onCreatedRef.current = onCreated
   }, [onCreated])
   useEffect(() => {
+    onUpdatedRef.current = onUpdated
+  }, [onUpdated])
+  useEffect(() => {
+    onPublishedRef.current = onPublished
+  }, [onPublished])
+  useEffect(() => {
     onClosedRef.current = onClosed
   }, [onClosed])
+  useEffect(() => {
+    onReopenedRef.current = onReopened
+  }, [onReopened])
 
   useEffect(() => {
     if (!languages.includes(language)) {
@@ -291,8 +368,20 @@ export function PollsAdmin({
   }, [createTask.error])
 
   useEffect(() => {
+    if (updateTask.error) onErrorRef.current?.(updateTask.error)
+  }, [updateTask.error])
+
+  useEffect(() => {
+    if (publishTask.error) onErrorRef.current?.(publishTask.error)
+  }, [publishTask.error])
+
+  useEffect(() => {
     if (closeTask.error) onErrorRef.current?.(closeTask.error)
   }, [closeTask.error])
+
+  useEffect(() => {
+    if (reopenTask.error) onErrorRef.current?.(reopenTask.error)
+  }, [reopenTask.error])
 
   const polls = page?.items ?? []
   const hasMore = Boolean(page?.has_more && page?.next_cursor)
@@ -323,7 +412,7 @@ export function PollsAdmin({
     }
 
     let closesAtIso: string | undefined
-    if (closesAt.trim() !== "") {
+    if (!saveAsDraft && closesAt.trim() !== "") {
       const parsed = new Date(closesAt)
       if (Number.isNaN(parsed.getTime())) {
         setValidationError(labels.errInvalidClosesAt)
@@ -359,8 +448,107 @@ export function PollsAdmin({
     })
   }
 
+  const startEditing = (poll: PollQuestion) => {
+    updateTask.reset()
+    setEditValidationError(null)
+    setConfirmCloseId(null)
+    const sorted = [...poll.options].sort((a, b) => a.position - b.position)
+    setEditingId(poll.id)
+    setEditQuestion(poll.question)
+    setEditLanguage(poll.language)
+    setEditMaxChoices(String(poll.max_choices))
+    setEditAllowVoteChange(poll.allow_vote_change)
+    setEditClosesAt(toDateTimeLocalValue(poll.closes_at))
+    setEditOptions(sorted.map((opt) => opt.label))
+  }
+
+  const cancelEditing = () => {
+    updateTask.reset()
+    setEditValidationError(null)
+    setEditingId(null)
+  }
+
+  const handleUpdateSubmit = (event: FormEvent<HTMLFormElement>, poll: PollQuestion, status: PollAdminStatus) => {
+    event.preventDefault()
+    if (updateTask.busy) return
+
+    const isDraft = status === "draft"
+    const isClosed = status === "closed"
+    const trimmedQuestion = editQuestion.trim()
+    if (!trimmedQuestion) {
+      setEditValidationError(labels.errQuestionRequired)
+      return
+    }
+
+    const payload: UpdatePollQuestionInput = {
+      question: trimmedQuestion,
+      language: editLanguage,
+      allow_vote_change: editAllowVoteChange,
+    }
+
+    if (isDraft) {
+      const cleanedOptions = editOptions
+        .map((label) => label.trim())
+        .filter((label) => label.length > 0)
+        .map((label) => ({ label }))
+      if (cleanedOptions.length < 2) {
+        setEditValidationError(labels.errMinOptions)
+        return
+      }
+      const parsedMax = Number.parseInt(editMaxChoices, 10)
+      if (Number.isNaN(parsedMax) || parsedMax < 1 || parsedMax > cleanedOptions.length) {
+        setEditValidationError(labels.errMaxChoicesRange(cleanedOptions.length))
+        return
+      }
+      payload.max_choices = parsedMax
+      payload.options = cleanedOptions
+    } else if (!isClosed) {
+      const trimmedClose = editClosesAt.trim()
+      if (trimmedClose !== "") {
+        const parsed = new Date(trimmedClose)
+        if (Number.isNaN(parsed.getTime())) {
+          setEditValidationError(labels.errInvalidClosesAt)
+          return
+        }
+        payload.closes_at = parsed.toISOString()
+      } else if (poll.closes_at !== null) {
+        payload.closes_at = null
+      }
+    }
+
+    setEditValidationError(null)
+    void updateTask.run(async () => {
+      const updated = await client.updateQuestion(poll.id, payload)
+      setEditingId(null)
+      triggerReload()
+      onUpdatedRef.current?.(updated)
+      return updated
+    })
+  }
+
+  const handlePublish = (questionId: string) => {
+    if (publishTask.busy || closeTask.busy || reopenTask.busy || updateTask.busy) return
+    closeTask.reset()
+    reopenTask.reset()
+    setConfirmCloseId(null)
+    setPublishingId(questionId)
+    void publishTask
+      .run(async () => {
+        const published = await client.publishQuestion(questionId)
+        triggerReload()
+        onPublishedRef.current?.(published)
+        return published
+      })
+      .finally(() => {
+        setPublishingId((cur) => (cur === questionId ? null : cur))
+      })
+  }
+
   const handleClose = (questionId: string) => {
-    if (closeTask.busy) return
+    if (closeTask.busy || publishTask.busy || reopenTask.busy || updateTask.busy) return
+    publishTask.reset()
+    reopenTask.reset()
+    setConfirmCloseId(null)
     setClosingId(questionId)
     void closeTask
       .run(async () => {
@@ -374,8 +562,30 @@ export function PollsAdmin({
       })
   }
 
+  const handleReopen = (questionId: string) => {
+    if (reopenTask.busy || closeTask.busy || publishTask.busy || updateTask.busy) return
+    publishTask.reset()
+    closeTask.reset()
+    setConfirmCloseId(null)
+    setReopeningId(questionId)
+    void reopenTask
+      .run(async () => {
+        const reopened = await client.reopenQuestion(questionId)
+        triggerReload()
+        onReopenedRef.current?.(reopened)
+        return reopened
+      })
+      .finally(() => {
+        setReopeningId((cur) => (cur === questionId ? null : cur))
+      })
+  }
+
   const formErrorText = validationError ?? createTask.error?.message ?? null
+  const editErrorText = editValidationError ?? (updateTask.error ? updateTask.error.message || labels.editFailed : null)
+  const publishErrorText = publishTask.error ? publishTask.error.message || labels.publishFailed : null
   const closeErrorText = closeTask.error ? closeTask.error.message || labels.closeFailed : null
+  const reopenErrorText = reopenTask.error ? reopenTask.error.message || labels.reopenFailed : null
+  const actionBusy = closeTask.busy || publishTask.busy || reopenTask.busy || updateTask.busy
   const previewOptions = options.map((o) => o.trim()).filter((o) => o.length > 0)
   const previewMaxChoices = Math.max(1, Number.parseInt(maxChoices, 10) || 1)
   const root = rootProps(appearance, ["uii-admin", "uii-polls-admin", className].filter(Boolean).join(" "))
@@ -495,9 +705,9 @@ export function PollsAdmin({
                 id={`${idPrefix}-closes-at`}
                 type="datetime-local"
                 className="uii-input"
-                value={closesAt}
+                value={saveAsDraft ? "" : closesAt}
                 onChange={(e) => setClosesAt(e.target.value)}
-                disabled={createTask.busy}
+                disabled={createTask.busy || saveAsDraft}
               />
             </div>
           </div>
@@ -655,9 +865,21 @@ export function PollsAdmin({
           </div>
         </div>
 
+        {publishErrorText && (
+          <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-publish-error">
+            {publishErrorText}
+          </p>
+        )}
+
         {closeErrorText && (
           <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-close-error">
             {closeErrorText}
+          </p>
+        )}
+
+        {reopenErrorText && (
+          <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-reopen-error">
+            {reopenErrorText}
           </p>
         )}
 
@@ -686,9 +908,17 @@ export function PollsAdmin({
               <div className="uii-admin-items">
                 {polls.map((poll) => {
                   const status = getPollStatus(poll)
+                  const isDraft = status === "draft"
                   const isClosed = status === "closed"
+                  const isEditingThis = editingId === poll.id
+                  const isPublishingThis = publishingId === poll.id && publishTask.busy
                   const isClosingThis = closingId === poll.id && closeTask.busy
+                  const isReopeningThis = reopeningId === poll.id && reopenTask.busy
+                  const isConfirmingClose = confirmCloseId === poll.id
                   const sortedOptions = [...poll.options].sort((a, b) => a.position - b.position)
+                  const editLanguageChoices = languages.includes(editLanguage)
+                    ? languages
+                    : [editLanguage, ...languages]
                   return (
                     <article
                       key={poll.id}
@@ -716,17 +946,248 @@ export function PollsAdmin({
                             {labels.statsSummary(poll.total_voters, poll.total_votes)}
                           </p>
                         </div>
-                        {!isClosed && (
-                          <button
-                            type="button"
-                            className="uii-button uii-outline"
-                            disabled={closeTask.busy}
-                            onClick={() => handleClose(poll.id)}
-                          >
-                            {isClosingThis ? labels.closingPoll : labels.closePoll}
-                          </button>
+                        {!isEditingThis && (
+                          isDraft ? (
+                            <div className="uii-actions">
+                              <button
+                                type="button"
+                                className="uii-button uii-outline"
+                                disabled={actionBusy}
+                                onClick={() => startEditing(poll)}
+                              >
+                                {labels.editPoll}
+                              </button>
+                              <button
+                                type="button"
+                                className="uii-button uii-primary"
+                                disabled={actionBusy}
+                                onClick={() => handlePublish(poll.id)}
+                              >
+                                {isPublishingThis ? labels.publishingPoll : labels.publishPoll}
+                              </button>
+                            </div>
+                          ) : !isClosed ? (
+                            isConfirmingClose ? (
+                              <div className="uii-actions" data-uii="polls-admin-close-confirm">
+                                <span className="uii-analytics-sub">{labels.closeConfirmPrompt}</span>
+                                <button
+                                  type="button"
+                                  className="uii-button uii-destructive"
+                                  disabled={actionBusy}
+                                  onClick={() => handleClose(poll.id)}
+                                >
+                                  {isClosingThis ? labels.closingPoll : labels.confirmClosePoll}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="uii-button uii-outline"
+                                  disabled={actionBusy}
+                                  onClick={() => setConfirmCloseId(null)}
+                                >
+                                  {labels.cancelClosePoll}
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="uii-actions">
+                                <button
+                                  type="button"
+                                  className="uii-button uii-outline"
+                                  disabled={actionBusy}
+                                  onClick={() => startEditing(poll)}
+                                >
+                                  {labels.editPoll}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="uii-button uii-outline"
+                                  disabled={actionBusy}
+                                  onClick={() => {
+                                    closeTask.reset()
+                                    setConfirmCloseId(poll.id)
+                                  }}
+                                >
+                                  {isClosingThis ? labels.closingPoll : labels.closePoll}
+                                </button>
+                              </div>
+                            )
+                          ) : (
+                            <div className="uii-actions">
+                              <button
+                                type="button"
+                                className="uii-button uii-outline"
+                                disabled={actionBusy}
+                                onClick={() => startEditing(poll)}
+                              >
+                                {labels.editPoll}
+                              </button>
+                              <button
+                                type="button"
+                                className="uii-button uii-primary"
+                                disabled={actionBusy}
+                                onClick={() => handleReopen(poll.id)}
+                              >
+                                {isReopeningThis ? labels.reopeningPoll : labels.reopenPoll}
+                              </button>
+                            </div>
+                          )
                         )}
                       </div>
+
+                      {isEditingThis && (
+                        <form
+                          className="uii-admin-form uii-admin-edit-form"
+                          data-uii="polls-admin-edit-form"
+                          aria-label={labels.editTitle}
+                          onSubmit={(e) => handleUpdateSubmit(e, poll, status)}
+                        >
+                          {editErrorText && (
+                            <p className="uii-error uii-admin-alert" role="alert" data-uii="polls-admin-edit-error">
+                              {editErrorText}
+                            </p>
+                          )}
+
+                          <div className="uii-field">
+                            <label htmlFor={`${idPrefix}-edit-question`} className="uii-label">
+                              {labels.questionLabel}
+                            </label>
+                            <input
+                              id={`${idPrefix}-edit-question`}
+                              type="text"
+                              className="uii-input"
+                              value={editQuestion}
+                              onChange={(e) => setEditQuestion(e.target.value)}
+                              disabled={updateTask.busy}
+                            />
+                          </div>
+
+                          <div className={isDraft || !isClosed ? "uii-admin-grid uii-admin-grid-2" : "uii-admin-grid"}>
+                            <div className="uii-field">
+                              <label htmlFor={`${idPrefix}-edit-language`} className="uii-label">
+                                {labels.languageLabel}
+                              </label>
+                              <select
+                                id={`${idPrefix}-edit-language`}
+                                className="uii-select"
+                                value={editLanguage}
+                                onChange={(e) => setEditLanguage(e.target.value)}
+                                disabled={updateTask.busy}
+                              >
+                                {editLanguageChoices.map((lang) => (
+                                  <option key={lang} value={lang}>
+                                    {lang}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {isDraft ? (
+                              <div className="uii-field">
+                                <label htmlFor={`${idPrefix}-edit-max-choices`} className="uii-label">
+                                  {labels.maxChoicesLabel}
+                                </label>
+                                <input
+                                  id={`${idPrefix}-edit-max-choices`}
+                                  type="number"
+                                  className="uii-input"
+                                  min={1}
+                                  max={Math.max(2, editOptions.length)}
+                                  value={editMaxChoices}
+                                  onChange={(e) => setEditMaxChoices(e.target.value)}
+                                  disabled={updateTask.busy}
+                                />
+                              </div>
+                            ) : !isClosed ? (
+                              <div className="uii-field">
+                                <label htmlFor={`${idPrefix}-edit-closes-at`} className="uii-label">
+                                  {labels.closesAtLabel}
+                                </label>
+                                <input
+                                  id={`${idPrefix}-edit-closes-at`}
+                                  type="datetime-local"
+                                  className="uii-input"
+                                  value={editClosesAt}
+                                  onChange={(e) => setEditClosesAt(e.target.value)}
+                                  disabled={updateTask.busy}
+                                />
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <div className="uii-admin-toggles">
+                            <label htmlFor={`${idPrefix}-edit-allow-change`} className="uii-checkbox-label">
+                              <input
+                                id={`${idPrefix}-edit-allow-change`}
+                                type="checkbox"
+                                checked={editAllowVoteChange}
+                                onChange={(e) => setEditAllowVoteChange(e.target.checked)}
+                                disabled={updateTask.busy}
+                              />
+                              <span>{labels.allowVoteChangeLabel}</span>
+                            </label>
+                          </div>
+
+                          {isDraft ? (
+                            <div className="uii-field">
+                              <span className="uii-label">{labels.optionsLabel}</span>
+                              <div className="uii-admin-option-list">
+                                {editOptions.map((opt, index) => (
+                                  <div key={index} className="uii-admin-option-row">
+                                    <input
+                                      type="text"
+                                      className="uii-input"
+                                      value={opt}
+                                      aria-label={labels.optionPlaceholder(index)}
+                                      placeholder={labels.optionPlaceholder(index)}
+                                      onChange={(e) => {
+                                        const next = [...editOptions]
+                                        next[index] = e.target.value
+                                        setEditOptions(next)
+                                      }}
+                                      disabled={updateTask.busy}
+                                    />
+                                    {editOptions.length > 2 && (
+                                      <button
+                                        type="button"
+                                        className="uii-button uii-outline"
+                                        disabled={updateTask.busy}
+                                        onClick={() => setEditOptions(editOptions.filter((_, i) => i !== index))}
+                                      >
+                                        {labels.removeOption}
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                              <div>
+                                <button
+                                  type="button"
+                                  className="uii-button uii-outline"
+                                  disabled={updateTask.busy || editOptions.length >= MAX_OPTIONS}
+                                  onClick={() => setEditOptions([...editOptions, ""])}
+                                >
+                                  {labels.addOption}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="uii-analytics-sub">{labels.editOptionsLockedHint}</p>
+                          )}
+
+                          <div className="uii-admin-form-actions">
+                            <button
+                              type="button"
+                              className="uii-button uii-outline"
+                              disabled={updateTask.busy}
+                              onClick={cancelEditing}
+                            >
+                              {labels.cancelEdit}
+                            </button>
+                            <button type="submit" className="uii-button uii-primary" disabled={updateTask.busy}>
+                              {updateTask.busy ? labels.savingChanges : labels.saveChanges}
+                            </button>
+                          </div>
+                        </form>
+                      )}
 
                       <ul className="uii-poll-results">
                         {sortedOptions.map((opt) => {

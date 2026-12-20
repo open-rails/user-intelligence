@@ -117,32 +117,7 @@ func TestSubjectUUIDDeterminism(t *testing.T) {
 	}
 }
 
-func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
-	for _, k := range []behavior.Kind{
-		behavior.KindContentViewed, "open",
-		behavior.KindContentProgress, "progress",
-		behavior.KindContentCompleted,
-		behavior.KindContentReacted, "reaction",
-		behavior.KindContentFavorited, "favorite",
-		behavior.KindContentHidden, "hide",
-		behavior.KindSearchPerformed, "search",
-	} {
-		if !activity.IsContentActivity(k) {
-			t.Errorf("IsContentActivity(%q) = false, want true", k)
-		}
-	}
-	for _, k := range []behavior.Kind{
-		behavior.KindPageViewed,
-		behavior.KindCTAClicked,
-		behavior.KindAuthStarted,
-		behavior.KindCheckoutPaid,
-		behavior.KindContentReported,
-	} {
-		if activity.IsContentActivity(k) {
-			t.Errorf("IsContentActivity(%q) = true, want false", k)
-		}
-	}
-
+func TestFromBehaviorEventWithSchema(t *testing.T) {
 	userUUID := uuid.MustParse("4f0c2a1e-7d3b-4c5a-9e8f-1a2b3c4d5e6f")
 	contentUUID := uuid.MustParse("11111111-2222-4333-8444-555555555555")
 	reqUUID := uuid.MustParse("99999999-8888-4777-8666-555555555555")
@@ -150,7 +125,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
 	pos := 3
-	row, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	row, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:     "site-a",
 		Event:     behavior.KindContentProgress,
 		UserID:    userUUID.String(),
@@ -171,7 +146,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 		},
 	}, now)
 	if !ok {
-		t.Fatal("FromBehaviorEvent(progress) = false")
+		t.Fatal("FromBehaviorEventWithSchema(progress) = false")
 	}
 	if row.Subject != userUUID || row.ContentID != contentUUID || row.RequestID != reqUUID {
 		t.Fatalf("UUID mismatch: %+v", row)
@@ -184,7 +159,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 	}
 
 	// Search event mapping.
-	srow, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	srow, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:       "site-a",
 		Event:       behavior.KindSearchPerformed,
 		AnonymousID: "vis_0123456789abcdef0123456789abcdef",
@@ -195,7 +170,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 		},
 	}, now)
 	if !ok {
-		t.Fatal("FromBehaviorEvent(search) = false")
+		t.Fatal("FromBehaviorEventWithSchema(search) = false")
 	}
 	if srow.Action != activity.ActionSearch || srow.Access != activity.AccessAnonymous || srow.Query != "starlight" ||
 		len(srow.Results) != 1 || srow.Results[0] != res1 {
@@ -203,7 +178,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 	}
 
 	// Hide defaults Value to 1 when omitted, and respects explicit 0 (unhide).
-	hrow, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	hrow, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:  "site-a",
 		Event:  behavior.KindContentHidden,
 		UserID: userUUID.String(),
@@ -212,7 +187,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 	if !ok || hrow.Action != activity.ActionHide || hrow.Value != 1 {
 		t.Fatalf("hide default value = %+v (ok=%v), want Value=1", hrow, ok)
 	}
-	unhrow, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	unhrow, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:      "site-a",
 		Event:      behavior.KindContentHidden,
 		UserID:     userUUID.String(),
@@ -226,7 +201,7 @@ func TestIsContentActivityAndFromBehaviorEvent(t *testing.T) {
 	// Unified ClickHouse mapping (#42): non-content events (e.g. checkout_paid)
 	// also map cleanly to ClickHouse activity rows with signal/action/currency/amount.
 	paidVal := 19.99
-	paidRow, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	paidRow, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:         "site-a",
 		Event:         behavior.KindCheckoutPaid,
 		UserID:        userUUID.String(),
@@ -405,9 +380,9 @@ func TestVersionIDExtractionMergeAndDrop(t *testing.T) {
 	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Minute)
 
-	// 1. FromBehaviorEvent extracts version_id and bounds it to 128 bytes.
+	// 1. FromBehaviorEventWithSchema extracts version_id and bounds it to 128 bytes.
 	longVer := strings.Repeat("v", 200)
-	row, ok := activity.FromBehaviorEvent(behavior.EventInput{
+	row, _, ok := activity.FromBehaviorEventWithSchema(nil, behavior.EventInput{
 		Scope:  "site-a",
 		Event:  behavior.KindContentProgress,
 		UserID: userID.String(),
@@ -425,7 +400,7 @@ func TestVersionIDExtractionMergeAndDrop(t *testing.T) {
 		},
 	}, t1)
 	if !ok {
-		t.Fatal("FromBehaviorEvent = false")
+		t.Fatal("FromBehaviorEventWithSchema = false")
 	}
 	if len(row.VersionID) != activity.MaxVersionIDBytes {
 		t.Fatalf("len(row.VersionID) = %d, want %d", len(row.VersionID), activity.MaxVersionIDBytes)
@@ -764,8 +739,8 @@ func TestBehaviorHandlerActivityRouting(t *testing.T) {
 		func(_ *http.Request) (behavior.Viewer, error) {
 			return behavior.Viewer{Scope: "site-a", UserID: userID}, nil
 		},
-		activity.WithActivityWriter(aw),
-		activity.WithReadingStateExtractor(rs),
+		activity.WithActivityWriterSchema(aw, nil),
+		activity.WithReadingStateExtractorSchema(rs, nil),
 	)
 
 	post := func(body string) *httptest.ResponseRecorder {
@@ -823,5 +798,46 @@ func TestBehaviorHandlerActivityRouting(t *testing.T) {
 	}
 	if len(sink.byScope["site-a"]) != 1 {
 		t.Fatalf("search_result_clicked should not trigger ReadingStateExtractor, deltas=%+v", sink.byScope["site-a"])
+	}
+}
+
+func TestWithActivityAndReadingStateCombinedSinglePass(t *testing.T) {
+	userID := uuid.NewString()
+	contentID := uuid.NewString()
+	rec := &fakeBehaviorRecorder{}
+	aw := &fakeActivityWriter{}
+	sink := newFakeReadingStateSink()
+	rs := activity.NewReadingStateExtractor(sink)
+	reg := behavior.NewSchemaRegistry(nil, nil)
+
+	h := behavior.Handler(
+		rec,
+		func(_ *http.Request) (behavior.Viewer, error) {
+			return behavior.Viewer{Scope: "site-a", UserID: userID}, nil
+		},
+		behavior.WithEventSchemaRegistry(reg),
+		activity.WithActivityAndReadingStateRegistry(aw, rs, reg),
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(
+		`{"event":"content_progress","subject":{"system":"contentkit","type":"gallery","id":"`+contentID+`"},"properties":{"furthest":6,"current":6,"length":10,"unit":"page"}}`,
+	))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("combined router status = %d (%s), want 202", w.Code, w.Body.String())
+	}
+	if len(rec.recorded) != 0 {
+		t.Fatalf("expected 0 Postgres writes, got %d", len(rec.recorded))
+	}
+	if len(aw.rows["site-a"]) != 1 || aw.rows["site-a"][0].Action != activity.ActionProgress {
+		t.Fatalf("unexpected ActivityWriter rows: %+v", aw.rows["site-a"])
+	}
+	if err := rs.Flush(t.Context()); err != nil {
+		t.Fatalf("rs.Flush: %v", err)
+	}
+	if len(sink.byScope["site-a"]) != 1 || sink.byScope["site-a"][0].Outcome != activity.OutcomeGood {
+		t.Fatalf("unexpected ReadingState deltas: %+v", sink.byScope["site-a"])
 	}
 }

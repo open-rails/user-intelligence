@@ -148,6 +148,38 @@ func (m *memProfileStore) SetConsent(_ context.Context, scope, userID string, c 
 	return p, nil
 }
 
+func (m *memProfileStore) Upsert(ctx context.Context, scope, userID string, in profiles.UpsertInput) (profiles.Profile, error) {
+	var (
+		p   profiles.Profile
+		err error
+	)
+	if in.Traits != nil || (in.Billing == nil && in.Consent == nil && in.Timezone == nil) {
+		p, err = m.UpsertTraits(ctx, scope, userID, in.Traits)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Billing != nil {
+		p, err = m.UpdateBilling(ctx, scope, userID, *in.Billing)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Consent != nil {
+		p, err = m.SetConsent(ctx, scope, userID, *in.Consent)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	if in.Timezone != nil {
+		p, err = m.SetTimezone(ctx, scope, userID, *in.Timezone)
+		if err != nil {
+			return profiles.Profile{}, err
+		}
+	}
+	return p, nil
+}
+
 func (m *memProfileStore) EraseUser(_ context.Context, scope, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1288,104 +1320,10 @@ func (m *memBehaviorStore) ListSubjectEvents(_ context.Context, scope string, op
 	return out, nil
 }
 
-type memCatalogStore struct {
-	mu    sync.Mutex
-	items map[string]catalog.Item
-}
+type memCatalogStore = catalog.MemoryStore
 
 func newMemCatalogStore() *memCatalogStore {
-	return &memCatalogStore{items: map[string]catalog.Item{}}
-}
-
-func (m *memCatalogStore) key(scope, system, kind, id string) string {
-	return scope + "|" + system + "|" + kind + "|" + id
-}
-
-func (m *memCatalogStore) Upsert(_ context.Context, scope string, items ...catalog.Item) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, raw := range items {
-		v, err := catalog.ValidateItem(raw)
-		if err != nil {
-			return err
-		}
-		v.Scope = scope
-		v.UpdatedAt = time.Now().UTC()
-		m.items[m.key(scope, v.System, v.Type, v.ID)] = v
-	}
-	return nil
-}
-
-func (m *memCatalogStore) Delete(_ context.Context, scope string, refs ...catalog.DeleteRef) error {
-	scope, err := catalog.ValidateScope(scope)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, raw := range refs {
-		r, err := catalog.ValidateDeleteRef(raw)
-		if err != nil {
-			return err
-		}
-		delete(m.items, m.key(scope, r.System, r.Type, r.ID))
-	}
-	return nil
-}
-
-func (m *memCatalogStore) Get(_ context.Context, scope, system, itemType, id string) (catalog.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	it, ok := m.items[m.key(scope, system, itemType, id)]
-	if !ok {
-		return catalog.Item{}, catalog.ErrNotFound
-	}
-	return it, nil
-}
-
-func (m *memCatalogStore) List(_ context.Context, scope string, filter catalog.ListFilter) (catalog.ItemPage, error) {
-	f, err := catalog.ValidateListFilter(filter)
-	if err != nil {
-		return catalog.ItemPage{Items: []catalog.Item{}}, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := []catalog.Item{}
-	for _, it := range m.items {
-		if it.Scope != scope {
-			continue
-		}
-		if f.System != "" && it.System != f.System {
-			continue
-		}
-		if f.Type != "" && it.Type != f.Type {
-			continue
-		}
-		if f.Language != "" && it.Language != f.Language {
-			continue
-		}
-		if f.ActiveOnly && !it.Active {
-			continue
-		}
-		if len(f.Tags) > 0 {
-			ok := true
-			for _, t := range f.Tags {
-				if !slices.Contains(it.Tags, t) {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		out = append(out, it)
-	}
-	return catalog.ItemPage{Items: out}, nil
+	return catalog.NewMemoryStore()
 }
 
 func TestCatalogAndIntelligenceRoutes(t *testing.T) {
@@ -1433,7 +1371,7 @@ func TestCatalogAndIntelligenceRoutes(t *testing.T) {
 		},
 	})
 	var upRes struct {
-		Accepted int `json:"accepted"`
+		Accepted int   `json:"accepted"`
 		Rejected []any `json:"rejected"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&upRes)
@@ -1517,7 +1455,7 @@ func TestBatchPartialFailureAndCompositeEventCursor(t *testing.T) {
 		},
 	})
 	var evBatch struct {
-		Accepted int              `json:"accepted"`
+		Accepted int `json:"accepted"`
 		Rejected []struct {
 			Index   int    `json:"index"`
 			Code    string `json:"code"`
@@ -2647,5 +2585,114 @@ func TestReadingStateRoutesAuthQueryParamsAndWebhooks(t *testing.T) {
 	if !slices.Contains(gotEvents, activity.WebhookEventReadingStateUpdated) ||
 		!slices.Contains(gotEvents, activity.WebhookEventReadingStateDeleted) {
 		t.Fatalf("expected both reading_state.updated & deleted webhooks, got %v", gotEvents)
+	}
+}
+
+type noIDListCatalogStore struct {
+	catalog.Store
+}
+
+func TestListCatalogIDsRouteAuthValidationAndPagination(t *testing.T) {
+	env := newTestEnv(t)
+
+	if err := env.catalog.Upsert(context.Background(), testScopeA,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_03", Title: "Three", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_01", Title: "One", Active: true},
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "g_02", Title: "Two", Active: false},
+		catalog.Item{System: "contentkit", Type: "video", ID: "v_01", Title: "Vid", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert alpha: %v", err)
+	}
+	if err := env.catalog.Upsert(context.Background(), testScopeB,
+		catalog.Item{System: "contentkit", Type: "gallery", ID: "beta_01", Title: "Beta", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert beta: %v", err)
+	}
+
+	// 1. RoleIngest -> 403.
+	resp := doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids", testIngestKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ingest key GET /v1/catalog/items/ids = %d, want 403", resp.StatusCode)
+	}
+
+	// 2. Keyset pagination with RoleService + filters.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids?system=contentkit&item_type=gallery&limit=1", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("page 1 status = %d, want 200", resp.StatusCode)
+	}
+	var p1 catalog.ListCatalogIDsResult
+	if err := json.NewDecoder(resp.Body).Decode(&p1); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(p1.IDs, []string{"g_01"}) || !p1.HasMore || p1.NextAfterID != "g_01" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids?system=contentkit&item_type=gallery&limit=1&after_id="+p1.NextAfterID, testAdminKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("page 2 status = %d, want 200", resp.StatusCode)
+	}
+	var p2 catalog.ListCatalogIDsResult
+	if err := json.NewDecoder(resp.Body).Decode(&p2); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(p2.IDs, []string{"g_03"}) || p2.HasMore || p2.NextAfterID != "" {
+		t.Fatalf("page 2 = %+v", p2)
+	}
+
+	// 3. include_unpublished=true includes g_02.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids?item_type=gallery&include_unpublished=true", testSvcKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("include_unpublished status = %d, want 200", resp.StatusCode)
+	}
+	var unpub catalog.ListCatalogIDsResult
+	if err := json.NewDecoder(resp.Body).Decode(&unpub); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(unpub.IDs, []string{"g_01", "g_02", "g_03"}) {
+		t.Fatalf("include_unpublished = %+v", unpub)
+	}
+
+	// 4. Scope isolation: testBetaKey only sees beta_01.
+	resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids", testBetaKey, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("beta status = %d, want 200", resp.StatusCode)
+	}
+	var betaRes catalog.ListCatalogIDsResult
+	if err := json.NewDecoder(resp.Body).Decode(&betaRes); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(betaRes.IDs, []string{"beta_01"}) {
+		t.Fatalf("beta scope IDs = %+v, want [beta_01]", betaRes)
+	}
+
+	// 5. Invalid query params -> 400.
+	for _, qs := range []string{"limit=abc", "limit=-1", "limit=2001", "include_unpublished=maybe"} {
+		resp = doReq(t, http.MethodGet, env.srv.URL+"/v1/catalog/items/ids?"+qs, testSvcKey, nil, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET /v1/catalog/items/ids?%s = %d, want 400", qs, resp.StatusCode)
+		}
+	}
+
+	// 6. Store without IDListStore -> 501.
+	sNoID, err := New(Config{
+		Keys:    []APIKey{{Scope: testScopeA, Secret: testSvcKey, Role: RoleService}},
+		Catalog: noIDListCatalogStore{Store: catalog.NewMemoryStore()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsNoID := httptest.NewServer(sNoID)
+	defer tsNoID.Close()
+	resp = doReq(t, http.MethodGet, tsNoID.URL+"/v1/catalog/items/ids", testSvcKey, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("no IDListStore status = %d, want 501", resp.StatusCode)
 	}
 }

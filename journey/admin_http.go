@@ -1,17 +1,16 @@
 package journey
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/open-rails/user-intelligence/internal/httpx"
+	"golang.org/x/sync/errgroup"
 )
 
 // Error codes on the wire: {"error":{"code":…,"message":…}}.
@@ -174,15 +173,7 @@ type adminHandler struct {
 
 func (h *adminHandler) resolveOperator(w http.ResponseWriter, r *http.Request, requireWrite bool) (Operator, bool) {
 	op, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		replyAdminError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
-		return Operator{}, false
-	case errors.Is(err, ErrForbidden):
-		replyAdminError(w, http.StatusForbidden, CodeForbidden, "operator access required")
-		return Operator{}, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, ErrForbidden, func(opName string, e error) { h.internal(w, r, opName, e) }) {
 		return Operator{}, false
 	}
 	scope, err := ValidateScope(op.Scope)
@@ -228,37 +219,14 @@ func (h *adminHandler) getFunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *adminHandler) createFunnel(w http.ResponseWriter, r *http.Request) {
-	op, ok := h.resolveOperator(w, r, true)
-	if !ok {
-		return
-	}
-	if !requireAdminJSON(w, r) {
-		return
-	}
-	raw, ok := h.readBody(w, r)
-	if !ok {
-		return
-	}
-	var req SaveFunnelRequest
-	if !decodeStrictAdminJSON(w, raw, &req) {
-		return
-	}
-	saved, err := h.store.SaveFunnel(r.Context(), FunnelDefinition{
-		Scope:         op.Scope,
-		Slug:          req.Slug,
-		Name:          req.Name,
-		Description:   req.Description,
-		WindowSeconds: req.WindowSeconds,
-		Steps:         req.Steps,
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, saved)
+	h.upsertFunnel(w, r, "")
 }
 
 func (h *adminHandler) saveFunnel(w http.ResponseWriter, r *http.Request) {
+	h.upsertFunnel(w, r, r.PathValue("slug"))
+}
+
+func (h *adminHandler) upsertFunnel(w http.ResponseWriter, r *http.Request, pathSlug string) {
 	op, ok := h.resolveOperator(w, r, true)
 	if !ok {
 		return
@@ -274,9 +242,13 @@ func (h *adminHandler) saveFunnel(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictAdminJSON(w, raw, &req) {
 		return
 	}
+	slug := pathSlug
+	if slug == "" {
+		slug = req.Slug
+	}
 	saved, err := h.store.SaveFunnel(r.Context(), FunnelDefinition{
 		Scope:         op.Scope,
-		Slug:          r.PathValue("slug"),
+		Slug:          slug,
 		Name:          req.Name,
 		Description:   req.Description,
 		WindowSeconds: req.WindowSeconds,
@@ -433,54 +405,71 @@ func (h *adminHandler) getSummary(w http.ResponseWriter, r *http.Request) {
 	campaign := q.Get("campaign")
 	productKey := q.Get("product_key")
 
-	funnel, err := h.store.Funnel(ctx, FunnelParams{
-		Scope:      op.Scope,
-		From:       from,
-		To:         to,
-		Grain:      q.Get("grain"),
-		Country:    country,
-		Source:     source,
-		Campaign:   campaign,
-		ProductKey: productKey,
-		SignedIn:   signedIn,
+	var (
+		funnel    FunnelResult
+		dropoffs  []DropoffSummary
+		nonBuyers []NonBuyer
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		res, err := h.store.Funnel(gctx, FunnelParams{
+			Scope:      op.Scope,
+			From:       from,
+			To:         to,
+			Grain:      q.Get("grain"),
+			Country:    country,
+			Source:     source,
+			Campaign:   campaign,
+			ProductKey: productKey,
+			SignedIn:   signedIn,
+		})
+		if err != nil {
+			return err
+		}
+		if res.Steps == nil {
+			res.Steps = []FunnelStep{}
+		}
+		funnel = res
+		return nil
 	})
-	if err != nil {
+	g.Go(func() error {
+		res, err := h.store.DropoffReasons(gctx, DropoffParams{
+			Scope:      op.Scope,
+			From:       from,
+			To:         to,
+			Country:    country,
+			Source:     source,
+			ProductKey: productKey,
+		})
+		if err != nil {
+			return err
+		}
+		if res == nil {
+			res = []DropoffSummary{}
+		}
+		dropoffs = res
+		return nil
+	})
+	g.Go(func() error {
+		res, err := h.store.HighIntentNonBuyers(gctx, NonBuyerParams{
+			Scope:           op.Scope,
+			Since:           from,
+			Until:           to,
+			MinIntentEvents: minIntent,
+			Limit:           limit,
+		})
+		if err != nil {
+			return err
+		}
+		if res == nil {
+			res = []NonBuyer{}
+		}
+		nonBuyers = res
+		return nil
+	})
+	if err := g.Wait(); err != nil {
 		h.fail(w, r, err)
 		return
-	}
-	if funnel.Steps == nil {
-		funnel.Steps = []FunnelStep{}
-	}
-
-	dropoffs, err := h.store.DropoffReasons(ctx, DropoffParams{
-		Scope:      op.Scope,
-		From:       from,
-		To:         to,
-		Country:    country,
-		Source:     source,
-		ProductKey: productKey,
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if dropoffs == nil {
-		dropoffs = []DropoffSummary{}
-	}
-
-	nonBuyers, err := h.store.HighIntentNonBuyers(ctx, NonBuyerParams{
-		Scope:           op.Scope,
-		Since:           from,
-		Until:           to,
-		MinIntentEvents: minIntent,
-		Limit:           limit,
-	})
-	if err != nil {
-		h.fail(w, r, err)
-		return
-	}
-	if nonBuyers == nil {
-		nonBuyers = []NonBuyer{}
 	}
 
 	writeAdminJSON(w, http.StatusOK, SummaryResponse{
@@ -494,71 +483,19 @@ func (h *adminHandler) getSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseAdminWindow(now time.Time, rangeRaw, fromRaw, toRaw string) (time.Time, time.Time, string, error) {
-	fromRaw = strings.TrimSpace(fromRaw)
-	toRaw = strings.TrimSpace(toRaw)
-	rangeRaw = strings.ToLower(strings.TrimSpace(rangeRaw))
-
-	if rangeRaw != "" && (fromRaw != "" || toRaw != "") {
-		return time.Time{}, time.Time{}, "", errors.New("range cannot be combined with from or to")
-	}
-
-	if fromRaw != "" || toRaw != "" {
-		var from, to time.Time
-		var err error
-		if fromRaw != "" {
-			if from, err = time.Parse(time.RFC3339Nano, fromRaw); err != nil {
-				return time.Time{}, time.Time{}, "", errors.New("from must be an RFC3339 timestamp")
-			}
-			from = from.UTC()
-		}
-		if toRaw != "" {
-			if to, err = time.Parse(time.RFC3339Nano, toRaw); err != nil {
-				return time.Time{}, time.Time{}, "", errors.New("to must be an RFC3339 timestamp")
-			}
-			to = to.UTC()
-		} else {
-			to = now
-		}
-		if !from.IsZero() {
-			if !from.Before(to) {
-				return time.Time{}, time.Time{}, "", errors.New("from must precede to")
-			}
-			if to.Sub(from) > MaxFunnelRange {
-				return time.Time{}, time.Time{}, "", errors.New("funnel range must not exceed 366 days")
-			}
-		}
-		return from, to, "", nil
-	}
-
-	if rangeRaw == "" {
-		rangeRaw = "7d"
-	}
-	var dur time.Duration
-	switch rangeRaw {
-	case "24h":
-		dur = 24 * time.Hour
-	case "7d":
-		dur = 7 * 24 * time.Hour
-	case "30d":
-		dur = 30 * 24 * time.Hour
-	case "90d":
-		dur = 90 * 24 * time.Hour
-	default:
-		return time.Time{}, time.Time{}, "", errors.New("range must be one of 24h, 7d, 30d, 90d")
-	}
-	return now.Add(-dur), now, rangeRaw, nil
+	return httpx.ParseWindow(rangeRaw, fromRaw, toRaw, now, httpx.WindowSpec{
+		StartParam:      "from",
+		EndParam:        "to",
+		DefaultRange:    "7d",
+		DefaultEndToNow: true,
+		Allow24h:        true,
+		MaxRange:        MaxFunnelRange,
+		MaxRangeMessage: "funnel range must not exceed 366 days",
+	})
 }
 
 func parseAdminOptionalBool(raw string) (*bool, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	v, err := strconv.ParseBool(raw)
-	if err != nil {
-		return nil, errors.New("signed_in must be true or false")
-	}
-	return &v, nil
+	return httpx.ParseOptionalBool("signed_in", raw)
 }
 
 func parseAdminOptionalInt(field, raw string) (int, error) {
@@ -574,33 +511,15 @@ func parseAdminOptionalInt(field, raw string) (int, error) {
 }
 
 func requireAdminJSON(w http.ResponseWriter, r *http.Request) bool {
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
-		replyAdminError(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
-		return false
-	}
-	return true
+	return httpx.RequireJSON(w, r)
 }
 
 func (h *adminHandler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxAdminBodyBytes))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
-		replyAdminError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, "request body exceeds its bound")
-		return nil, false
-	} else if err != nil {
-		h.internal(w, r, "read body", err)
-		return nil, false
-	}
-	return raw, true
+	return httpx.ReadBody(w, r, MaxAdminBodyBytes, "request body exceeds its bound", func(op string, err error) { h.internal(w, r, op, err) })
 }
 
 func decodeStrictAdminJSON(w http.ResponseWriter, raw []byte, dst any) bool {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-		replyAdminError(w, http.StatusBadRequest, CodeInvalidRequest, "malformed JSON request body")
-		return false
-	}
-	return true
+	return httpx.DecodeStrictJSON(w, raw, dst)
 }
 
 func (h *adminHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
@@ -615,26 +534,13 @@ func (h *adminHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (h *adminHandler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.log.ErrorContext(r.Context(), "journey admin request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	replyAdminError(w, http.StatusInternalServerError, CodeInternal, "journey operation failed")
+	httpx.WriteInternalError(w, r, h.log, "journey admin request failed", op, "journey operation failed", err)
 }
 
 func replyAdminError(w http.ResponseWriter, status int, code, message string) {
-	type errBody struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	writeAdminJSON(w, status, struct {
-		Error errBody `json:"error"`
-	}{Error: errBody{Code: code, Message: message}})
+	httpx.WriteError(w, status, code, message)
 }
 
 func writeAdminJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	httpx.WriteJSON(w, status, v)
 }

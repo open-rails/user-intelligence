@@ -14,6 +14,7 @@ import (
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/ingest/openrails"
 	"github.com/open-rails/user-intelligence/profiles"
+	"github.com/open-rails/user-intelligence/webhook"
 )
 
 // OpenRailsWebhookConfig binds one or more OpenRails Standard Webhooks signing
@@ -37,8 +38,8 @@ type AuthKitWebhookConfig struct {
 }
 
 type compiledWebhookScope struct {
-	scope   string
-	secrets []string
+	scope string
+	keys  [][]byte
 }
 
 func compileOpenRailsWebhooks(cfgs []OpenRailsWebhookConfig) ([]compiledWebhookScope, error) {
@@ -90,8 +91,9 @@ func compileWebhookScopes(kind string, specs []webhookScopeSpec) ([]compiledWebh
 		if len(all) == 0 {
 			return nil, fmt.Errorf("server: %s webhook %d for scope %q requires at least one signing secret", kind, i, scope)
 		}
+		keys := make([][]byte, 0, len(all))
 		for _, secret := range all {
-			keyBytes, err := openrails.ParseWebhookSecret(secret)
+			keyBytes, err := webhook.ParseStandardSecret(secret)
 			if err != nil {
 				return nil, fmt.Errorf("server: %s webhook %d for scope %q: %w", kind, i, scope, err)
 			}
@@ -100,10 +102,11 @@ func compileWebhookScopes(kind string, specs []webhookScopeSpec) ([]compiledWebh
 				return nil, fmt.Errorf("server: %s webhook signing secret cannot be bound to multiple scopes (%q and %q)", kind, prevScope, scope)
 			}
 			seenKeys[keyStr] = scope
+			keys = append(keys, keyBytes)
 		}
 		out = append(out, compiledWebhookScope{
-			scope:   scope,
-			secrets: all,
+			scope: scope,
+			keys:  keys,
 		})
 	}
 	return out, nil
@@ -119,11 +122,11 @@ func verifyWebhookScope(header http.Header, body []byte, scopes []compiledWebhoo
 		staleErr     error
 	)
 	for _, entry := range scopes {
-		err := openrails.VerifyWebhookAt(header, body, entry.secrets, now, maxSkew)
+		err := webhook.VerifyStandardKeys(header, body, entry.keys, now, maxSkew)
 		if err == nil {
 			matched = true
 			matchedScope = entry.scope
-		} else if errors.Is(err, openrails.ErrStaleTimestamp) {
+		} else if errors.Is(err, webhook.ErrStaleTimestamp) {
 			staleErr = err
 		}
 	}
@@ -133,7 +136,7 @@ func verifyWebhookScope(header http.Header, body []byte, scopes []compiledWebhoo
 	if staleErr != nil {
 		return "", staleErr
 	}
-	return "", openrails.ErrInvalidSignature
+	return "", webhook.ErrInvalidSignature
 }
 
 // serverOpenRailsSink adapts Server's Profiles and Behavior stores to
@@ -168,6 +171,17 @@ func (s *serverOpenRailsSink) RecordEvents(ctx context.Context, events ...behavi
 }
 
 func (s *serverOpenRailsSink) UpsertProfile(ctx context.Context, p client.ProfileUpsert) (profiles.Profile, error) {
+	if upserter, ok := s.profiles.(ProfileUpserter); ok {
+		traits := p.Traits
+		if traits == nil && p.Billing == nil && p.Consent == nil {
+			traits = map[string]any{}
+		}
+		return upserter.Upsert(ctx, s.scope, p.UserID, profiles.UpsertInput{
+			Traits:  traits,
+			Billing: p.Billing,
+			Consent: p.Consent,
+		})
+	}
 	var (
 		out profiles.Profile
 		err error
@@ -481,17 +495,17 @@ func extractAuthKitTraits(eventType string, p authkitWebhookPayload) map[string]
 
 	switch eventType {
 	case "user.registered", "user.created":
-		traits["status"] = "active"
+		traits["account_status"] = "active"
 		traits["banned"] = false
 		traits["deleted"] = false
 	case "user.banned":
-		traits["status"] = "banned"
+		traits["account_status"] = "banned"
 		traits["banned"] = true
 	case "user.unbanned":
-		traits["status"] = "active"
+		traits["account_status"] = "active"
 		traits["banned"] = false
 	case "user.restored":
-		traits["status"] = "active"
+		traits["account_status"] = "active"
 		traits["deleted"] = false
 	case "user.email_verified":
 		traits["email_verified"] = true
@@ -532,13 +546,13 @@ func extractAuthKitTraits(eventType string, p authkitWebhookPayload) map[string]
 		}
 	}
 
-	if p.Status != nil {
-		if st := strings.TrimSpace(*p.Status); st != "" {
-			traits["status"] = st
-		}
-	} else if p.AccountStatus != nil {
+	if p.AccountStatus != nil {
 		if st := strings.TrimSpace(*p.AccountStatus); st != "" {
-			traits["status"] = st
+			traits["account_status"] = st
+		}
+	} else if p.Status != nil {
+		if st := strings.TrimSpace(*p.Status); st != "" {
+			traits["account_status"] = st
 		}
 	}
 

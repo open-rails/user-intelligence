@@ -12,20 +12,20 @@ import (
 func TestValidateItem(t *testing.T) {
 	pub := time.Date(2026, 6, 1, 12, 0, 0, 123456789, time.FixedZone("UTC+2", 2*3600))
 	in := Item{
-		Scope:       "  site-main ",
-		System:      "contentkit",
-		Type:        "gallery",
-		ID:          "gal_001",
-		Title:       "  Starlight Anthology  ",
-		Description: "  Collection of sci-fi shorts  ",
-		Tags:        []string{" Sci-Fi ", "anime", "SCI-FI", ""},
+		Scope:            "  site-main ",
+		System:           "contentkit",
+		Type:             "gallery",
+		ID:               "gal_001",
+		Title:            "  Starlight Anthology  ",
+		Description:      "  Collection of sci-fi shorts  ",
+		Tags:             []string{" Sci-Fi ", "anime", "SCI-FI", ""},
 		Creators:         []string{"Studio Nova", " studio nova ", "Rin"},
 		Language:         " EN ",
 		AccessTiers:      []string{" Supporter ", "vip", "VIP"},
 		BlockedCountries: []string{" jp ", "de", "JP"},
 		PublishedAt:      &pub,
-		Active:      true,
-		Metadata:    map[string]any{"pages": 42},
+		Active:           true,
+		Metadata:         map[string]any{"pages": 42},
 	}
 
 	got, err := ValidateItem(in)
@@ -212,5 +212,130 @@ func TestValidateItemAliasesFacetsAndCard(t *testing.T) {
 				t.Fatalf("expected ErrInvalid, got %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateListCatalogIDsQuery(t *testing.T) {
+	got, err := ValidateListCatalogIDsQuery(ListCatalogIDsQuery{
+		Scope:              " site-main ",
+		System:             " contentkit ",
+		ItemType:           " gallery ",
+		AfterID:            " ULID_MixedCase_01 ",
+		IncludeUnpublished: true,
+	})
+	if err != nil {
+		t.Fatalf("ValidateListCatalogIDsQuery: %v", err)
+	}
+	if got.Scope != "site-main" || got.System != "contentkit" || got.ItemType != "gallery" ||
+		got.AfterID != "ULID_MixedCase_01" || got.Limit != DefaultListCatalogIDsLimit || !got.IncludeUnpublished {
+		t.Fatalf("unexpected normalized query: %+v", got)
+	}
+
+	maxQ, err := ValidateListCatalogIDsQuery(ListCatalogIDsQuery{
+		Scope: "site-main",
+		Limit: MaxListCatalogIDsLimit,
+	})
+	if err != nil || maxQ.Limit != MaxListCatalogIDsLimit {
+		t.Fatalf("max limit query = (%+v, %v)", maxQ, err)
+	}
+
+	errCases := []struct {
+		name string
+		q    ListCatalogIDsQuery
+	}{
+		{name: "empty scope", q: ListCatalogIDsQuery{}},
+		{name: "bad system", q: ListCatalogIDsQuery{Scope: "site-main", System: "BadSystem"}},
+		{name: "bad item_type", q: ListCatalogIDsQuery{Scope: "site-main", ItemType: "123bad"}},
+		{name: "negative limit", q: ListCatalogIDsQuery{Scope: "site-main", Limit: -1}},
+		{name: "limit exceeds max", q: ListCatalogIDsQuery{Scope: "site-main", Limit: MaxListCatalogIDsLimit + 1}},
+		{name: "after_id NUL", q: ListCatalogIDsQuery{Scope: "site-main", AfterID: "abc\x00def"}},
+		{name: "after_id too long", q: ListCatalogIDsQuery{Scope: "site-main", AfterID: strings.Repeat("a", MaxIDBytes+1)}},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateListCatalogIDsQuery(tc.q); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("expected ErrInvalid, got %v", err)
+			}
+		})
+	}
+}
+
+func TestMemoryStoreListCatalogIDs(t *testing.T) {
+	ctx := t.Context()
+	st := NewMemoryStore()
+	if err := st.Upsert(ctx, "site-a",
+		Item{System: "contentkit", Type: "gallery", ID: "id_03", Title: "Three", Active: true},
+		Item{System: "contentkit", Type: "gallery", ID: "id_01", Title: "One", Active: true},
+		Item{System: "contentkit", Type: "gallery", ID: "id_04", Title: "Four Unpublished", Active: false},
+		Item{System: "contentkit", Type: "gallery", ID: "id_02", Title: "Two", Active: true},
+		Item{System: "contentkit", Type: "video", ID: "vid_01", Title: "Video", Active: true},
+		Item{System: "other", Type: "gallery", ID: "id_02", Title: "Dup ID Other System", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert site-a: %v", err)
+	}
+	if err := st.Upsert(ctx, "site-b",
+		Item{System: "contentkit", Type: "gallery", ID: "other_scope_id", Title: "Other Scope", Active: true},
+	); err != nil {
+		t.Fatalf("Upsert site-b: %v", err)
+	}
+
+	// Keyset pagination across active contentkit galleries (page size 2).
+	var walked []string
+	afterID := ""
+	for {
+		page, err := st.ListCatalogIDs(ctx, ListCatalogIDsQuery{
+			Scope:    "site-a",
+			System:   "contentkit",
+			ItemType: "gallery",
+			AfterID:  afterID,
+			Limit:    2,
+		})
+		if err != nil {
+			t.Fatalf("ListCatalogIDs(after=%q): %v", afterID, err)
+		}
+		if page.HasMore != (page.NextAfterID != "") {
+			t.Fatalf("HasMore (%v) != (NextAfterID != \"\") (%q)", page.HasMore, page.NextAfterID)
+		}
+		walked = append(walked, page.IDs...)
+		if !page.HasMore {
+			break
+		}
+		afterID = page.NextAfterID
+	}
+	if !slices.Equal(walked, []string{"id_01", "id_02", "id_03"}) {
+		t.Fatalf("active galleries = %v, want [id_01 id_02 id_03]", walked)
+	}
+
+	// IncludeUnpublished surfaces id_04 in deterministic id ASC order.
+	withUnpub, err := st.ListCatalogIDs(ctx, ListCatalogIDsQuery{
+		Scope:              "site-a",
+		System:             "contentkit",
+		ItemType:           "gallery",
+		IncludeUnpublished: true,
+		Limit:              10,
+	})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs(include_unpublished): %v", err)
+	}
+	if withUnpub.HasMore || withUnpub.NextAfterID != "" || !slices.Equal(withUnpub.IDs, []string{"id_01", "id_02", "id_03", "id_04"}) {
+		t.Fatalf("withUnpub = %+v, want [id_01 id_02 id_03 id_04]", withUnpub)
+	}
+
+	// Omitting System deduplicates shared IDs across systems within the scope.
+	allActive, err := st.ListCatalogIDs(ctx, ListCatalogIDsQuery{
+		Scope: "site-a",
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("ListCatalogIDs(all active): %v", err)
+	}
+	if !slices.Equal(allActive.IDs, []string{"id_01", "id_02", "id_03", "vid_01"}) {
+		t.Fatalf("allActive = %v, want [id_01 id_02 id_03 vid_01]", allActive.IDs)
+	}
+
+	// Empty scope returns non-nil empty slice.
+	emptyRes, err := st.ListCatalogIDs(ctx, ListCatalogIDsQuery{Scope: "site-empty"})
+	if err != nil || emptyRes.IDs == nil || len(emptyRes.IDs) != 0 || emptyRes.HasMore {
+		t.Fatalf("emptyRes = %+v, err=%v", emptyRes, err)
 	}
 }

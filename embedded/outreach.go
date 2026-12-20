@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/helpers/message"
@@ -15,6 +15,7 @@ import (
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/recommend"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -170,11 +171,6 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 		return client.OutreachContext{}, fmt.Errorf("%w: channel must be inbox, email, sms, or discord_dm", outbox.ErrInvalid)
 	}
 
-	prof, err := b.engine.profiles.Get(ctx, b.scope, uid)
-	if err != nil {
-		return client.OutreachContext{}, err
-	}
-
 	dispatcher := b.outreachDispatcher()
 	now := b.engine.now().UTC()
 
@@ -182,6 +178,197 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 	if channelFilter != "" {
 		channels = []string{channelFilter}
 	}
+	nonInboxChannels := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		if ch != outbox.ChannelInbox {
+			nonInboxChannels = append(nonInboxChannels, ch)
+		}
+	}
+
+	var (
+		prof    profiles.Profile
+		profErr error
+
+		supMu               sync.Mutex
+		suppressedByChannel = make(map[string]string, len(nonInboxChannels))
+
+		behSummary = behavior.UserSummary{
+			Scope:          b.scope,
+			UserID:         uid,
+			EventCounts:    map[behavior.Kind]int64{},
+			RecentSubjects: []behavior.RecentSubject{},
+		}
+		recentEvents     = []behavior.Event{}
+		recentDeliveries = []client.OutreachDeliverySummary{}
+		recommendations  = []recommend.RankedItem{}
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	// 1. Profile read.
+	g.Go(func() error {
+		p, perr := b.engine.profiles.Get(gctx, b.scope, uid)
+		if perr != nil {
+			profErr = perr
+			return perr
+		}
+		prof = p
+		return nil
+	})
+
+	// 2. Suppression check across all non-inbox channels (1 SQL query on readPool
+	// for Postgres outbox, or parallel IsSuppressedLedger for custom dispatchers).
+	if dispatcher != nil && len(nonInboxChannels) > 0 {
+		if b.engine.readPool != nil && b.engine.outbox != nil && b.engine.outreach == nil {
+			g.Go(func() error {
+				supTbl := pgx.Identifier{b.engine.schema, "suppressions"}.Sanitize()
+				rows, qerr := b.engine.readPool.Query(gctx,
+					`SELECT channel, reason
+FROM `+supTbl+`
+WHERE scope=$1 AND channel = ANY($2::text[]) AND lifted_at IS NULL AND user_id=$3
+ORDER BY channel ASC,
+  CASE reason
+    WHEN 'spam_complaint' THEN 1
+    WHEN 'hard_bounce' THEN 2
+    WHEN 'discord_dm_closed' THEN 3
+    WHEN 'sms_stop' THEN 4
+    WHEN 'unsubscribe' THEN 5
+    ELSE 6
+  END,
+  created_at DESC`,
+					b.scope, nonInboxChannels, uid,
+				)
+				if qerr != nil {
+					return fmt.Errorf("embedded: batch check suppressions: %w", qerr)
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var ch, reason string
+					if serr := rows.Scan(&ch, &reason); serr != nil {
+						return fmt.Errorf("embedded: scan suppression: %w", serr)
+					}
+					if _, already := suppressedByChannel[ch]; already {
+						continue
+					}
+					if outbox.SuppressionBlocks(outbox.ClassificationOutreach, false, reason) {
+						suppressedByChannel[ch] = reason
+					}
+				}
+				return rows.Err()
+			})
+		} else {
+			for _, ch := range nonInboxChannels {
+				ch := ch
+				g.Go(func() error {
+					sup, reason, serr := dispatcher.IsSuppressedLedger(gctx, b.scope, ch, outbox.ClassificationOutreach, false, uid, "")
+					if serr != nil {
+						return serr
+					}
+					if sup {
+						supMu.Lock()
+						suppressedByChannel[ch] = reason
+						supMu.Unlock()
+					}
+					return nil
+				})
+			}
+		}
+	}
+
+	// 3. Recent behavior events + derived summary/recent_subjects (1 query, no separate RecentSubjects RT).
+	if b.engine.activityEvents != nil {
+		g.Go(func() error {
+			links, lerr := b.listVisitorLinksForUser(gctx, uid)
+			if lerr != nil {
+				return lerr
+			}
+			page, perr := b.engine.activityEvents.ListEvents(gctx, b.scope, behavior.ListEventsOptions{
+				UserID: uid,
+				Limit:  behavior.MaxListLimit,
+			}, links)
+			if perr != nil {
+				return perr
+			}
+			behSummary = summarizeUserEvents(b.scope, uid, page.Items, 20)
+			if len(page.Items) > eventsLimit {
+				recentEvents = page.Items[:eventsLimit]
+			} else if len(page.Items) > 0 {
+				recentEvents = page.Items
+			}
+			return nil
+		})
+	} else if b.engine.behavior != nil {
+		g.Go(func() error {
+			allEvents, lerr := b.engine.behavior.ListByUser(gctx, b.scope, uid, behavior.ListOptions{
+				Limit: behavior.MaxListLimit,
+			})
+			if lerr != nil {
+				return lerr
+			}
+			behSummary = summarizeUserEvents(b.scope, uid, allEvents, 20)
+			if len(allEvents) > eventsLimit {
+				recentEvents = allEvents[:eventsLimit]
+			} else if len(allEvents) > 0 {
+				recentEvents = allEvents
+			}
+			return nil
+		})
+	}
+
+	// 4. Recent zero-PII delivery summaries.
+	if dispatcher != nil {
+		g.Go(func() error {
+			summaries, derr := dispatcher.ListDeliverySummaries(gctx, b.scope, uid, deliveriesLimit)
+			if derr != nil {
+				return derr
+			}
+			out := make([]client.OutreachDeliverySummary, len(summaries))
+			for i, d := range summaries {
+				out[i] = client.OutreachDeliverySummary{
+					ID:             d.ID,
+					Channel:        d.Channel,
+					Category:       d.Category,
+					Classification: d.Classification,
+					Status:         d.Status,
+					ExperimentKey:  d.ExperimentKey,
+					SentAt:         d.SentAt,
+					OpenedAt:       d.OpenedAt,
+					OpenCount:      d.OpenCount,
+					ClickedAt:      d.ClickedAt,
+					ClickCount:     d.ClickCount,
+					CreatedAt:      d.CreatedAt,
+				}
+			}
+			recentDeliveries = out
+			return nil
+		})
+	}
+
+	// 5. Personalized recommendations.
+	if b.engine.recommend != nil {
+		g.Go(func() error {
+			recRes, rerr := b.engine.recommend.Recommend(gctx, b.scope, recommend.RecommendQuery{
+				UserID:      uid,
+				ExcludeSeen: true,
+				Limit:       recLimit,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			if recRes.Items != nil {
+				recommendations = recRes.Items
+			}
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		if profErr != nil {
+			return client.OutreachContext{}, profErr
+		}
+		return client.OutreachContext{}, err
+	}
+
 	eligibility := make(map[string]client.ChannelEligibility, len(channels))
 	for _, ch := range channels {
 		if prof.ErasedAt != nil {
@@ -191,16 +378,7 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 			}
 			continue
 		}
-		var suppressed bool
-		var supReason string
-		if ch != outbox.ChannelInbox && dispatcher != nil {
-			sup, reason, serr := dispatcher.IsSuppressedLedger(ctx, b.scope, ch, outbox.ClassificationOutreach, false, uid, "")
-			if serr != nil {
-				return client.OutreachContext{}, serr
-			}
-			suppressed = sup
-			supReason = reason
-		}
+		supReason, suppressed := suppressedByChannel[ch]
 		var ok bool
 		var consentReason string
 		if ch == outbox.ChannelInbox {
@@ -224,109 +402,6 @@ func (b *scopedBackend) GetOutreachContext(ctx context.Context, userID string, o
 			eligibility[ch] = client.ChannelEligibility{
 				Eligible: true,
 			}
-		}
-	}
-
-	behSummary := behavior.UserSummary{
-		Scope:          b.scope,
-		UserID:         uid,
-		EventCounts:    map[behavior.Kind]int64{},
-		RecentSubjects: []behavior.RecentSubject{},
-	}
-	recentEvents := []behavior.Event{}
-	if b.engine.activityEvents != nil {
-		links, lerr := b.listVisitorLinksForUser(ctx, uid)
-		if lerr != nil {
-			return client.OutreachContext{}, lerr
-		}
-		page, perr := b.engine.activityEvents.ListEvents(ctx, b.scope, behavior.ListEventsOptions{
-			UserID: uid,
-			Limit:  behavior.MaxListLimit,
-		}, links)
-		if perr != nil {
-			return client.OutreachContext{}, perr
-		}
-		behSummary = summarizeUserEvents(b.scope, uid, page.Items, 20)
-		if len(page.Items) > eventsLimit {
-			recentEvents = page.Items[:eventsLimit]
-		} else if len(page.Items) > 0 {
-			recentEvents = page.Items
-		}
-	} else if b.engine.behavior != nil {
-		recentSubj, serr := b.engine.behavior.RecentSubjects(ctx, b.scope, uid, "", nil, 20)
-		if serr != nil {
-			return client.OutreachContext{}, serr
-		}
-		if recentSubj == nil {
-			recentSubj = []behavior.RecentSubject{}
-		}
-		allEvents, lerr := b.engine.behavior.ListByUser(ctx, b.scope, uid, behavior.ListOptions{
-			Limit: behavior.MaxListLimit,
-		})
-		if lerr != nil {
-			return client.OutreachContext{}, lerr
-		}
-		eventCounts := make(map[behavior.Kind]int64)
-		var lastAt *time.Time
-		for _, ev := range allEvents {
-			eventCounts[ev.Event]++
-			if lastAt == nil || ev.OccurredAt.After(*lastAt) {
-				t := ev.OccurredAt.UTC()
-				lastAt = &t
-			}
-		}
-		behSummary = behavior.UserSummary{
-			Scope:          b.scope,
-			UserID:         uid,
-			TotalEvents:    int64(len(allEvents)),
-			EventCounts:    eventCounts,
-			RecentSubjects: recentSubj,
-			LastOccurredAt: lastAt,
-		}
-		if len(allEvents) > eventsLimit {
-			recentEvents = allEvents[:eventsLimit]
-		} else if len(allEvents) > 0 {
-			recentEvents = allEvents
-		}
-	}
-
-	recentDeliveries := []client.OutreachDeliverySummary{}
-	if dispatcher != nil {
-		summaries, derr := dispatcher.ListDeliverySummaries(ctx, b.scope, uid, deliveriesLimit)
-		if derr != nil {
-			return client.OutreachContext{}, derr
-		}
-		recentDeliveries = make([]client.OutreachDeliverySummary, len(summaries))
-		for i, d := range summaries {
-			recentDeliveries[i] = client.OutreachDeliverySummary{
-				ID:             d.ID,
-				Channel:        d.Channel,
-				Category:       d.Category,
-				Classification: d.Classification,
-				Status:         d.Status,
-				ExperimentKey:  d.ExperimentKey,
-				SentAt:         d.SentAt,
-				OpenedAt:       d.OpenedAt,
-				OpenCount:      d.OpenCount,
-				ClickedAt:      d.ClickedAt,
-				ClickCount:     d.ClickCount,
-				CreatedAt:      d.CreatedAt,
-			}
-		}
-	}
-
-	recommendations := []recommend.RankedItem{}
-	if b.engine.recommend != nil {
-		recRes, rerr := b.engine.recommend.Recommend(ctx, b.scope, recommend.RecommendQuery{
-			UserID:      uid,
-			ExcludeSeen: true,
-			Limit:       recLimit,
-		})
-		if rerr != nil {
-			return client.OutreachContext{}, rerr
-		}
-		if recRes.Items != nil {
-			recommendations = recRes.Items
 		}
 	}
 
@@ -463,7 +538,7 @@ func (b *scopedBackend) MergeProfiles(ctx context.Context, sourceUserID, targetU
 	if srcUID == tgtUID {
 		return profiles.Profile{}, fmt.Errorf("%w: source_user_id and target_user_id must differ", profiles.ErrInvalid)
 	}
-	if b.engine.pool != nil {
+	if b.engine.pool != nil && b.engine.pgProfiles != nil && b.engine.pgBehavior != nil && b.engine.pgPolls != nil {
 		var merged profiles.Profile
 		err := pgx.BeginFunc(ctx, b.engine.pool, func(tx pgx.Tx) error {
 			var merr error

@@ -22,7 +22,6 @@ import (
 const (
 	defaultSearchStatementTimeoutMS = 2000
 	trgmStrictWordSimThreshold      = "0.35"
-	maxLexicalExcludeIDs            = 500
 	maxPerRouteCandidates           = 400
 	minPerRouteCandidates           = 100
 )
@@ -170,77 +169,112 @@ func (s *Store) loadSearchCapabilities(ctx context.Context) (searchCapabilities,
 	}
 	s.capsMu.RUnlock()
 
-	rows, err := s.readPool.Query(ctx, `
-		SELECT e.extname, n.nspname
-		FROM pg_extension e
-		JOIN pg_namespace n ON n.oid = e.extnamespace
-		WHERE e.extname IN ('pgroonga', 'pg_trgm')
-	`)
-	if err != nil {
-		// Never cache transient errors.
-		return searchCapabilities{}, fmt.Errorf("catalog: probe search extensions: %w", err)
+	type extProbe struct {
+		caps              searchCapabilities
+		pgroongaRawSchema string
 	}
-	defer rows.Close()
+	probed, err := withReadFallback(ctx, s, func(pool *pgxpool.Pool) (extProbe, error) {
+		rows, qerr := pool.Query(ctx, `
+			SELECT e.extname, n.nspname
+			FROM pg_extension e
+			JOIN pg_namespace n ON n.oid = e.extnamespace
+			WHERE e.extname IN ('pgroonga', 'pg_trgm')
+		`)
+		if qerr != nil {
+			// Never cache transient errors.
+			return extProbe{}, fmt.Errorf("catalog: probe search extensions: %w", qerr)
+		}
+		defer rows.Close()
 
-	var caps searchCapabilities
-	var pgroongaRawSchema string
-	for rows.Next() {
-		var ext, nsp string
-		if err := rows.Scan(&ext, &nsp); err != nil {
-			return searchCapabilities{}, fmt.Errorf("catalog: scan search extensions: %w", err)
+		var out extProbe
+		for rows.Next() {
+			var ext, nsp string
+			if serr := rows.Scan(&ext, &nsp); serr != nil {
+				return extProbe{}, fmt.Errorf("catalog: scan search extensions: %w", serr)
+			}
+			quoted := pgx.Identifier{nsp}.Sanitize()
+			switch ext {
+			case "pgroonga":
+				out.caps.pgroongaSchema = quoted
+				out.pgroongaRawSchema = nsp
+			case "pg_trgm":
+				out.caps.pgtrgmSchema = quoted
+			}
 		}
-		quoted := pgx.Identifier{nsp}.Sanitize()
-		switch ext {
-		case "pgroonga":
-			caps.pgroongaSchema = quoted
-			pgroongaRawSchema = nsp
-		case "pg_trgm":
-			caps.pgtrgmSchema = quoted
+		if rerr := rows.Err(); rerr != nil {
+			return extProbe{}, fmt.Errorf("catalog: read search extensions: %w", rerr)
 		}
+		return out, nil
+	})
+	if err != nil {
+		return searchCapabilities{}, err
 	}
-	if err := rows.Err(); err != nil {
-		return searchCapabilities{}, fmt.Errorf("catalog: read search extensions: %w", err)
-	}
+	caps := probed.caps
+	pgroongaRawSchema := probed.pgroongaRawSchema
 
 	if pgroongaRawSchema != "" || caps.pgtrgmSchema != "" {
-		var hasCond, hasSearchTermsIdx, hasBodyPGroongaIdx, hasBodyTrgmIdx bool
-		if err := s.readPool.QueryRow(ctx, `
-			SELECT
-				CASE WHEN $1 <> '' THEN EXISTS (
-					SELECT 1 FROM pg_proc p
-					JOIN pg_namespace n ON n.oid = p.pronamespace
-					WHERE n.nspname = $1 AND p.proname = 'pgroonga_condition'
-				) ELSE false END,
-				EXISTS (
-					SELECT 1 FROM pg_indexes
-					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
-				),
-				EXISTS (
-					SELECT 1 FROM pg_indexes
-					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_pgroonga_idx'
-				),
-				EXISTS (
-					SELECT 1 FROM pg_indexes
-					WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_trgm_idx'
-				)
-		`, pgroongaRawSchema, s.rawSchema).Scan(&hasCond, &hasSearchTermsIdx, &hasBodyPGroongaIdx, &hasBodyTrgmIdx); err != nil {
-			return searchCapabilities{}, fmt.Errorf("catalog: probe search indexes: %w", err)
+		type idxProbe struct {
+			hasCond            bool
+			hasSearchTermsIdx  bool
+			hasBodyPGroongaIdx bool
+			hasBodyTrgmIdx     bool
+		}
+		idx, ierr := withReadFallback(ctx, s, func(pool *pgxpool.Pool) (idxProbe, error) {
+			var out idxProbe
+			qerr := pool.QueryRow(ctx, `
+				SELECT
+					CASE WHEN $1 <> '' THEN EXISTS (
+						SELECT 1 FROM pg_proc p
+						JOIN pg_namespace n ON n.oid = p.pronamespace
+						WHERE n.nspname = $1 AND p.proname = 'pgroonga_condition'
+					) ELSE false END,
+					EXISTS (
+						SELECT 1 FROM pg_indexes
+						WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_search_terms_pgroonga_idx'
+					),
+					EXISTS (
+						SELECT 1 FROM pg_indexes
+						WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_pgroonga_idx'
+					),
+					EXISTS (
+						SELECT 1 FROM pg_indexes
+						WHERE schemaname = $2 AND tablename = 'catalog_items' AND indexname = 'catalog_items_body_trgm_idx'
+					)
+			`, pgroongaRawSchema, s.rawSchema).Scan(&out.hasCond, &out.hasSearchTermsIdx, &out.hasBodyPGroongaIdx, &out.hasBodyTrgmIdx)
+			if qerr != nil {
+				return idxProbe{}, fmt.Errorf("catalog: probe search indexes: %w", qerr)
+			}
+			return out, nil
+		})
+		if ierr != nil {
+			return searchCapabilities{}, ierr
 		}
 		if pgroongaRawSchema != "" {
-			caps.pgroongaSearchTermsIdx = hasSearchTermsIdx
-			caps.pgroongaBodyIdx = hasBodyPGroongaIdx
-			caps.pgroongaUseCondition = hasCond && hasSearchTermsIdx
+			caps.pgroongaSearchTermsIdx = idx.hasSearchTermsIdx
+			caps.pgroongaBodyIdx = idx.hasBodyPGroongaIdx
+			caps.pgroongaUseCondition = idx.hasCond && idx.hasSearchTermsIdx
 		}
 		if caps.pgtrgmSchema != "" {
-			caps.pgtrgmBodyIdx = hasBodyTrgmIdx
+			caps.pgtrgmBodyIdx = idx.hasBodyTrgmIdx
 		}
 	}
 
-	if s.readPool != nil && s.readPool != s.pool && (caps.pgroongaSearchTermsIdx || caps.pgroongaBodyIdx) {
-		usePrimary, err := s.probePGroongaReplica(ctx, caps)
-		if err != nil {
+	if s.hasDistinctReadPool() && (caps.pgroongaSearchTermsIdx || caps.pgroongaBodyIdx) {
+		if s.replicaInCooldown() {
+			// Replica is currently in transient cooldown; route this call to
+			// primary without permanently caching pgroongaUsePrimary.
+			caps.pgroongaUsePrimary = true
+			return caps, nil
+		}
+		usePrimary, perr := s.probePGroongaReplica(ctx, caps)
+		if perr != nil {
+			if shouldFallbackToPrimary(ctx, perr) {
+				s.tripReplicaCooldown()
+				caps.pgroongaUsePrimary = true
+				return caps, nil
+			}
 			// Never cache transient errors.
-			return searchCapabilities{}, err
+			return searchCapabilities{}, perr
 		}
 		caps.pgroongaUsePrimary = usePrimary
 	}
@@ -302,29 +336,73 @@ func validateLexicalSearchQuery(q catalog.LexicalSearchQuery) (catalog.LexicalSe
 	}
 	q.PreferredLanguage = prefLang
 
-	if len(q.ExcludeIDs) > maxLexicalExcludeIDs {
-		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: exclude_ids exceeds %d entries", catalog.ErrInvalid, maxLexicalExcludeIDs)
-	}
-	if len(q.ExcludeIDs) > 0 {
-		clean := make([]string, 0, len(q.ExcludeIDs))
-		seen := make(map[string]struct{}, len(q.ExcludeIDs))
-		for _, raw := range q.ExcludeIDs {
-			id := strings.TrimSpace(raw)
-			if id == "" {
-				continue
-			}
-			if len(id) > catalog.MaxIDBytes || !utf8.ValidString(id) || strings.ContainsRune(id, 0) {
-				return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: invalid exclude_id", catalog.ErrInvalid)
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			clean = append(clean, id)
+	q.Sort = strings.TrimSpace(q.Sort)
+	if q.Sort != "" && q.Sort != "relevance" {
+		if _, _, err := parseBrowseSort(q.Sort); err != nil {
+			return catalog.LexicalSearchQuery{}, err
 		}
-		q.ExcludeIDs = clean
+	}
+
+	q.RandomSeed = strings.TrimSpace(q.RandomSeed)
+	if len(q.RandomSeed) > maxBrowseRandomSeedBytes || !utf8.ValidString(q.RandomSeed) || strings.ContainsRune(q.RandomSeed, 0) {
+		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: random_seed must be <= %d valid UTF-8 bytes without NUL", catalog.ErrInvalid, maxBrowseRandomSeedBytes)
+	}
+
+	if q.Offset < 0 || q.Offset > catalog.MaxOffset {
+		return catalog.LexicalSearchQuery{}, fmt.Errorf("%w: offset must be 0-%d", catalog.ErrInvalid, catalog.MaxOffset)
+	}
+
+	facets, err := catalog.ValidateFacetsRequested(q.FacetsRequested)
+	if err != nil {
+		return catalog.LexicalSearchQuery{}, err
+	}
+	q.FacetsRequested = facets
+
+	q.ExcludeIDs, err = cleanIDSlice(q.ExcludeIDs, catalog.MaxBrowseExcludeIDs, "exclude_ids")
+	if err != nil {
+		return catalog.LexicalSearchQuery{}, err
 	}
 	return q, nil
+}
+
+func isSQLSortableLexicalSort(sortMode string) bool {
+	return sortMode != "" && sortMode != "relevance"
+}
+
+func (s *Store) selectLexicalPool(caps searchCapabilities) *pgxpool.Pool {
+	usesPGroonga := (caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx) || caps.pgroongaBodyIdx
+	if s.pgroongaForcePrimary.Load() || (usesPGroonga && caps.pgroongaUsePrimary) {
+		return s.pool
+	}
+	return s.preferredReadPool()
+}
+
+func runLexicalWithFallback[T any](ctx context.Context, s *Store, caps searchCapabilities, fn func(pool *pgxpool.Pool) (T, error)) (T, error) {
+	targetPool := s.selectLexicalPool(caps)
+	val, err := fn(targetPool)
+	if err == nil || targetPool == s.pool {
+		return val, err
+	}
+	if isPGroongaError(err) {
+		s.pgroongaForcePrimary.Store(true)
+		return fn(s.pool)
+	}
+	if shouldFallbackToPrimary(ctx, err) {
+		s.tripReplicaCooldown()
+		return fn(s.pool)
+	}
+	return val, err
+}
+
+func emptyLexicalFacetCounts(requested []string) map[string][]catalog.FacetCount {
+	if len(requested) == 0 {
+		return nil
+	}
+	out := make(map[string][]catalog.FacetCount, len(requested))
+	for _, k := range requested {
+		out[k] = []catalog.FacetCount{}
+	}
+	return out
 }
 
 // normalizeSearchQuery mirrors the PostgreSQL ui_search_normalize(text) SQL
@@ -370,6 +448,9 @@ type lexicalCandidate struct {
 	normTitle string
 	namesText string
 	sig       lexicalSignals
+	scored    bool
+	score     float64
+	reason    string
 }
 
 // SearchLexical executes a bounded, read-only, multi-route indexed lexical and
@@ -422,101 +503,98 @@ func (s *Store) SearchLexical(ctx context.Context, scope string, q catalog.Lexic
 		return nil, err
 	}
 
-	usesPGroonga := (caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx) || caps.pgroongaBodyIdx
-	targetPool := s.readPool
-	if s.pgroongaForcePrimary.Load() || (usesPGroonga && caps.pgroongaUsePrimary) {
-		targetPool = s.pool
-	}
-
 	execSearch := s.searchLexicalOnPool
 	if s.searchLexicalOnPoolFn != nil {
 		execSearch = s.searchLexicalOnPoolFn
 	}
 
-	hits, err := execSearch(ctx, targetPool, scope, q, normQ, caps)
-	if err != nil && targetPool != s.pool && isPGroongaError(err) {
-		s.pgroongaForcePrimary.Store(true)
-		return execSearch(ctx, s.pool, scope, q, normQ, caps)
-	}
-	return hits, err
+	return runLexicalWithFallback(ctx, s, caps, func(pool *pgxpool.Pool) ([]catalog.LexicalSearchHit, error) {
+		return execSearch(ctx, pool, scope, q, normQ, caps)
+	})
 }
 
-func (s *Store) searchLexicalOnPool(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	scope string,
-	q catalog.LexicalSearchQuery,
-	normQ string,
-	caps searchCapabilities,
-) ([]catalog.LexicalSearchHit, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+// SearchLexicalPage executes a paginated multi-route lexical search with exact
+// total match counts, optional SQL facet aggregation, and SQL-pushed sorting
+// and offset pagination (past MaxListLimit up to catalog.MaxOffset) for
+// SQL-sortable modes ("newest", "oldest", "title", "random", "numeric:*").
+func (s *Store) SearchLexicalPage(ctx context.Context, scope string, q catalog.LexicalSearchQuery) (catalog.LexicalSearchResult, error) {
+	empty := catalog.LexicalSearchResult{Hits: []catalog.LexicalSearchHit{}}
+	scope, err := catalog.ValidateScope(scope)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: begin search tx: %w", err)
+		return empty, err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-
-	timeoutMS, err := searchStatementTimeoutMS(ctx)
+	q, err = validateLexicalSearchQuery(q)
 	if err != nil {
-		return nil, err
+		return empty, err
 	}
-	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.Itoa(timeoutMS)); err != nil {
-		return nil, fmt.Errorf("catalog: set search timeout: %w", err)
-	}
-
-	tokens := strings.Fields(normQ)
-	if len(tokens) > catalog.MaxSearchTokens {
-		tokens = tokens[:catalog.MaxSearchTokens]
-	}
-
-	useTrgm := caps.pgtrgmSchema != "" && caps.pgtrgmBodyIdx && hasTrgmEligibleToken(tokens)
-
-	baseArgs := []any{scope}
-	baseArg := func(v any) string {
-		baseArgs = append(baseArgs, v)
-		return "$" + strconv.Itoa(len(baseArgs))
-	}
-
-	baseWhere := `scope = $1 AND active = true`
-	if q.System != "" {
-		baseWhere += ` AND system = ` + baseArg(q.System)
-	}
-	if q.Type != "" {
-		baseWhere += ` AND kind = ` + baseArg(q.Type)
-	}
-	if len(q.Tags) > 0 {
-		baseWhere += ` AND tags @> ` + baseArg(q.Tags) + `::text[]`
-	}
-	if len(q.Creators) > 0 {
-		baseWhere += ` AND creators && ` + baseArg(q.Creators) + `::text[]`
-	}
-	if q.Language != "" {
-		baseWhere += ` AND language = ` + baseArg(q.Language)
-	}
-	if len(q.AllowedAccessTiers) > 0 {
-		baseWhere += ` AND (cardinality(access_tiers) = 0 OR access_tiers && ` + baseArg(q.AllowedAccessTiers) + `::text[])`
-	}
-	if q.Country != "" {
-		baseWhere += ` AND NOT (` + baseArg(q.Country) + ` = ANY(blocked_countries))`
-	}
-	if len(q.ExcludeIDs) > 0 {
-		baseWhere += ` AND NOT (id = ANY(` + baseArg(q.ExcludeIDs) + `::text[]))`
-	}
-	if q.Filter != nil {
-		filterSQL, ferr := compileFilterSQL(q.Filter, baseArg)
-		if ferr != nil {
-			return nil, ferr
+	if q.Query == "" {
+		browseSort := q.Sort
+		if browseSort == "" || browseSort == "relevance" {
+			browseSort = "newest"
 		}
-		baseWhere += ` AND ` + filterSQL
+		br, berr := s.Browse(ctx, scope, catalog.BrowseQuery{
+			System:             q.System,
+			Type:               q.Type,
+			Tags:               q.Tags,
+			Creators:           q.Creators,
+			Language:           q.Language,
+			AllowedAccessTiers: q.AllowedAccessTiers,
+			Country:            q.Country,
+			ExcludeIDs:         q.ExcludeIDs,
+			Filter:             q.Filter,
+			Sort:               browseSort,
+			RandomSeed:         q.RandomSeed,
+			Limit:              q.Limit,
+			Offset:             q.Offset,
+			FacetsRequested:    q.FacetsRequested,
+			NoCount:            q.NoCount,
+		})
+		if berr != nil {
+			return empty, berr
+		}
+		hits := make([]catalog.LexicalSearchHit, len(br.Items))
+		for i, it := range br.Items {
+			hits[i] = catalog.LexicalSearchHit{
+				Item:   it,
+				Score:  1.0,
+				Reason: browseSort,
+			}
+		}
+		return catalog.LexicalSearchResult{
+			Hits:        hits,
+			Total:       br.Total,
+			HasMore:     br.HasMore,
+			FacetCounts: br.FacetCounts,
+		}, nil
 	}
 
-	perRouteArg := baseArg(perRouteCandidateLimit(q.Limit))
+	normQ := normalizeSearchQuery(q.Query)
+	if normQ == "" {
+		return catalog.LexicalSearchResult{
+			Hits:        []catalog.LexicalSearchHit{},
+			Total:       0,
+			HasMore:     false,
+			FacetCounts: emptyLexicalFacetCounts(q.FacetsRequested),
+		}, nil
+	}
 
-	candidates := make(map[lexicalItemKey]*lexicalCandidate)
-	runRoutes := func(routes []string, args []any) error {
-		if len(routes) == 0 {
-			return nil
-		}
-		fullSQL := `WITH matched AS (` + strings.Join(routes, ` UNION ALL `) + `),
+	caps, err := s.loadSearchCapabilities(ctx)
+	if err != nil {
+		return empty, err
+	}
+
+	execPage := s.searchLexicalPageOnPool
+	if s.searchLexicalPageOnPoolFn != nil {
+		execPage = s.searchLexicalPageOnPoolFn
+	}
+
+	return runLexicalWithFallback(ctx, s, caps, func(pool *pgxpool.Pool) (catalog.LexicalSearchResult, error) {
+		return execPage(ctx, pool, scope, q, normQ, caps)
+	})
+}
+
+func (s *Store) buildLexicalRoutesSQL(routes []string) string {
+	return `WITH matched AS (` + strings.Join(routes, ` UNION ALL `) + `),
 agg AS (
 	SELECT
 		system,
@@ -539,87 +617,84 @@ SELECT ` + prefixedItemColumns("c") + `, c.norm_title, c.names_text,
 FROM agg a
 JOIN ` + s.items + ` c
   ON c.scope = $1 AND c.system = a.system AND c.kind = a.kind AND c.id = a.id`
+}
 
-		rows, err := tx.Query(ctx, fullSQL, args...)
+func scanLexicalRows(rows pgx.Rows, candidates map[lexicalItemKey]*lexicalCandidate) error {
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			normTitle   string
+			namesText   string
+			hitExact    bool
+			hitPrefix   bool
+			hitSub      bool
+			hitPGroonga bool
+			pgroongaRaw float64
+			hitFTS      bool
+			ftsRaw      float64
+			hitTrgm     bool
+			trgmRaw     float64
+		)
+		it, err := scanItemWithExtra(rows,
+			&normTitle,
+			&namesText,
+			&hitExact,
+			&hitPrefix,
+			&hitSub,
+			&hitPGroonga,
+			&pgroongaRaw,
+			&hitFTS,
+			&ftsRaw,
+			&hitTrgm,
+			&trgmRaw,
+		)
 		if err != nil {
-			return fmt.Errorf("catalog: lexical search: %w", err)
+			return fmt.Errorf("catalog: scan search hit: %w", err)
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var (
-				normTitle   string
-				namesText   string
-				hitExact    bool
-				hitPrefix   bool
-				hitSub      bool
-				hitPGroonga bool
-				pgroongaRaw float64
-				hitFTS      bool
-				ftsRaw      float64
-				hitTrgm     bool
-				trgmRaw     float64
-			)
-			it, err := scanItemWithExtra(rows,
-				&normTitle,
-				&namesText,
-				&hitExact,
-				&hitPrefix,
-				&hitSub,
-				&hitPGroonga,
-				&pgroongaRaw,
-				&hitFTS,
-				&ftsRaw,
-				&hitTrgm,
-				&trgmRaw,
-			)
-			if err != nil {
-				return fmt.Errorf("catalog: scan search hit: %w", err)
+		k := lexicalItemKey{system: it.System, kind: it.Type, id: it.ID}
+		if existing, ok := candidates[k]; ok {
+			existing.sig.hitExact = existing.sig.hitExact || hitExact
+			existing.sig.hitPrefix = existing.sig.hitPrefix || hitPrefix
+			existing.sig.hitSub = existing.sig.hitSub || hitSub
+			existing.sig.hitPGroonga = existing.sig.hitPGroonga || hitPGroonga
+			if pgroongaRaw > existing.sig.pgroongaRaw {
+				existing.sig.pgroongaRaw = pgroongaRaw
 			}
-			k := lexicalItemKey{system: it.System, kind: it.Type, id: it.ID}
-			if existing, ok := candidates[k]; ok {
-				existing.sig.hitExact = existing.sig.hitExact || hitExact
-				existing.sig.hitPrefix = existing.sig.hitPrefix || hitPrefix
-				existing.sig.hitSub = existing.sig.hitSub || hitSub
-				existing.sig.hitPGroonga = existing.sig.hitPGroonga || hitPGroonga
-				if pgroongaRaw > existing.sig.pgroongaRaw {
-					existing.sig.pgroongaRaw = pgroongaRaw
-				}
-				existing.sig.hitFTS = existing.sig.hitFTS || hitFTS
-				if ftsRaw > existing.sig.ftsRaw {
-					existing.sig.ftsRaw = ftsRaw
-				}
-				existing.sig.hitTrgm = existing.sig.hitTrgm || hitTrgm
-				if trgmRaw > existing.sig.trgmRaw {
-					existing.sig.trgmRaw = trgmRaw
-				}
-				continue
+			existing.sig.hitFTS = existing.sig.hitFTS || hitFTS
+			if ftsRaw > existing.sig.ftsRaw {
+				existing.sig.ftsRaw = ftsRaw
 			}
-			candidates[k] = &lexicalCandidate{
-				item:      it,
-				normTitle: normTitle,
-				namesText: namesText,
-				sig: lexicalSignals{
-					hitExact:    hitExact,
-					hitPrefix:   hitPrefix,
-					hitSub:      hitSub,
-					hitPGroonga: hitPGroonga,
-					pgroongaRaw: pgroongaRaw,
-					hitFTS:      hitFTS,
-					ftsRaw:      ftsRaw,
-					hitTrgm:     hitTrgm,
-					trgmRaw:     trgmRaw,
-				},
+			existing.sig.hitTrgm = existing.sig.hitTrgm || hitTrgm
+			if trgmRaw > existing.sig.trgmRaw {
+				existing.sig.trgmRaw = trgmRaw
 			}
+			existing.scored = false
+			continue
 		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("catalog: iterate search hits: %w", err)
+		candidates[k] = &lexicalCandidate{
+			item:      it,
+			normTitle: normTitle,
+			namesText: namesText,
+			sig: lexicalSignals{
+				hitExact:    hitExact,
+				hitPrefix:   hitPrefix,
+				hitSub:      hitSub,
+				hitPGroonga: hitPGroonga,
+				pgroongaRaw: pgroongaRaw,
+				hitFTS:      hitFTS,
+				ftsRaw:      ftsRaw,
+				hitTrgm:     hitTrgm,
+				trgmRaw:     trgmRaw,
+			},
 		}
-		return nil
 	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("catalog: iterate search hits: %w", err)
+	}
+	return nil
+}
 
-	// Phase 1: Fast indexed routes only (GIN search_terms, B-tree norm_title
-	// prefix, optional PGroonga search_terms, GIN search_weighted_tsv).
+func (s *Store) buildPhase1Routes(baseWhere, perRouteArg, normQ string, tokens []string, caps searchCapabilities, baseArgs []any) ([]string, []any) {
 	p1Args := append([]any(nil), baseArgs...)
 	p1Arg := func(v any) string {
 		p1Args = append(p1Args, v)
@@ -628,24 +703,19 @@ JOIN ` + s.items + ` c
 	normQArg := p1Arg(normQ)
 	prefixArg := p1Arg(escapeLikePattern(normQ) + "%")
 
-	var p1Routes []string
+	routes := make([]string, 0, 4)
 
 	// Route 1: Exact normalized term match (GIN on search_terms).
-	p1Routes = append(p1Routes, `(SELECT system, kind, id, 1::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
+	routes = append(routes, `(SELECT system, kind, id, 1::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
 		` WHERE `+baseWhere+` AND search_terms @> ARRAY[`+normQArg+`::text]`+
 		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 
 	// Route 2: Normalized title prefix match (B-tree text_pattern_ops on norm_title).
-	p1Routes = append(p1Routes, `(SELECT system, kind, id, 2::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
+	routes = append(routes, `(SELECT system, kind, id, 2::int AS route, 1.0::double precision AS raw_score FROM `+s.items+
 		` WHERE `+baseWhere+` AND norm_title LIKE `+prefixArg+` ESCAPE E'\\'`+
 		` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 
 	// Route 4 (optional): PGroonga prefix/term search on search_terms.
-	// When pgroonga_condition() and the search_terms index both exist, pass the
-	// schema-qualified index_name explicitly (omitting schema_name to avoid an
-	// upstream PGroonga 4.1.0 sequential-search bug where GRN_TEXT_SET overwrites
-	// schemaName before indexName) so PGroonga applies NormalizerNFKC150
-	// ("unify_kana", true) even when PostgreSQL chooses a sequential scan.
 	if caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx {
 		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
 			pgQArg := p1Arg(pgQ)
@@ -653,7 +723,7 @@ JOIN ` + s.items + ` c
 			if caps.pgroongaUseCondition {
 				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, index_name => ` + p1Arg(s.schema+`.catalog_items_search_terms_pgroonga_idx`) + `)`
 			}
-			p1Routes = append(p1Routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
+			routes = append(routes, `(SELECT system, kind, id, 4::int AS route, GREATEST(0.0::double precision, `+caps.pgroongaSchema+`.pgroonga_score(tableoid, ctid)::double precision) AS raw_score FROM `+s.items+
 				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+
 				` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 		}
@@ -662,17 +732,496 @@ JOIN ` + s.items + ` c
 	// Route 5: Weighted FTS (GIN on search_weighted_tsv).
 	if prefixTSQ := buildASCIIPrefixTSQuery(tokens); prefixTSQ != "" {
 		tsqArg := p1Arg(prefixTSQ)
-		p1Routes = append(p1Routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, to_tsquery('simple', `+tsqArg+`))::double precision AS raw_score FROM `+s.items+
+		routes = append(routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, to_tsquery('simple', `+tsqArg+`))::double precision AS raw_score FROM `+s.items+
 			` WHERE `+baseWhere+` AND search_weighted_tsv @@ to_tsquery('simple', `+tsqArg+`)`+
 			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 	} else {
-		p1Routes = append(p1Routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, websearch_to_tsquery('simple', `+normQArg+`))::double precision AS raw_score FROM `+s.items+
+		routes = append(routes, `(SELECT system, kind, id, 5::int AS route, ts_rank_cd(search_weighted_tsv, websearch_to_tsquery('simple', `+normQArg+`))::double precision AS raw_score FROM `+s.items+
 			` WHERE `+baseWhere+` AND search_weighted_tsv @@ websearch_to_tsquery('simple', `+normQArg+`)`+
 			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT `+perRouteArg+`)`)
 	}
+	return routes, p1Args
+}
 
+func (s *Store) runTrgmPhase(ctx context.Context, pool *pgxpool.Pool, baseWhere, perRouteArg, normQ string, caps searchCapabilities, baseArgs []any, candidates map[lexicalItemKey]*lexicalCandidate) error {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return fmt.Errorf("catalog: begin trgm search tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	trgmArgs := append([]any(nil), baseArgs...)
+	trgmNormArg := "$" + strconv.Itoa(len(trgmArgs)+1)
+	trgmArgs = append(trgmArgs, normQ)
+	trgmRoute := `(SELECT system, kind, id, 6::int AS route, ` + caps.pgtrgmSchema + `.strict_word_similarity(` + trgmNormArg + `, body_text)::double precision AS raw_score FROM ` + s.items +
+		` WHERE ` + baseWhere + ` AND ` + trgmNormArg + ` OPERATOR(` + caps.pgtrgmSchema + `.<<%) body_text` +
+		` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT ` + perRouteArg + `)`
+
+	batch := &pgx.Batch{}
+	batch.Queue("SET LOCAL pg_trgm.strict_word_similarity_threshold = " + trgmStrictWordSimThreshold)
+	batch.Queue(s.buildLexicalRoutesSQL([]string{trgmRoute}), trgmArgs...)
+
+	br := tx.SendBatch(ctx, batch)
+	defer br.Close()
+	if _, err := br.Exec(); err != nil {
+		return fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
+	}
+	rows, err := br.Query()
+	if err != nil {
+		return fmt.Errorf("catalog: lexical search: %w", err)
+	}
+	if err := scanLexicalRows(rows, candidates); err != nil {
+		return err
+	}
+	return br.Close()
+}
+
+func (s *Store) lexicalSubColumn(normQ string, caps searchCapabilities) string {
+	if caps.pgroongaBodyIdx || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
+		return "body_text"
+	}
+	return "names_text"
+}
+
+// buildLexicalMatchCTE builds the deduplicated unified match CTE (without
+// per-route LIMIT truncation) used for exact COUNT(*), SQL facet aggregation,
+// and SQL-pushed ORDER BY / LIMIT / OFFSET pagination.
+func (s *Store) buildLexicalMatchCTE(
+	baseWhere, normQ string,
+	tokens []string,
+	caps searchCapabilities,
+	includeSub bool,
+	baseArgs []any,
+) (string, []any) {
+	a := &sqlArgs{values: append([]any(nil), baseArgs...)}
+	normQArg := a.add(normQ)
+	prefixArg := a.add(escapeLikePattern(normQ) + "%")
+
+	branches := make([]string, 0, 5)
+	// Route 1: Exact normalized term match (GIN on search_terms).
+	branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+		` WHERE `+baseWhere+` AND search_terms @> ARRAY[`+normQArg+`::text])`)
+	// Route 2: Normalized title prefix match (B-tree text_pattern_ops on norm_title).
+	branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+		` WHERE `+baseWhere+` AND norm_title LIKE `+prefixArg+` ESCAPE E'\\')`)
+	// Route 4 (optional): PGroonga prefix/term search on search_terms.
+	if caps.pgroongaSchema != "" && caps.pgroongaSearchTermsIdx {
+		if pgQ := buildPGroongaPrefixQuery(tokens); pgQ != "" {
+			pgQArg := a.add(pgQ)
+			pgExpr := pgQArg
+			if caps.pgroongaUseCondition {
+				pgExpr = caps.pgroongaSchema + `.pgroonga_condition(query => ` + pgQArg + `, index_name => ` + a.add(s.schema+`.catalog_items_search_terms_pgroonga_idx`) + `)`
+			}
+			branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+				` WHERE `+baseWhere+` AND search_terms OPERATOR(`+caps.pgroongaSchema+`.&@~) `+pgExpr+`)`)
+		}
+	}
+	// Route 5: Weighted FTS (GIN on search_weighted_tsv).
+	if prefixTSQ := buildASCIIPrefixTSQuery(tokens); prefixTSQ != "" {
+		tsqArg := a.add(prefixTSQ)
+		branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+			` WHERE `+baseWhere+` AND search_weighted_tsv @@ to_tsquery('simple', `+tsqArg+`))`)
+	} else {
+		branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+			` WHERE `+baseWhere+` AND search_weighted_tsv @@ websearch_to_tsquery('simple', `+normQArg+`))`)
+	}
+	// Route 3 (optional): Substring LIKE match (included when indexed by PGroonga or required for non-PGroonga CJK).
+	if includeSub {
+		containsArg := a.add("%" + escapeLikePattern(normQ) + "%")
+		subCol := s.lexicalSubColumn(normQ, caps)
+		branches = append(branches, `(SELECT system, kind, id FROM `+s.items+
+			` WHERE `+baseWhere+` AND `+subCol+` LIKE `+containsArg+` ESCAPE E'\\')`)
+	}
+
+	return `matched_keys AS (` + strings.Join(branches, ` UNION `) + `)`, a.values
+}
+
+func (s *Store) buildLexicalSubMatchCTE(baseWhere, normQ string, caps searchCapabilities, baseArgs []any) (string, []any) {
+	a := &sqlArgs{values: append([]any(nil), baseArgs...)}
+	containsArg := a.add("%" + escapeLikePattern(normQ) + "%")
+	subCol := s.lexicalSubColumn(normQ, caps)
+	cte := `matched_keys AS (SELECT system, kind, id FROM ` + s.items +
+		` WHERE ` + baseWhere + ` AND ` + subCol + ` LIKE ` + containsArg + ` ESCAPE E'\\')`
+	return cte, a.values
+}
+
+func (s *Store) buildLexicalTrgmMatchCTE(baseWhere, normQ string, caps searchCapabilities, baseArgs []any) (string, []any) {
+	a := &sqlArgs{values: append([]any(nil), baseArgs...)}
+	normArg := a.add(normQ)
+	cte := `matched_keys AS (SELECT system, kind, id FROM ` + s.items +
+		` WHERE ` + baseWhere + ` AND ` + normArg + ` OPERATOR(` + caps.pgtrgmSchema + `.<<%) body_text)`
+	return cte, a.values
+}
+
+func (s *Store) buildLexicalCountSQL(matchCTE string, matchArgs []any) (string, []any) {
+	sql := `WITH ` + matchCTE + ` SELECT COUNT(*)::int FROM matched_keys`
+	return sql, append([]any(nil), matchArgs...)
+}
+
+func (s *Store) buildLexicalFacetCountsAndTotalSQL(matchCTE string, matchArgs []any, facetsRequested []string) (string, []any) {
+	a := &sqlArgs{values: append([]any(nil), matchArgs...)}
+	baseCols := baseColumnsForFacetsWithAlias("c", facetsRequested)
+	tail := buildFacetCountTailSQL(facetsRequested, a.add)
+	sql := `WITH ` + matchCTE + `,
+base AS MATERIALIZED (
+	SELECT ` + baseCols + `
+	FROM matched_keys m
+	JOIN ` + s.items + ` c
+	  ON c.scope = $1 AND c.system = m.system AND c.kind = m.kind AND c.id = m.id
+),
+` + tail
+	return sql, a.values
+}
+
+func (s *Store) buildLexicalSortedPageSQL(matchCTE string, matchArgs []any, sortMode, randomSeed string, limit, offset int) (string, []any, error) {
+	a := &sqlArgs{values: append([]any(nil), matchArgs...)}
+	orderSQL, err := buildBrowseOrderSQLWithAlias("c", sortMode, randomSeed, a.add)
+	if err != nil {
+		return "", nil, err
+	}
+	limArg := a.add(limit)
+	offArg := a.add(offset)
+	sql := `WITH ` + matchCTE + `
+SELECT ` + prefixedItemColumns("c") + `
+FROM matched_keys m
+JOIN ` + s.items + ` c
+  ON c.scope = $1 AND c.system = m.system AND c.kind = m.kind AND c.id = m.id
+ORDER BY ` + orderSQL + `
+LIMIT ` + limArg + ` OFFSET ` + offArg
+	return sql, a.values, nil
+}
+
+func (s *Store) searchLexicalPageOnPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) (catalog.LexicalSearchResult, error) {
+	if isSQLSortableLexicalSort(q.Sort) {
+		return s.searchLexicalSortedOnPool(ctx, pool, scope, q, normQ, caps)
+	}
+	return s.searchLexicalRelevancePageOnPool(ctx, pool, scope, q, normQ, caps)
+}
+
+func (s *Store) runSortedMatchBatch(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	matchCTE string,
+	matchArgs []any,
+	q catalog.LexicalSearchQuery,
+) ([]catalog.Item, int, map[string][]catalog.FacetCount, bool, error) {
+	if q.NoCount && len(q.FacetsRequested) == 0 {
+		pageSQL, pageArgs, err := s.buildLexicalSortedPageSQL(matchCTE, matchArgs, q.Sort, q.RandomSeed, q.Limit+1, q.Offset)
+		if err != nil {
+			return nil, 0, nil, false, err
+		}
+		rows, err := pool.Query(ctx, pageSQL, pageArgs...)
+		if err != nil {
+			return nil, 0, nil, false, fmt.Errorf("catalog: lexical sorted search: %w", err)
+		}
+		items, err := collectBrowseItems(rows)
+		if err != nil {
+			return nil, 0, nil, false, err
+		}
+		hasMore := false
+		if len(items) > q.Limit {
+			hasMore = true
+			items = items[:q.Limit]
+		}
+		return items, 0, nil, hasMore, nil
+	}
+
+	batch := &pgx.Batch{}
+	hasFacets := len(q.FacetsRequested) > 0
+	if hasFacets {
+		fSQL, fArgs := s.buildLexicalFacetCountsAndTotalSQL(matchCTE, matchArgs, q.FacetsRequested)
+		batch.Queue(fSQL, fArgs...)
+	} else {
+		cSQL, cArgs := s.buildLexicalCountSQL(matchCTE, matchArgs)
+		batch.Queue(cSQL, cArgs...)
+	}
+	pageSQL, pageArgs, err := s.buildLexicalSortedPageSQL(matchCTE, matchArgs, q.Sort, q.RandomSeed, q.Limit, q.Offset)
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	batch.Queue(pageSQL, pageArgs...)
+
+	br := pool.SendBatch(ctx, batch)
+	defer br.Close()
+
+	var (
+		total  int
+		facets map[string][]catalog.FacetCount
+	)
+	if hasFacets {
+		rows, ferr := br.Query()
+		if ferr != nil {
+			return nil, 0, nil, false, fmt.Errorf("catalog: lexical facet counts: %w", ferr)
+		}
+		tot, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+		if serr != nil {
+			return nil, 0, nil, false, serr
+		}
+		total = tot
+		facets = fc
+	} else {
+		if err := br.QueryRow().Scan(&total); err != nil {
+			return nil, 0, nil, false, fmt.Errorf("catalog: lexical count: %w", err)
+		}
+	}
+
+	itemRows, ierr := br.Query()
+	if ierr != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: lexical sorted items: %w", ierr)
+	}
+	items, serr := collectBrowseItems(itemRows)
+	if serr != nil {
+		return nil, 0, nil, false, serr
+	}
+	if err := br.Close(); err != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: lexical sorted batch close: %w", err)
+	}
+	if total == 0 || q.Offset >= total {
+		return []catalog.Item{}, total, facets, false, nil
+	}
+	return items, total, facets, q.Offset+len(items) < total, nil
+}
+
+func (s *Store) runSortedTrgmBatch(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	baseWhere, normQ string,
+	caps searchCapabilities,
+	baseArgs []any,
+	q catalog.LexicalSearchQuery,
+) ([]catalog.Item, int, map[string][]catalog.FacetCount, bool, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: begin trgm sorted search tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	matchCTE, matchArgs := s.buildLexicalTrgmMatchCTE(baseWhere, normQ, caps, baseArgs)
+	batch := &pgx.Batch{}
+	batch.Queue("SET LOCAL pg_trgm.strict_word_similarity_threshold = " + trgmStrictWordSimThreshold)
+
+	noCountOnly := q.NoCount && len(q.FacetsRequested) == 0
+	hasFacets := len(q.FacetsRequested) > 0
+	if !noCountOnly {
+		if hasFacets {
+			fSQL, fArgs := s.buildLexicalFacetCountsAndTotalSQL(matchCTE, matchArgs, q.FacetsRequested)
+			batch.Queue(fSQL, fArgs...)
+		} else {
+			cSQL, cArgs := s.buildLexicalCountSQL(matchCTE, matchArgs)
+			batch.Queue(cSQL, cArgs...)
+		}
+	}
+	pageLimit := q.Limit
+	if noCountOnly {
+		pageLimit = q.Limit + 1
+	}
+	pageSQL, pageArgs, err := s.buildLexicalSortedPageSQL(matchCTE, matchArgs, q.Sort, q.RandomSeed, pageLimit, q.Offset)
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	batch.Queue(pageSQL, pageArgs...)
+
+	br := tx.SendBatch(ctx, batch)
+	defer br.Close()
+
+	if _, err := br.Exec(); err != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
+	}
+
+	var (
+		total  int
+		facets map[string][]catalog.FacetCount
+	)
+	if !noCountOnly {
+		if hasFacets {
+			rows, ferr := br.Query()
+			if ferr != nil {
+				return nil, 0, nil, false, fmt.Errorf("catalog: trgm lexical facet counts: %w", ferr)
+			}
+			tot, fc, serr := scanFacetCountsAndTotal(rows, q.FacetsRequested)
+			if serr != nil {
+				return nil, 0, nil, false, serr
+			}
+			total = tot
+			facets = fc
+		} else {
+			if err := br.QueryRow().Scan(&total); err != nil {
+				return nil, 0, nil, false, fmt.Errorf("catalog: trgm lexical count: %w", err)
+			}
+		}
+	}
+
+	itemRows, ierr := br.Query()
+	if ierr != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: trgm lexical sorted items: %w", ierr)
+	}
+	items, serr := collectBrowseItems(itemRows)
+	if serr != nil {
+		return nil, 0, nil, false, serr
+	}
+	if err := br.Close(); err != nil {
+		return nil, 0, nil, false, fmt.Errorf("catalog: trgm lexical sorted batch close: %w", err)
+	}
+
+	if noCountOnly {
+		hasMore := false
+		if len(items) > q.Limit {
+			hasMore = true
+			items = items[:q.Limit]
+		}
+		return items, 0, nil, hasMore, nil
+	}
+	if total == 0 || q.Offset >= total {
+		return []catalog.Item{}, total, facets, false, nil
+	}
+	return items, total, facets, q.Offset+len(items) < total, nil
+}
+
+func (s *Store) searchLexicalSortedOnPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) (catalog.LexicalSearchResult, error) {
+	empty := catalog.LexicalSearchResult{Hits: []catalog.LexicalSearchHit{}}
+	qctx, cancel, err := discoveryQueryContext(ctx)
+	if err != nil {
+		return empty, err
+	}
+	defer cancel()
+
+	tokens := strings.Fields(normQ)
+	if len(tokens) > catalog.MaxSearchTokens {
+		tokens = tokens[:catalog.MaxSearchTokens]
+	}
+	useTrgm := caps.pgtrgmSchema != "" && caps.pgtrgmBodyIdx && hasTrgmEligibleToken(tokens)
+
+	baseWhere, baseArgs, err := buildCatalogWhere(scope, catalogWhereSpec{
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ExcludeIDs:         q.ExcludeIDs,
+		Filter:             q.Filter,
+		ActiveOnly:         true,
+	})
+	if err != nil {
+		return empty, err
+	}
+
+	includeSub := caps.pgroongaBodyIdx || (hasCJK(normQ) && !caps.pgroongaSearchTermsIdx)
+	matchCTE, matchArgs := s.buildLexicalMatchCTE(baseWhere, normQ, tokens, caps, includeSub, baseArgs.values)
+	items, total, facets, hasMore, err := s.runSortedMatchBatch(qctx, pool, matchCTE, matchArgs, q)
+	if err != nil {
+		return empty, err
+	}
+
+	reason := "lexical_match"
+	noMatches := (!q.NoCount && total == 0) || (q.NoCount && q.Offset == 0 && len(items) == 0)
+	if noMatches && !includeSub {
+		subCTE, subArgs := s.buildLexicalSubMatchCTE(baseWhere, normQ, caps, baseArgs.values)
+		items, total, facets, hasMore, err = s.runSortedMatchBatch(qctx, pool, subCTE, subArgs, q)
+		if err != nil {
+			return empty, err
+		}
+		noMatches = (!q.NoCount && total == 0) || (q.NoCount && q.Offset == 0 && len(items) == 0)
+	}
+	if noMatches && useTrgm {
+		items, total, facets, hasMore, err = s.runSortedTrgmBatch(qctx, pool, baseWhere, normQ, caps, baseArgs.values, q)
+		if err != nil {
+			return empty, err
+		}
+		reason = "fuzzy_match"
+	}
+
+	hits := make([]catalog.LexicalSearchHit, len(items))
+	for i, it := range items {
+		hits[i] = catalog.LexicalSearchHit{
+			Item:   it,
+			Score:  1.0,
+			Reason: reason,
+		}
+	}
+	return catalog.LexicalSearchResult{
+		Hits:        hits,
+		Total:       total,
+		HasMore:     hasMore,
+		FacetCounts: facets,
+	}, nil
+}
+
+type lexicalCandidateResult struct {
+	hits      []catalog.LexicalSearchHit
+	truncated bool
+	ranSub    bool
+	ranTrgm   bool
+	baseWhere string
+	baseArgs  []any
+	tokens    []string
+}
+
+func (s *Store) searchLexicalCandidatesOnPool(
+	qctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) (lexicalCandidateResult, error) {
+	tokens := strings.Fields(normQ)
+	if len(tokens) > catalog.MaxSearchTokens {
+		tokens = tokens[:catalog.MaxSearchTokens]
+	}
+	useTrgm := caps.pgtrgmSchema != "" && caps.pgtrgmBodyIdx && hasTrgmEligibleToken(tokens)
+
+	baseWhere, baseArgs, err := buildCatalogWhere(scope, catalogWhereSpec{
+		System:             q.System,
+		Type:               q.Type,
+		Tags:               q.Tags,
+		Creators:           q.Creators,
+		Language:           q.Language,
+		AllowedAccessTiers: q.AllowedAccessTiers,
+		Country:            q.Country,
+		ExcludeIDs:         q.ExcludeIDs,
+		Filter:             q.Filter,
+		ActiveOnly:         true,
+	})
+	if err != nil {
+		return lexicalCandidateResult{}, err
+	}
+	// Preserve clean baseArgs before adding perRouteArg so count CTEs can reuse them.
+	cleanBaseArgs := append([]any(nil), baseArgs.values...)
+	perRoute := perRouteCandidateLimit(q.Limit)
+	perRouteArg := baseArgs.add(perRoute)
+
+	candidates := make(map[lexicalItemKey]*lexicalCandidate)
+	runRoutes := func(routes []string, args []any) error {
+		if len(routes) == 0 {
+			return nil
+		}
+		rows, qerr := pool.Query(qctx, s.buildLexicalRoutesSQL(routes), args...)
+		if qerr != nil {
+			return fmt.Errorf("catalog: lexical search: %w", qerr)
+		}
+		return scanLexicalRows(rows, candidates)
+	}
+
+	// Phase 1: Fast indexed routes only (1 wire RTT directly on pool).
+	p1Routes, p1Args := s.buildPhase1Routes(baseWhere, perRouteArg, normQ, tokens, caps, baseArgs.values)
 	if err := runRoutes(p1Routes, p1Args); err != nil {
-		return nil, err
+		return lexicalCandidateResult{}, err
 	}
 
 	preferredLang := q.PreferredLanguage
@@ -680,75 +1229,57 @@ JOIN ` + s.items + ` c
 		preferredLang = q.Language
 	}
 
-	// Short-circuit expensive substring (LIKE '%...%') and fuzzy (pg_trgm <<%)
-	// fallbacks when Phase 1 already satisfied Limit with higher-tier hits:
-	//   - Exact title/alias and prefix hits (score >= 0.84) strictly outrank
-	//     both substring_match (<= 0.815) and fuzzy_match (<= 0.495).
-	//   - When PGroonga is installed, Route 4 (TokenBigram on search_terms)
-	//     already covers title/alias substrings in Phase 1, so >= Limit Phase 1
-	//     hits eliminate both Route 3 and Route 6.
+	// Score Phase 1 candidates once and cache the result so Phase 1 hits are
+	// never re-scored unless Phase 2 merges additional route signals into them.
 	topTierCount := 0
 	for _, cand := range candidates {
-		score, _ := scoreLexicalCandidate(normQ, tokens, cand.normTitle, cand.namesText, cand.sig, preferredLang, cand.item.Language)
-		if score >= 0.84 {
+		cand.score, cand.reason = scoreLexicalCandidate(normQ, tokens, cand.normTitle, cand.namesText, cand.sig, preferredLang, cand.item.Language)
+		cand.scored = true
+		if cand.score >= 0.84 {
 			topTierCount++
 		}
 	}
 
+	// Short-circuit expensive substring (LIKE '%...%') and fuzzy (pg_trgm <<%)
+	// fallbacks when Phase 1 already satisfied Limit with higher-tier hits.
 	needSub := topTierCount < q.Limit && (!caps.pgroongaSearchTermsIdx || len(candidates) < q.Limit)
+	ranSub := false
 	if needSub {
-		// Phase 2a: Substring match (PGroonga body_text, CJK body_text, >=3-rune body_text, or short non-CJK names_text).
-		p2Args := append([]any(nil), baseArgs...)
+		ranSub = true
+		p2Args := append([]any(nil), baseArgs.values...)
 		containsArg := "$" + strconv.Itoa(len(p2Args)+1)
 		p2Args = append(p2Args, "%"+escapeLikePattern(normQ)+"%")
-		subCol := "names_text"
-		if caps.pgroongaBodyIdx || hasCJK(normQ) || utf8.RuneCountInString(normQ) >= 3 {
-			subCol = "body_text"
-		}
+		subCol := s.lexicalSubColumn(normQ, caps)
 		subRoute := `(SELECT system, kind, id, 3::int AS route, 1.0::double precision AS raw_score FROM ` + s.items +
 			` WHERE ` + baseWhere + ` AND ` + subCol + ` LIKE ` + containsArg + ` ESCAPE E'\\'` +
 			` ORDER BY published_at DESC NULLS LAST, updated_at DESC LIMIT ` + perRouteArg + `)`
 		if err := runRoutes([]string{subRoute}, p2Args); err != nil {
-			return nil, err
+			return lexicalCandidateResult{}, err
 		}
 	}
 
 	// Phase 2b: Typo-safe fuzzy match via pg_trgm strict_word_similarity.
-	// Fuzzy hits score <= 0.495 and can never outrank any Phase 1/2a hit (>= 0.55),
-	// so skip both SET LOCAL and the pg_trgm scan once we already have Limit hits.
+	ranTrgm := false
 	if useTrgm && len(candidates) < q.Limit {
-		if _, err := tx.Exec(ctx, "SET LOCAL pg_trgm.strict_word_similarity_threshold = "+trgmStrictWordSimThreshold); err != nil {
-			return nil, fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
-		}
-		trgmArgs := append([]any(nil), baseArgs...)
-		trgmNormArg := "$" + strconv.Itoa(len(trgmArgs)+1)
-		trgmArgs = append(trgmArgs, normQ)
-		trgmRoute := `(SELECT system, kind, id, 6::int AS route, ` + caps.pgtrgmSchema + `.strict_word_similarity(` + trgmNormArg + `, body_text)::double precision AS raw_score FROM ` + s.items +
-			` WHERE ` + baseWhere + ` AND ` + trgmNormArg + ` OPERATOR(` + caps.pgtrgmSchema + `.<<%) body_text` +
-			` ORDER BY raw_score DESC, published_at DESC NULLS LAST, updated_at DESC LIMIT ` + perRouteArg + `)`
-		if err := runRoutes([]string{trgmRoute}, trgmArgs); err != nil {
-			return nil, err
+		ranTrgm = true
+		if err := s.runTrgmPhase(qctx, pool, baseWhere, perRouteArg, normQ, caps, baseArgs.values, candidates); err != nil {
+			return lexicalCandidateResult{}, err
 		}
 	}
 
 	hits := make([]catalog.LexicalSearchHit, 0, len(candidates))
 	for _, cand := range candidates {
-		score, reason := scoreLexicalCandidate(
-			normQ,
-			tokens,
-			cand.normTitle,
-			cand.namesText,
-			cand.sig,
-			preferredLang,
-			cand.item.Language,
-		)
-		if score <= 0 {
+		if !cand.scored {
+			cand.score, cand.reason = scoreLexicalCandidate(normQ, tokens, cand.normTitle, cand.namesText, cand.sig, preferredLang, cand.item.Language)
+			cand.scored = true
+		}
+		if cand.score <= 0 {
 			continue
 		}
 		hits = append(hits, catalog.LexicalSearchHit{
 			Item:   cand.item,
-			Score:  roundLexicalScore(score),
-			Reason: reason,
+			Score:  roundLexicalScore(cand.score),
+			Reason: cand.reason,
 		})
 	}
 
@@ -778,6 +1309,37 @@ JOIN ` + s.items + ` c
 		return hits[i].Item.ID < hits[j].Item.ID
 	})
 
+	truncated := len(candidates) >= perRoute || (!ranSub && !caps.pgroongaSearchTermsIdx) || (useTrgm && !ranTrgm)
+	return lexicalCandidateResult{
+		hits:      hits,
+		truncated: truncated,
+		ranSub:    ranSub,
+		ranTrgm:   ranTrgm,
+		baseWhere: baseWhere,
+		baseArgs:  cleanBaseArgs,
+		tokens:    tokens,
+	}, nil
+}
+
+func (s *Store) searchLexicalOnPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) ([]catalog.LexicalSearchHit, error) {
+	qctx, cancel, err := discoveryQueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+
+	candRes, err := s.searchLexicalCandidatesOnPool(qctx, pool, scope, q, normQ, caps)
+	if err != nil {
+		return nil, err
+	}
+	hits := candRes.hits
 	if len(hits) > q.Limit {
 		hits = hits[:q.Limit]
 	}
@@ -785,6 +1347,231 @@ JOIN ` + s.items + ` c
 		hits = []catalog.LexicalSearchHit{}
 	}
 	return hits, nil
+}
+
+func (s *Store) runLexicalCountAndFacets(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	matchCTE string,
+	matchArgs []any,
+	facetsRequested []string,
+) (int, map[string][]catalog.FacetCount, error) {
+	if len(facetsRequested) > 0 {
+		fSQL, fArgs := s.buildLexicalFacetCountsAndTotalSQL(matchCTE, matchArgs, facetsRequested)
+		rows, err := pool.Query(ctx, fSQL, fArgs...)
+		if err != nil {
+			return 0, nil, fmt.Errorf("catalog: lexical facet counts: %w", err)
+		}
+		return scanFacetCountsAndTotal(rows, facetsRequested)
+	}
+	cSQL, cArgs := s.buildLexicalCountSQL(matchCTE, matchArgs)
+	var total int
+	if err := pool.QueryRow(ctx, cSQL, cArgs...).Scan(&total); err != nil {
+		return 0, nil, fmt.Errorf("catalog: lexical count: %w", err)
+	}
+	return total, nil, nil
+}
+
+func (s *Store) runTrgmCountAndFacets(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	baseWhere, normQ string,
+	caps searchCapabilities,
+	baseArgs []any,
+	facetsRequested []string,
+) (int, map[string][]catalog.FacetCount, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return 0, nil, fmt.Errorf("catalog: begin trgm count tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	matchCTE, matchArgs := s.buildLexicalTrgmMatchCTE(baseWhere, normQ, caps, baseArgs)
+	batch := &pgx.Batch{}
+	batch.Queue("SET LOCAL pg_trgm.strict_word_similarity_threshold = " + trgmStrictWordSimThreshold)
+	hasFacets := len(facetsRequested) > 0
+	if hasFacets {
+		fSQL, fArgs := s.buildLexicalFacetCountsAndTotalSQL(matchCTE, matchArgs, facetsRequested)
+		batch.Queue(fSQL, fArgs...)
+	} else {
+		cSQL, cArgs := s.buildLexicalCountSQL(matchCTE, matchArgs)
+		batch.Queue(cSQL, cArgs...)
+	}
+
+	br := tx.SendBatch(ctx, batch)
+	defer br.Close()
+	if _, err := br.Exec(); err != nil {
+		return 0, nil, fmt.Errorf("catalog: set pg_trgm threshold: %w", err)
+	}
+	if hasFacets {
+		rows, ferr := br.Query()
+		if ferr != nil {
+			return 0, nil, fmt.Errorf("catalog: trgm lexical facet counts: %w", ferr)
+		}
+		tot, fc, serr := scanFacetCountsAndTotal(rows, facetsRequested)
+		if serr != nil {
+			return 0, nil, serr
+		}
+		if err := br.Close(); err != nil {
+			return 0, nil, fmt.Errorf("catalog: trgm count batch close: %w", err)
+		}
+		return tot, fc, nil
+	}
+	var total int
+	if err := br.QueryRow().Scan(&total); err != nil {
+		return 0, nil, fmt.Errorf("catalog: trgm lexical count: %w", err)
+	}
+	if err := br.Close(); err != nil {
+		return 0, nil, fmt.Errorf("catalog: trgm count batch close: %w", err)
+	}
+	return total, nil, nil
+}
+
+func (s *Store) searchLexicalRelevancePageOnPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	scope string,
+	q catalog.LexicalSearchQuery,
+	normQ string,
+	caps searchCapabilities,
+) (catalog.LexicalSearchResult, error) {
+	empty := catalog.LexicalSearchResult{Hits: []catalog.LexicalSearchHit{}}
+	qctx, cancel, err := discoveryQueryContext(ctx)
+	if err != nil {
+		return empty, err
+	}
+	defer cancel()
+
+	candRes, err := s.searchLexicalCandidatesOnPool(qctx, pool, scope, q, normQ, caps)
+	if err != nil {
+		return empty, err
+	}
+	allHits := candRes.hits
+	if len(allHits) == 0 {
+		return catalog.LexicalSearchResult{
+			Hits:        []catalog.LexicalSearchHit{},
+			Total:       0,
+			HasMore:     false,
+			FacetCounts: emptyLexicalFacetCounts(q.FacetsRequested),
+		}, nil
+	}
+
+	var (
+		total  int
+		facets map[string][]catalog.FacetCount
+	)
+	if !q.NoCount || len(q.FacetsRequested) > 0 {
+		if !candRes.truncated {
+			total = len(allHits)
+			if len(q.FacetsRequested) > 0 {
+				items := make([]catalog.Item, len(allHits))
+				for i, h := range allHits {
+					items[i] = h.Item
+				}
+				facets = catalog.ComputeFacetCounts(items, q.FacetsRequested)
+			}
+		} else {
+			includeSub := caps.pgroongaBodyIdx || (hasCJK(normQ) && !caps.pgroongaSearchTermsIdx)
+			matchCTE, matchArgs := s.buildLexicalMatchCTE(candRes.baseWhere, normQ, candRes.tokens, caps, includeSub, candRes.baseArgs)
+			total, facets, err = s.runLexicalCountAndFacets(qctx, pool, matchCTE, matchArgs, q.FacetsRequested)
+			if err != nil {
+				return empty, err
+			}
+			if total == 0 && !includeSub && candRes.ranSub {
+				subCTE, subArgs := s.buildLexicalSubMatchCTE(candRes.baseWhere, normQ, caps, candRes.baseArgs)
+				total, facets, err = s.runLexicalCountAndFacets(qctx, pool, subCTE, subArgs, q.FacetsRequested)
+				if err != nil {
+					return empty, err
+				}
+			}
+			if total == 0 && candRes.ranTrgm {
+				total, facets, err = s.runTrgmCountAndFacets(qctx, pool, candRes.baseWhere, normQ, caps, candRes.baseArgs, q.FacetsRequested)
+				if err != nil {
+					return empty, err
+				}
+			}
+			if total < len(allHits) {
+				total = len(allHits)
+			}
+		}
+	}
+
+	var (
+		pageHits    []catalog.LexicalSearchHit
+		tailHasMore bool
+	)
+	if q.Offset < len(allHits) {
+		end := min(q.Offset+q.Limit, len(allHits))
+		pageHits = append(pageHits, allHits[q.Offset:end]...)
+	}
+	if len(pageHits) < q.Limit && q.Offset > 0 && (q.NoCount || q.Offset+len(pageHits) < total) {
+		need := q.Limit - len(pageHits)
+		bfOffset := max(q.Offset-len(allHits), 0)
+		bfExcl := mergeClampedExcludeIDs(q.ExcludeIDs, allHits)
+		tailQ := q
+		tailQ.Sort = "newest"
+		tailQ.ExcludeIDs = bfExcl
+		tailQ.Limit = need
+		tailQ.Offset = bfOffset
+		tailQ.FacetsRequested = nil
+		tailQ.NoCount = true
+		tailRes, terr := s.searchLexicalSortedOnPool(ctx, pool, scope, tailQ, normQ, caps)
+		if terr != nil {
+			return empty, terr
+		}
+		pageHits = append(pageHits, tailRes.Hits...)
+		tailHasMore = tailRes.HasMore
+	}
+	if pageHits == nil {
+		pageHits = []catalog.LexicalSearchHit{}
+	}
+
+	hasMore := false
+	if q.NoCount && len(q.FacetsRequested) == 0 {
+		hasMore = q.Offset+len(pageHits) < len(allHits) || tailHasMore
+	} else {
+		hasMore = q.Offset+len(pageHits) < total
+	}
+	return catalog.LexicalSearchResult{
+		Hits:        pageHits,
+		Total:       total,
+		HasMore:     hasMore,
+		FacetCounts: facets,
+	}, nil
+}
+
+func mergeClampedExcludeIDs(base []string, hits []catalog.LexicalSearchHit) []string {
+	capHint := min(len(base)+len(hits), catalog.MaxBrowseExcludeIDs)
+	seen := make(map[string]struct{}, capHint)
+	out := make([]string, 0, capHint)
+	for _, id := range base {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= catalog.MaxBrowseExcludeIDs {
+			return out
+		}
+	}
+	for _, h := range hits {
+		id := h.Item.ID
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= catalog.MaxBrowseExcludeIDs {
+			return out
+		}
+	}
+	return out
 }
 
 type lexicalSignals struct {

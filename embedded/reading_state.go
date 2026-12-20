@@ -18,8 +18,8 @@ import (
 // ReadingStateWebhookConfig configures signed outbound webhook delivery of
 // reading_state.updated and reading_state.deleted events for one scope.
 type ReadingStateWebhookConfig struct {
-	Scope    string
-	Endpoint webhook.Endpoint
+	Scope    string           `json:"scope"`
+	Endpoint webhook.Endpoint `json:"endpoint"`
 }
 
 const maxConcurrentReadingStateWebhooks = 16

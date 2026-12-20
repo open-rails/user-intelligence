@@ -151,280 +151,44 @@ func ProjectCard(card ContentCard, opts ...ProjectCardOption) catalog.Item {
 		}
 	}
 
-	tagKinds := toLowerSet(cfg.TagEntityKinds)
-	creatorKinds := toLowerSet(cfg.CreatorEntityKinds)
-
 	description := strings.TrimSpace(card.Description)
 	if description == "" {
 		description = strings.TrimSpace(card.Excerpt)
 	}
-
 	lang := strings.ToLower(strings.TrimSpace(card.Language))
 	if lang == "" && len(card.Version.Languages) > 0 {
 		lang = strings.ToLower(strings.TrimSpace(card.Version.Languages[0]))
 	}
-
 	active := !card.Deleted
 	if card.Active != nil {
 		active = *card.Active && !card.Deleted
 	}
 
-	facets := make(map[string][]string)
-	addFacet := func(key string, vals ...string) {
-		k := strings.ToLower(strings.TrimSpace(key))
-		if !catalog.ValidKey(k) {
-			return
-		}
-		for _, raw := range vals {
-			v := strings.ToLower(strings.TrimSpace(raw))
-			if v == "" {
-				continue
-			}
-			if !slices.Contains(facets[k], v) {
-				facets[k] = append(facets[k], v)
-			}
-		}
-	}
-
-	numFacets := make(map[string]float64)
-	setNumFacet := func(key string, val float64) {
-		k := strings.ToLower(strings.TrimSpace(key))
-		if !catalog.ValidKey(k) || math.IsNaN(val) || math.IsInf(val, 0) {
-			return
-		}
-		numFacets[k] = val
-	}
-
+	b := newFacetBuilder()
 	if kind := strings.TrimSpace(card.Kind); catalog.ValidKey(kind) {
-		addFacet("kind", kind)
+		b.add("kind", kind)
 	}
-	if lang != "" {
-		addFacet("language", lang)
-	}
-	addFacet("language", card.Version.Languages...)
-	addFacet("trait", card.Version.Traits...)
-	if level := strings.TrimSpace(card.Access.Level); level != "" {
-		addFacet("access_level", level)
-	}
-	addFacet("access_tier", card.Access.Tiers...)
+	b.add("language", lang)
+	b.add("language", card.Version.Languages...)
+	b.add("trait", card.Version.Traits...)
+	b.add("access_level", card.Access.Level)
+	b.add("access_tier", card.Access.Tiers...)
 
-	var tags []string
-	var creators []string
-	publicEntities := make(map[string][]map[string]any, len(card.Entities))
-
-	entityKeys := make([]string, 0, len(card.Entities))
-	for ek := range card.Entities {
-		entityKeys = append(entityKeys, ek)
-	}
-	slices.Sort(entityKeys)
-
-	for _, ek := range entityKeys {
-		chips := card.Entities[ek]
-		if len(chips) == 0 {
-			continue
-		}
-		lowerEK := strings.ToLower(strings.TrimSpace(ek))
-		chipCards := make([]map[string]any, 0, len(chips))
-		for _, ch := range chips {
-			ident := strings.TrimSpace(ch.Slug)
-			if ident == "" {
-				ident = strings.TrimSpace(ch.Name)
-			}
-			if ident == "" {
-				ident = strings.TrimSpace(ch.ID)
-			}
-			if ident != "" {
-				addFacet(lowerEK, ident)
-				if _, isTag := tagKinds[lowerEK]; isTag {
-					tags = append(tags, ident)
-				}
-				if _, isCreator := creatorKinds[lowerEK]; isCreator {
-					creators = append(creators, ident)
-				}
-			}
-			if ch.ID != "" && ch.ID != ident {
-				addFacet(lowerEK+"_id", ch.ID)
-			}
-			m := map[string]any{}
-			if ch.ID != "" {
-				m["id"] = ch.ID
-			}
-			if ch.Slug != "" {
-				m["slug"] = ch.Slug
-			}
-			if ch.Name != "" {
-				m["name"] = ch.Name
-			}
-			if ch.Path != "" {
-				m["path"] = ch.Path
-			}
-			if len(m) > 0 {
-				chipCards = append(chipCards, m)
-			}
-		}
-		if len(chipCards) > 0 {
-			publicEntities[ek] = chipCards
-		}
-	}
-
-	if card.Channel != nil {
-		if card.Channel.ID != "" {
-			addFacet("channel", card.Channel.ID)
-		}
-		if card.Channel.Slug != "" {
-			addFacet("channel_slug", card.Channel.Slug)
-			creators = append(creators, card.Channel.Slug)
-		} else if card.Channel.Name != "" {
-			creators = append(creators, card.Channel.Name)
-		}
-	}
-
-	if card.Version.Pages != nil {
-		setNumFacet("pages", float64(*card.Version.Pages))
-	}
-	if card.Version.DurationMS != nil {
-		setNumFacet("duration_ms", float64(*card.Version.DurationMS))
-	}
-	if card.Counts.Likes != nil {
-		setNumFacet("likes", float64(*card.Counts.Likes))
-	}
-	if card.Counts.Dislikes != nil {
-		setNumFacet("dislikes", float64(*card.Counts.Dislikes))
-	}
-	if card.Counts.Favorites != nil {
-		setNumFacet("favorites", float64(*card.Counts.Favorites))
-	}
-	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
-		setNumFacet("published_at_unix", float64(card.PublishedAt.UTC().Unix()))
-	}
-
-	for attrKey, attrVal := range card.Attributes {
-		switch v := attrVal.(type) {
-		case string:
-			addFacet(attrKey, v)
-		case []string:
-			addFacet(attrKey, v...)
-		case []any:
-			for _, elem := range v {
-				if s, ok := elem.(string); ok {
-					addFacet(attrKey, s)
-				}
-			}
-		case bool:
-			if v {
-				addFacet(attrKey, "true")
-			} else {
-				addFacet(attrKey, "false")
-			}
-		case float64:
-			setNumFacet(attrKey, v)
-		case float32:
-			setNumFacet(attrKey, float64(v))
-		case int:
-			setNumFacet(attrKey, float64(v))
-		case int64:
-			setNumFacet(attrKey, float64(v))
-		case json.Number:
-			if f, err := v.Float64(); err == nil {
-				setNumFacet(attrKey, f)
-			}
-		}
-	}
+	tags, creators, publicEntities := extractEntities(card, toLowerSet(cfg.TagEntityKinds), toLowerSet(cfg.CreatorEntityKinds), b)
+	extractAttributes(card, b)
 
 	if cfg.ExtraFacets != nil {
 		for k, vals := range cfg.ExtraFacets(card) {
-			addFacet(k, vals...)
+			b.add(k, vals...)
 		}
 	}
 	if cfg.ExtraNumericFacets != nil {
 		for k, val := range cfg.ExtraNumericFacets(card) {
-			setNumFacet(k, val)
+			b.setNum(k, val)
 		}
 	}
 
-	// Build public non-PII rendering payload.
-	publicCard := map[string]any{
-		"id":    strings.TrimSpace(card.ID),
-		"kind":  strings.TrimSpace(card.Kind),
-		"title": strings.TrimSpace(card.Title),
-	}
-	if card.Code != "" {
-		publicCard["code"] = card.Code
-	}
-	if card.Path != "" {
-		publicCard["path"] = card.Path
-	}
-	if lang != "" {
-		publicCard["language"] = lang
-	}
-	if excerpt := strings.TrimSpace(card.Excerpt); excerpt != "" {
-		publicCard["excerpt"] = excerpt
-	}
-	if len(card.Cover) > 0 {
-		coverCopy := make([]map[string]any, len(card.Cover))
-		for i, c := range card.Cover {
-			coverCopy[i] = catalog.CloneMap(c)
-		}
-		publicCard["cover"] = coverCopy
-	}
-	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
-		publicCard["published_at"] = card.PublishedAt.UTC().Format(time.RFC3339)
-	}
-	if card.Access.Level != "" {
-		publicCard["access_level"] = card.Access.Level
-	}
-	if len(card.Access.Tiers) > 0 {
-		publicCard["access_tiers"] = append([]string(nil), card.Access.Tiers...)
-	}
-	if card.Version.Pages != nil {
-		publicCard["pages"] = *card.Version.Pages
-	}
-	if card.Version.DurationMS != nil {
-		publicCard["duration_ms"] = *card.Version.DurationMS
-	}
-	if card.Version.HasAudio {
-		publicCard["has_audio"] = true
-	}
-	if len(card.Version.Traits) > 0 {
-		publicCard["traits"] = append([]string(nil), card.Version.Traits...)
-	}
-	if len(card.Version.Languages) > 0 {
-		publicCard["languages"] = append([]string(nil), card.Version.Languages...)
-	}
-	if len(publicEntities) > 0 {
-		publicCard["entities"] = publicEntities
-	}
-	if card.Channel != nil {
-		ch := map[string]any{}
-		if card.Channel.ID != "" {
-			ch["id"] = card.Channel.ID
-		}
-		if card.Channel.Slug != "" {
-			ch["slug"] = card.Channel.Slug
-		}
-		if card.Channel.Name != "" {
-			ch["name"] = card.Channel.Name
-		}
-		if card.Channel.Path != "" {
-			ch["path"] = card.Channel.Path
-		}
-		if len(ch) > 0 {
-			publicCard["channel"] = ch
-		}
-	}
-	countsMap := map[string]any{}
-	if card.Counts.Likes != nil {
-		countsMap["likes"] = *card.Counts.Likes
-	}
-	if card.Counts.Dislikes != nil {
-		countsMap["dislikes"] = *card.Counts.Dislikes
-	}
-	if card.Counts.Favorites != nil {
-		countsMap["favorites"] = *card.Counts.Favorites
-	}
-	if len(countsMap) > 0 {
-		publicCard["counts"] = countsMap
-	}
+	publicCard := buildPublicCard(card, lang, publicEntities)
 	if cfg.ExtraCard != nil {
 		cfg.ExtraCard(card, publicCard)
 	}
@@ -438,12 +202,7 @@ func ProjectCard(card ContentCard, opts ...ProjectCardOption) catalog.Item {
 		ts := card.PublishedAt.UTC()
 		pub = &ts
 	}
-	if len(facets) == 0 {
-		facets = nil
-	}
-	if len(numFacets) == 0 {
-		numFacets = nil
-	}
+	facets, numFacets := b.finish()
 
 	return catalog.Item{
 		System:           cfg.System,
@@ -463,6 +222,302 @@ func ProjectCard(card ContentCard, opts ...ProjectCardOption) catalog.Item {
 		PublishedAt:      pub,
 		Active:           active,
 	}
+}
+
+type facetBuilder struct {
+	facets    map[string][]string
+	numFacets map[string]float64
+}
+
+func newFacetBuilder() *facetBuilder {
+	return &facetBuilder{
+		facets:    make(map[string][]string),
+		numFacets: make(map[string]float64),
+	}
+}
+
+func (b *facetBuilder) add(key string, vals ...string) {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if !catalog.ValidKey(k) {
+		return
+	}
+	for _, raw := range vals {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" || slices.Contains(b.facets[k], v) {
+			continue
+		}
+		b.facets[k] = append(b.facets[k], v)
+	}
+}
+
+func (b *facetBuilder) setNum(key string, val float64) {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if !catalog.ValidKey(k) || math.IsNaN(val) || math.IsInf(val, 0) {
+		return
+	}
+	b.numFacets[k] = val
+}
+
+func (b *facetBuilder) finish() (map[string][]string, map[string]float64) {
+	facets, numFacets := b.facets, b.numFacets
+	if len(facets) == 0 {
+		facets = nil
+	}
+	if len(numFacets) == 0 {
+		numFacets = nil
+	}
+	return facets, numFacets
+}
+
+func extractEntities(card ContentCard, tagKinds, creatorKinds map[string]struct{}, b *facetBuilder) (tags, creators []string, publicEntities map[string][]map[string]any) {
+	publicEntities = make(map[string][]map[string]any, len(card.Entities))
+	entityKeys := make([]string, 0, len(card.Entities))
+	for ek := range card.Entities {
+		entityKeys = append(entityKeys, ek)
+	}
+	slices.Sort(entityKeys)
+
+	for _, ek := range entityKeys {
+		chips := card.Entities[ek]
+		if len(chips) == 0 {
+			continue
+		}
+		lowerEK := strings.ToLower(strings.TrimSpace(ek))
+		chipCards := make([]map[string]any, 0, len(chips))
+		for _, ch := range chips {
+			ident := firstNonEmptyString(ch.Slug, ch.Name, ch.ID)
+			if ident != "" {
+				b.add(lowerEK, ident)
+				if _, isTag := tagKinds[lowerEK]; isTag {
+					tags = append(tags, ident)
+				}
+				if _, isCreator := creatorKinds[lowerEK]; isCreator {
+					creators = append(creators, ident)
+				}
+			}
+			if ch.ID != "" && ch.ID != ident {
+				b.add(lowerEK+"_id", ch.ID)
+			}
+			if m := chipToMap(ch); len(m) > 0 {
+				chipCards = append(chipCards, m)
+			}
+		}
+		if len(chipCards) > 0 {
+			publicEntities[ek] = chipCards
+		}
+	}
+
+	if card.Channel != nil {
+		b.add("channel", card.Channel.ID)
+		b.add("channel_slug", card.Channel.Slug)
+		if creator := firstNonEmptyString(card.Channel.Slug, card.Channel.Name); creator != "" {
+			creators = append(creators, creator)
+		}
+	}
+	return tags, creators, publicEntities
+}
+
+func extractAttributes(card ContentCard, b *facetBuilder) {
+	if card.Version.Pages != nil {
+		b.setNum("pages", float64(*card.Version.Pages))
+	}
+	if card.Version.DurationMS != nil {
+		b.setNum("duration_ms", float64(*card.Version.DurationMS))
+	}
+	if card.Counts.Likes != nil {
+		b.setNum("likes", float64(*card.Counts.Likes))
+	}
+	if card.Counts.Dislikes != nil {
+		b.setNum("dislikes", float64(*card.Counts.Dislikes))
+	}
+	if card.Counts.Favorites != nil {
+		b.setNum("favorites", float64(*card.Counts.Favorites))
+	}
+	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
+		b.setNum("published_at_unix", float64(card.PublishedAt.UTC().Unix()))
+	}
+
+	for attrKey, attrVal := range card.Attributes {
+		switch v := attrVal.(type) {
+		case string:
+			b.add(attrKey, v)
+		case []string:
+			b.add(attrKey, v...)
+		case []any:
+			for _, elem := range v {
+				if s, ok := elem.(string); ok {
+					b.add(attrKey, s)
+				}
+			}
+		case bool:
+			if v {
+				b.add(attrKey, "true")
+			} else {
+				b.add(attrKey, "false")
+			}
+		case float64:
+			b.setNum(attrKey, v)
+		case float32:
+			b.setNum(attrKey, float64(v))
+		case int:
+			b.setNum(attrKey, float64(v))
+		case int64:
+			b.setNum(attrKey, float64(v))
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				b.setNum(attrKey, f)
+			}
+		}
+	}
+}
+
+type publicCardPayload struct {
+	ID          string
+	Kind        string
+	Title       string
+	Code        string
+	Path        string
+	Language    string
+	Excerpt     string
+	Cover       []map[string]any
+	PublishedAt string
+	AccessLevel string
+	AccessTiers []string
+	Pages       *int
+	DurationMS  *int64
+	HasAudio    bool
+	Traits      []string
+	Languages   []string
+	Entities    map[string][]map[string]any
+	Channel     map[string]any
+	Counts      map[string]any
+}
+
+func (p publicCardPayload) toMap() map[string]any {
+	m := map[string]any{
+		"id":    p.ID,
+		"kind":  p.Kind,
+		"title": p.Title,
+	}
+	setCardString(m, "code", p.Code)
+	setCardString(m, "path", p.Path)
+	setCardString(m, "language", p.Language)
+	setCardString(m, "excerpt", p.Excerpt)
+	setCardString(m, "published_at", p.PublishedAt)
+	setCardString(m, "access_level", p.AccessLevel)
+	setCardStrings(m, "access_tiers", p.AccessTiers)
+	setCardStrings(m, "traits", p.Traits)
+	setCardStrings(m, "languages", p.Languages)
+	if len(p.Cover) > 0 {
+		m["cover"] = p.Cover
+	}
+	if p.Pages != nil {
+		m["pages"] = *p.Pages
+	}
+	if p.DurationMS != nil {
+		m["duration_ms"] = *p.DurationMS
+	}
+	if p.HasAudio {
+		m["has_audio"] = true
+	}
+	if len(p.Entities) > 0 {
+		m["entities"] = p.Entities
+	}
+	if len(p.Channel) > 0 {
+		m["channel"] = p.Channel
+	}
+	if len(p.Counts) > 0 {
+		m["counts"] = p.Counts
+	}
+	return m
+}
+
+func buildPublicCard(card ContentCard, lang string, publicEntities map[string][]map[string]any) map[string]any {
+	p := publicCardPayload{
+		ID:          strings.TrimSpace(card.ID),
+		Kind:        strings.TrimSpace(card.Kind),
+		Title:       strings.TrimSpace(card.Title),
+		Code:        card.Code,
+		Path:        card.Path,
+		Language:    lang,
+		Excerpt:     strings.TrimSpace(card.Excerpt),
+		AccessLevel: card.Access.Level,
+		AccessTiers: card.Access.Tiers,
+		Pages:       card.Version.Pages,
+		DurationMS:  card.Version.DurationMS,
+		HasAudio:    card.Version.HasAudio,
+		Traits:      card.Version.Traits,
+		Languages:   card.Version.Languages,
+		Entities:    publicEntities,
+		Channel:     channelToMap(card.Channel),
+		Counts:      countsToMap(card.Counts),
+	}
+	if len(card.Cover) > 0 {
+		p.Cover = make([]map[string]any, len(card.Cover))
+		for i, c := range card.Cover {
+			p.Cover[i] = catalog.CloneMap(c)
+		}
+	}
+	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
+		p.PublishedAt = card.PublishedAt.UTC().Format(time.RFC3339)
+	}
+	return p.toMap()
+}
+
+func chipToMap(ch EntityChip) map[string]any {
+	m := map[string]any{}
+	setCardString(m, "id", ch.ID)
+	setCardString(m, "slug", ch.Slug)
+	setCardString(m, "name", ch.Name)
+	setCardString(m, "path", ch.Path)
+	return m
+}
+
+func channelToMap(ch *ChannelCard) map[string]any {
+	if ch == nil {
+		return nil
+	}
+	m := map[string]any{}
+	setCardString(m, "id", ch.ID)
+	setCardString(m, "slug", ch.Slug)
+	setCardString(m, "name", ch.Name)
+	setCardString(m, "path", ch.Path)
+	return m
+}
+
+func countsToMap(c ContentCardCounts) map[string]any {
+	m := map[string]any{}
+	if c.Likes != nil {
+		m["likes"] = *c.Likes
+	}
+	if c.Dislikes != nil {
+		m["dislikes"] = *c.Dislikes
+	}
+	if c.Favorites != nil {
+		m["favorites"] = *c.Favorites
+	}
+	return m
+}
+
+func setCardString(m map[string]any, k, v string) {
+	if v != "" {
+		m[k] = v
+	}
+}
+
+func setCardStrings(m map[string]any, k string, vals []string) {
+	if len(vals) > 0 {
+		m[k] = append([]string(nil), vals...)
+	}
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func toLowerSet(items []string) map[string]struct{} {

@@ -179,6 +179,7 @@ type Backend interface {
 	UnpublishCatalogItems(ctx context.Context, refs []catalog.DeleteRef) (BatchResult, error)
 	DeleteCatalogItem(ctx context.Context, ref catalog.DeleteRef) error
 	UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef) error
+	ListCatalogIDs(ctx context.Context, query catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error)
 	Rankings(ctx context.Context, query recommend.RankingsQuery) (recommend.RankingsResult, error)
 	Recommend(ctx context.Context, query recommend.RecommendQuery) (recommend.RecommendResult, error)
 	Search(ctx context.Context, query recommend.SearchQuery) (recommend.SearchResult, error)
@@ -651,6 +652,20 @@ func (c *Client) UnpublishCatalogItem(ctx context.Context, ref catalog.DeleteRef
 		return err
 	}
 	return c.backend.UnpublishCatalogItem(ctx, v)
+}
+
+// ListCatalogIDs returns a keyset-paginated page of catalog item IDs ordered
+// deterministically by id ASC via GET /v1/catalog/items/ids for stale-item
+// reconciliation.
+func (c *Client) ListCatalogIDs(ctx context.Context, query catalog.ListCatalogIDsQuery) (catalog.ListCatalogIDsResult, error) {
+	res, err := c.backend.ListCatalogIDs(ctx, query)
+	if err != nil {
+		return catalog.ListCatalogIDsResult{IDs: []string{}}, err
+	}
+	if res.IDs == nil {
+		res.IDs = []string{}
+	}
+	return res, nil
 }
 
 // Rankings returns popular active catalog IDs ranked over query.Window.

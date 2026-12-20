@@ -1,18 +1,15 @@
 package behavior
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/open-rails/user-intelligence/internal/httpx"
 )
 
 // Viewer is who a behavior HTTP request belongs to, as determined by the host.
@@ -191,14 +188,10 @@ type acceptedResponse struct {
 
 func (h *httpHandler) resolveViewer(w http.ResponseWriter, r *http.Request) (Viewer, bool) {
 	v, err := h.identify(r)
-	switch {
-	case errors.Is(err, ErrUnauthenticated):
-		replyError(w, http.StatusUnauthorized, CodeUnauthenticated, "sign in first")
+	if !httpx.HandleAuthError(w, err, ErrUnauthenticated, nil, func(op string, e error) { h.internal(w, r, op, e) }) {
 		return v, false
-	case err != nil:
-		h.internal(w, r, "identify", err)
-		return v, false
-	case strings.TrimSpace(v.Scope) == "":
+	}
+	if strings.TrimSpace(v.Scope) == "" {
 		h.internal(w, r, "identify", errors.New("viewer has no scope"))
 		return v, false
 	}
@@ -368,33 +361,15 @@ func (h *httpHandler) identifyVisitor(w http.ResponseWriter, r *http.Request) {
 }
 
 func requireJSON(w http.ResponseWriter, r *http.Request) bool {
-	if t, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); t != "application/json" {
-		replyError(w, http.StatusUnsupportedMediaType, CodeUnsupported, "send application/json")
-		return false
-	}
-	return true
+	return httpx.RequireJSON(w, r)
 }
 
 func (h *httpHandler) readBody(w http.ResponseWriter, r *http.Request, limit int64, tooLargeMsg string) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
-		replyError(w, http.StatusRequestEntityTooLarge, CodeTooLarge, tooLargeMsg)
-		return nil, false
-	} else if err != nil {
-		h.internal(w, r, "read body", err)
-		return nil, false
-	}
-	return raw, true
+	return httpx.ReadBody(w, r, limit, tooLargeMsg, func(op string, err error) { h.internal(w, r, op, err) })
 }
 
 func decodeStrictJSON(w http.ResponseWriter, raw []byte, dst any) bool {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "malformed JSON request body")
-		return false
-	}
-	return true
+	return httpx.DecodeStrictJSON(w, raw, dst)
 }
 
 func (h *httpHandler) eventSchemaForScope(ctx context.Context, scope string) (*Schema, error) {
@@ -420,26 +395,13 @@ func (h *httpHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (h *httpHandler) internal(w http.ResponseWriter, r *http.Request, op string, err error) {
-	h.log.ErrorContext(r.Context(), "behavior request failed", "op", op, "method", r.Method, "path", r.URL.Path, "error", err)
-	replyError(w, http.StatusInternalServerError, CodeInternal, "behavior request failed")
+	httpx.WriteInternalError(w, r, h.log, "behavior request failed", op, "behavior request failed", err)
 }
 
 func replyError(w http.ResponseWriter, status int, code, message string) {
-	type errBody struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	writeJSON(w, status, struct {
-		Error errBody `json:"error"`
-	}{errBody{Code: code, Message: message}})
+	httpx.WriteError(w, status, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	httpx.WriteJSON(w, status, v)
 }
