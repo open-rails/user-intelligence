@@ -35,13 +35,25 @@ test("PollsAdmin handles auth states, preview, draft creation, language filter, 
   await expect(preview).toContainText("Vertical scroll")
   await expect(preview).toContainText("Page flip")
 
-  // Submit draft poll — draft renders "Publish" instead of "Close poll".
+  // Submit draft poll — draft renders "Edit" and "Publish" instead of "Close poll".
   await root.getByRole("button", { name: "Create poll" }).click()
   await expect(root.locator('[data-uii="polls-admin-item"]')).toHaveCount(1)
   const draftItem = root.locator('[data-uii="polls-admin-item"]').first()
   await expect(draftItem).toHaveAttribute("data-status", "draft")
   await expect(draftItem.getByRole("button", { name: "Publish" })).toBeVisible()
   await expect(draftItem.getByRole("button", { name: "Close poll" })).toHaveCount(0)
+
+  // Edit draft poll (question + add an option) before publishing.
+  await draftItem.getByRole("button", { name: "Edit" }).click()
+  const editForm = draftItem.locator('[data-uii="polls-admin-edit-form"]')
+  await expect(editForm).toBeVisible()
+  await editForm.getByLabel("Question").fill("Preferred reader mode (edited)?")
+  await editForm.getByRole("button", { name: "Add option" }).click()
+  await editForm.getByPlaceholder("Option 3").fill("Webtoon strip")
+  await editForm.getByRole("button", { name: "Save changes" }).click()
+  await expect(editForm).toHaveCount(0)
+  await expect(draftItem).toContainText("Preferred reader mode (edited)?")
+  await expect(draftItem).toContainText("Webtoon strip")
 
   // Publish draft poll -> transitions to active and reveals "Close poll".
   await draftItem.getByRole("button", { name: "Publish" }).click()
@@ -97,6 +109,13 @@ test("PollsAdmin handles auth states, preview, draft creation, language filter, 
   await page.unroute("**/api/admin/user-polls/questions/*/close")
   await root.getByRole("button", { name: "Close poll" }).first().click()
   await root.getByRole("button", { name: "Confirm close" }).click()
-  await expect(root.locator('[data-uii="polls-admin-item"]').first()).toHaveAttribute("data-status", "closed")
+  const closedItem = root.locator('[data-uii="polls-admin-item"]').first()
+  await expect(closedItem).toHaveAttribute("data-status", "closed")
   await expect(root.locator('[data-uii="polls-admin-close-error"]')).toHaveCount(0)
+
+  // Reopen closed poll -> transitions back to active.
+  await expect(closedItem.getByRole("button", { name: "Reopen" })).toBeVisible()
+  await closedItem.getByRole("button", { name: "Reopen" }).click()
+  await expect(closedItem).toHaveAttribute("data-status", "active")
+  await expect(closedItem.getByRole("button", { name: "Close poll" })).toBeVisible()
 })

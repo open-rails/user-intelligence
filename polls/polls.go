@@ -5,7 +5,9 @@
 package polls
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -53,6 +55,8 @@ var (
 	ErrAlreadyVoted = errors.New("polls: viewer has already voted")
 	// ErrNotDraft indicates an operation requires an unpublished draft poll.
 	ErrNotDraft = errors.New("polls: question is not a draft")
+	// ErrNotClosed indicates an operation requires a closed poll.
+	ErrNotClosed = errors.New("polls: question is not closed")
 )
 
 // Subject is an optional reference into another system, such as
@@ -138,6 +142,58 @@ type CreateQuestionInput struct {
 
 // Bool returns a pointer to v for optional boolean inputs such as IsActive.
 func Bool(v bool) *bool { return &v }
+
+// OptionalTime distinguishes an omitted JSON field from explicit null or a timestamp.
+type OptionalTime struct {
+	Set   bool
+	Value *time.Time
+}
+
+// TimeValue constructs a set OptionalTime (pass nil to represent explicit JSON null).
+func TimeValue(t *time.Time) OptionalTime {
+	return OptionalTime{Set: true, Value: t}
+}
+
+// UnmarshalJSON marks the field as present and decodes either null or an RFC3339 timestamp.
+func (o *OptionalTime) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var t time.Time
+	if err := json.Unmarshal(trimmed, &t); err != nil {
+		return err
+	}
+	o.Value = &t
+	return nil
+}
+
+// MarshalJSON encodes an unset or nil OptionalTime as null, otherwise as RFC3339.
+func (o OptionalTime) MarshalJSON() ([]byte, error) {
+	if !o.Set || o.Value == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(*o.Value)
+}
+
+// UpdateQuestionInput updates an existing poll question.
+// Metadata fields (Question, Language, AllowVoteChange, ClosesAt) may be
+// updated on non-deleted polls subject to state invariants. Structural fields
+// (Options, MaxChoices) may only be updated on unpublished zero-vote drafts so
+// live or voted polls never corrupt existing vote records.
+type UpdateQuestionInput struct {
+	Scope           string        `json:"scope"`
+	AppID           string        `json:"app_id,omitempty"`
+	QuestionID      string        `json:"question_id,omitempty"`
+	Question        *string       `json:"question,omitempty"`
+	Language        *string       `json:"language,omitempty"`
+	MaxChoices      *int          `json:"max_choices,omitempty"`
+	AllowVoteChange *bool         `json:"allow_vote_change,omitempty"`
+	ClosesAt        OptionalTime  `json:"closes_at,omitempty"`
+	Options         []OptionInput `json:"options,omitempty"`
+}
 
 // ViewerRef identifies whose selections to populate in Question.ViewerChoices,
 // and optionally scopes question reads to one AppID within a tenant scope.
@@ -478,6 +534,91 @@ func ValidateCreateQuestion(in CreateQuestionInput) (CreateQuestionInput, error)
 		opts[i] = opt
 	}
 	in.Options = opts
+	return in, nil
+}
+
+// ValidateUpdateQuestion checks in and returns its canonical copy.
+func ValidateUpdateQuestion(in UpdateQuestionInput) (UpdateQuestionInput, error) {
+	var err error
+	if in.Scope, err = ValidateScope(in.Scope); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.AppID, err = ValidateAppID(in.AppID); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.QuestionID, err = ValidateUUID("question_id", in.QuestionID); err != nil {
+		return UpdateQuestionInput{}, err
+	}
+	if in.Question == nil && in.Language == nil && in.MaxChoices == nil &&
+		in.AllowVoteChange == nil && !in.ClosesAt.Set && in.Options == nil {
+		return UpdateQuestionInput{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	if in.Question != nil {
+		q := strings.TrimSpace(*in.Question)
+		if q == "" || !utf8.ValidString(q) || strings.ContainsRune(q, 0) || utf8.RuneCountInString(q) > MaxQuestionLength {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: question must be 1-%d characters", ErrInvalid, MaxQuestionLength)
+		}
+		in.Question = &q
+	}
+	if in.Language != nil {
+		lang, lerr := ValidateLanguage(*in.Language)
+		if lerr != nil || lang == "" {
+			if lerr != nil {
+				return UpdateQuestionInput{}, lerr
+			}
+			return UpdateQuestionInput{}, fmt.Errorf("%w: language must be non-empty", ErrInvalid)
+		}
+		in.Language = &lang
+	}
+	if in.AllowVoteChange != nil {
+		in.AllowVoteChange = Bool(*in.AllowVoteChange)
+	}
+	if in.ClosesAt.Set && in.ClosesAt.Value != nil {
+		if in.ClosesAt.Value.IsZero() {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: closes_at must be nonzero when set", ErrInvalid)
+		}
+		c := in.ClosesAt.Value.UTC().Truncate(time.Microsecond)
+		in.ClosesAt = TimeValue(&c)
+	}
+	if in.Options != nil {
+		if len(in.Options) < MinOptions || len(in.Options) > MaxOptions {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: options must have %d-%d choices", ErrInvalid, MinOptions, MaxOptions)
+		}
+		opts := make([]OptionInput, len(in.Options))
+		seenIDs := make(map[string]struct{}, len(in.Options))
+		for i, opt := range in.Options {
+			if opt.ID != "" {
+				opt.ID, err = ValidateUUID("option ID", opt.ID)
+				if err != nil {
+					return UpdateQuestionInput{}, err
+				}
+				if _, dup := seenIDs[opt.ID]; dup {
+					return UpdateQuestionInput{}, fmt.Errorf("%w: duplicate option ID %q", ErrInvalid, opt.ID)
+				}
+				seenIDs[opt.ID] = struct{}{}
+			}
+			opt.Label = strings.TrimSpace(opt.Label)
+			if opt.Label == "" || !utf8.ValidString(opt.Label) || strings.ContainsRune(opt.Label, 0) || utf8.RuneCountInString(opt.Label) > MaxOptionLabelLength {
+				return UpdateQuestionInput{}, fmt.Errorf("%w: option %d label must be 1-%d characters", ErrInvalid, i, MaxOptionLabelLength)
+			}
+			opt.ImageKey = strings.TrimSpace(opt.ImageKey)
+			if opt.ImageKey != "" && (len(opt.ImageKey) > MaxImageKeyBytes || !utf8.ValidString(opt.ImageKey) || strings.ContainsRune(opt.ImageKey, 0)) {
+				return UpdateQuestionInput{}, fmt.Errorf("%w: option %d image_key exceeds %d bytes or is invalid UTF-8", ErrInvalid, i, MaxImageKeyBytes)
+			}
+			opts[i] = opt
+		}
+		in.Options = opts
+	}
+	if in.MaxChoices != nil {
+		mc := *in.MaxChoices
+		if mc < 1 {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: max_choices must be at least 1", ErrInvalid)
+		}
+		if in.Options != nil && mc > len(in.Options) {
+			return UpdateQuestionInput{}, fmt.Errorf("%w: max_choices must be between 1 and %d", ErrInvalid, len(in.Options))
+		}
+		in.MaxChoices = &mc
+	}
 	return in, nil
 }
 

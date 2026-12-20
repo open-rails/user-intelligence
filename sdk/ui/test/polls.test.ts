@@ -201,7 +201,7 @@ test("createPollsClient surfaces structured poll errors and network errors as In
   )
 })
 
-test("createPollsAdminClient lists cursor pages, loads, creates drafts, publishes, closes, and supports refresh", async () => {
+test("createPollsAdminClient lists cursor pages, loads, creates drafts, edits, publishes, closes, reopens, and supports refresh", async () => {
   const samplePage: PollQuestionPage = {
     items: [sampleQuestion],
     next_cursor: "cur_page_2",
@@ -214,11 +214,17 @@ test("createPollsAdminClient lists cursor pages, loads, creates drafts, publishe
     if (call.method === "POST" && call.url.endsWith("/questions")) {
       return Response.json({ ...sampleQuestion, is_active: false }, { status: 201 })
     }
+    if (call.method === "PATCH") {
+      return Response.json({ ...sampleQuestion, question: "Updated question?" }, { status: 200 })
+    }
     if (call.method === "POST" && call.url.endsWith("/publish")) {
       return Response.json({ ...sampleQuestion, is_active: true, closes_at: null }, { status: 200 })
     }
     if (call.method === "POST" && call.url.endsWith("/close")) {
       return Response.json({ ...sampleQuestion, is_active: false, closes_at: "2026-12-11T00:00:00Z" }, { status: 200 })
+    }
+    if (call.method === "POST" && call.url.endsWith("/reopen")) {
+      return Response.json({ ...sampleQuestion, is_active: true, closes_at: null }, { status: 200 })
     }
     return Response.json(sampleQuestion, { status: 200 })
   })
@@ -291,6 +297,25 @@ test("createPollsAdminClient lists cursor pages, loads, creates drafts, publishe
   assert.equal(closed.closes_at, "2026-12-11T00:00:00Z")
   assert.equal(calls[4]?.method, "POST")
   assert.equal(calls[4]?.url, `/api/admin/user-polls/questions/${sampleQuestion.id}/close`)
+
+  const updated = await client.updateQuestion(sampleQuestion.id, {
+    question: "Updated question?",
+    closes_at: null,
+  })
+  assert.equal(updated.question, "Updated question?")
+  assert.equal(calls[5]?.method, "PATCH")
+  assert.equal(calls[5]?.url, `/api/admin/user-polls/questions/${sampleQuestion.id}`)
+  assert.equal(calls[5]?.headers.get("Content-Type"), "application/json")
+  assert.deepEqual(calls[5]?.body, {
+    question: "Updated question?",
+    closes_at: null,
+  })
+
+  const reopened = await client.reopenQuestion(sampleQuestion.id)
+  assert.equal(reopened.is_active, true)
+  assert.equal(reopened.closes_at, null)
+  assert.equal(calls[6]?.method, "POST")
+  assert.equal(calls[6]?.url, `/api/admin/user-polls/questions/${sampleQuestion.id}/reopen`)
 })
 
 test("createPollsAdminClient maps HTTP and network failures to InboxError", async () => {
@@ -319,6 +344,20 @@ test("createPollsAdminClient maps HTTP and network failures to InboxError", asyn
       assert.ok(err instanceof InboxError)
       assert.equal(err.status, 409)
       assert.equal(err.code, "not_draft")
+      return true
+    }
+  )
+
+  const notClosedClient = createPollsAdminClient({
+    baseUrl: "/api/admin/user-polls",
+    fetch: async () => Response.json({ error: { code: "not_closed", message: "polls: question is not closed" } }, { status: 409 }),
+  })
+  await assert.rejects(
+    () => notClosedClient.reopenQuestion(sampleQuestion.id),
+    (err: unknown) => {
+      assert.ok(err instanceof InboxError)
+      assert.equal(err.status, 409)
+      assert.equal(err.code, "not_closed")
       return true
     }
   )
