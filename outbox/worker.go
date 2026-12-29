@@ -40,7 +40,9 @@ const (
 func (o *Outbox) Run(ctx context.Context) error {
 	var retention sync.WaitGroup
 	defer retention.Wait()
-	retention.Go(func() { o.retain(ctx) })
+	if !o.cfg.RetainForever {
+		retention.Go(func() { o.retain(ctx) })
+	}
 	tick := time.NewTicker(o.cfg.Poll)
 	defer tick.Stop()
 	for {
@@ -167,6 +169,17 @@ WHERE scope=$3 AND due_at IS NULL AND status IN ('sent','failed','suppressed','s
 	}
 	return `DELETE FROM ` + o.table + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + `
 WHERE due_at IS NULL AND status IN ('sent','failed','suppressed','suppressed_holdout','aborted','discarded') AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		[]any{cutoff, expireBatch}
+}
+
+func (o *Outbox) expireInboundQuery(cutoff time.Time) (string, []any) {
+	if o.scopeFiltered() {
+		return `DELETE FROM ` + o.inbound + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.inbound + `
+WHERE scope=$3 AND created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+			[]any{cutoff, expireBatch, o.cfg.Scope}
+	}
+	return `DELETE FROM ` + o.inbound + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.inbound + `
+WHERE created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		[]any{cutoff, expireBatch}
 }
 
@@ -391,7 +404,7 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 			}
 		}
 	}
-	err := sender.Send(sendCtx, m)
+	err := sendViaTransport(sendCtx, sender, m)
 	now := o.cfg.Now().UTC()
 	switch {
 	case err == nil:
@@ -446,11 +459,14 @@ func (o *Outbox) retain(ctx context.Context) {
 	}
 }
 
-// expire deletes the sent and failed records that became final more than
-// Retain ago, a batch at a time until none is left. A final row is never
-// updated, so its updated_at is when it became final. Rows another process
-// is deleting are skipped, so replicas share the work.
+// expire deletes final outbox records and inbound replies older than Retain, a
+// batch at a time until none is left. A final outbox row is never updated, so
+// its updated_at is when it became final. Rows another process is deleting are
+// skipped, so replicas share the work.
 func (o *Outbox) expire(ctx context.Context) {
+	if o.cfg.RetainForever {
+		return
+	}
 	cutoff := o.cfg.Now().UTC().Add(-o.cfg.Retain)
 	var deleted int64
 	query, args := o.expireQuery(cutoff)
@@ -469,6 +485,25 @@ func (o *Outbox) expire(ctx context.Context) {
 	}
 	if deleted > 0 {
 		o.log.InfoContext(ctx, "outbox: deleted expired records", "count", deleted)
+	}
+
+	var deletedInbound int64
+	inbQuery, inbArgs := o.expireInboundQuery(cutoff)
+	for {
+		tag, err := o.cfg.Pool.Exec(ctx, inbQuery, inbArgs...)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.ErrorContext(ctx, "outbox: expire inbound records", "error", err)
+			}
+			break
+		}
+		deletedInbound += tag.RowsAffected()
+		if tag.RowsAffected() < expireBatch {
+			break
+		}
+	}
+	if deletedInbound > 0 {
+		o.log.InfoContext(ctx, "outbox: deleted expired inbound records", "count", deletedInbound)
 	}
 }
 

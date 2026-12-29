@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/open-rails/helpers/message"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/feedback"
+	"github.com/open-rails/user-intelligence/internal/httpx"
 	"github.com/open-rails/user-intelligence/notify"
 	"github.com/open-rails/user-intelligence/outbox"
 	"github.com/open-rails/user-intelligence/polls"
@@ -37,6 +39,12 @@ func (s *Server) registerOutreachRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/outreach/dispatch", s.guard(s.handleDispatchOutreach, RoleService, RoleAdmin))
 	mux.Handle("GET /v1/outreach/context/{user_id}", s.guard(s.handleGetOutreachContext, RoleService, RoleAdmin))
 	mux.Handle("POST /v1/profiles/merge", s.guard(s.handleMergeProfiles, RoleService, RoleAdmin))
+
+	// Per-user communication log, category deduplication checks, inbound replies, and email threads.
+	mux.Handle("POST /v1/outbox/categories/check", s.guard(s.handleCheckNotifiedCategory, RoleService, RoleAdmin))
+	mux.Handle("POST /v1/outbox/inbound", s.guard(s.handleRecordInboundMessage, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/outbox/users/{user_id}/history", s.guard(s.handleListUserHistory, RoleService, RoleAdmin))
+	mux.Handle("GET /v1/outbox/threads/{thread_id}", s.guard(s.handleGetThread, RoleService, RoleAdmin))
 }
 
 func (s *Server) handleDispatchOutreach(w http.ResponseWriter, r *http.Request, key compiledKey) {
@@ -165,11 +173,127 @@ func (s *Server) handleMergeProfiles(w http.ResponseWriter, r *http.Request, key
 	writeJSON(w, http.StatusOK, merged)
 }
 
+func (s *Server) handleCheckNotifiedCategory(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req client.CheckNotifiedCategoryRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	notified, err := s.engine.Scope(key.scope).CheckNotifiedCategory(r.Context(), req.Category, req.UserIDs)
+	if err != nil {
+		s.failOutreach(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client.CheckNotifiedCategoryResponse{
+		Category: strings.TrimSpace(req.Category),
+		Notified: notified,
+	})
+}
+
+func (s *Server) handleRecordInboundMessage(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	if !requireJSON(w, r) {
+		return
+	}
+	raw, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+	var req client.InboundMessageRequest
+	if !decodeStrictJSON(w, raw, &req) {
+		return
+	}
+	res, err := s.engine.Scope(key.scope).RecordInboundMessage(r.Context(), req)
+	if err != nil {
+		s.failOutreach(w, r, err)
+		return
+	}
+	status := http.StatusOK
+	if res.Created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleListUserHistory(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	userID := strings.TrimSpace(r.PathValue("user_id"))
+	if userID == "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "user_id is required")
+		return
+	}
+	q := r.URL.Query()
+	opts := client.ListUserHistoryOptions{
+		ThreadID:  strings.TrimSpace(q.Get("thread_id")),
+		Category:  strings.TrimSpace(q.Get("category")),
+		Channel:   strings.TrimSpace(q.Get("channel")),
+		Direction: strings.TrimSpace(q.Get("direction")),
+		Cursor:    strings.TrimSpace(q.Get("cursor")),
+		Order:     strings.TrimSpace(q.Get("order")),
+	}
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be an RFC3339 timestamp")
+			return
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyError(w, http.StatusBadRequest, CodeInvalidRequest, "before must be an RFC3339 timestamp")
+			return
+		}
+		opts.Before = t.UTC()
+	}
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	opts.Limit = limit
+
+	page, err := s.engine.Scope(key.scope).ListUserHistory(r.Context(), userID, opts)
+	if err != nil {
+		s.failOutreach(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request, key compiledKey) {
+	threadID := strings.TrimSpace(r.PathValue("thread_id"))
+	if threadID == "" {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "thread_id is required")
+		return
+	}
+	q := r.URL.Query()
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	th, err := s.engine.Scope(key.scope).GetThread(r.Context(), threadID, client.GetThreadOptions{
+		Limit: limit, Cursor: q.Get("cursor"), Order: q.Get("order"),
+	})
+	if err != nil {
+		s.failOutreach(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, th)
+}
+
 func (s *Server) failOutreach(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, embedded.ErrNotConfigured):
 		replyError(w, http.StatusNotImplemented, CodeNotConfigured, "outreach subsystem is not configured")
 	case errors.Is(err, outbox.ErrInvalid),
+		errors.Is(err, outbox.ErrInvalidToken),
 		errors.Is(err, profiles.ErrInvalid),
 		errors.Is(err, behavior.ErrInvalid),
 		errors.Is(err, recommend.ErrInvalid),
@@ -181,7 +305,9 @@ func (s *Server) failOutreach(w http.ResponseWriter, r *http.Request, err error)
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
 	case errors.Is(err, profiles.ErrErased):
 		replyError(w, http.StatusConflict, CodeConflict, err.Error())
-	case errors.Is(err, profiles.ErrNotFound):
+	case errors.Is(err, outbox.ErrThreadNotFound):
+		replyError(w, http.StatusNotFound, CodeNotFound, "thread not found")
+	case errors.Is(err, profiles.ErrNotFound), errors.Is(err, outbox.ErrNotFound):
 		replyError(w, http.StatusNotFound, CodeNotFound, err.Error())
 	default:
 		s.internal(w, r, "outreach", err)
