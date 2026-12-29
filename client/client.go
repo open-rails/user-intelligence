@@ -194,6 +194,10 @@ type Backend interface {
 	ListDeliveries(ctx context.Context, opts ListDeliveriesOptions) (DeliveryPage, error)
 	ReleaseDeliveries(ctx context.Context, req ReleaseDeliveriesRequest) (int64, error)
 	DiscardDeliveries(ctx context.Context, req DiscardDeliveriesRequest) (int64, error)
+	CheckNotifiedCategory(ctx context.Context, category string, userIDs []string) (map[string]CategoryReceipt, error)
+	RecordInboundMessage(ctx context.Context, req InboundMessageRequest) (RecordInboundMessageResult, error)
+	ListUserHistory(ctx context.Context, userID string, opts ListUserHistoryOptions) (UserHistoryPage, error)
+	GetThread(ctx context.Context, threadID string) (Thread, error)
 	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
 	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
 

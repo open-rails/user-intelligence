@@ -147,8 +147,12 @@ if err := webhook.Verify(endpointSecret, r.Header, rawBody, webhook.DefaultMaxSk
 | `POST /v1/inbox/me/feedback` | `service` + `X-UI-User-Id` | Submit user feedback answer via inbox handler. |
 | `GET /v1/outreach/summary` | `service`, `admin` | Delivery, engagement, last-touch revenue attribution, and Global Holdout incremental lift summary. |
 | `GET /v1/outreach/deliveries` | `service`, `admin` | Cursor-paginated outreach delivery history (`{items, next_cursor, has_more}`). |
-| `POST /v1/outreach/dispatch` | `service`, `admin` | Guardrail-enforced outreach dispatch across `inbox`, `email`, `sms`, or `discord_dm`. |
+| `POST /v1/outreach/dispatch` | `service`, `admin` | Guardrail-enforced outreach dispatch across `inbox`, `email`, `sms`, or `discord_dm` (supports `once_per_category`, `thread_id`, `in_reply_to`, `rfc_message_id`, `author_kind`, and `author_id`). |
 | `GET /v1/outreach/context/{user_id}` | `service`, `admin` | Zero-PII AI/outreach context bundle (profile, per-channel eligibility, behavior summary, recent events, recent delivery summaries, recommendations). |
+| `POST /v1/outbox/categories/check` | `service`, `admin` | Batch check which `user_ids` (up to 1,000) already have an active or sent delivery for a `category`. |
+| `POST /v1/outbox/inbound` | `service`, `admin` | Record an inbound customer email reply (`external_id` idempotent; correlates via signed `Reply-To` token, `In-Reply-To`/`References`, or explicit `thread_id`/`user_id`). |
+| `GET /v1/outbox/users/{user_id}/history` | `service`, `admin` | Cursor-paginated unified outbound + inbound communication log for a user (`order=desc\|asc`, `thread_id`, `category`, `channel`, `direction`; redacts `sensitive` rows). |
+| `GET /v1/outbox/threads/{thread_id}` | `service`, `admin` | Chronological (`ASC`) bidirectional message chain for one email thread (redacts `sensitive` rows). |
 | `POST /v1/segments/query` | `service`, `admin` | Cursor-paginated audience segment cohort query (`{items, next_cursor, has_more}`). |
 | `POST /v1/deliverability/events` | `service`, `ingest`, `admin` | Ingest `hard_bounce`, `soft_bounce`, `spam_complaint`, `sms_stop`, `sms_start`, `unsubscribe`, `discord_dm_closed` events. |
 | `GET /v1/suppressions` | `service`, `admin` | List channel suppressions (`channel`, `user_id`, `reason`, `include_lifted`, `limit`). |
@@ -194,6 +198,15 @@ Every outbound delivery (`email`, `sms`, `discord_dm`) checks both the customer'
 - **Mid-Flight Event Abort (`abort_if_event`)**: Checks `behavior_events` both at dispatch time and immediately before the outbox worker sends a deferred message — if the customer already converted or performed a qualifying event (e.g. `checkout_paid`), the send is aborted cleanly (`status = "aborted"`).
 - **Global Holdout Incremental Lift (`holdout`)**: Deterministically assigns a configured percentage (`percent`) of eligible users per `experiment_key` to a silent control cohort (`status = "suppressed_holdout"`). `GET /v1/outreach/summary` compares treatment vs holdout conversions and revenue to report `holdout_users`, `holdout_converted`, `holdout_conversion_rate`, `holdout_revenue`, `incremental_conversion_lift`, and `incremental_revenue_per_user`.
 - **Zero-PII AI Context (`GET /v1/outreach/context/{user_id}`)**: Gives LLM/automation workers everything needed to personalize outreach (traits, billing state, per-channel eligibility, recent behavior, recent delivery outcomes, and ranked recommendations) with **zero email addresses, phone numbers, or raw message content**.
+
+### Per-User Communication Log, Category Deduplication & Bidirectional Email Threads
+
+For incident notices, billing communications, and human/LLM-authored customer email chains, `outbox` provides permanent retention, once-per-category deduplication, and vendor-neutral bidirectional email threads:
+
+- **Flexible Categories & Permanent Retention:** Category identifiers accept lowercase hyphenated and dotted slugs (for example `security-notice-2026-01`, `billing-migration-2026`, or `openrails.receipt`, up to 128 bytes). Set `RetainForever: true` on `outbox.Config` or `inbox.DirectEmailConfig` to disable the 90-day age pruner (for both outbound deliveries and inbound replies) while keeping GDPR `EraseUser` / `EraseUserTx` deletion atomic across `outbox`, `suppressions`, and `outbox_inbound_messages`.
+- **Once-Per-Category Deduplication & Batch Checks:** Set `OncePerCategory: true` on `DispatchRequest` to atomically suppress duplicate sends (`decision: "suppressed"`, `reason: "already_notified_category"`) whenever `(scope, user_id, category)` already has an active or sent row (`queued`, `sending`, `sent`, `held`) — enforced under a transaction-scoped PostgreSQL advisory lock across both transactional and outreach sends while still permitting retries after `failed`/`aborted`/`suppressed`/`discarded` outcomes. Use `CheckNotifiedCategory` (`POST /v1/outbox/categories/check`) to check up to 1,000 users in one read query.
+- **Vendor-Neutral Signed `Reply-To` Correlation & Inbound Replies:** Configure `ReplyToSecret` (plus optional `ReplyToPreviousSecrets`, `ReplyToDomain`, `ReplyToLocalPartPrefix`, and `MessageIDDomain`) or call standalone `outbox.MintReplyToAddress` / `outbox.VerifyReplyToToken` to stamp compact, RFC 5321-safe (`<= 64`-byte local-part), case-insensitive, zero-PII HMAC-SHA256 `Reply-To` addresses (`reply+<53-char-base32>@<domain>`) cryptographically bound to `(scope, thread_id)` and deterministic RFC-5322 `Message-ID`s. Host webhook handlers receiving customer replies from any inbound mail provider (such as SendGrid Inbound Parse, Cloudflare Email Routing, Postmark, or SES) call `RecordInboundMessage` (`POST /v1/outbox/inbound`), which deduplicates on `external_id` and stitches replies by signed `Reply-To` token (strictly enforcing scope match), `In-Reply-To`/`References`, or explicit `thread_id`/`user_id`.
+- **Unified Chronological History & Threads:** `ListUserHistory` (`GET /v1/outbox/users/{user_id}/history`) and `GetThread` (`GET /v1/outbox/threads/{thread_id}`) return merged outbound + inbound email chains with `author_kind` (`system`, `human`, `llm`), `author_id`, subjects, and bodies while redacting `sensitive = true` rows and keeping `GET /v1/outreach/context/{user_id}` strictly zero-PII.
 
 ## Automatic Ingestion & Lazy Rankings Cache
 
@@ -241,7 +254,7 @@ Root `userintelligence.Migrate(ctx, pool, schema)` (or `MigrateDB` for `*sql.DB`
 | --- | --- | --- |
 | `crm_notifications` | `notify/postgres` | `notifications`, `notification_recipients`, `notification_app_erasures` |
 | `crm_feedback` | `feedback/postgres` | `feedback` |
-| `crm_outbox` | `outbox` | `outbox`, `suppressions` |
+| `crm_outbox` | `outbox` | `outbox`, `suppressions`, `outbox_inbound_messages` |
 | `crm_journey` | `journey/postgres` | `journey_events`, `journey_visitor_links`, `journey_funnels` |
 | `crm_polls` | `polls/postgres` | `poll_questions`, `poll_options`, `poll_votes` |
 | `crm_profiles` | `profiles/postgres` | `profiles` |

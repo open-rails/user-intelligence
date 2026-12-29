@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -28,8 +28,6 @@ const (
 	DecisionSuppressedHoldout = "suppressed_holdout"
 	DecisionAborted           = "aborted"
 )
-
-var categoryRe = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`)
 
 // ProactiveRecorder is an optional interface implemented by ProfileReader
 // backends (including *profiles/postgres.Store) to record proactive outreach
@@ -81,24 +79,36 @@ func (f ContactResolverFunc) ResolveContact(ctx context.Context, scope, userID s
 // transactional delivery across inbox, email, sms, or discord_dm.
 // Web Push is intentionally unsupported.
 type DispatchRequest struct {
-	ID             string           `json:"id,omitempty"`
-	UserID         string           `json:"user_id"`
-	Channel        string           `json:"channel"`
-	Category       string           `json:"category"`
-	Classification string           `json:"classification,omitempty"`
-	Destination    string           `json:"destination,omitempty"`
-	Title          string           `json:"title"`
-	Body           string           `json:"body,omitempty"`
-	Fields         []message.Field  `json:"fields,omitempty"`
-	Link           *message.Link    `json:"link,omitempty"`
-	Locale         string           `json:"locale,omitempty"`
-	Brand          string           `json:"brand,omitempty"`
-	From           *message.Address `json:"from,omitempty"`
-	ReplyTo        *message.Address `json:"reply_to,omitempty"`
-	ToName         string           `json:"to_name,omitempty"`
-	Unsubscribe    string           `json:"unsubscribe,omitempty"`
-	Guardrails     *GuardrailPolicy `json:"guardrails,omitempty"`
-	ExperimentKey  string           `json:"experiment_key,omitempty"`
+	ID              string           `json:"id,omitempty"`
+	UserID          string           `json:"user_id"`
+	Channel         string           `json:"channel"`
+	Category        string           `json:"category"`
+	Classification  string           `json:"classification,omitempty"`
+	Destination     string           `json:"destination,omitempty"`
+	Title           string           `json:"title"`
+	Body            string           `json:"body,omitempty"`
+	Fields          []message.Field  `json:"fields,omitempty"`
+	Link            *message.Link    `json:"link,omitempty"`
+	Locale          string           `json:"locale,omitempty"`
+	Brand           string           `json:"brand,omitempty"`
+	From            *message.Address `json:"from,omitempty"`
+	ReplyTo         *message.Address `json:"reply_to,omitempty"`
+	ToName          string           `json:"to_name,omitempty"`
+	Unsubscribe     string           `json:"unsubscribe,omitempty"`
+	Guardrails      *GuardrailPolicy `json:"guardrails,omitempty"`
+	ExperimentKey string `json:"experiment_key,omitempty"`
+	// OncePerCategory atomically suppresses duplicate deliveries for
+	// (scope, user_id, category) across transactional, outreach, and marketing
+	// sends whenever an active or sent outbox row (queued, sending, sent, held)
+	// already exists. For channel == "inbox", it also checks non-withdrawn
+	// inbox notifications in the same scope; outbound channel dedupe and
+	// CheckNotifiedCategory inspect the outbox ledger.
+	OncePerCategory bool   `json:"once_per_category,omitempty"`
+	ThreadID        string `json:"thread_id,omitempty"`
+	InReplyTo       string           `json:"in_reply_to,omitempty"`
+	RFCMessageID    string           `json:"rfc_message_id,omitempty"`
+	AuthorKind      string           `json:"author_kind,omitempty"`
+	AuthorID        string           `json:"author_id,omitempty"`
 }
 
 // DispatchResult is the deterministic outcome of Outbox.Dispatch.
@@ -106,6 +116,7 @@ type DispatchResult struct {
 	Decision      string     `json:"decision"`
 	Reason        string     `json:"reason,omitempty"`
 	DeliveryID    string     `json:"delivery_id,omitempty"`
+	ThreadID      string     `json:"thread_id,omitempty"`
 	ScheduledFor  *time.Time `json:"scheduled_for,omitempty"`
 	ExperimentKey string     `json:"experiment_key,omitempty"`
 }
@@ -160,7 +171,7 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		return DispatchResult{}, fmt.Errorf("%w: channel must be inbox, email, sms, or discord_dm", ErrInvalid)
 	}
 	category := strings.TrimSpace(req.Category)
-	if category == "" || len(category) > 128 || !categoryRe.MatchString(category) {
+	if !ValidCategory(category) {
 		return DispatchResult{}, fmt.Errorf("%w: invalid category %q", ErrInvalid, req.Category)
 	}
 	cls := strings.ToLower(strings.TrimSpace(req.Classification))
@@ -169,6 +180,41 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 	}
 	if !ValidClassification(cls) {
 		return DispatchResult{}, fmt.Errorf("%w: invalid classification %q", ErrInvalid, req.Classification)
+	}
+	var threadID string
+	if rawTID := strings.TrimSpace(req.ThreadID); rawTID != "" {
+		parsed, perr := uuid.Parse(rawTID)
+		if perr != nil {
+			return DispatchResult{}, fmt.Errorf("%w: invalid thread_id %q", ErrInvalid, req.ThreadID)
+		}
+		threadID = parsed.String()
+	}
+	inReplyTo, err := validateRFCHeaderValue("in_reply_to", req.InReplyTo, maxRFCMessageID)
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	rfcMessageID, err := validateRFCHeaderValue("rfc_message_id", req.RFCMessageID, maxRFCMessageID)
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	authorKind := strings.ToLower(strings.TrimSpace(req.AuthorKind))
+	if authorKind == "" {
+		authorKind = AuthorKindSystem
+	}
+	if !ValidAuthorKind(authorKind) {
+		return DispatchResult{}, fmt.Errorf("%w: author_kind must be system, human, or llm", ErrInvalid)
+	}
+	authorID := strings.TrimSpace(req.AuthorID)
+	if authorID != "" && (len(authorID) > maxAuthorIDBytes || !utf8.ValidString(authorID) || strings.ContainsRune(authorID, 0)) {
+		return DispatchResult{}, fmt.Errorf("%w: invalid author_id", ErrInvalid)
+	}
+	meta := dispatchRowMeta{
+		oncePerCategory: req.OncePerCategory,
+		threadID:        threadID,
+		inReplyTo:       inReplyTo,
+		rfcMessageID:    rfcMessageID,
+		authorKind:      authorKind,
+		authorID:        authorID,
 	}
 	now := o.cfg.Now().UTC().Truncate(time.Microsecond)
 
@@ -311,6 +357,40 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		}
 	}
 
+	// Step 2b: Fast-path OncePerCategory check (applies to transactional,
+	// outreach, and marketing alike so already-notified users never produce
+	// duplicate rows or spurious aborted/holdout records). Enforced again
+	// atomically under pg_advisory_xact_lock at insert time.
+	if req.OncePerCategory {
+		existingID, existingTID, found, cerr := o.findNotifiedCategoryRow(ctx, o.cfg.Pool, scope, category, uid)
+		if cerr != nil {
+			return DispatchResult{}, cerr
+		}
+		if found {
+			return DispatchResult{
+				Decision:      DecisionSuppressed,
+				Reason:        ReasonAlreadyNotifiedCategory,
+				DeliveryID:    existingID,
+				ThreadID:      existingTID,
+				ExperimentKey: expKey,
+			}, nil
+		}
+		if ch == ChannelInbox {
+			existingNotifID, nfound, nerr := o.findNotifiedInboxRow(ctx, o.cfg.Pool, scope, category, uid)
+			if nerr != nil {
+				return DispatchResult{}, nerr
+			}
+			if nfound {
+				return DispatchResult{
+					Decision:      DecisionSuppressed,
+					Reason:        ReasonAlreadyNotifiedCategory,
+					DeliveryID:    existingNotifID,
+					ExperimentKey: expKey,
+				}, nil
+			}
+		}
+	}
+
 	// Step 3-5: Evaluate in-memory proactive caps first, then run all applicable
 	// PostgreSQL pre-checks (suppression ledger, channel & global frequency caps,
 	// PG abort_if_event) in 1 combined round-trip.
@@ -395,7 +475,7 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 					ExperimentKey: expKey,
 				}, nil
 			}
-			return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusAborted, nil, "aborted: abort_if_event", expKey, guardrailsJSON)
+			return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusAborted, nil, "aborted: abort_if_event", expKey, guardrailsJSON, meta)
 		}
 	}
 
@@ -414,7 +494,7 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 						ExperimentKey: expKey,
 					}, nil
 				}
-				return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusAborted, nil, "aborted: quiet_hours", expKey, guardrailsJSON)
+				return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusAborted, nil, "aborted: quiet_hours", expKey, guardrailsJSON, meta)
 			}
 			decision = DecisionScheduled
 			dueAt = nextAllowed.UTC().Truncate(time.Microsecond)
@@ -433,12 +513,26 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 					ExperimentKey: expKey,
 				}, nil
 			}
-			return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusSuppressedHoldout, nil, StatusSuppressedHoldout, expKey, guardrailsJSON)
+			return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusSuppressedHoldout, nil, StatusSuppressedHoldout, expKey, guardrailsJSON, meta)
 		}
 	}
 
 	// Step 8: Publish to inbox or queue into outbox.
 	if ch == ChannelInbox {
+		if req.OncePerCategory {
+			res, ierr := o.deliverInboxOncePerCategory(ctx, scope, uid, msg, now, expKey)
+			if ierr != nil {
+				return DispatchResult{}, ierr
+			}
+			if res.Decision == DecisionSentInbox && cls == ClassificationOutreach {
+				if rec, ok := o.cfg.Profiles.(ProactiveRecorder); ok {
+					if _, rerr := rec.RecordProactiveSend(ctx, scope, uid, now); rerr != nil {
+						o.log.WarnContext(ctx, "outbox: record proactive send after inbox dispatch failed", "scope", scope, "error", rerr)
+					}
+				}
+			}
+			return res, nil
+		}
 		deliveryID, ierr := o.deliverInbox(ctx, scope, uid, msg, now)
 		if ierr != nil {
 			return DispatchResult{}, ierr
@@ -462,10 +556,10 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		return DispatchResult{}, merr
 	}
 	if mode == DeliveryModeHold {
-		return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusHeld, nil, "", expKey, guardrailsJSON)
+		return o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusHeld, nil, "", expKey, guardrailsJSON, meta)
 	}
 
-	res, err := o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusQueued, &dueAt, "", expKey, guardrailsJSON)
+	res, err := o.insertDispatchedRow(ctx, scope, ch, msg, addr, cls, StatusQueued, &dueAt, "", expKey, guardrailsJSON, meta)
 	if err != nil {
 		return DispatchResult{}, err
 	}
@@ -710,6 +804,135 @@ func (o *Outbox) deliverInbox(ctx context.Context, scope, uid string, m message.
 	return "outreach:" + pubID, nil
 }
 
+type dispatchRowMeta struct {
+	oncePerCategory bool
+	threadID        string
+	inReplyTo       string
+	rfcMessageID    string
+	authorKind      string
+	authorID        string
+}
+
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (o *Outbox) findNotifiedCategoryRow(ctx context.Context, qr queryRower, scope, category, uid string) (deliveryID, threadID string, found bool, err error) {
+	err = qr.QueryRow(ctx,
+		`SELECT id::text, coalesce(thread_id::text, '')
+FROM `+o.table+`
+WHERE scope=$1 AND category=$2 AND user_id=$3
+  AND status IN ('queued','sending','sent','held')
+ORDER BY created_at DESC, id DESC
+LIMIT 1`,
+		scope, category, uid,
+	).Scan(&deliveryID, &threadID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("outbox: check once_per_category: %w", err)
+	}
+	return deliveryID, threadID, true, nil
+}
+
+func (o *Outbox) findNotifiedInboxRow(ctx context.Context, qr queryRower, scope, category, uid string) (notifID string, found bool, err error) {
+	parsedUID, uerr := uuid.Parse(uid)
+	if uerr != nil {
+		return "", false, nil
+	}
+	err = qr.QueryRow(ctx,
+		`SELECT id FROM `+o.notificationsTable+`
+WHERE scope=$1 AND audience='user' AND recipient=$2 AND kind=$3 AND NOT withdrawn
+ORDER BY created_at DESC
+LIMIT 1`,
+		scope, parsedUID, category,
+	).Scan(&notifID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("outbox: check inbox once_per_category: %w", err)
+	}
+	return notifID, true, nil
+}
+
+func (o *Outbox) deliverInboxOncePerCategory(ctx context.Context, scope, uid string, m message.Message, now time.Time, expKey string) (DispatchResult, error) {
+	data, err := json.Marshal(content{
+		Title:  m.Title,
+		Body:   m.Body,
+		Fields: stripInternalFields(m.Fields),
+		Link:   m.Link,
+		Locale: m.Locale,
+		Brand:  m.Brand,
+	})
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	pubID := m.ID
+	if pubID == "" {
+		pubID = uuid.NewString()
+	}
+	store, err := o.notifyStore(scope)
+	if err != nil {
+		return DispatchResult{}, fmt.Errorf("outbox: init notify store for inbox dispatch: %w", err)
+	}
+	pub, err := store.Publisher(notify.Producer{
+		Origin:     notify.OriginScope{System: "outreach", Scope: scope},
+		Visibility: notify.VisibilityTenant,
+	})
+	if err != nil {
+		return DispatchResult{}, fmt.Errorf("outbox: init inbox publisher: %w", err)
+	}
+
+	var result DispatchResult
+	err = pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
+		if _, lerr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, categoryLockKey(o.rawSchema, scope, uid, m.Category)); lerr != nil {
+			return fmt.Errorf("outbox: lock once_per_category: %w", lerr)
+		}
+		if existingID, existingTID, found, cerr := o.findNotifiedCategoryRow(ctx, tx, scope, m.Category, uid); cerr != nil {
+			return cerr
+		} else if found {
+			result = DispatchResult{
+				Decision:      DecisionSuppressed,
+				Reason:        ReasonAlreadyNotifiedCategory,
+				DeliveryID:    existingID,
+				ThreadID:      existingTID,
+				ExperimentKey: expKey,
+			}
+			return nil
+		}
+		if existingNotifID, found, nerr := o.findNotifiedInboxRow(ctx, tx, scope, m.Category, uid); nerr != nil {
+			return nerr
+		} else if found {
+			result = DispatchResult{
+				Decision:      DecisionSuppressed,
+				Reason:        ReasonAlreadyNotifiedCategory,
+				DeliveryID:    existingNotifID,
+				ExperimentKey: expKey,
+			}
+			return nil
+		}
+		if perr := pub.Publish(ctx, []hnotify.Publication{{
+			RecipientID: uid,
+			ID:          "outreach:" + pubID,
+			Sequence:    now.UnixMicro(),
+			Kind:        m.Category,
+			Data:        data,
+			CreatedAt:   now,
+		}}, tx); perr != nil {
+			return fmt.Errorf("outbox: publish inbox outreach: %w", perr)
+		}
+		result = DispatchResult{
+			Decision:      DecisionSentInbox,
+			DeliveryID:    "outreach:" + pubID,
+			ExperimentKey: expKey,
+		}
+		return nil
+	})
+	return result, err
+}
+
 func (o *Outbox) insertDispatchedRow(
 	ctx context.Context,
 	scope, ch string,
@@ -718,7 +941,38 @@ func (o *Outbox) insertDispatchedRow(
 	dueAt *time.Time,
 	errReason, expKey string,
 	guardrailsJSON []byte,
+	meta dispatchRowMeta,
 ) (DispatchResult, error) {
+	uid := canonicalUserID(m.To.UserID)
+	rowID := newUUIDv7()
+	threadID := meta.threadID
+	if threadID == "" && meta.inReplyTo != "" {
+		matchedTID, _, _, cerr := o.correlateByRFCMessageIDs(ctx, scope, meta.inReplyTo, "")
+		if cerr != nil {
+			return DispatchResult{}, cerr
+		}
+		threadID = matchedTID
+	}
+	if threadID == "" {
+		threadID = newUUIDv7()
+	}
+	rfcMessageID := meta.rfcMessageID
+	if rfcMessageID == "" && ch == ChannelEmail && o.messageIDDomain != "" {
+		rfcMessageID = "<" + rowID + "@" + o.messageIDDomain + ">"
+	}
+	replyTo := m.ReplyTo
+	if ch == ChannelEmail && replyTo == nil && o.replyTo != nil && o.replyTo.domain != "" {
+		replyAddr, rerr := o.replyTo.mintAddress(scope, threadID)
+		if rerr != nil {
+			return DispatchResult{}, rerr
+		}
+		replyTo = &message.Address{Name: o.replyTo.name, Email: replyAddr}
+	}
+	authorKind := meta.authorKind
+	if authorKind == "" {
+		authorKind = AuthorKindSystem
+	}
+
 	data, err := json.Marshal(content{
 		Title:       m.Title,
 		Body:        m.Body,
@@ -726,7 +980,7 @@ func (o *Outbox) insertDispatchedRow(
 		Link:        m.Link,
 		Locale:      m.Locale,
 		From:        m.From,
-		ReplyTo:     m.ReplyTo,
+		ReplyTo:     replyTo,
 		Brand:       m.Brand,
 		ToName:      m.To.Name,
 		Unsubscribe: m.Unsubscribe,
@@ -756,67 +1010,103 @@ func (o *Outbox) insertDispatchedRow(
 		guardrailsArg = guardrailsJSON
 	}
 	now := o.cfg.Now().UTC().Truncate(time.Microsecond)
-	var id string
-	err = o.cfg.Pool.QueryRow(ctx,
-		`INSERT INTO `+o.table+` (
-	scope,message_id,user_id,channel,category,classification,sensitive,address,content,
-	status,attempts,due_at,error,created_at,updated_at,tracking_token,tracked_url,experiment_key,guardrails
+
+	execInsert := func(qr queryRower) (DispatchResult, error) {
+		var id string
+		err := qr.QueryRow(ctx,
+			`INSERT INTO `+o.table+` (
+	scope,id,message_id,user_id,channel,category,classification,sensitive,address,content,
+	status,attempts,due_at,error,created_at,updated_at,tracking_token,tracked_url,experiment_key,guardrails,
+	thread_id,rfc_message_id,in_reply_to,author_kind,author_id
 ) VALUES (
-	$1,$2,$3,$4,$5,$6,false,$7,$8,
-	$9,0,$10,$11,$12,$12,$13,$14,$15,$16
+	$1,$2::uuid,$3,$4,$5,$6,$7,false,$8,$9,
+	$10,0,$11,$12,$13,$13,$14,$15,$16,$17,
+	$18::uuid,$19,$20,$21,$22
 ) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		scope, text(m.ID), text(canonicalUserID(m.To.UserID)), ch, m.Category, cls, addr, data,
-		status, dueAt, errPtr, now, trackingToken, trackedURL, text(expKey), guardrailsArg,
-	).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) && m.ID != "" {
-		// Idempotent replay of an existing message_id on (scope, channel).
-		var (
-			existingStatus string
-			existingDue    *time.Time
-			existingErr    *string
-			existingExpKey *string
-		)
-		if selErr := o.cfg.Pool.QueryRow(ctx,
-			`SELECT id::text,status,due_at,error,experiment_key FROM `+o.table+` WHERE scope=$1 AND message_id=$2 AND channel=$3`,
-			scope, m.ID, ch,
-		).Scan(&id, &existingStatus, &existingDue, &existingErr, &existingExpKey); selErr != nil {
-			return DispatchResult{}, fmt.Errorf("outbox: load existing dispatched row: %w", selErr)
+			scope, rowID, text(m.ID), text(uid), ch, m.Category, cls, addr, data,
+			status, dueAt, errPtr, now, trackingToken, trackedURL, text(expKey), guardrailsArg,
+			threadID, text(rfcMessageID), text(meta.inReplyTo), authorKind, text(meta.authorID),
+		).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) && m.ID != "" {
+			// Idempotent replay of an existing message_id on (scope, channel).
+			var (
+				existingStatus string
+				existingTID    string
+				existingDue    *time.Time
+				existingErr    *string
+				existingExpKey *string
+			)
+			if selErr := qr.QueryRow(ctx,
+				`SELECT id::text,coalesce(thread_id::text,''),status,due_at,error,experiment_key FROM `+o.table+` WHERE scope=$1 AND message_id=$2 AND channel=$3`,
+				scope, m.ID, ch,
+			).Scan(&id, &existingTID, &existingStatus, &existingDue, &existingErr, &existingExpKey); selErr != nil {
+				return DispatchResult{}, fmt.Errorf("outbox: load existing dispatched row: %w", selErr)
+			}
+			res := DispatchResult{
+				Decision:   statusToDecision(existingStatus, existingDue, now),
+				DeliveryID: id,
+				ThreadID:   existingTID,
+			}
+			if existingDue != nil && res.Decision == DecisionScheduled {
+				t := existingDue.UTC()
+				res.ScheduledFor = &t
+			}
+			if existingErr != nil {
+				res.Reason = *existingErr
+			}
+			if existingExpKey != nil {
+				res.ExperimentKey = *existingExpKey
+			}
+			return res, nil
 		}
+		if err != nil {
+			return DispatchResult{}, fmt.Errorf("outbox: insert dispatched row: %w", err)
+		}
+
 		res := DispatchResult{
-			Decision:   statusToDecision(existingStatus, existingDue, now),
-			DeliveryID: id,
+			Decision:      statusToDecision(status, dueAt, now),
+			DeliveryID:    id,
+			ThreadID:      threadID,
+			ExperimentKey: expKey,
 		}
-		if existingDue != nil && res.Decision == DecisionScheduled {
-			t := existingDue.UTC()
+		if status == StatusAborted {
+			res.Reason = strings.TrimPrefix(errReason, "aborted: ")
+		} else if status == StatusSuppressedHoldout {
+			res.Reason = StatusSuppressedHoldout
+		}
+		if dueAt != nil && res.Decision == DecisionScheduled {
+			t := dueAt.UTC()
 			res.ScheduledFor = &t
-		}
-		if existingErr != nil {
-			res.Reason = *existingErr
-		}
-		if existingExpKey != nil {
-			res.ExperimentKey = *existingExpKey
 		}
 		return res, nil
 	}
-	if err != nil {
-		return DispatchResult{}, fmt.Errorf("outbox: insert dispatched row: %w", err)
+
+	if meta.oncePerCategory && uid != "" && (status == StatusQueued || status == StatusHeld) {
+		var res DispatchResult
+		txErr := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
+			if _, lerr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, categoryLockKey(o.rawSchema, scope, uid, m.Category)); lerr != nil {
+				return fmt.Errorf("outbox: lock once_per_category: %w", lerr)
+			}
+			if existingID, existingTID, found, cerr := o.findNotifiedCategoryRow(ctx, tx, scope, m.Category, uid); cerr != nil {
+				return cerr
+			} else if found {
+				res = DispatchResult{
+					Decision:      DecisionSuppressed,
+					Reason:        ReasonAlreadyNotifiedCategory,
+					DeliveryID:    existingID,
+					ThreadID:      existingTID,
+					ExperimentKey: expKey,
+				}
+				return nil
+			}
+			var ierr error
+			res, ierr = execInsert(tx)
+			return ierr
+		})
+		return res, txErr
 	}
 
-	res := DispatchResult{
-		Decision:      statusToDecision(status, dueAt, now),
-		DeliveryID:    id,
-		ExperimentKey: expKey,
-	}
-	if status == StatusAborted {
-		res.Reason = strings.TrimPrefix(errReason, "aborted: ")
-	} else if status == StatusSuppressedHoldout {
-		res.Reason = StatusSuppressedHoldout
-	}
-	if dueAt != nil && res.Decision == DecisionScheduled {
-		t := dueAt.UTC()
-		res.ScheduledFor = &t
-	}
-	return res, nil
+	return execInsert(o.cfg.Pool)
 }
 
 func statusToDecision(status string, dueAt *time.Time, now time.Time) string {
@@ -1012,12 +1302,18 @@ ON CONFLICT DO NOTHING`,
 		}
 	}
 
-	// Re-point outbox delivery history from source -> target.
+	// Re-point outbox delivery and inbound reply history from source -> target.
 	if _, err := tx.Exec(ctx,
 		`UPDATE `+o.table+` SET user_id=$3 WHERE scope=$1 AND user_id=$2`,
 		scope, srcUID, tgtUID,
 	); err != nil {
 		return fmt.Errorf("outbox: merge delivery rows: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE `+o.inbound+` SET user_id=$3 WHERE scope=$1 AND user_id=$2`,
+		scope, srcUID, tgtUID,
+	); err != nil {
+		return fmt.Errorf("outbox: merge inbound rows: %w", err)
 	}
 
 	return nil

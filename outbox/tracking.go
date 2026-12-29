@@ -84,13 +84,13 @@ func newTracker(baseURL, secret string, previous []string) (*tracker, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
 		return nil, fmt.Errorf("outbox: TrackingBaseURL %q must use https (http is allowed only for loopback)", baseURL)
 	}
-	primary, err := parseTrackingSecret(secret)
+	primary, err := parseSigningSecret(secret)
 	if err != nil {
 		return nil, fmt.Errorf("outbox: TrackingSecret: %w", err)
 	}
 	keys := [][]byte{primary}
 	for i, prev := range previous {
-		k, err := parseTrackingSecret(prev)
+		k, err := parseSigningSecret(prev)
 		if err != nil {
 			return nil, fmt.Errorf("outbox: TrackingPreviousSecrets[%d]: %w", i, err)
 		}
@@ -107,7 +107,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func parseTrackingSecret(s string) ([]byte, error) {
+func parseSigningSecret(s string) ([]byte, error) {
 	if strings.HasPrefix(s, webhook.SecretPrefix) {
 		key, err := webhook.ParseStandardSecret(s)
 		if err != nil {

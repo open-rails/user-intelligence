@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,11 @@ type Record struct {
 	ID             string          `json:"id"`
 	MessageID      string          `json:"message_id,omitempty"`
 	UserID         string          `json:"user_id,omitempty"`
+	ThreadID       string          `json:"thread_id,omitempty"`
+	RFCMessageID   string          `json:"rfc_message_id,omitempty"`
+	InReplyTo      string          `json:"in_reply_to,omitempty"`
+	AuthorKind     string          `json:"author_kind,omitempty"`
+	AuthorID       string          `json:"author_id,omitempty"`
 	Channel        string          `json:"channel"`
 	Category       string          `json:"category"`
 	Classification string          `json:"classification"`
@@ -85,7 +91,8 @@ func validDeliveryStatus(st string) bool {
 func scanRecord(row pgx.Row) (Record, error) {
 	var r Record
 	var data []byte
-	err := row.Scan(&r.ID, &r.MessageID, &r.UserID, &r.Channel, &r.Category, &r.Classification, &r.Sensitive, &r.Address, &data,
+	err := row.Scan(&r.ID, &r.MessageID, &r.UserID, &r.ThreadID, &r.RFCMessageID, &r.InReplyTo, &r.AuthorKind, &r.AuthorID,
+		&r.Channel, &r.Category, &r.Classification, &r.Sensitive, &r.Address, &data,
 		&r.Status, &r.Attempts, &r.Error, &r.SentAt, &r.OpenedAt, &r.OpenCount, &r.ClickedAt, &r.ClickCount, &r.CreatedAt)
 	if err == nil {
 		r.CreatedAt = r.CreatedAt.UTC()
@@ -189,7 +196,8 @@ func (o *Outbox) ListDeliveries(ctx context.Context, opts ListDeliveriesOptions)
 	}
 
 	rows, err := o.readPool.Query(ctx,
-		`SELECT id::text,coalesce(message_id,''),coalesce(user_id,''),channel,category,classification,sensitive,coalesce(address,''),content,
+		`SELECT id::text,coalesce(message_id,''),coalesce(user_id,''),coalesce(thread_id::text,''),coalesce(rfc_message_id,''),coalesce(in_reply_to,''),author_kind,coalesce(author_id,''),
+channel,category,classification,sensitive,coalesce(address,''),content,
 status,attempts,coalesce(error,''),sent_at,opened_at,open_count,clicked_at,click_count,created_at FROM `+o.table+`
 WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT `+arg(limit+1),
 		args...,
@@ -244,9 +252,10 @@ func (o *Outbox) EraseUser(ctx context.Context, userID string) error {
 	})
 }
 
-// EraseUserTx deletes a user's messages and suppression rows in scope in the
-// caller's transaction, queued ones included, so account erasure removes inbox,
-// feedback, outbox, and suppression records atomically.
+// EraseUserTx deletes a user's messages, suppression rows, and inbound reply
+// rows in scope in the caller's transaction, queued ones included, so account
+// erasure removes inbox, feedback, outbox, inbound replies, and suppression
+// records atomically.
 func (o *Outbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID string) error {
 	if tx == nil {
 		return errors.New("outbox: a transaction is required")
@@ -261,7 +270,10 @@ func (o *Outbox) EraseUserTx(ctx context.Context, tx pgx.Tx, scope, userID strin
 	if _, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND user_id=$2`, scope, uid); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM `+o.suppressions+` WHERE scope=$1 AND user_id=$2`, scope, uid)
+	if _, err := tx.Exec(ctx, `DELETE FROM `+o.suppressions+` WHERE scope=$1 AND user_id=$2`, scope, uid); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM `+o.inbound+` WHERE scope=$1 AND user_id=$2`, scope, uid)
 	return err
 }
 
@@ -291,17 +303,43 @@ func (o *Outbox) EraseAddressTx(ctx context.Context, tx pgx.Tx, scope, address s
 	if addr == "" {
 		return errors.New("outbox: an address is required")
 	}
-	addrs := []string{addr}
-	if lower := strings.ToLower(addr); lower != addr {
-		addrs = append(addrs, lower)
+	bareAddr := addr
+	if parsed, perr := mail.ParseAddress(addr); perr == nil && parsed != nil && strings.TrimSpace(parsed.Address) != "" {
+		bareAddr = strings.TrimSpace(parsed.Address)
+	}
+	lowerBare := strings.ToLower(bareAddr)
+	addrSet := map[string]struct{}{}
+	var addrs []string
+	for _, cand := range []string{addr, strings.ToLower(addr), bareAddr, lowerBare} {
+		if cand == "" {
+			continue
+		}
+		if _, dup := addrSet[cand]; dup {
+			continue
+		}
+		addrSet[cand] = struct{}{}
+		addrs = append(addrs, cand)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM `+o.table+` WHERE scope=$1 AND address = ANY($2::text[])`, scope, addrs); err != nil {
 		return err
 	}
-	hashes := make([][]byte, 0, 3)
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM `+o.inbound+`
+WHERE scope=$1
+  AND lower(coalesce(btrim(substring(from_address FROM '<([^<>]+)>')), from_address)) = $2`,
+		scope, lowerBare,
+	); err != nil {
+		return err
+	}
+	hashes := make([][]byte, 0, 6)
 	for _, ch := range []string{ChannelEmail, ChannelSMS, ChannelDiscordDM} {
-		if h := HashDestination(scope, ch, addr); len(h) == 32 {
+		if h := HashDestination(scope, ch, bareAddr); len(h) == 32 {
 			hashes = append(hashes, h)
+		}
+		if bareAddr != addr {
+			if h := HashDestination(scope, ch, addr); len(h) == 32 {
+				hashes = append(hashes, h)
+			}
 		}
 	}
 	if len(hashes) > 0 {

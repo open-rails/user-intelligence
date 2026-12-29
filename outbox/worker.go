@@ -40,7 +40,9 @@ const (
 func (o *Outbox) Run(ctx context.Context) error {
 	var retention sync.WaitGroup
 	defer retention.Wait()
-	retention.Go(func() { o.retain(ctx) })
+	if !o.cfg.RetainForever {
+		retention.Go(func() { o.retain(ctx) })
+	}
 	tick := time.NewTicker(o.cfg.Poll)
 	defer tick.Stop()
 	for {
@@ -66,6 +68,7 @@ type claimed struct {
 	scope, id, channel, category, classification, address string
 	messageID, userID                                     *string
 	trackingToken, trackedURL                             *string
+	threadID, rfcMessageID, inReplyTo                     *string
 	rawContent                                            []byte
 	rawGuardrails                                         []byte
 	content                                               content
@@ -78,7 +81,7 @@ func (o *Outbox) scopeFiltered() bool {
 	return o.cfg.Scope != "" && !o.cfg.ProcessAllScopes
 }
 
-const claimColumns = "o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,claimed.prev_due_at"
+const claimColumns = "o.scope,o.id::text,o.message_id,o.user_id,o.channel,o.category,o.classification,o.address,o.content,o.attempts,o.tracking_token,o.tracked_url,o.guardrails,o.thread_id::text,o.rfc_message_id,o.in_reply_to,claimed.prev_due_at"
 
 func (o *Outbox) claimQuery(now time.Time) (string, []any) {
 	if o.scopeFiltered() {
@@ -154,7 +157,7 @@ func (o *Outbox) claim(ctx context.Context, query string, args ...any) ([]claime
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (claimed, error) {
 		var c claimed
-		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails, &c.prevDueAt, &c.held)
+		err := row.Scan(&c.scope, &c.id, &c.messageID, &c.userID, &c.channel, &c.category, &c.classification, &c.address, &c.rawContent, &c.attempts, &c.trackingToken, &c.trackedURL, &c.rawGuardrails, &c.threadID, &c.rfcMessageID, &c.inReplyTo, &c.prevDueAt, &c.held)
 		return c, err
 	})
 }
@@ -167,6 +170,17 @@ WHERE scope=$3 AND due_at IS NULL AND status IN ('sent','failed','suppressed','s
 	}
 	return `DELETE FROM ` + o.table + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.table + `
 WHERE due_at IS NULL AND status IN ('sent','failed','suppressed','suppressed_holdout','aborted','discarded') AND updated_at<$1 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		[]any{cutoff, expireBatch}
+}
+
+func (o *Outbox) expireInboundQuery(cutoff time.Time) (string, []any) {
+	if o.scopeFiltered() {
+		return `DELETE FROM ` + o.inbound + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.inbound + `
+WHERE scope=$3 AND created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+			[]any{cutoff, expireBatch, o.cfg.Scope}
+	}
+	return `DELETE FROM ` + o.inbound + ` WHERE (scope,id) IN (SELECT scope,id FROM ` + o.inbound + `
+WHERE created_at<$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		[]any{cutoff, expireBatch}
 }
 
@@ -377,21 +391,45 @@ func (o *Outbox) deliver(ctx context.Context, c claimed) error {
 	default:
 		sender = o.cfg.Email
 		m.To.Email = c.address
+		var extraFields []message.Field
 		if o.tracker != nil && c.trackingToken != nil && *c.trackingToken != "" {
 			pixelURL := o.tracker.openURL(*c.trackingToken)
-			sendCtx = withTrackingPixel(ctx, pixelURL)
-			fields := make([]message.Field, len(m.Fields), len(m.Fields)+1)
-			copy(fields, m.Fields)
-			fields = append(fields, message.Field{Key: FieldTrackingPixel, Value: pixelURL, Type: message.FieldData})
-			m.Fields = fields
+			sendCtx = withTrackingPixel(sendCtx, pixelURL)
+			extraFields = append(extraFields, message.Field{Key: FieldTrackingPixel, Value: pixelURL, Type: message.FieldData})
 			if c.trackedURL != nil && *c.trackedURL != "" && m.Link != nil {
 				linkCopy := *m.Link
 				linkCopy.URL = o.tracker.clickURL(*c.trackingToken)
 				m.Link = &linkCopy
 			}
 		}
+		var th EmailThreadHeaders
+		if c.threadID != nil && *c.threadID != "" {
+			th.ThreadID = *c.threadID
+			extraFields = append(extraFields, message.Field{Key: FieldThreadID, Value: th.ThreadID, Type: message.FieldData})
+		}
+		if c.rfcMessageID != nil && *c.rfcMessageID != "" {
+			th.RFCMessageID = *c.rfcMessageID
+			extraFields = append(extraFields, message.Field{Key: FieldRFCMessageID, Value: th.RFCMessageID, Type: message.FieldData})
+		}
+		if c.inReplyTo != nil && *c.inReplyTo != "" {
+			th.InReplyTo = *c.inReplyTo
+			th.References = *c.inReplyTo
+			extraFields = append(extraFields,
+				message.Field{Key: FieldInReplyTo, Value: th.InReplyTo, Type: message.FieldData},
+				message.Field{Key: FieldReferences, Value: th.References, Type: message.FieldData},
+			)
+		}
+		if th != (EmailThreadHeaders{}) {
+			sendCtx = withEmailThreadHeaders(sendCtx, th)
+		}
+		if len(extraFields) > 0 {
+			fields := make([]message.Field, len(m.Fields), len(m.Fields)+len(extraFields))
+			copy(fields, m.Fields)
+			fields = append(fields, extraFields...)
+			m.Fields = fields
+		}
 	}
-	err := sender.Send(sendCtx, m)
+	err := sendViaTransport(sendCtx, sender, m)
 	now := o.cfg.Now().UTC()
 	switch {
 	case err == nil:
@@ -446,11 +484,14 @@ func (o *Outbox) retain(ctx context.Context) {
 	}
 }
 
-// expire deletes the sent and failed records that became final more than
-// Retain ago, a batch at a time until none is left. A final row is never
-// updated, so its updated_at is when it became final. Rows another process
-// is deleting are skipped, so replicas share the work.
+// expire deletes final outbox records and inbound replies older than Retain, a
+// batch at a time until none is left. A final outbox row is never updated, so
+// its updated_at is when it became final. Rows another process is deleting are
+// skipped, so replicas share the work.
 func (o *Outbox) expire(ctx context.Context) {
+	if o.cfg.RetainForever {
+		return
+	}
 	cutoff := o.cfg.Now().UTC().Add(-o.cfg.Retain)
 	var deleted int64
 	query, args := o.expireQuery(cutoff)
@@ -469,6 +510,25 @@ func (o *Outbox) expire(ctx context.Context) {
 	}
 	if deleted > 0 {
 		o.log.InfoContext(ctx, "outbox: deleted expired records", "count", deleted)
+	}
+
+	var deletedInbound int64
+	inbQuery, inbArgs := o.expireInboundQuery(cutoff)
+	for {
+		tag, err := o.cfg.Pool.Exec(ctx, inbQuery, inbArgs...)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.log.ErrorContext(ctx, "outbox: expire inbound records", "error", err)
+			}
+			break
+		}
+		deletedInbound += tag.RowsAffected()
+		if tag.RowsAffected() < expireBatch {
+			break
+		}
+	}
+	if deletedInbound > 0 {
+		o.log.InfoContext(ctx, "outbox: deleted expired inbound records", "count", deletedInbound)
 	}
 }
 

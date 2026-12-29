@@ -659,6 +659,45 @@ func TestPostgresReadReplicaRouting(t *testing.T) {
 		_, err := scopedOutbox.Summary(ctx, outbox.SummaryOptions{})
 		return err
 	})
+	assertReadOnly(t, "outbox.CheckNotifiedCategory", func() error {
+		_, err := sc.CheckNotifiedCategory(ctx, "security-notice-2026-01", []string{userID})
+		return err
+	})
+	var inbThreadID string
+	assertWritePrimary(t, "outbox.RecordInboundMessage", func() error {
+		res, err := sc.RecordInboundMessage(ctx, client.InboundMessageRequest{
+			UserID:      userID,
+			FromAddress: "reader@example.com",
+			ToAddress:   "support@example.com",
+			Subject:     "Replica check",
+			BodyText:    "Hello",
+		})
+		if err != nil {
+			return err
+		}
+		inbThreadID = res.Message.ThreadID
+		return nil
+	})
+	assertReadOnly(t, "outbox.ListUserHistory", func() error {
+		page, err := sc.ListUserHistory(ctx, userID, client.ListUserHistoryOptions{Limit: 10})
+		if err != nil {
+			return err
+		}
+		if len(page.Items) != 1 {
+			t.Fatalf("expected 1 history item, got %d", len(page.Items))
+		}
+		return nil
+	})
+	assertReadOnly(t, "outbox.GetThread", func() error {
+		th, err := sc.GetThread(ctx, inbThreadID)
+		if err != nil {
+			return err
+		}
+		if len(th.Messages) != 1 {
+			t.Fatalf("expected 1 thread message, got %d", len(th.Messages))
+		}
+		return nil
+	})
 
 	// 9. Standalone server.NewPostgres with ReadPool routes HTTP reads to replica.
 	t.Run("server-postgres-read-pool", func(t *testing.T) {

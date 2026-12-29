@@ -177,7 +177,7 @@ func validateDiscordMessage(m message.Message) error {
 	if strings.TrimSpace(probe.To.Email) == "" && strings.TrimSpace(probe.To.Phone) == "" {
 		probe.To.Email = "discord@probe.invalid"
 	}
-	return probe.Validate()
+	return validateOutboxMessage(probe)
 }
 
 // ValidDiscordUserID reports whether id is a valid 17-22 digit Discord snowflake.

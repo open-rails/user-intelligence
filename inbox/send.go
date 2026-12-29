@@ -22,8 +22,7 @@ import (
 )
 
 func validCategory(c string) bool {
-	probe := message.Message{Category: c, Title: "x", To: message.Recipient{Email: "probe@example.invalid"}}
-	return probe.Validate() == nil
+	return outbox.ValidCategory(c)
 }
 
 func checkRuleKey(kind string) error {
@@ -629,7 +628,11 @@ func compose(n notify.Item, rule *Rule) (_ message.Message, smsBody string, live
 	}
 	m := message.Message{ID: noticePrefix(n.ID) + strconv.FormatInt(n.ProducerSequence, 10), To: message.Recipient{UserID: n.Recipient.ID},
 		Category: n.Kind, Title: c.Title, Body: c.Body, Fields: c.Fields, Link: link, Locale: c.Locale, Brand: c.Brand}
+	if !outbox.ValidCategory(m.Category) {
+		return m, "", false, fmt.Errorf("%w: a %s notice is sent: invalid category %q", hnotify.ErrInvalid, n.Kind, m.Category)
+	}
 	probe := m
+	probe.Category = strings.ReplaceAll(m.Category, "-", "_")
 	probe.To.Email = "probe@example.invalid"
 	if err := probe.Validate(); err != nil {
 		return m, "", false, fmt.Errorf("%w: a %s notice is sent: %v", hnotify.ErrInvalid, n.Kind, err)

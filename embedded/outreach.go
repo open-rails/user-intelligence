@@ -33,6 +33,17 @@ type OutreachDispatcher interface {
 	IsSuppressedLedger(ctx context.Context, scope, channel, classification string, sensitive bool, userID, address string) (bool, string, error)
 }
 
+// CommunicationLogStore is an optional interface implemented by *outbox.Outbox
+// (and custom OutreachDispatcher backends) supporting category deduplication
+// batch checks, inbound reply recording, per-user communication history, and
+// bidirectional thread retrieval.
+type CommunicationLogStore interface {
+	CheckNotifiedCategory(ctx context.Context, scope, category string, userIDs []string) (map[string]outbox.CategoryReceipt, error)
+	RecordInboundMessage(ctx context.Context, scope string, req outbox.InboundMessageRequest) (outbox.RecordInboundMessageResult, error)
+	ListUserHistory(ctx context.Context, opts outbox.ListUserHistoryOptions) (outbox.UserHistoryPage, error)
+	GetThread(ctx context.Context, scope, threadID string) (outbox.Thread, error)
+}
+
 // ProfileMerger atomically merges sourceUserID into targetUserID within scope.
 type ProfileMerger interface {
 	MergeProfiles(ctx context.Context, scope, sourceUserID, targetUserID string) (profiles.Profile, error)
@@ -117,6 +128,19 @@ func (b *scopedBackend) outreachDispatcher() OutreachDispatcher {
 	return nil
 }
 
+func (b *scopedBackend) communicationLogStore() CommunicationLogStore {
+	if b.engine.outreach != nil {
+		if st, ok := b.engine.outreach.(CommunicationLogStore); ok {
+			return st
+		}
+		return nil
+	}
+	if b.engine.outbox != nil {
+		return b.engine.outbox
+	}
+	return nil
+}
+
 func (b *scopedBackend) DispatchOutreach(ctx context.Context, req client.DispatchOutreachRequest) (client.DispatchOutreachResult, error) {
 	dispatcher := b.outreachDispatcher()
 	if dispatcher == nil {
@@ -131,6 +155,7 @@ func (b *scopedBackend) DispatchOutreach(ctx context.Context, req client.Dispatc
 		Decision:      res.Decision,
 		Reason:        res.Reason,
 		DeliveryID:    res.DeliveryID,
+		ThreadID:      res.ThreadID,
 		ScheduledFor:  res.ScheduledFor,
 		ExperimentKey: res.ExperimentKey,
 	}, nil
@@ -442,6 +467,11 @@ func (b *scopedBackend) ListDeliveries(ctx context.Context, opts client.ListDeli
 			ID:             r.ID,
 			MessageID:      r.MessageID,
 			UserID:         r.UserID,
+			ThreadID:       r.ThreadID,
+			RFCMessageID:   r.RFCMessageID,
+			InReplyTo:      r.InReplyTo,
+			AuthorKind:     r.AuthorKind,
+			AuthorID:       r.AuthorID,
 			Channel:        r.Channel,
 			Category:       r.Category,
 			Classification: r.Classification,
@@ -526,6 +556,174 @@ func (b *scopedBackend) DiscardDeliveries(ctx context.Context, req client.Discar
 	return b.engine.outbox.Discard(ctx, b.scope, req.IDs, req.Reason)
 }
 
+func (b *scopedBackend) CheckNotifiedCategory(ctx context.Context, category string, userIDs []string) (map[string]client.CategoryReceipt, error) {
+	store := b.communicationLogStore()
+	if store == nil {
+		return nil, fmt.Errorf("%w: outbox", ErrNotConfigured)
+	}
+	raw, err := store.CheckNotifiedCategory(ctx, b.scope, category, userIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]client.CategoryReceipt, len(raw))
+	for uid, rec := range raw {
+		out[uid] = client.CategoryReceipt{
+			DeliveryID: rec.DeliveryID,
+			ThreadID:   rec.ThreadID,
+			Channel:    rec.Channel,
+			Status:     rec.Status,
+			SentAt:     rec.SentAt,
+			CreatedAt:  rec.CreatedAt,
+		}
+	}
+	return out, nil
+}
+
+func (b *scopedBackend) RecordInboundMessage(ctx context.Context, req client.InboundMessageRequest) (client.RecordInboundMessageResult, error) {
+	store := b.communicationLogStore()
+	if store == nil {
+		return client.RecordInboundMessageResult{}, fmt.Errorf("%w: outbox", ErrNotConfigured)
+	}
+	res, err := store.RecordInboundMessage(ctx, b.scope, outbox.InboundMessageRequest{
+		ExternalID:   req.ExternalID,
+		ThreadID:     req.ThreadID,
+		UserID:       req.UserID,
+		Category:     req.Category,
+		FromAddress:  req.FromAddress,
+		ToAddress:    req.ToAddress,
+		Subject:      req.Subject,
+		BodyText:     req.BodyText,
+		BodyHTML:     req.BodyHTML,
+		RFCMessageID: req.RFCMessageID,
+		InReplyTo:    req.InReplyTo,
+		References:   req.References,
+		ReceivedAt:   req.ReceivedAt,
+	})
+	if err != nil {
+		return client.RecordInboundMessageResult{}, err
+	}
+	return client.RecordInboundMessageResult{
+		Created: res.Created,
+		Message: client.InboundMessage{
+			ID:           res.Message.ID,
+			ThreadID:     res.Message.ThreadID,
+			UserID:       res.Message.UserID,
+			Category:     res.Message.Category,
+			FromAddress:  res.Message.FromAddress,
+			ToAddress:    res.Message.ToAddress,
+			Subject:      res.Message.Subject,
+			BodyText:     res.Message.BodyText,
+			BodyHTML:     res.Message.BodyHTML,
+			RFCMessageID: res.Message.RFCMessageID,
+			InReplyTo:    res.Message.InReplyTo,
+			References:   res.Message.References,
+			ExternalID:   res.Message.ExternalID,
+			ReceivedAt:   res.Message.ReceivedAt,
+			CreatedAt:    res.Message.CreatedAt,
+		},
+	}, nil
+}
+
+func convertCommunicationMessage(m outbox.CommunicationMessage) client.CommunicationMessage {
+	out := client.CommunicationMessage{
+		ID:             m.ID,
+		Direction:      m.Direction,
+		ThreadID:       m.ThreadID,
+		UserID:         m.UserID,
+		Channel:        m.Channel,
+		Category:       m.Category,
+		Classification: m.Classification,
+		Sensitive:      m.Sensitive,
+		AuthorKind:     m.AuthorKind,
+		AuthorID:       m.AuthorID,
+		Status:         m.Status,
+		Subject:        m.Subject,
+		BodyText:       m.BodyText,
+		BodyHTML:       m.BodyHTML,
+		FromAddress:    m.FromAddress,
+		ToAddress:      m.ToAddress,
+		RFCMessageID:   m.RFCMessageID,
+		InReplyTo:      m.InReplyTo,
+		SentAt:         m.SentAt,
+		ReceivedAt:     m.ReceivedAt,
+		OpenedAt:       m.OpenedAt,
+		ClickedAt:      m.ClickedAt,
+		CreatedAt:      m.CreatedAt,
+	}
+	if len(m.Fields) > 0 {
+		fields := make([]client.OutreachField, len(m.Fields))
+		for i, f := range m.Fields {
+			fields[i] = client.OutreachField{
+				Key:   f.Key,
+				Label: f.Label,
+				Value: f.Value,
+				Type:  string(f.Type),
+			}
+		}
+		out.Fields = fields
+	}
+	if m.Link != nil {
+		out.Link = &client.OutreachLink{
+			Label: m.Link.Label,
+			URL:   m.Link.URL,
+		}
+	}
+	return out
+}
+
+func (b *scopedBackend) ListUserHistory(ctx context.Context, userID string, opts client.ListUserHistoryOptions) (client.UserHistoryPage, error) {
+	store := b.communicationLogStore()
+	if store == nil {
+		return client.UserHistoryPage{Items: []client.CommunicationMessage{}}, fmt.Errorf("%w: outbox", ErrNotConfigured)
+	}
+	page, err := store.ListUserHistory(ctx, outbox.ListUserHistoryOptions{
+		Scope:     b.scope,
+		UserID:    userID,
+		ThreadID:  opts.ThreadID,
+		Category:  opts.Category,
+		Channel:   opts.Channel,
+		Direction: opts.Direction,
+		Since:     opts.Since,
+		Before:    opts.Before,
+		Limit:     opts.Limit,
+		Cursor:    opts.Cursor,
+		Order:     opts.Order,
+	})
+	if err != nil {
+		return client.UserHistoryPage{Items: []client.CommunicationMessage{}}, err
+	}
+	items := make([]client.CommunicationMessage, len(page.Items))
+	for i, m := range page.Items {
+		items[i] = convertCommunicationMessage(m)
+	}
+	return client.UserHistoryPage{
+		Items:      items,
+		NextCursor: page.NextCursor,
+		HasMore:    page.HasMore,
+	}, nil
+}
+
+func (b *scopedBackend) GetThread(ctx context.Context, threadID string) (client.Thread, error) {
+	store := b.communicationLogStore()
+	if store == nil {
+		return client.Thread{Messages: []client.CommunicationMessage{}}, fmt.Errorf("%w: outbox", ErrNotConfigured)
+	}
+	th, err := store.GetThread(ctx, b.scope, threadID)
+	if err != nil {
+		return client.Thread{Messages: []client.CommunicationMessage{}}, err
+	}
+	msgs := make([]client.CommunicationMessage, len(th.Messages))
+	for i, m := range th.Messages {
+		msgs[i] = convertCommunicationMessage(m)
+	}
+	return client.Thread{
+		ThreadID: th.ThreadID,
+		UserID:   th.UserID,
+		Category: th.Category,
+		Messages: msgs,
+	}, nil
+}
+
 func (b *scopedBackend) MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error) {
 	srcUID, err := profiles.ValidateUserID(sourceUserID)
 	if err != nil {
@@ -573,19 +771,25 @@ func (b *scopedBackend) QuerySegments(ctx context.Context, query profiles.Segmen
 
 func convertDispatchRequest(req client.DispatchOutreachRequest) outbox.DispatchRequest {
 	out := outbox.DispatchRequest{
-		ID:             req.ID,
-		UserID:         req.UserID,
-		Channel:        req.Channel,
-		Category:       req.Category,
-		Classification: req.Classification,
-		Destination:    req.Destination,
-		Title:          req.Title,
-		Body:           req.Body,
-		Locale:         req.Locale,
-		Brand:          req.Brand,
-		ToName:         req.ToName,
-		Unsubscribe:    req.Unsubscribe,
-		ExperimentKey:  req.ExperimentKey,
+		ID:              req.ID,
+		UserID:          req.UserID,
+		Channel:         req.Channel,
+		Category:        req.Category,
+		Classification:  req.Classification,
+		Destination:     req.Destination,
+		Title:           req.Title,
+		Body:            req.Body,
+		Locale:          req.Locale,
+		Brand:           req.Brand,
+		ToName:          req.ToName,
+		Unsubscribe:     req.Unsubscribe,
+		ExperimentKey:   req.ExperimentKey,
+		OncePerCategory: req.OncePerCategory,
+		ThreadID:        req.ThreadID,
+		InReplyTo:       req.InReplyTo,
+		RFCMessageID:    req.RFCMessageID,
+		AuthorKind:      req.AuthorKind,
+		AuthorID:        req.AuthorID,
 	}
 	if len(req.Fields) > 0 {
 		fields := make([]message.Field, len(req.Fields))

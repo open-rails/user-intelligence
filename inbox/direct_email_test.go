@@ -250,3 +250,75 @@ func TestDirectEmailMultiScopeDeliveryModeOf(t *testing.T) {
 		t.Fatalf("readonly held items = %+v", roHeld.Items)
 	}
 }
+
+func TestDirectEmailRetainForeverAndHyphenatedCategory(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := directEmailPool(t)
+
+	srv := smtptest.Start(t, smtptest.Options{})
+	transport, err := smtp.New(smtp.Config{Host: srv.Host, Port: srv.Port, From: "Shop <support@shop.example>"})
+	must(t, err)
+	mailSender, err := email.New(email.Config{Transport: transport, Brand: email.Brand{Name: "Shop"}})
+	must(t, err)
+
+	contacts := message.ContactsFunc(func(_ context.Context, _ message.Scope, ids []string) (map[string]message.Recipient, error) {
+		out := map[string]message.Recipient{}
+		for _, id := range ids {
+			if id == alice {
+				out[id] = message.Recipient{UserID: alice, Name: "Alice", Email: "alice@example.com"}
+			}
+		}
+		return out, nil
+	})
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	de, err := inbox.NewDirectEmail(inbox.DirectEmailConfig{
+		Pool:          pool,
+		Schema:        schema,
+		Scope:         "merchant-1",
+		System:        "openrails",
+		Email:         mailSender,
+		Contacts:      contacts,
+		Retain:        5 * time.Second,
+		RetainForever: true,
+		Now:           func() time.Time { return now },
+	})
+	must(t, err)
+	must(t, de.Migrate(ctx))
+	must(t, de.Validate(ctx))
+
+	pub, err := de.Publisher("merchant-1")
+	must(t, err)
+	must(t, pub.Publish(ctx, []hnotify.Publication{{
+		RecipientID: alice,
+		ID:          "incident:1",
+		Sequence:    next(),
+		Kind:        "security-notice-2026-01",
+		Data:        json.RawMessage(`{"title":"Security notice","body":"Please update your password."}`),
+		CreatedAt:   now,
+	}}))
+
+	claimed, err := de.Process(ctx)
+	must(t, err)
+	if claimed != 1 || len(srv.Messages()) != 1 {
+		t.Fatalf("claimed=%d sent=%d, want 1 and 1", claimed, len(srv.Messages()))
+	}
+
+	// Advance clock far past Retain; RetainForever: true keeps the record.
+	now = now.Add(365 * 24 * time.Hour)
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- de.Run(runCtx) }()
+	time.Sleep(150 * time.Millisecond)
+	stop()
+	<-done
+
+	page, err := de.Outbox().ListDeliveries(ctx, outbox.ListDeliveriesOptions{
+		UserID:   alice,
+		Category: "security-notice-2026-01",
+	})
+	must(t, err)
+	if len(page.Items) != 1 || page.Items[0].Status != outbox.StatusSent {
+		t.Fatalf("RetainForever DirectEmail deliveries = %+v", page.Items)
+	}
+}
