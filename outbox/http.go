@@ -188,7 +188,7 @@ func setTrackingHeaders(w http.ResponseWriter) {
 //	POST /categories/check        {"category":...,"user_ids":[...]}
 //	POST /inbound                 InboundMessageRequest JSON
 //	GET  /users/{user_id}/history ?thread_id=&category=&channel=&direction=&since=&before=&limit=&cursor=&order=desc|asc
-//	GET  /threads/{thread_id}     chronological bidirectional thread
+//	GET  /threads/{thread_id}     ?limit=&cursor=&order=asc|desc
 //
 // Mount this handler behind the host's staff/operator authentication via
 // identify; never expose it to regular end users.
@@ -566,7 +566,14 @@ func (h *analyticsHandler) getThread(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	th, err := h.outbox.GetThread(r.Context(), op.Scope, strings.TrimSpace(r.PathValue("thread_id")))
+	q := r.URL.Query()
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	th, err := h.outbox.GetThread(r.Context(), GetThreadOptions{Scope: op.Scope, ThreadID: r.PathValue("thread_id"),
+		Limit: limit, Cursor: q.Get("cursor"), Order: q.Get("order")})
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalid):

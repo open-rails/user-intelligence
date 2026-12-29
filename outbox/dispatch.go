@@ -27,6 +27,11 @@ const (
 	DecisionSuppressed        = "suppressed"
 	DecisionSuppressedHoldout = "suppressed_holdout"
 	DecisionAborted           = "aborted"
+	// DecisionFailed and DecisionDiscarded answer a repeated ID whose earlier
+	// row ended that way: nothing is sent, and Reason is why. OncePerCategory
+	// sends it again instead.
+	DecisionFailed    = "failed"
+	DecisionDiscarded = "discarded"
 )
 
 // ProactiveRecorder is an optional interface implemented by ProfileReader
@@ -79,36 +84,47 @@ func (f ContactResolverFunc) ResolveContact(ctx context.Context, scope, userID s
 // transactional delivery across inbox, email, sms, or discord_dm.
 // Web Push is intentionally unsupported.
 type DispatchRequest struct {
-	ID              string           `json:"id,omitempty"`
-	UserID          string           `json:"user_id"`
-	Channel         string           `json:"channel"`
-	Category        string           `json:"category"`
-	Classification  string           `json:"classification,omitempty"`
-	Destination     string           `json:"destination,omitempty"`
-	Title           string           `json:"title"`
-	Body            string           `json:"body,omitempty"`
-	Fields          []message.Field  `json:"fields,omitempty"`
-	Link            *message.Link    `json:"link,omitempty"`
-	Locale          string           `json:"locale,omitempty"`
-	Brand           string           `json:"brand,omitempty"`
-	From            *message.Address `json:"from,omitempty"`
-	ReplyTo         *message.Address `json:"reply_to,omitempty"`
-	ToName          string           `json:"to_name,omitempty"`
-	Unsubscribe     string           `json:"unsubscribe,omitempty"`
-	Guardrails      *GuardrailPolicy `json:"guardrails,omitempty"`
-	ExperimentKey string `json:"experiment_key,omitempty"`
+	ID             string           `json:"id,omitempty"`
+	UserID         string           `json:"user_id"`
+	Channel        string           `json:"channel"`
+	Category       string           `json:"category"`
+	Classification string           `json:"classification,omitempty"`
+	Destination    string           `json:"destination,omitempty"`
+	Title          string           `json:"title"`
+	Body           string           `json:"body,omitempty"`
+	Fields         []message.Field  `json:"fields,omitempty"`
+	Link           *message.Link    `json:"link,omitempty"`
+	Locale         string           `json:"locale,omitempty"`
+	Brand          string           `json:"brand,omitempty"`
+	From           *message.Address `json:"from,omitempty"`
+	ReplyTo        *message.Address `json:"reply_to,omitempty"`
+	ToName         string           `json:"to_name,omitempty"`
+	Unsubscribe    string           `json:"unsubscribe,omitempty"`
+	Guardrails     *GuardrailPolicy `json:"guardrails,omitempty"`
+	ExperimentKey  string           `json:"experiment_key,omitempty"`
 	// OncePerCategory atomically suppresses duplicate deliveries for
 	// (scope, user_id, category) across transactional, outreach, and marketing
 	// sends whenever an active or sent outbox row (queued, sending, sent, held)
 	// already exists. For channel == "inbox", it also checks non-withdrawn
 	// inbox notifications in the same scope; outbound channel dedupe and
-	// CheckNotifiedCategory inspect the outbox ledger.
-	OncePerCategory bool   `json:"once_per_category,omitempty"`
-	ThreadID        string `json:"thread_id,omitempty"`
-	InReplyTo       string           `json:"in_reply_to,omitempty"`
-	RFCMessageID    string           `json:"rfc_message_id,omitempty"`
-	AuthorKind      string           `json:"author_kind,omitempty"`
-	AuthorID        string           `json:"author_id,omitempty"`
+	// CheckNotifiedCategory inspect the outbox ledger. A repeated ID whose
+	// earlier row failed, or was aborted, suppressed or discarded, is sent
+	// again with this request's content.
+	//
+	// The ledger is the outbox itself, so this lasts only as long as Retain
+	// (90 days by default): a user whose row has expired is notified again. Set
+	// RetainForever where once must mean ever.
+	OncePerCategory bool `json:"once_per_category,omitempty"`
+	// ThreadID continues that thread, whose messages must be UserID's or name no
+	// user; those that name none become UserID's. Another user's thread is
+	// ErrInvalid. Empty starts a new thread, or follows InReplyTo.
+	ThreadID string `json:"thread_id,omitempty"`
+	// InReplyTo is the RFCMessageID of the inbound message this answers. Without
+	// a ThreadID it joins that message's thread, unless it is another user's.
+	// It is recorded, not sent as a header.
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	AuthorKind string `json:"author_kind,omitempty"`
+	AuthorID   string `json:"author_id,omitempty"`
 }
 
 // DispatchResult is the deterministic outcome of Outbox.Dispatch.
@@ -181,21 +197,13 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 	if !ValidClassification(cls) {
 		return DispatchResult{}, fmt.Errorf("%w: invalid classification %q", ErrInvalid, req.Classification)
 	}
-	var threadID string
-	if rawTID := strings.TrimSpace(req.ThreadID); rawTID != "" {
-		parsed, perr := uuid.Parse(rawTID)
-		if perr != nil {
-			return DispatchResult{}, fmt.Errorf("%w: invalid thread_id %q", ErrInvalid, req.ThreadID)
-		}
-		threadID = parsed.String()
-	}
-	inReplyTo, err := validateRFCHeaderValue("in_reply_to", req.InReplyTo, maxRFCMessageID)
+	threadID, err := parseThreadID(req.ThreadID)
 	if err != nil {
 		return DispatchResult{}, err
 	}
-	rfcMessageID, err := validateRFCHeaderValue("rfc_message_id", req.RFCMessageID, maxRFCMessageID)
-	if err != nil {
-		return DispatchResult{}, err
+	inReplyTo := strings.TrimSpace(req.InReplyTo)
+	if len(inReplyTo) > maxHeaderBytes || !utf8.ValidString(inReplyTo) || strings.ContainsAny(inReplyTo, "\r\n\x00") {
+		return DispatchResult{}, fmt.Errorf("%w: invalid in_reply_to", ErrInvalid)
 	}
 	authorKind := strings.ToLower(strings.TrimSpace(req.AuthorKind))
 	if authorKind == "" {
@@ -212,7 +220,6 @@ func (o *Outbox) Dispatch(ctx context.Context, scope string, req DispatchRequest
 		oncePerCategory: req.OncePerCategory,
 		threadID:        threadID,
 		inReplyTo:       inReplyTo,
-		rfcMessageID:    rfcMessageID,
 		authorKind:      authorKind,
 		authorID:        authorID,
 	}
@@ -808,7 +815,6 @@ type dispatchRowMeta struct {
 	oncePerCategory bool
 	threadID        string
 	inReplyTo       string
-	rfcMessageID    string
 	authorKind      string
 	authorID        string
 }
@@ -886,9 +892,9 @@ func (o *Outbox) deliverInboxOncePerCategory(ctx context.Context, scope, uid str
 	}
 
 	var result DispatchResult
-	err = pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-		if _, lerr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, categoryLockKey(o.rawSchema, scope, uid, m.Category)); lerr != nil {
-			return fmt.Errorf("outbox: lock once_per_category: %w", lerr)
+	err = o.inTx(ctx, func(tx pgx.Tx) error {
+		if lerr := o.lockCategory(ctx, tx, scope, uid, m.Category); lerr != nil {
+			return lerr
 		}
 		if existingID, existingTID, found, cerr := o.findNotifiedCategoryRow(ctx, tx, scope, m.Category, uid); cerr != nil {
 			return cerr
@@ -933,6 +939,22 @@ func (o *Outbox) deliverInboxOncePerCategory(ctx context.Context, scope, uid str
 	return result, err
 }
 
+// retryableStatuses are the final statuses of a row that reached nobody.
+const retryableStatuses = `('failed','aborted','suppressed','suppressed_holdout','discarded')`
+
+// dispatchedRow is one evaluated Dispatch as it is written.
+type dispatchedRow struct {
+	scope, channel, uid, address, classification string
+	message                                      message.Message
+	status, errReason, experimentKey             string
+	dueAt                                        *time.Time
+	guardrails                                   []byte
+	meta                                         dispatchRowMeta
+	threadID                                     string
+	// retryID is the earlier row under the same message ID to send again.
+	retryID string
+}
+
 func (o *Outbox) insertDispatchedRow(
 	ctx context.Context,
 	scope, ch string,
@@ -944,35 +966,106 @@ func (o *Outbox) insertDispatchedRow(
 	meta dispatchRowMeta,
 ) (DispatchResult, error) {
 	uid := canonicalUserID(m.To.UserID)
-	rowID := newUUIDv7()
-	threadID := meta.threadID
-	if threadID == "" && meta.inReplyTo != "" {
-		matchedTID, _, _, cerr := o.correlateByRFCMessageIDs(ctx, scope, meta.inReplyTo, "")
-		if cerr != nil {
-			return DispatchResult{}, cerr
-		}
-		threadID = matchedTID
+	row := dispatchedRow{scope: scope, channel: ch, uid: uid, address: addr, classification: cls, message: m,
+		status: status, errReason: errReason, experimentKey: expKey, dueAt: dueAt, guardrails: guardrailsJSON, meta: meta}
+	once := meta.oncePerCategory && uid != "" && (status == StatusQueued || status == StatusHeld)
+	if !once && meta.threadID == "" && meta.inReplyTo == "" {
+		res, _, err := o.writeDispatchedRow(ctx, o.cfg.Pool, row)
+		return res, err
 	}
+	var res DispatchResult
+	err := o.inTx(ctx, func(tx pgx.Tx) error {
+		if once {
+			if err := o.lockCategory(ctx, tx, scope, uid, m.Category); err != nil {
+				return err
+			}
+			existingID, existingTID, found, err := o.findNotifiedCategoryRow(ctx, tx, scope, m.Category, uid)
+			if err != nil {
+				return err
+			}
+			if found {
+				res = DispatchResult{
+					Decision:      DecisionSuppressed,
+					Reason:        ReasonAlreadyNotifiedCategory,
+					DeliveryID:    existingID,
+					ThreadID:      existingTID,
+					ExperimentKey: expKey,
+				}
+				return nil
+			}
+		}
+		threadID, joined, err := o.joinThread(ctx, tx, scope, uid, meta)
+		if err != nil {
+			return err
+		}
+		row.threadID = threadID
+		if once && m.ID != "" {
+			var retryThread string
+			err := tx.QueryRow(ctx,
+				`SELECT id::text, coalesce(thread_id::text,'') FROM `+o.table+`
+WHERE scope=$1 AND message_id=$2 AND channel=$3 AND user_id=$4 AND category=$5 AND NOT sensitive AND status IN `+retryableStatuses+`
+FOR UPDATE`,
+				scope, m.ID, ch, uid, m.Category,
+			).Scan(&row.retryID, &retryThread)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("outbox: find row to retry: %w", err)
+			}
+			if row.threadID == "" {
+				row.threadID = retryThread
+			}
+		}
+		var written bool
+		res, written, err = o.writeDispatchedRow(ctx, tx, row)
+		if err != nil || !written || !joined {
+			return err
+		}
+		return o.claimThread(ctx, tx, scope, threadID, uid)
+	})
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	return res, nil
+}
+
+// joinThread locks and returns the thread a dispatch to uid continues, empty
+// for a new one, and whether it already holds messages.
+func (o *Outbox) joinThread(ctx context.Context, tx pgx.Tx, scope, uid string, meta dispatchRowMeta) (string, bool, error) {
+	threadID := meta.threadID
+	if threadID == "" {
+		var err error
+		if threadID, err = o.threadByMessageIDs(ctx, tx, scope, messageIDs(meta.inReplyTo, ""), uid); err != nil || threadID == "" {
+			return "", false, err
+		}
+	}
+	st, err := o.lockThread(ctx, tx, scope, threadID, uid)
+	if err != nil {
+		return "", false, err
+	}
+	switch {
+	case st.owner != "" && st.owner != uid && meta.threadID != "":
+		return "", false, fmt.Errorf("%w: thread %s is another user's", ErrInvalid, threadID)
+	case meta.threadID == "" && (!st.exists || st.owner != "" && st.owner != uid):
+		return "", false, nil
+	}
+	return threadID, st.exists, nil
+}
+
+// writeDispatchedRow inserts row, or sends its retryID again, and reports
+// whether it wrote: a repeated message ID answers for the earlier row.
+func (o *Outbox) writeDispatchedRow(ctx context.Context, qr queryRower, row dispatchedRow) (DispatchResult, bool, error) {
+	m, scope, ch, status, dueAt := row.message, row.scope, row.channel, row.status, row.dueAt
+	threadID := row.threadID
 	if threadID == "" {
 		threadID = newUUIDv7()
-	}
-	rfcMessageID := meta.rfcMessageID
-	if rfcMessageID == "" && ch == ChannelEmail && o.messageIDDomain != "" {
-		rfcMessageID = "<" + rowID + "@" + o.messageIDDomain + ">"
 	}
 	replyTo := m.ReplyTo
 	if ch == ChannelEmail && replyTo == nil && o.replyTo != nil && o.replyTo.domain != "" {
 		replyAddr, rerr := o.replyTo.mintAddress(scope, threadID)
 		if rerr != nil {
-			return DispatchResult{}, rerr
+			return DispatchResult{}, false, rerr
 		}
 		replyTo = &message.Address{Name: o.replyTo.name, Email: replyAddr}
 	}
-	authorKind := meta.authorKind
-	if authorKind == "" {
-		authorKind = AuthorKindSystem
-	}
-
 	data, err := json.Marshal(content{
 		Title:       m.Title,
 		Body:        m.Body,
@@ -986,13 +1079,13 @@ func (o *Outbox) insertDispatchedRow(
 		Unsubscribe: m.Unsubscribe,
 	})
 	if err != nil {
-		return DispatchResult{}, err
+		return DispatchResult{}, false, err
 	}
 	var trackingToken, trackedURL *string
 	if (status == StatusQueued || status == StatusHeld) && o.tracker != nil && ch == ChannelEmail {
 		tok, terr := newRawTrackingToken()
 		if terr != nil {
-			return DispatchResult{}, terr
+			return DispatchResult{}, false, terr
 		}
 		trackingToken = &tok
 		if m.Link != nil && isSafeRedirectURL(m.Link.URL) {
@@ -1001,112 +1094,95 @@ func (o *Outbox) insertDispatchedRow(
 		}
 	}
 	var errPtr *string
-	if strings.TrimSpace(errReason) != "" {
-		s := boundedText(errReason)
+	if strings.TrimSpace(row.errReason) != "" {
+		s := boundedText(row.errReason)
 		errPtr = &s
 	}
 	var guardrailsArg []byte
-	if len(guardrailsJSON) > 0 {
-		guardrailsArg = guardrailsJSON
+	if len(row.guardrails) > 0 {
+		guardrailsArg = row.guardrails
 	}
 	now := o.cfg.Now().UTC().Truncate(time.Microsecond)
 
-	execInsert := func(qr queryRower) (DispatchResult, error) {
-		var id string
-		err := qr.QueryRow(ctx,
-			`INSERT INTO `+o.table+` (
-	scope,id,message_id,user_id,channel,category,classification,sensitive,address,content,
-	status,attempts,due_at,error,created_at,updated_at,tracking_token,tracked_url,experiment_key,guardrails,
-	thread_id,rfc_message_id,in_reply_to,author_kind,author_id
-) VALUES (
-	$1,$2::uuid,$3,$4,$5,$6,$7,false,$8,$9,
-	$10,0,$11,$12,$13,$13,$14,$15,$16,$17,
-	$18::uuid,$19,$20,$21,$22
-) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-			scope, rowID, text(m.ID), text(uid), ch, m.Category, cls, addr, data,
-			status, dueAt, errPtr, now, trackingToken, trackedURL, text(expKey), guardrailsArg,
-			threadID, text(rfcMessageID), text(meta.inReplyTo), authorKind, text(meta.authorID),
+	var id string
+	if row.retryID != "" {
+		err = qr.QueryRow(ctx,
+			`UPDATE `+o.table+` SET classification=$3,address=$4,content=$5,status=$6,attempts=0,due_at=$7,error=$8,
+	created_at=$9,updated_at=$9,tracking_token=$10,tracked_url=$11,experiment_key=$12,guardrails=$13,
+	thread_id=$14::uuid,in_reply_to=$15,author_kind=$16,author_id=$17
+WHERE scope=$1 AND id=$2::uuid RETURNING id::text`,
+			scope, row.retryID, row.classification, row.address, data, status, dueAt, errPtr,
+			now, trackingToken, trackedURL, text(row.experimentKey), guardrailsArg,
+			threadID, text(row.meta.inReplyTo), row.meta.authorKind, text(row.meta.authorID),
 		).Scan(&id)
-		if errors.Is(err, pgx.ErrNoRows) && m.ID != "" {
-			// Idempotent replay of an existing message_id on (scope, channel).
-			var (
-				existingStatus string
-				existingTID    string
-				existingDue    *time.Time
-				existingErr    *string
-				existingExpKey *string
-			)
-			if selErr := qr.QueryRow(ctx,
-				`SELECT id::text,coalesce(thread_id::text,''),status,due_at,error,experiment_key FROM `+o.table+` WHERE scope=$1 AND message_id=$2 AND channel=$3`,
-				scope, m.ID, ch,
-			).Scan(&id, &existingTID, &existingStatus, &existingDue, &existingErr, &existingExpKey); selErr != nil {
-				return DispatchResult{}, fmt.Errorf("outbox: load existing dispatched row: %w", selErr)
-			}
-			res := DispatchResult{
-				Decision:   statusToDecision(existingStatus, existingDue, now),
-				DeliveryID: id,
-				ThreadID:   existingTID,
-			}
-			if existingDue != nil && res.Decision == DecisionScheduled {
-				t := existingDue.UTC()
-				res.ScheduledFor = &t
-			}
-			if existingErr != nil {
-				res.Reason = *existingErr
-			}
-			if existingExpKey != nil {
-				res.ExperimentKey = *existingExpKey
-			}
-			return res, nil
+	} else {
+		err = qr.QueryRow(ctx,
+			`INSERT INTO `+o.table+` (
+	scope,message_id,user_id,channel,category,classification,sensitive,address,content,
+	status,attempts,due_at,error,created_at,updated_at,tracking_token,tracked_url,experiment_key,guardrails,
+	thread_id,in_reply_to,author_kind,author_id
+) VALUES (
+	$1,$2,$3,$4,$5,$6,false,$7,$8,
+	$9,0,$10,$11,$12,$12,$13,$14,$15,$16,
+	$17::uuid,$18,$19,$20
+) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+			scope, text(m.ID), text(row.uid), ch, m.Category, row.classification, row.address, data,
+			status, dueAt, errPtr, now, trackingToken, trackedURL, text(row.experimentKey), guardrailsArg,
+			threadID, text(row.meta.inReplyTo), row.meta.authorKind, text(row.meta.authorID),
+		).Scan(&id)
+	}
+	if errors.Is(err, pgx.ErrNoRows) && m.ID != "" {
+		// Idempotent replay of an existing message_id on (scope, channel).
+		var (
+			existingStatus string
+			existingTID    string
+			existingDue    *time.Time
+			existingErr    *string
+			existingExpKey *string
+		)
+		if selErr := qr.QueryRow(ctx,
+			`SELECT id::text,coalesce(thread_id::text,''),status,due_at,error,experiment_key FROM `+o.table+` WHERE scope=$1 AND message_id=$2 AND channel=$3`,
+			scope, m.ID, ch,
+		).Scan(&id, &existingTID, &existingStatus, &existingDue, &existingErr, &existingExpKey); selErr != nil {
+			return DispatchResult{}, false, fmt.Errorf("outbox: load existing dispatched row: %w", selErr)
 		}
-		if err != nil {
-			return DispatchResult{}, fmt.Errorf("outbox: insert dispatched row: %w", err)
-		}
-
 		res := DispatchResult{
-			Decision:      statusToDecision(status, dueAt, now),
-			DeliveryID:    id,
-			ThreadID:      threadID,
-			ExperimentKey: expKey,
+			Decision:   statusToDecision(existingStatus, existingDue, now),
+			DeliveryID: id,
+			ThreadID:   existingTID,
 		}
-		if status == StatusAborted {
-			res.Reason = strings.TrimPrefix(errReason, "aborted: ")
-		} else if status == StatusSuppressedHoldout {
-			res.Reason = StatusSuppressedHoldout
-		}
-		if dueAt != nil && res.Decision == DecisionScheduled {
-			t := dueAt.UTC()
+		if existingDue != nil && res.Decision == DecisionScheduled {
+			t := existingDue.UTC()
 			res.ScheduledFor = &t
 		}
-		return res, nil
+		if existingErr != nil {
+			res.Reason = *existingErr
+		}
+		if existingExpKey != nil {
+			res.ExperimentKey = *existingExpKey
+		}
+		return res, false, nil
+	}
+	if err != nil {
+		return DispatchResult{}, false, fmt.Errorf("outbox: write dispatched row: %w", err)
 	}
 
-	if meta.oncePerCategory && uid != "" && (status == StatusQueued || status == StatusHeld) {
-		var res DispatchResult
-		txErr := pgx.BeginFunc(ctx, o.cfg.Pool, func(tx pgx.Tx) error {
-			if _, lerr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, categoryLockKey(o.rawSchema, scope, uid, m.Category)); lerr != nil {
-				return fmt.Errorf("outbox: lock once_per_category: %w", lerr)
-			}
-			if existingID, existingTID, found, cerr := o.findNotifiedCategoryRow(ctx, tx, scope, m.Category, uid); cerr != nil {
-				return cerr
-			} else if found {
-				res = DispatchResult{
-					Decision:      DecisionSuppressed,
-					Reason:        ReasonAlreadyNotifiedCategory,
-					DeliveryID:    existingID,
-					ThreadID:      existingTID,
-					ExperimentKey: expKey,
-				}
-				return nil
-			}
-			var ierr error
-			res, ierr = execInsert(tx)
-			return ierr
-		})
-		return res, txErr
+	res := DispatchResult{
+		Decision:      statusToDecision(status, dueAt, now),
+		DeliveryID:    id,
+		ThreadID:      threadID,
+		ExperimentKey: row.experimentKey,
 	}
-
-	return execInsert(o.cfg.Pool)
+	if status == StatusAborted {
+		res.Reason = strings.TrimPrefix(row.errReason, "aborted: ")
+	} else if status == StatusSuppressedHoldout {
+		res.Reason = StatusSuppressedHoldout
+	}
+	if dueAt != nil && res.Decision == DecisionScheduled {
+		t := dueAt.UTC()
+		res.ScheduledFor = &t
+	}
+	return res, true, nil
 }
 
 func statusToDecision(status string, dueAt *time.Time, now time.Time) string {
@@ -1124,6 +1200,10 @@ func statusToDecision(status string, dueAt *time.Time, now time.Time) string {
 		return DecisionSuppressed
 	case StatusAborted:
 		return DecisionAborted
+	case StatusFailed:
+		return DecisionFailed
+	case StatusDiscarded:
+		return DecisionDiscarded
 	default:
 		return DecisionQueued
 	}
@@ -1231,6 +1311,12 @@ func (o *Outbox) MergeUserTx(ctx context.Context, tx pgx.Tx, scope, sourceUserID
 		return fmt.Errorf("%w: source and target user IDs must differ", ErrInvalid)
 	}
 
+	for _, uid := range []string{min(srcUID, tgtUID), max(srcUID, tgtUID)} {
+		if err := o.lockUser(ctx, tx, scope, uid); err != nil {
+			return err
+		}
+	}
+
 	type activeSup struct {
 		channel   string
 		destHash  []byte
@@ -1308,6 +1394,9 @@ ON CONFLICT DO NOTHING`,
 		scope, srcUID, tgtUID,
 	); err != nil {
 		return fmt.Errorf("outbox: merge delivery rows: %w", err)
+	}
+	if threads, err := o.hasThreads(ctx, tx); err != nil || !threads {
+		return err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE `+o.inbound+` SET user_id=$3 WHERE scope=$1 AND user_id=$2`,

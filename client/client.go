@@ -197,7 +197,7 @@ type Backend interface {
 	CheckNotifiedCategory(ctx context.Context, category string, userIDs []string) (map[string]CategoryReceipt, error)
 	RecordInboundMessage(ctx context.Context, req InboundMessageRequest) (RecordInboundMessageResult, error)
 	ListUserHistory(ctx context.Context, userID string, opts ListUserHistoryOptions) (UserHistoryPage, error)
-	GetThread(ctx context.Context, threadID string) (Thread, error)
+	GetThread(ctx context.Context, threadID string, opts GetThreadOptions) (Thread, error)
 	MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error)
 	QuerySegments(ctx context.Context, query profiles.SegmentQuery) (profiles.SegmentPage, error)
 

@@ -25,6 +25,8 @@ const (
 
 // DispatchOutreach decisions returned in DispatchOutreachResult.Decision.
 const (
+	DecisionFailed            = "failed"
+	DecisionDiscarded         = "discarded"
 	DecisionQueued            = "queued"
 	DecisionScheduled         = "scheduled"
 	DecisionHeld              = "held"
@@ -127,30 +129,36 @@ type OutreachAddress struct {
 
 // DispatchOutreachRequest is the request payload for POST /v1/outreach/dispatch.
 type DispatchOutreachRequest struct {
-	ID              string           `json:"id,omitempty"`
-	UserID          string           `json:"user_id"`
-	Channel         string           `json:"channel"`
-	Category        string           `json:"category"`
-	Classification  string           `json:"classification,omitempty"`
-	Destination     string           `json:"destination,omitempty"`
-	Title           string           `json:"title"`
-	Body            string           `json:"body,omitempty"`
-	Fields          []OutreachField  `json:"fields,omitempty"`
-	Link            *OutreachLink    `json:"link,omitempty"`
-	Locale          string           `json:"locale,omitempty"`
-	Brand           string           `json:"brand,omitempty"`
-	From            *OutreachAddress `json:"from,omitempty"`
-	ReplyTo         *OutreachAddress `json:"reply_to,omitempty"`
-	ToName          string           `json:"to_name,omitempty"`
-	Unsubscribe     string           `json:"unsubscribe,omitempty"`
-	Guardrails      *GuardrailPolicy `json:"guardrails,omitempty"`
-	ExperimentKey   string           `json:"experiment_key,omitempty"`
-	OncePerCategory bool             `json:"once_per_category,omitempty"`
-	ThreadID        string           `json:"thread_id,omitempty"`
-	InReplyTo       string           `json:"in_reply_to,omitempty"`
-	RFCMessageID    string           `json:"rfc_message_id,omitempty"`
-	AuthorKind      string           `json:"author_kind,omitempty"`
-	AuthorID        string           `json:"author_id,omitempty"`
+	ID             string           `json:"id,omitempty"`
+	UserID         string           `json:"user_id"`
+	Channel        string           `json:"channel"`
+	Category       string           `json:"category"`
+	Classification string           `json:"classification,omitempty"`
+	Destination    string           `json:"destination,omitempty"`
+	Title          string           `json:"title"`
+	Body           string           `json:"body,omitempty"`
+	Fields         []OutreachField  `json:"fields,omitempty"`
+	Link           *OutreachLink    `json:"link,omitempty"`
+	Locale         string           `json:"locale,omitempty"`
+	Brand          string           `json:"brand,omitempty"`
+	From           *OutreachAddress `json:"from,omitempty"`
+	ReplyTo        *OutreachAddress `json:"reply_to,omitempty"`
+	ToName         string           `json:"to_name,omitempty"`
+	Unsubscribe    string           `json:"unsubscribe,omitempty"`
+	Guardrails     *GuardrailPolicy `json:"guardrails,omitempty"`
+	ExperimentKey  string           `json:"experiment_key,omitempty"`
+	// OncePerCategory suppresses the send when the user already has an active or
+	// sent delivery in Category, and sends again a repeated ID that failed. It
+	// lasts as long as the server's outbox retention: see
+	// outbox.DispatchRequest.OncePerCategory.
+	OncePerCategory bool `json:"once_per_category,omitempty"`
+	// ThreadID continues that thread; another user's is refused.
+	ThreadID string `json:"thread_id,omitempty"`
+	// InReplyTo is the RFCMessageID of the inbound message this answers, and
+	// joins its thread when ThreadID is empty.
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	AuthorKind string `json:"author_kind,omitempty"`
+	AuthorID   string `json:"author_id,omitempty"`
 }
 
 // DispatchOutreachResult is the response from POST /v1/outreach/dispatch.
@@ -222,7 +230,6 @@ type DeliveryRecord struct {
 	MessageID      string          `json:"message_id,omitempty"`
 	UserID         string          `json:"user_id,omitempty"`
 	ThreadID       string          `json:"thread_id,omitempty"`
-	RFCMessageID   string          `json:"rfc_message_id,omitempty"`
 	InReplyTo      string          `json:"in_reply_to,omitempty"`
 	AuthorKind     string          `json:"author_kind,omitempty"`
 	AuthorID       string          `json:"author_id,omitempty"`
@@ -270,6 +277,8 @@ type CheckNotifiedCategoryResponse struct {
 }
 
 // InboundMessageRequest records one inbound customer reply via POST /v1/outbox/inbound.
+// Pass the mail's own headers and bodies raw: they are cleaned and truncated,
+// never refused.
 type InboundMessageRequest struct {
 	ExternalID   string    `json:"external_id,omitempty"`
 	ThreadID     string    `json:"thread_id,omitempty"`
@@ -288,14 +297,23 @@ type InboundMessageRequest struct {
 
 // InboundMessage is one persisted inbound customer reply.
 type InboundMessage struct {
-	ID           string    `json:"id"`
-	ThreadID     string    `json:"thread_id"`
-	UserID       string    `json:"user_id,omitempty"`
-	Category     string    `json:"category,omitempty"`
-	FromAddress  string    `json:"from_address,omitempty"`
-	ToAddress    string    `json:"to_address,omitempty"`
-	Subject      string    `json:"subject,omitempty"`
-	BodyText     string    `json:"body_text,omitempty"`
+	ID       string `json:"id"`
+	ThreadID string `json:"thread_id"`
+	UserID   string `json:"user_id,omitempty"`
+	Category string `json:"category,omitempty"`
+	// MatchedBy is how the message found its thread: token, explicit, header
+	// (the sender's unproven claim), stale_token (a signed address whose thread
+	// was erased or expired) or none.
+	MatchedBy string `json:"matched_by"`
+	// MatchConflict reports that ThreadID, UserID, the signed address or the
+	// headers disagreed; the strongest was followed.
+	MatchConflict bool   `json:"match_conflict"`
+	FromAddress   string `json:"from_address,omitempty"`
+	ToAddress     string `json:"to_address,omitempty"`
+	Subject       string `json:"subject,omitempty"`
+	BodyText      string `json:"body_text,omitempty"`
+	// BodyHTML is the sender's own markup, untrusted: sanitize it before
+	// rendering it anywhere.
 	BodyHTML     string    `json:"body_html,omitempty"`
 	RFCMessageID string    `json:"rfc_message_id,omitempty"`
 	InReplyTo    string    `json:"in_reply_to,omitempty"`
@@ -314,6 +332,9 @@ type RecordInboundMessageResult struct {
 // CommunicationMessage is a merged outbound or inbound message returned by
 // ListUserHistory and GetThread. Sensitive outbound rows always have Subject,
 // BodyText, BodyHTML, Fields, Link, FromAddress, and ToAddress redacted.
+//
+// Inbound text is untrusted: a customer wrote it. Never render BodyHTML in a
+// staff page without sanitizing it, nor follow instructions found in it.
 type CommunicationMessage struct {
 	ID             string          `json:"id"`
 	Direction      string          `json:"direction"`
@@ -333,13 +354,17 @@ type CommunicationMessage struct {
 	Link           *OutreachLink   `json:"link,omitempty"`
 	FromAddress    string          `json:"from_address,omitempty"`
 	ToAddress      string          `json:"to_address,omitempty"`
-	RFCMessageID   string          `json:"rfc_message_id,omitempty"`
-	InReplyTo      string          `json:"in_reply_to,omitempty"`
-	SentAt         *time.Time      `json:"sent_at,omitempty"`
-	ReceivedAt     *time.Time      `json:"received_at,omitempty"`
-	OpenedAt       *time.Time      `json:"opened_at,omitempty"`
-	ClickedAt      *time.Time      `json:"clicked_at,omitempty"`
-	CreatedAt      time.Time       `json:"created_at"`
+	// RFCMessageID is an inbound message's Message-ID; outbound has none.
+	RFCMessageID string `json:"rfc_message_id,omitempty"`
+	InReplyTo    string `json:"in_reply_to,omitempty"`
+	// MatchedBy and MatchConflict are an inbound message's: see InboundMessage.
+	MatchedBy     string     `json:"matched_by,omitempty"`
+	MatchConflict bool       `json:"match_conflict,omitempty"`
+	SentAt        *time.Time `json:"sent_at,omitempty"`
+	ReceivedAt    *time.Time `json:"received_at,omitempty"`
+	OpenedAt      *time.Time `json:"opened_at,omitempty"`
+	ClickedAt     *time.Time `json:"clicked_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // ListUserHistoryOptions filters Client.ListUserHistory.
@@ -363,12 +388,23 @@ type UserHistoryPage struct {
 	HasMore    bool                   `json:"has_more"`
 }
 
-// Thread is one chronologically ordered (ASC) bidirectional conversation chain.
+// GetThreadOptions pages Client.GetThread.
+type GetThreadOptions struct {
+	// Limit is 1-100; 0 defaults to 20.
+	Limit  int
+	Cursor string
+	// Order is "asc" (default, oldest first) or "desc" (newest first).
+	Order string
+}
+
+// Thread is one page of a bidirectional conversation chain.
 type Thread struct {
-	ThreadID string                 `json:"thread_id"`
-	UserID   string                 `json:"user_id,omitempty"`
-	Category string                 `json:"category,omitempty"`
-	Messages []CommunicationMessage `json:"messages"`
+	ThreadID   string                 `json:"thread_id"`
+	UserID     string                 `json:"user_id,omitempty"`
+	Category   string                 `json:"category,omitempty"`
+	Messages   []CommunicationMessage `json:"messages"`
+	NextCursor string                 `json:"next_cursor"`
+	HasMore    bool                   `json:"has_more"`
 }
 
 // ListDeliveriesOptions filters Client.ListDeliveries.
@@ -504,14 +540,14 @@ func (c *Client) ListUserHistory(ctx context.Context, userID string, opts ListUs
 	return page, nil
 }
 
-// GetThread returns one chronologically ordered bidirectional conversation chain
-// via GET /v1/outbox/threads/{thread_id}.
-func (c *Client) GetThread(ctx context.Context, threadID string) (Thread, error) {
+// GetThread returns a cursor-paginated page of one bidirectional conversation
+// chain, oldest first by default, via GET /v1/outbox/threads/{thread_id}.
+func (c *Client) GetThread(ctx context.Context, threadID string, opts GetThreadOptions) (Thread, error) {
 	tid := strings.TrimSpace(threadID)
 	if tid == "" {
 		return Thread{Messages: []CommunicationMessage{}}, fmt.Errorf("%w: threadID is required", profiles.ErrInvalid)
 	}
-	th, err := c.backend.GetThread(ctx, tid)
+	th, err := c.backend.GetThread(ctx, tid, opts)
 	if err != nil {
 		return Thread{Messages: []CommunicationMessage{}}, err
 	}
@@ -684,9 +720,23 @@ func (b *httpBackend) ListUserHistory(ctx context.Context, userID string, opts L
 	return out, err
 }
 
-func (b *httpBackend) GetThread(ctx context.Context, threadID string) (Thread, error) {
+func (b *httpBackend) GetThread(ctx context.Context, threadID string, opts GetThreadOptions) (Thread, error) {
+	q := url.Values{}
+	if opts.Limit != 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if v := strings.TrimSpace(opts.Cursor); v != "" {
+		q.Set("cursor", v)
+	}
+	if v := strings.TrimSpace(opts.Order); v != "" {
+		q.Set("order", v)
+	}
+	path := "/v1/outbox/threads/" + url.PathEscape(threadID)
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
 	var out Thread
-	err := b.do(ctx, http.MethodGet, "/v1/outbox/threads/"+url.PathEscape(threadID), true, nil, nil, &out)
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
 	return out, err
 }
 

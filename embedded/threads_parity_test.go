@@ -166,13 +166,12 @@ func TestPostgresEmailHistoryThreadsEmbeddedVsRemoteParity(t *testing.T) {
 			t.Fatalf("CheckNotifiedCategory: %v", err)
 		}
 
-		// 3. Verify ListDeliveries carries ThreadID + AuthorKind + AuthorID + RFCMessageID.
+		// 3. Verify ListDeliveries carries ThreadID + AuthorKind + AuthorID.
 		delivPage, err := c.ListDeliveries(ctx, client.ListDeliveriesOptions{UserID: userA, Category: cat})
 		if err != nil || len(delivPage.Items) != 1 ||
 			delivPage.Items[0].ThreadID != d1.ThreadID ||
 			delivPage.Items[0].AuthorKind != client.AuthorKindHuman ||
-			delivPage.Items[0].AuthorID != "staff-1" ||
-			delivPage.Items[0].RFCMessageID == "" {
+			delivPage.Items[0].AuthorID != "staff-1" {
 			t.Fatalf("ListDeliveries = %+v err=%v", delivPage, err)
 		}
 
@@ -237,7 +236,7 @@ func TestPostgresEmailHistoryThreadsEmbeddedVsRemoteParity(t *testing.T) {
 		}
 
 		// 7. GetThread returns chronological ASC chain (d1 -> inb1 -> d3).
-		th, err := c.GetThread(ctx, d1.ThreadID)
+		th, err := c.GetThread(ctx, d1.ThreadID, client.GetThreadOptions{})
 		if err != nil {
 			t.Fatalf("GetThread: %v", err)
 		}
@@ -287,7 +286,7 @@ func TestPostgresEmailHistoryThreadsEmbeddedVsRemoteParity(t *testing.T) {
 		}
 
 		// 10. Unknown thread returns ErrThreadNotFound / 404 APIError (no tracking wording).
-		_, nfErr := c.GetThread(ctx, uuid.NewString())
+		_, nfErr := c.GetThread(ctx, uuid.NewString(), client.GetThreadOptions{})
 		isNotFound := errors.Is(nfErr, outbox.ErrThreadNotFound) && !strings.Contains(nfErr.Error(), "tracking")
 		var apiErr *client.APIError
 		if errors.As(nfErr, &apiErr) && apiErr.StatusCode == http.StatusNotFound && apiErr.Message == "thread not found" {

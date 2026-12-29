@@ -131,7 +131,7 @@ type Config struct {
 	// message is never deleted by age.
 	Retain time.Duration
 	// RetainForever, when true, disables age-based pruning of final outbox
-	// records in Run while keeping GDPR EraseUser / EraseUserTx / EraseAddress
+	// records and inbound replies in Run while keeping GDPR EraseUser / EraseUserTx / EraseAddress
 	// deletion intact. Defaults to false (90-day retention when Retain <= 0).
 	RetainForever bool
 	// Logger records failed sends and records; nil is slog.Default().
@@ -156,8 +156,7 @@ type Config struct {
 	ReplyToPreviousSecrets []string
 	// ReplyToDomain, when set alongside ReplyToSecret, automatically stamps
 	// RFC 5321-safe signed Reply-To addresses (<prefix>+<53-char-base32>@<domain>)
-	// on non-sensitive outbound emails that have no explicit ReplyTo, and serves
-	// as the default MessageIDDomain when MessageIDDomain is empty.
+	// on non-sensitive outbound emails that have no explicit ReplyTo.
 	ReplyToDomain string
 	// ReplyToLocalPartPrefix sets the "+" tag prefix on minted Reply-To
 	// addresses (max 10 bytes so local-part stays <= 64 bytes); empty defaults
@@ -165,10 +164,6 @@ type Config struct {
 	ReplyToLocalPartPrefix string
 	// ReplyToName optionally sets the display name on auto-stamped Reply-To addresses.
 	ReplyToName string
-	// MessageIDDomain, when set (or falling back to ReplyToDomain), causes
-	// non-sensitive outbound emails without an explicit RFCMessageID to receive
-	// a deterministic RFC-5322 Message-ID (<delivery_id>@<domain>).
-	MessageIDDomain string
 	// JourneySchema, when set, names the PostgreSQL schema containing
 	// journey_events used by Summary for re-subscribe / recovery conversion
 	// attribution unless overridden per call.
@@ -216,7 +211,6 @@ type Outbox struct {
 	eventsTable          string
 	tracker              *tracker
 	replyTo              *replyToSigner
-	messageIDDomain      string
 	log                  *slog.Logger
 	wake                 chan struct{}
 	smsMaxLength         int
@@ -326,13 +320,6 @@ func New(cfg Config) (*Outbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	msgIDDomain, err := validateDomainHost(cfg.MessageIDDomain)
-	if err != nil {
-		return nil, fmt.Errorf("outbox: MessageIDDomain: %w", err)
-	}
-	if msgIDDomain == "" && rt != nil {
-		msgIDDomain = rt.domain
-	}
 	var analyticsEventsTable string
 	eventsTable := name + ".behavior_events"
 	if cfg.JourneySchema != "" {
@@ -359,7 +346,6 @@ func New(cfg Config) (*Outbox, error) {
 		eventsTable:          eventsTable,
 		tracker:              tr,
 		replyTo:              rt,
-		messageIDDomain:      msgIDDomain,
 		log:                  cfg.Logger,
 		wake:                 make(chan struct{}, 1),
 		smsMaxLength:         smsMaxLength,
@@ -568,11 +554,8 @@ func stripInternalFields(fields []message.Field) []message.Field {
 	}
 	var out []message.Field
 	for _, f := range fields {
-		if f.Type == message.FieldData {
-			switch f.Key {
-			case FieldDiscordUserID, FieldClassification, FieldThreadID, FieldRFCMessageID, FieldInReplyTo, FieldReferences:
-				continue
-			}
+		if f.Type == message.FieldData && (f.Key == FieldDiscordUserID || f.Key == FieldClassification) {
+			continue
 		}
 		out = append(out, f)
 	}
@@ -684,13 +667,7 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 		return "", nil, false, err
 	}
 	held := mode == DeliveryModeHold || hold
-	uid := canonicalUserID(m.To.UserID)
-	rowID := newUUIDv7()
 	threadID := newUUIDv7()
-	var rfcMessageID string
-	if channel == ChannelEmail && o.messageIDDomain != "" {
-		rfcMessageID = "<" + rowID + "@" + o.messageIDDomain + ">"
-	}
 	replyTo := m.ReplyTo
 	if channel == ChannelEmail && replyTo == nil && o.replyTo != nil && o.replyTo.domain != "" {
 		replyAddr, rerr := o.replyTo.mintAddress(o.cfg.Scope, threadID)
@@ -726,9 +703,9 @@ func (o *Outbox) insert(ctx context.Context, tx pgx.Tx, channel string, m messag
 		dueAt = &t
 	}
 	var id string
-	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,id,message_id,user_id,channel,category,classification,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url,thread_id,rfc_message_id,author_kind)
-VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,false,$8,$9,$10,0,$11,$12,$12,$13,$14,$15::uuid,$16,$17) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
-		o.cfg.Scope, rowID, text(m.ID), text(uid), channel, m.Category, cls, addr, data, status, dueAt, now, trackingToken, trackedURL, threadID, text(rfcMessageID), AuthorKindSystem).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO `+o.table+` (scope,message_id,user_id,channel,category,classification,sensitive,address,content,status,attempts,due_at,created_at,updated_at,tracking_token,tracked_url,thread_id)
+VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,$9,0,$10,$11,$11,$12,$13,$14::uuid) ON CONFLICT (scope,message_id,channel) DO NOTHING RETURNING id::text`,
+		o.cfg.Scope, text(m.ID), text(canonicalUserID(m.To.UserID)), channel, m.Category, cls, addr, data, status, dueAt, now, trackingToken, trackedURL, threadID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", data, held, nil
 	}

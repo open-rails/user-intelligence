@@ -147,7 +147,7 @@ func TestPostgresReadReplicaRouting(t *testing.T) {
 	}
 
 	// Verify read pool truly rejects writes at the PostgreSQL session level.
-	if _, err := readPool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS `+pgx.Identifier{schema+"_fail"}.Sanitize()); err == nil {
+	if _, err := readPool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS `+pgx.Identifier{schema + "_fail"}.Sanitize()); err == nil {
 		t.Fatalf("expected read pool with default_transaction_read_only=on to reject DDL")
 	}
 
@@ -689,7 +689,7 @@ func TestPostgresReadReplicaRouting(t *testing.T) {
 		return nil
 	})
 	assertReadOnly(t, "outbox.GetThread", func() error {
-		th, err := sc.GetThread(ctx, inbThreadID)
+		th, err := sc.GetThread(ctx, inbThreadID, client.GetThreadOptions{})
 		if err != nil {
 			return err
 		}

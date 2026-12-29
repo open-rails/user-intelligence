@@ -41,7 +41,7 @@ type CommunicationLogStore interface {
 	CheckNotifiedCategory(ctx context.Context, scope, category string, userIDs []string) (map[string]outbox.CategoryReceipt, error)
 	RecordInboundMessage(ctx context.Context, scope string, req outbox.InboundMessageRequest) (outbox.RecordInboundMessageResult, error)
 	ListUserHistory(ctx context.Context, opts outbox.ListUserHistoryOptions) (outbox.UserHistoryPage, error)
-	GetThread(ctx context.Context, scope, threadID string) (outbox.Thread, error)
+	GetThread(ctx context.Context, opts outbox.GetThreadOptions) (outbox.Thread, error)
 }
 
 // ProfileMerger atomically merges sourceUserID into targetUserID within scope.
@@ -468,7 +468,6 @@ func (b *scopedBackend) ListDeliveries(ctx context.Context, opts client.ListDeli
 			MessageID:      r.MessageID,
 			UserID:         r.UserID,
 			ThreadID:       r.ThreadID,
-			RFCMessageID:   r.RFCMessageID,
 			InReplyTo:      r.InReplyTo,
 			AuthorKind:     r.AuthorKind,
 			AuthorID:       r.AuthorID,
@@ -605,21 +604,23 @@ func (b *scopedBackend) RecordInboundMessage(ctx context.Context, req client.Inb
 	return client.RecordInboundMessageResult{
 		Created: res.Created,
 		Message: client.InboundMessage{
-			ID:           res.Message.ID,
-			ThreadID:     res.Message.ThreadID,
-			UserID:       res.Message.UserID,
-			Category:     res.Message.Category,
-			FromAddress:  res.Message.FromAddress,
-			ToAddress:    res.Message.ToAddress,
-			Subject:      res.Message.Subject,
-			BodyText:     res.Message.BodyText,
-			BodyHTML:     res.Message.BodyHTML,
-			RFCMessageID: res.Message.RFCMessageID,
-			InReplyTo:    res.Message.InReplyTo,
-			References:   res.Message.References,
-			ExternalID:   res.Message.ExternalID,
-			ReceivedAt:   res.Message.ReceivedAt,
-			CreatedAt:    res.Message.CreatedAt,
+			ID:            res.Message.ID,
+			ThreadID:      res.Message.ThreadID,
+			UserID:        res.Message.UserID,
+			Category:      res.Message.Category,
+			MatchedBy:     res.Message.MatchedBy,
+			MatchConflict: res.Message.MatchConflict,
+			FromAddress:   res.Message.FromAddress,
+			ToAddress:     res.Message.ToAddress,
+			Subject:       res.Message.Subject,
+			BodyText:      res.Message.BodyText,
+			BodyHTML:      res.Message.BodyHTML,
+			RFCMessageID:  res.Message.RFCMessageID,
+			InReplyTo:     res.Message.InReplyTo,
+			References:    res.Message.References,
+			ExternalID:    res.Message.ExternalID,
+			ReceivedAt:    res.Message.ReceivedAt,
+			CreatedAt:     res.Message.CreatedAt,
 		},
 	}, nil
 }
@@ -644,6 +645,8 @@ func convertCommunicationMessage(m outbox.CommunicationMessage) client.Communica
 		ToAddress:      m.ToAddress,
 		RFCMessageID:   m.RFCMessageID,
 		InReplyTo:      m.InReplyTo,
+		MatchedBy:      m.MatchedBy,
+		MatchConflict:  m.MatchConflict,
 		SentAt:         m.SentAt,
 		ReceivedAt:     m.ReceivedAt,
 		OpenedAt:       m.OpenedAt,
@@ -703,12 +706,12 @@ func (b *scopedBackend) ListUserHistory(ctx context.Context, userID string, opts
 	}, nil
 }
 
-func (b *scopedBackend) GetThread(ctx context.Context, threadID string) (client.Thread, error) {
+func (b *scopedBackend) GetThread(ctx context.Context, threadID string, opts client.GetThreadOptions) (client.Thread, error) {
 	store := b.communicationLogStore()
 	if store == nil {
 		return client.Thread{Messages: []client.CommunicationMessage{}}, fmt.Errorf("%w: outbox", ErrNotConfigured)
 	}
-	th, err := store.GetThread(ctx, b.scope, threadID)
+	th, err := store.GetThread(ctx, outbox.GetThreadOptions{Scope: b.scope, ThreadID: threadID, Limit: opts.Limit, Cursor: opts.Cursor, Order: opts.Order})
 	if err != nil {
 		return client.Thread{Messages: []client.CommunicationMessage{}}, err
 	}
@@ -717,10 +720,12 @@ func (b *scopedBackend) GetThread(ctx context.Context, threadID string) (client.
 		msgs[i] = convertCommunicationMessage(m)
 	}
 	return client.Thread{
-		ThreadID: th.ThreadID,
-		UserID:   th.UserID,
-		Category: th.Category,
-		Messages: msgs,
+		ThreadID:   th.ThreadID,
+		UserID:     th.UserID,
+		Category:   th.Category,
+		Messages:   msgs,
+		NextCursor: th.NextCursor,
+		HasMore:    th.HasMore,
 	}, nil
 }
 
@@ -787,7 +792,6 @@ func convertDispatchRequest(req client.DispatchOutreachRequest) outbox.DispatchR
 		OncePerCategory: req.OncePerCategory,
 		ThreadID:        req.ThreadID,
 		InReplyTo:       req.InReplyTo,
-		RFCMessageID:    req.RFCMessageID,
 		AuthorKind:      req.AuthorKind,
 		AuthorID:        req.AuthorID,
 	}

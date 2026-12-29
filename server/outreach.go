@@ -272,7 +272,15 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request, key com
 		replyError(w, http.StatusBadRequest, CodeInvalidRequest, "thread_id is required")
 		return
 	}
-	th, err := s.engine.Scope(key.scope).GetThread(r.Context(), threadID)
+	q := r.URL.Query()
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	th, err := s.engine.Scope(key.scope).GetThread(r.Context(), threadID, client.GetThreadOptions{
+		Limit: limit, Cursor: q.Get("cursor"), Order: q.Get("order"),
+	})
 	if err != nil {
 		s.failOutreach(w, r, err)
 		return

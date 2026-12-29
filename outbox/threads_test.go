@@ -77,7 +77,6 @@ func TestCategoryValidationAndHyphenatedDelivery(t *testing.T) {
 		Email:           mailSender,
 		SMSSender:       smsTransport,
 		DiscordDMSender: dmTransport,
-		MessageIDDomain: "mail.shop.example",
 	})
 
 	// 1. Direct email send + real SMTP delivery with hyphenated category.
@@ -155,7 +154,7 @@ func TestCategoryValidationAndHyphenatedDelivery(t *testing.T) {
 type smsTransportFunc func(context.Context, outbox.SMSMessage) error
 
 func (f smsTransportFunc) Send(ctx context.Context, m outbox.SMSMessage) error { return f(ctx, m) }
-func (f smsTransportFunc) CheckHealth(context.Context) error                  { return nil }
+func (f smsTransportFunc) CheckHealth(context.Context) error                   { return nil }
 
 type discordTransportFunc func(context.Context, outbox.DiscordDMMessage) error
 
@@ -164,7 +163,10 @@ func (f discordTransportFunc) Send(ctx context.Context, m outbox.DiscordDMMessag
 }
 func (f discordTransportFunc) CheckHealth(context.Context) error { return nil }
 
-func TestMigration0006UpgradeFrom0005(t *testing.T) {
+// schemaAt0005 is a disposable schema that ran the outbox migrations released
+// before 0006.
+func schemaAt0005(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
 	dsn := os.Getenv("USER_INTELLIGENCE_TEST_URL")
 	if dsn == "" {
 		t.Skip("set USER_INTELLIGENCE_TEST_URL for PostgreSQL migration upgrade test")
@@ -173,36 +175,65 @@ func TestMigration0006UpgradeFrom0005(t *testing.T) {
 	pool, err := pgxpool.New(ctx, dsn)
 	must(t, err)
 	schema := "crm_upg_" + strings.ToLower(rand.Text())
+	quotedSchema := pgx.Identifier{schema}.Sanitize()
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, _ = pool.Exec(cctx, `DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+		_, _ = pool.Exec(cctx, `DROP SCHEMA IF EXISTS `+quotedSchema+` CASCADE`)
 		pool.Close()
 	})
-
-	quotedSchema := pgx.Identifier{schema}.Sanitize()
 	_, err = pool.Exec(ctx, `CREATE SCHEMA `+quotedSchema)
 	must(t, err)
-
-	// Apply 0001..0005 SQL manually to simulate a pre-0006 upgraded schema.
-	preFiles := []string{
+	for _, f := range []string{
 		"0001_outbox.up.sql",
 		"0002_outbox_tracking.up.sql",
 		"0003_outbox_suppressions_and_discord.up.sql",
 		"0004_outbox_scope_channel_due_idx.up.sql",
 		"0005_outbox_held_status.up.sql",
+	} {
+		raw, err := os.ReadFile(filepath.Join("migrations", f))
+		must(t, err)
+		_, err = pool.Exec(ctx, strings.ReplaceAll(string(raw), "{{schema}}", quotedSchema))
+		must(t, err)
 	}
-	for _, f := range preFiles {
-		raw, rerr := os.ReadFile(filepath.Join("migrations", f))
-		must(t, rerr)
-		sqlText := strings.ReplaceAll(string(raw), "{{schema}}", quotedSchema)
-		_, eerr := pool.Exec(ctx, sqlText)
-		must(t, eerr)
+	return pool, schema
+}
+
+// A host that turned sending off, or is mid-rollout, erases without having run
+// 0006.
+func TestEraseOnSchemaBefore0006(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := schemaAt0005(t)
+	table := pgx.Identifier{schema, "outbox"}.Sanitize()
+	other := uuid.NewString()
+	for _, r := range []struct{ user, address string }{{ana, "ana@example.com"}, {other, "other@example.com"}, {"", "guest@example.com"}} {
+		_, err := pool.Exec(ctx, `INSERT INTO `+table+` (scope,user_id,channel,category,sensitive,address,content,status,attempts,sent_at,created_at,updated_at)
+VALUES ('site',nullif($1,''),'email','openrails.receipt',false,$2,'{"title":"Receipt"}','sent',1,now(),now(),now())`, r.user, r.address)
+		must(t, err)
 	}
+	o, err := outbox.New(outbox.Config{Pool: pool, Schema: schema})
+	must(t, err)
+	site, err := o.ForScope("site")
+	must(t, err)
+	must(t, site.EraseUser(ctx, ana))
+	must(t, site.EraseAddress(ctx, "Guest <guest@example.com>"))
+	target := uuid.NewString()
+	must(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return site.MergeUserTx(ctx, tx, "site", other, target) }))
+	var left string
+	must(t, pool.QueryRow(ctx, `SELECT string_agg(user_id, ',') FROM `+table).Scan(&left))
+	if left != target {
+		t.Fatalf("rows left for %q, want only %q", left, target)
+	}
+}
+
+func TestMigration0006UpgradeFrom0005(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := schemaAt0005(t)
+	quotedSchema := pgx.Identifier{schema}.Sanitize()
 
 	// Insert a legacy row before 0006, and verify hyphenated category fails before 0006.
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	_, err = pool.Exec(ctx,
+	_, err := pool.Exec(ctx,
 		`INSERT INTO `+quotedSchema+`.outbox (scope,user_id,channel,category,sensitive,address,content,status,attempts,sent_at,created_at,updated_at)
 VALUES ('site',$1,'email','openrails.receipt',false,'ana@example.com','{"title":"Legacy"}'::jsonb,'sent',1,$2,$2,$2)`,
 		ana, now,
@@ -274,7 +305,7 @@ func TestRetainForeverInboundExpiryAndEraseUserTx(t *testing.T) {
 	if recs := list(t, o); len(recs) != 1 || recs[0].MessageID != "forever_1" {
 		t.Fatalf("RetainForever pruned outbound record: %+v", recs)
 	}
-	if _, err := o.GetThread(ctx, "site", inbForever.Message.ThreadID); err != nil {
+	if _, err := o.GetThread(ctx, outbox.GetThreadOptions{Scope: "site", ThreadID: inbForever.Message.ThreadID}); err != nil {
 		t.Fatalf("RetainForever pruned inbound record: %v", err)
 	}
 
@@ -307,7 +338,7 @@ func TestRetainForeverInboundExpiryAndEraseUserTx(t *testing.T) {
 	expDone := make(chan error, 1)
 	go func() { expDone <- expiringOutbox.Run(runExpCtx) }()
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		_, err := expiringOutbox.GetThread(ctx, "expiring-scope", oldInb.Message.ThreadID)
+		_, err := expiringOutbox.GetThread(ctx, outbox.GetThreadOptions{Scope: "expiring-scope", ThreadID: oldInb.Message.ThreadID})
 		if errors.Is(err, outbox.ErrThreadNotFound) || time.Now().After(deadline) {
 			break
 		}
@@ -316,10 +347,10 @@ func TestRetainForeverInboundExpiryAndEraseUserTx(t *testing.T) {
 	if err := <-expDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("expiring Run returned %v", err)
 	}
-	if _, err := expiringOutbox.GetThread(ctx, "expiring-scope", oldInb.Message.ThreadID); !errors.Is(err, outbox.ErrThreadNotFound) {
+	if _, err := expiringOutbox.GetThread(ctx, outbox.GetThreadOptions{Scope: "expiring-scope", ThreadID: oldInb.Message.ThreadID}); !errors.Is(err, outbox.ErrThreadNotFound) {
 		t.Fatalf("expected old inbound to be expired, got err=%v", err)
 	}
-	if _, err := expiringOutbox.GetThread(ctx, "expiring-scope", freshInb.Message.ThreadID); err != nil {
+	if _, err := expiringOutbox.GetThread(ctx, outbox.GetThreadOptions{Scope: "expiring-scope", ThreadID: freshInb.Message.ThreadID}); err != nil {
 		t.Fatalf("fresh inbound was prematurely expired: %v", err)
 	}
 
@@ -374,7 +405,7 @@ func TestRetainForeverInboundExpiryAndEraseUserTx(t *testing.T) {
 	if len(sups) != 0 {
 		t.Fatalf("ana suppressions survived EraseUserTx: %+v", sups)
 	}
-	if _, err := o.GetThread(ctx, "site", inbForever.Message.ThreadID); !errors.Is(err, outbox.ErrThreadNotFound) {
+	if _, err := o.GetThread(ctx, outbox.GetThreadOptions{Scope: "site", ThreadID: inbForever.Message.ThreadID}); !errors.Is(err, outbox.ErrThreadNotFound) {
 		t.Fatalf("ana inbound thread survived EraseUserTx: err=%v", err)
 	}
 
@@ -657,12 +688,10 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		t.Fatal("expected ReplyToName without ReplyToDomain to fail")
 	}
 
-	// 2. Auto-stamped signed Reply-To + RFC Message-ID + EmailThreadHeaders during delivery.
-	var capturedHeaders []outbox.EmailThreadHeaders
+	// 2. Auto-stamped signed Reply-To during delivery.
 	var capturedMsgs []message.Message
 	capturingSender := &capturingEmailSender{
-		onSend: func(sendCtx context.Context, m message.Message) {
-			capturedHeaders = append(capturedHeaders, outbox.EmailThreadHeadersFromContext(sendCtx))
+		onSend: func(_ context.Context, m message.Message) {
 			capturedMsgs = append(capturedMsgs, m)
 		},
 	}
@@ -702,12 +731,8 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 	if len(sentLocal) > 64 {
 		t.Fatalf("auto-stamped Reply-To local-part exceeds 64B: %d (%q)", len(sentLocal), sentReplyTo)
 	}
-	expectedRFCID := "<" + disp1.DeliveryID + "@reply.shop.example>"
-	if capturedHeaders[0].ThreadID != disp1.ThreadID || capturedHeaders[0].RFCMessageID != expectedRFCID {
-		t.Fatalf("capturedHeaders = %+v, want thread=%s rfc=%s", capturedHeaders[0], disp1.ThreadID, expectedRFCID)
-	}
-	if capturedMsgs[0].Value(outbox.FieldRFCMessageID) != expectedRFCID {
-		t.Fatalf("FieldRFCMessageID = %q, want %q", capturedMsgs[0].Value(outbox.FieldRFCMessageID), expectedRFCID)
+	if capturedMsgs[0].Category != "billing_migration_2026" {
+		t.Fatalf("a message.Sender got category %q, which message.Validate refuses", capturedMsgs[0].Category)
 	}
 
 	// VerifyReplyToAddress rejects cross-scope token!
@@ -732,7 +757,8 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		RFCMessageID: "<cust-reply-1@mail.example.com>",
 	})
 	must(t, err)
-	if !inb1.Created || inb1.Message.ThreadID != disp1.ThreadID || inb1.Message.UserID != ana || inb1.Message.Category != "billing-migration-2026" {
+	if !inb1.Created || inb1.Message.ThreadID != disp1.ThreadID || inb1.Message.UserID != ana || inb1.Message.Category != "billing-migration-2026" ||
+		inb1.Message.MatchedBy != outbox.MatchedByToken || inb1.Message.MatchConflict || inb1.Message.ToAddress != strings.ToUpper(sentReplyTo) {
 		t.Fatalf("inb1 = %+v", inb1)
 	}
 
@@ -749,16 +775,6 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		t.Fatalf("inb1Replay = %+v", inb1Replay)
 	}
 
-	// Oversized References header (>8192 bytes) is rejected.
-	if _, err := o.RecordInboundMessage(ctx, "site-a", outbox.InboundMessageRequest{
-		FromAddress: "ana@example.com",
-		Subject:     "Huge refs",
-		BodyText:    "hi",
-		References:  strings.Repeat("<id@example.com> ", 600),
-	}); !errors.Is(err, outbox.ErrInvalid) {
-		t.Fatalf("oversized References err = %v, want ErrInvalid", err)
-	}
-
 	// 4. Cross-scope signed Reply-To token MUST NOT correlate into site-b!
 	crossInb, err := o.RecordInboundMessage(ctx, "site-b", outbox.InboundMessageRequest{
 		FromAddress: "ana@example.com",
@@ -771,7 +787,7 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		t.Fatalf("cross-scope token leaked thread/user into site-b: %+v", crossInb.Message)
 	}
 
-	// 5. Inbound correlation Precedence 2: In-Reply-To matching outbound rfc_message_id (bare form without <>).
+	// 5. A follow-up to the customer's own earlier mail matches by header.
 	clk.Add(time.Minute)
 	inb2, err := o.RecordInboundMessage(ctx, "site-a", outbox.InboundMessageRequest{
 		ExternalID:   "cf-msg-002",
@@ -779,12 +795,12 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		ToAddress:    "support@shop.example",
 		Subject:      "Re: Switch your billing method",
 		BodyText:     "Following up via plain support address",
-		InReplyTo:    disp1.DeliveryID + "@reply.shop.example",
+		InReplyTo:    "cust-reply-1@mail.example.com",
 		RFCMessageID: "<cust-reply-2@mail.example.com>",
 	})
 	must(t, err)
-	if !inb2.Created || inb2.Message.ThreadID != disp1.ThreadID || inb2.Message.UserID != ana {
-		t.Fatalf("inb2 (InReplyTo outbound) = %+v", inb2)
+	if !inb2.Created || inb2.Message.ThreadID != disp1.ThreadID || inb2.Message.UserID != ana || inb2.Message.MatchedBy != outbox.MatchedByHeader {
+		t.Fatalf("inb2 (InReplyTo inbound) = %+v", inb2)
 	}
 
 	// 6. Inbound correlation via References matching prior inbound rfc_message_id.
@@ -802,7 +818,7 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 		t.Fatalf("inb3 (References inbound) = %+v", inb3)
 	}
 
-	// 7. Outbound LLM reply referencing the inbound message auto-links to same thread and passes In-Reply-To!
+	// 7. Outbound LLM reply referencing the inbound message auto-links to same thread.
 	clk.Add(time.Minute)
 	disp2, err := o.Dispatch(ctx, "site-a", outbox.DispatchRequest{
 		UserID:         ana,
@@ -819,11 +835,6 @@ func TestReplyToSigningCorrelationAndInboundPrecedence(t *testing.T) {
 	must(t, err)
 	if disp2.ThreadID != disp1.ThreadID {
 		t.Fatalf("disp2.ThreadID = %q, want %q", disp2.ThreadID, disp1.ThreadID)
-	}
-	_, err = o.Process(ctx)
-	must(t, err)
-	if len(capturedHeaders) != 2 || capturedHeaders[1].InReplyTo != "<cust-reply-2@mail.example.com>" || capturedHeaders[1].References != "<cust-reply-2@mail.example.com>" {
-		t.Fatalf("capturedHeaders[1] = %+v", capturedHeaders[1])
 	}
 }
 
@@ -842,13 +853,12 @@ func TestUserHistoryThreadSensitiveRedactionMergeAndHTTP(t *testing.T) {
 	pool, schema := database(t)
 	spy := &spySender{}
 	o, clk := newOutbox(t, outbox.Config{
-		Pool:            pool,
-		Schema:          schema,
-		Scope:           "site",
-		Email:           spy,
-		ReplyToSecret:   testReplySecret,
-		ReplyToDomain:   "reply.shop.example",
-		MessageIDDomain: "mail.shop.example",
+		Pool:          pool,
+		Schema:        schema,
+		Scope:         "site",
+		Email:         spy,
+		ReplyToSecret: testReplySecret,
+		ReplyToDomain: "reply.shop.example",
 	})
 
 	// 1. Outbound message #1 (human).
@@ -914,7 +924,7 @@ func TestUserHistoryThreadSensitiveRedactionMergeAndHTTP(t *testing.T) {
 	must(t, err)
 
 	// Verify GetThread returns chronological ASC chain (d1 -> inb -> d2).
-	th, err := o.GetThread(ctx, "site", d1.ThreadID)
+	th, err := o.GetThread(ctx, outbox.GetThreadOptions{Scope: "site", ThreadID: d1.ThreadID})
 	must(t, err)
 	if th.ThreadID != d1.ThreadID || th.UserID != ana || th.Category != "security-notice-2026-01" {
 		t.Fatalf("thread header = %+v", th)
@@ -937,8 +947,28 @@ func TestUserHistoryThreadSensitiveRedactionMergeAndHTTP(t *testing.T) {
 		t.Fatalf("thread msg[2] = %+v", th.Messages[2])
 	}
 
+	// GetThread is paginated, either way round.
+	t1, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: d1.ThreadID, Limit: 2})
+	must(t, err)
+	if !t1.HasMore || len(t1.Messages) != 2 || t1.Messages[1].ID != inb.Message.ID {
+		t.Fatalf("thread page 1 = %+v", t1)
+	}
+	t2, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: d1.ThreadID, Limit: 2, Cursor: t1.NextCursor})
+	must(t, err)
+	if t2.HasMore || len(t2.Messages) != 1 || t2.Messages[0].ID != d2.DeliveryID || t2.UserID != ana {
+		t.Fatalf("thread page 2 = %+v", t2)
+	}
+	newest, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: d1.ThreadID, Limit: 1, Order: outbox.OrderDesc})
+	must(t, err)
+	if len(newest.Messages) != 1 || newest.Messages[0].ID != d2.DeliveryID {
+		t.Fatalf("newest thread message = %+v", newest)
+	}
+	if _, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: d1.ThreadID, Limit: 101}); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("thread limit 101 err = %v, want ErrInvalid", err)
+	}
+
 	// Cross-scope GetThread returns ErrThreadNotFound (clean message, also matches ErrNotFound).
-	if _, err := o.GetThread(ctx, "other-scope", d1.ThreadID); !errors.Is(err, outbox.ErrThreadNotFound) || !errors.Is(err, outbox.ErrNotFound) || strings.Contains(err.Error(), "tracking") {
+	if _, err := o.GetThread(ctx, outbox.GetThreadOptions{Scope: "other-scope", ThreadID: d1.ThreadID}); !errors.Is(err, outbox.ErrThreadNotFound) || !errors.Is(err, outbox.ErrNotFound) || strings.Contains(err.Error(), "tracking") {
 		t.Fatalf("cross-scope GetThread err = %v, want ErrThreadNotFound", err)
 	}
 
@@ -1028,5 +1058,229 @@ func TestUserHistoryThreadSensitiveRedactionMergeAndHTTP(t *testing.T) {
 	must(t, err)
 	if len(mergedHist.Items) != 4 {
 		t.Fatalf("target user history after MergeUserTx = %d, want 4", len(mergedHist.Items))
+	}
+}
+
+func notice(user, id, title string) outbox.DispatchRequest {
+	return outbox.DispatchRequest{ID: id, UserID: user, Channel: outbox.ChannelEmail, Category: "support.reply",
+		Classification: outbox.ClassificationTransactional, Destination: "to-" + user + "@example.com", Title: title, Body: "Hello."}
+}
+
+// A thread has one user: staff answering an unknown sender's mail as a user
+// makes the thread theirs, nobody else can be filed in it, and erasing them
+// leaves none of it.
+func TestThreadBelongsToOneUser(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	spy := &capturingEmailSender{onSend: func(context.Context, message.Message) {}}
+	o, clk := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: spy, ReplyToSecret: testReplySecret, ReplyToDomain: "reply.shop.example"})
+	bob := uuid.NewString()
+	record := func(req outbox.InboundMessageRequest) outbox.InboundMessage {
+		t.Helper()
+		clk.Add(time.Second)
+		req.BodyText = "Private words"
+		res, err := o.RecordInboundMessage(ctx, "site", req)
+		must(t, err)
+		return res.Message
+	}
+	history := func(user string) []outbox.CommunicationMessage {
+		t.Helper()
+		page, err := o.ListUserHistory(ctx, outbox.ListUserHistoryOptions{UserID: user})
+		must(t, err)
+		return page.Items
+	}
+
+	first := record(outbox.InboundMessageRequest{FromAddress: "stranger@example.com", RFCMessageID: "<first@mail.example>"})
+	if first.UserID != "" || first.MatchedBy != outbox.MatchedByNone {
+		t.Fatalf("unknown sender's mail = %+v", first)
+	}
+	reply := notice(ana, "", "Re: hello")
+	reply.InReplyTo = "<first@mail.example>"
+	answered, err := o.Dispatch(ctx, "site", reply)
+	must(t, err)
+	if answered.ThreadID != first.ThreadID {
+		t.Fatalf("answer joined %q, want %q", answered.ThreadID, first.ThreadID)
+	}
+	if got := history(ana); len(got) != 2 {
+		t.Fatalf("ana's history after claiming the thread = %+v", got)
+	}
+
+	// Bob cannot be sent into Ana's thread, nor joined to it by a header.
+	toBob := notice(bob, "", "Yours")
+	toBob.ThreadID = first.ThreadID
+	if _, err := o.Dispatch(ctx, "site", toBob); !errors.Is(err, outbox.ErrInvalid) {
+		t.Fatalf("dispatch to bob in ana's thread err = %v, want ErrInvalid", err)
+	}
+	toBob.ThreadID, toBob.InReplyTo = "", "<first@mail.example>"
+	res, err := o.Dispatch(ctx, "site", toBob)
+	must(t, err)
+	if res.Decision != outbox.DecisionQueued || res.ThreadID == first.ThreadID {
+		t.Fatalf("dispatch to bob answering ana's mail = %+v", res)
+	}
+	spoof := record(outbox.InboundMessageRequest{UserID: bob, FromAddress: "bob@example.com", InReplyTo: "<first@mail.example>"})
+	if spoof.UserID != bob || spoof.ThreadID == first.ThreadID || spoof.MatchedBy != outbox.MatchedByExplicit || !spoof.MatchConflict {
+		t.Fatalf("a header naming ana's mail overrode bob: %+v", spoof)
+	}
+	stated := record(outbox.InboundMessageRequest{ThreadID: spoof.ThreadID, FromAddress: "bob@example.com", References: "<first@mail.example>"})
+	if stated.UserID != bob || stated.ThreadID != spoof.ThreadID || stated.MatchedBy != outbox.MatchedByExplicit || !stated.MatchConflict {
+		t.Fatalf("a header overrode the stated thread: %+v", stated)
+	}
+	signed, err := o.MintReplyToAddress("site", first.ThreadID)
+	must(t, err)
+	forwarded := record(outbox.InboundMessageRequest{UserID: bob, FromAddress: "bob@example.com", ToAddress: signed})
+	if forwarded.UserID != ana || forwarded.ThreadID != first.ThreadID || forwarded.MatchedBy != outbox.MatchedByToken || !forwarded.MatchConflict {
+		t.Fatalf("signed reply = %+v", forwarded)
+	}
+	bobs := len(history(bob))
+
+	// Racing dispatches to different users settle on one owner.
+	contested := record(outbox.InboundMessageRequest{FromAddress: "contested@example.com"})
+	errs := make([]error, 8)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Go(func() {
+			req := notice(uuid.NewString(), "", "Hello")
+			req.ThreadID = contested.ThreadID
+			_, errs[i] = o.Dispatch(ctx, "site", req)
+		})
+	}
+	wg.Wait()
+	won := 0
+	for _, err := range errs {
+		if err == nil {
+			won++
+		} else if !errors.Is(err, outbox.ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+	th, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: contested.ThreadID})
+	must(t, err)
+	if won != 1 || len(th.Messages) != 2 || th.Messages[0].UserID == "" || th.Messages[0].UserID != th.Messages[1].UserID {
+		t.Fatalf("%d dispatches won the contested thread: %+v", won, th)
+	}
+
+	// Erasure takes the thread's unnamed messages too, whatever wrote them.
+	inbound := pgx.Identifier{schema, "outbox_inbound_messages"}.Sanitize()
+	_, err = pool.Exec(ctx, `INSERT INTO `+inbound+` (scope,thread_id,matched_by,match_conflict,from_address,received_at,created_at)
+VALUES ('site',$1::uuid,'none',false,'stranger@example.com',now(),now())`, first.ThreadID)
+	must(t, err)
+	must(t, o.EraseUser(ctx, ana))
+	if _, err := o.GetThread(ctx, outbox.GetThreadOptions{ThreadID: first.ThreadID}); !errors.Is(err, outbox.ErrThreadNotFound) {
+		t.Fatalf("ana's thread survived erasure: %v", err)
+	}
+	var left int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+inbound+` WHERE from_address='stranger@example.com'`).Scan(&left))
+	if left != 0 {
+		t.Fatalf("%d of the stranger's messages survived ana's erasure", left)
+	}
+	if got := history(bob); len(got) != bobs {
+		t.Fatalf("erasing ana left bob %d messages, want %d", len(got), bobs)
+	}
+
+	// A late reply to the erased thread rebuilds neither it nor her history.
+	late := record(outbox.InboundMessageRequest{FromAddress: "stranger@example.com", ToAddress: signed, InReplyTo: "<first@mail.example>"})
+	if late.UserID != "" || late.ThreadID == first.ThreadID || late.MatchedBy != outbox.MatchedByStaleToken {
+		t.Fatalf("reply after erasure = %+v", late)
+	}
+	if got := history(ana); len(got) != 0 {
+		t.Fatalf("ana's history after erasure = %+v", got)
+	}
+}
+
+// Whatever a mail holds, it is recorded, and its signed address is read from
+// the raw header.
+func TestInboundMailIsCleanedNotRefused(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: &spySender{}, ReplyToSecret: testReplySecret, ReplyToDomain: "reply.shop.example"})
+	sent, err := o.Dispatch(ctx, "site", notice(ana, "", "Hello"))
+	must(t, err)
+	signed, err := o.MintReplyToAddress("site", sent.ThreadID)
+	must(t, err)
+
+	res, err := o.RecordInboundMessage(ctx, "site", outbox.InboundMessageRequest{
+		ExternalID:   strings.Repeat("e", 2000),
+		FromAddress:  `"` + strings.Repeat("Ana ", 500) + `" <Ana@Example.com>`,
+		ToAddress:    strings.Repeat("Someone Else <someone@example.com>,\r\n ", 100) + "Shop <" + signed + ">, broken <",
+		Subject:      "Re:\r\n " + strings.Repeat("\u00e9", 1000),
+		BodyText:     "before\x00after \xff" + strings.Repeat("\u20ac", outbox.MaxInboundBodyBytes),
+		BodyHTML:     "<p>\x00</p>",
+		RFCMessageID: "<" + strings.Repeat("m", 2000) + ">",
+		InReplyTo:    strings.Repeat("<r@example.com> ", 500),
+		References:   strings.Repeat("<r@example.com> ", 5000),
+	})
+	must(t, err)
+	m := res.Message
+	if m.ThreadID != sent.ThreadID || m.UserID != ana || m.MatchedBy != outbox.MatchedByToken || m.ToAddress != signed {
+		t.Fatalf("matched thread %q user %q by %q to %q", m.ThreadID, m.UserID, m.MatchedBy, m.ToAddress)
+	}
+	if m.FromAddress != "Ana@Example.com" || !strings.HasPrefix(m.Subject, "Re: \u00e9") || len(m.Subject) > 998 ||
+		!strings.HasPrefix(m.BodyText, "beforeafter \uFFFD\u20ac") || len(m.BodyText) > outbox.MaxInboundBodyBytes || m.BodyHTML != "<p></p>" {
+		t.Fatalf("from %q subject %d bytes body %d bytes %.40q html %q", m.FromAddress, len(m.Subject), len(m.BodyText), m.BodyText, m.BodyHTML)
+	}
+	again, err := o.RecordInboundMessage(ctx, "site", outbox.InboundMessageRequest{ExternalID: strings.Repeat("e", 2000), BodyText: "again"})
+	must(t, err)
+	other, err := o.RecordInboundMessage(ctx, "site", outbox.InboundMessageRequest{ExternalID: strings.Repeat("e", 2001), BodyText: "other"})
+	must(t, err)
+	if again.Created || again.Message.ID != m.ID || !other.Created {
+		t.Fatalf("long external IDs: again %+v other %+v", again, other)
+	}
+	must(t, o.EraseAddress(ctx, "ana@example.com"))
+	page, err := o.ListUserHistory(ctx, outbox.ListUserHistoryOptions{UserID: ana, Direction: outbox.DirectionInbound})
+	must(t, err)
+	if len(page.Items) != 0 {
+		t.Fatalf("EraseAddress left %+v", page.Items)
+	}
+}
+
+// A repeated ID whose send failed is never answered as queued: it says failed,
+// or with OncePerCategory is sent again.
+func TestRepeatedDispatchAfterFailure(t *testing.T) {
+	ctx := t.Context()
+	pool, schema := database(t)
+	refuse := true
+	var titles []string
+	o, _ := newOutbox(t, outbox.Config{Pool: pool, Schema: schema, Email: &conditionalSender{fn: func(_ context.Context, m message.Message) error {
+		if refuse {
+			return message.Refuse("mailbox_full")
+		}
+		titles = append(titles, m.Title)
+		return nil
+	}}})
+	dispatch := func(req outbox.DispatchRequest) outbox.DispatchResult {
+		t.Helper()
+		res, err := o.Dispatch(ctx, "site", req)
+		must(t, err)
+		return res
+	}
+	process := func(want int) {
+		t.Helper()
+		if n, err := o.Process(ctx); err != nil || n != want {
+			t.Fatalf("processed %d, want %d: %v", n, want, err)
+		}
+	}
+	plain, once := notice(ana, "plain", "Plain"), notice(ana, "once", "Once")
+	once.Category, once.OncePerCategory = "security-notice-2026-01", true
+	dispatch(plain)
+	failed := dispatch(once)
+	process(2)
+	refuse = false
+
+	if res := dispatch(plain); res.Decision != outbox.DecisionFailed || !strings.Contains(res.Reason, "mailbox_full") {
+		t.Fatalf("repeat of a failed ID = %+v", res)
+	}
+	process(0)
+
+	once.Title = "Once, corrected"
+	retried := dispatch(once)
+	if retried.Decision != outbox.DecisionQueued || retried.DeliveryID != failed.DeliveryID || retried.ThreadID != failed.ThreadID || retried.Reason != "" {
+		t.Fatalf("retry = %+v, first %+v", retried, failed)
+	}
+	process(1)
+	if len(titles) != 1 || titles[0] != "Once, corrected" {
+		t.Fatalf("sent %q", titles)
+	}
+	if res := dispatch(once); res.Decision != outbox.DecisionSuppressed || res.Reason != outbox.ReasonAlreadyNotifiedCategory {
+		t.Fatalf("repeat after the retry was sent = %+v", res)
 	}
 }
