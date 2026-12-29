@@ -178,13 +178,17 @@ func setTrackingHeaders(w http.ResponseWriter) {
 }
 
 // AnalyticsHandler serves the operator-facing outreach delivery analytics,
-// history, and held-queue lifecycle routes relative to where the host mounts
-// it (http.StripPrefix):
+// history, held-queue lifecycle, category dedupe, inbound reply, and thread
+// routes relative to where the host mounts it (http.StripPrefix):
 //
-//	GET  /summary             ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
-//	GET  /deliveries          ?user_id=&channel=&category=&status=&since=&before=&limit=&cursor=
-//	POST /deliveries/release  {"ids":[...]} or {"all":true,"channel":...,"category":...,"user_id":...,"since":...,"before":...,"limit":...}
-//	POST /deliveries/discard  {"ids":[...],"reason":...}
+//	GET  /summary                 ?range=7d|30d|90d|all&since=&before=&channel=&category=&attribution_window_days=&conversion_events=&recent_failures_limit=
+//	GET  /deliveries              ?user_id=&channel=&category=&status=&since=&before=&limit=&cursor=
+//	POST /deliveries/release      {"ids":[...]} or {"all":true,"channel":...,"category":...,"user_id":...,"since":...,"before":...,"limit":...}
+//	POST /deliveries/discard      {"ids":[...],"reason":...}
+//	POST /categories/check        {"category":...,"user_ids":[...]}
+//	POST /inbound                 InboundMessageRequest JSON
+//	GET  /users/{user_id}/history ?thread_id=&category=&channel=&direction=&since=&before=&limit=&cursor=&order=desc|asc
+//	GET  /threads/{thread_id}     ?limit=&cursor=&order=asc|desc
 //
 // Mount this handler behind the host's staff/operator authentication via
 // identify; never expose it to regular end users.
@@ -207,6 +211,10 @@ func (o *Outbox) AnalyticsHandler(identify IdentifyOperator, opts ...AnalyticsHa
 	mux.HandleFunc("GET /deliveries", h.deliveries)
 	mux.HandleFunc("POST /deliveries/release", h.releaseDeliveries)
 	mux.HandleFunc("POST /deliveries/discard", h.discardDeliveries)
+	mux.HandleFunc("POST /categories/check", h.checkNotifiedCategory)
+	mux.HandleFunc("POST /inbound", h.recordInboundMessage)
+	mux.HandleFunc("GET /users/{user_id}/history", h.userHistory)
+	mux.HandleFunc("GET /threads/{thread_id}", h.getThread)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		replyJSONError(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})
@@ -443,6 +451,141 @@ func (h *analyticsHandler) discardDeliveries(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"discarded": discarded})
+}
+
+type checkNotifiedCategoryRequest struct {
+	Category string   `json:"category"`
+	UserIDs  []string `json:"user_ids"`
+}
+
+func (h *analyticsHandler) checkNotifiedCategory(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	var req checkNotifiedCategoryRequest
+	if !decodeOperatorJSON(w, r, &req) {
+		return
+	}
+	notified, err := h.outbox.CheckNotifiedCategory(r.Context(), op.Scope, req.Category, req.UserIDs)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "check_notified_category", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"category": strings.TrimSpace(req.Category),
+		"notified": notified,
+	})
+}
+
+func (h *analyticsHandler) recordInboundMessage(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	var req InboundMessageRequest
+	if !decodeOperatorJSON(w, r, &req) {
+		return
+	}
+	res, err := h.outbox.RecordInboundMessage(r.Context(), op.Scope, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrInvalidToken) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "record_inbound_message", err)
+		return
+	}
+	status := http.StatusOK
+	if res.Created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func (h *analyticsHandler) userHistory(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	opts := ListUserHistoryOptions{
+		Scope:     op.Scope,
+		UserID:    strings.TrimSpace(r.PathValue("user_id")),
+		ThreadID:  strings.TrimSpace(q.Get("thread_id")),
+		Category:  strings.TrimSpace(q.Get("category")),
+		Channel:   strings.TrimSpace(q.Get("channel")),
+		Direction: strings.TrimSpace(q.Get("direction")),
+		Cursor:    strings.TrimSpace(q.Get("cursor")),
+		Order:     strings.TrimSpace(q.Get("order")),
+	}
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "since must be an RFC3339 timestamp")
+			return
+		}
+		opts.Since = t.UTC()
+	}
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, "before must be an RFC3339 timestamp")
+			return
+		}
+		opts.Before = t.UTC()
+	}
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	opts.Limit = limit
+
+	page, err := h.outbox.ListUserHistory(r.Context(), opts)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+			return
+		}
+		h.internal(w, r, "user_history", err)
+		return
+	}
+	if page.Items == nil {
+		page.Items = []CommunicationMessage{}
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (h *analyticsHandler) getThread(w http.ResponseWriter, r *http.Request) {
+	op, ok := h.resolveOperator(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit, err := httpx.ParseOptionalBoundedInt("limit", q.Get("limit"), 1, 100)
+	if err != nil {
+		replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		return
+	}
+	th, err := h.outbox.GetThread(r.Context(), GetThreadOptions{Scope: op.Scope, ThreadID: r.PathValue("thread_id"),
+		Limit: limit, Cursor: q.Get("cursor"), Order: q.Get("order")})
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInvalid):
+			replyJSONError(w, http.StatusBadRequest, CodeInvalidRequest, err.Error())
+		case errors.Is(err, ErrNotFound):
+			replyJSONError(w, http.StatusNotFound, CodeNotFound, "thread not found")
+		default:
+			h.internal(w, r, "get_thread", err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, th)
 }
 
 func (h *analyticsHandler) parseSummaryOptions(r *http.Request) (SummaryOptions, error) {

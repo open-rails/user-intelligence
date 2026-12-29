@@ -54,13 +54,21 @@ type DirectEmailConfig struct {
 	// TransactionalRateCap optionally caps transactional sends per customer.
 	TransactionalRateCap *outbox.FrequencyCap
 	// MaxQueueAge optionally aborts queued sends past MaxQueueAge from due_at.
-	MaxQueueAge             time.Duration
-	MaxAttempts             int
-	Poll                    time.Duration
-	Retain                  time.Duration
+	MaxQueueAge time.Duration
+	MaxAttempts int
+	Poll        time.Duration
+	Retain      time.Duration
+	// RetainForever, when true, disables age-based pruning of final outbox
+	// records while keeping GDPR erasure intact.
+	RetainForever           bool
 	TrackingBaseURL         string
 	TrackingSecret          string
 	TrackingPreviousSecrets []string
+	ReplyToSecret           string
+	ReplyToPreviousSecrets  []string
+	ReplyToDomain           string
+	ReplyToLocalPartPrefix  string
+	ReplyToName             string
 	Logger                  *slog.Logger
 	Now                     func() time.Time
 }
@@ -105,9 +113,15 @@ func NewDirectEmail(cfg DirectEmailConfig) (*DirectEmail, error) {
 		MaxAttempts:             cfg.MaxAttempts,
 		Poll:                    cfg.Poll,
 		Retain:                  cfg.Retain,
+		RetainForever:           cfg.RetainForever,
 		TrackingBaseURL:         cfg.TrackingBaseURL,
 		TrackingSecret:          cfg.TrackingSecret,
 		TrackingPreviousSecrets: cfg.TrackingPreviousSecrets,
+		ReplyToSecret:           cfg.ReplyToSecret,
+		ReplyToPreviousSecrets:  cfg.ReplyToPreviousSecrets,
+		ReplyToDomain:           cfg.ReplyToDomain,
+		ReplyToLocalPartPrefix:  cfg.ReplyToLocalPartPrefix,
+		ReplyToName:             cfg.ReplyToName,
 		Logger:                  cfg.Logger,
 		Now:                     cfg.Now,
 	})

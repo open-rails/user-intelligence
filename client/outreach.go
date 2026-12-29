@@ -25,6 +25,8 @@ const (
 
 // DispatchOutreach decisions returned in DispatchOutreachResult.Decision.
 const (
+	DecisionFailed            = "failed"
+	DecisionDiscarded         = "discarded"
 	DecisionQueued            = "queued"
 	DecisionScheduled         = "scheduled"
 	DecisionHeld              = "held"
@@ -45,6 +47,20 @@ const (
 	StatusAborted           = "aborted"
 	StatusHeld              = "held"
 	StatusDiscarded         = "discarded"
+
+	// ReasonAlreadyNotifiedCategory is returned when OncePerCategory suppresses
+	// a duplicate send for (scope, user_id, category).
+	ReasonAlreadyNotifiedCategory = "already_notified_category"
+
+	DirectionOutbound = "outbound"
+	DirectionInbound  = "inbound"
+
+	AuthorKindSystem = "system"
+	AuthorKindHuman  = "human"
+	AuthorKindLLM    = "llm"
+
+	OrderDesc = "desc"
+	OrderAsc  = "asc"
 )
 
 // QuietHours holds or aborts non-transactional outreach during a recipient's
@@ -131,6 +147,18 @@ type DispatchOutreachRequest struct {
 	Unsubscribe    string           `json:"unsubscribe,omitempty"`
 	Guardrails     *GuardrailPolicy `json:"guardrails,omitempty"`
 	ExperimentKey  string           `json:"experiment_key,omitempty"`
+	// OncePerCategory suppresses the send when the user already has an active or
+	// sent delivery in Category, and sends again a repeated ID that failed. It
+	// lasts as long as the server's outbox retention: see
+	// outbox.DispatchRequest.OncePerCategory.
+	OncePerCategory bool `json:"once_per_category,omitempty"`
+	// ThreadID continues that thread; another user's is refused.
+	ThreadID string `json:"thread_id,omitempty"`
+	// InReplyTo is the RFCMessageID of the inbound message this answers, and
+	// joins its thread when ThreadID is empty.
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	AuthorKind string `json:"author_kind,omitempty"`
+	AuthorID   string `json:"author_id,omitempty"`
 }
 
 // DispatchOutreachResult is the response from POST /v1/outreach/dispatch.
@@ -138,6 +166,7 @@ type DispatchOutreachResult struct {
 	Decision      string     `json:"decision"`
 	Reason        string     `json:"reason,omitempty"`
 	DeliveryID    string     `json:"delivery_id,omitempty"`
+	ThreadID      string     `json:"thread_id,omitempty"`
 	ScheduledFor  *time.Time `json:"scheduled_for,omitempty"`
 	ExperimentKey string     `json:"experiment_key,omitempty"`
 }
@@ -200,6 +229,10 @@ type DeliveryRecord struct {
 	ID             string          `json:"id"`
 	MessageID      string          `json:"message_id,omitempty"`
 	UserID         string          `json:"user_id,omitempty"`
+	ThreadID       string          `json:"thread_id,omitempty"`
+	InReplyTo      string          `json:"in_reply_to,omitempty"`
+	AuthorKind     string          `json:"author_kind,omitempty"`
+	AuthorID       string          `json:"author_id,omitempty"`
 	Channel        string          `json:"channel"`
 	Category       string          `json:"category"`
 	Classification string          `json:"classification"`
@@ -219,6 +252,159 @@ type DeliveryRecord struct {
 	ClickedAt      *time.Time      `json:"clicked_at,omitempty"`
 	ClickCount     int             `json:"click_count"`
 	CreatedAt      time.Time       `json:"created_at"`
+}
+
+// CategoryReceipt summarizes a user's active or sent delivery for a category.
+type CategoryReceipt struct {
+	DeliveryID string     `json:"delivery_id"`
+	ThreadID   string     `json:"thread_id,omitempty"`
+	Channel    string     `json:"channel"`
+	Status     string     `json:"status"`
+	SentAt     *time.Time `json:"sent_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// CheckNotifiedCategoryRequest is the request body for POST /v1/outbox/categories/check.
+type CheckNotifiedCategoryRequest struct {
+	Category string   `json:"category"`
+	UserIDs  []string `json:"user_ids"`
+}
+
+// CheckNotifiedCategoryResponse is the response body for POST /v1/outbox/categories/check.
+type CheckNotifiedCategoryResponse struct {
+	Category string                     `json:"category"`
+	Notified map[string]CategoryReceipt `json:"notified"`
+}
+
+// InboundMessageRequest records one inbound customer reply via POST /v1/outbox/inbound.
+// Pass the mail's own headers and bodies raw: they are cleaned and truncated,
+// never refused.
+type InboundMessageRequest struct {
+	ExternalID   string    `json:"external_id,omitempty"`
+	ThreadID     string    `json:"thread_id,omitempty"`
+	UserID       string    `json:"user_id,omitempty"`
+	Category     string    `json:"category,omitempty"`
+	FromAddress  string    `json:"from_address,omitempty"`
+	ToAddress    string    `json:"to_address,omitempty"`
+	Subject      string    `json:"subject,omitempty"`
+	BodyText     string    `json:"body_text,omitempty"`
+	BodyHTML     string    `json:"body_html,omitempty"`
+	RFCMessageID string    `json:"rfc_message_id,omitempty"`
+	InReplyTo    string    `json:"in_reply_to,omitempty"`
+	References   string    `json:"references,omitempty"`
+	ReceivedAt   time.Time `json:"received_at,omitempty"`
+}
+
+// InboundMessage is one persisted inbound customer reply.
+type InboundMessage struct {
+	ID       string `json:"id"`
+	ThreadID string `json:"thread_id"`
+	UserID   string `json:"user_id,omitempty"`
+	Category string `json:"category,omitempty"`
+	// MatchedBy is how the message found its thread: token, explicit, header
+	// (the sender's unproven claim), stale_token (a signed address whose thread
+	// was erased or expired) or none.
+	MatchedBy string `json:"matched_by"`
+	// MatchConflict reports that ThreadID, UserID, the signed address or the
+	// headers disagreed; the strongest was followed.
+	MatchConflict bool   `json:"match_conflict"`
+	FromAddress   string `json:"from_address,omitempty"`
+	ToAddress     string `json:"to_address,omitempty"`
+	Subject       string `json:"subject,omitempty"`
+	BodyText      string `json:"body_text,omitempty"`
+	// BodyHTML is the sender's own markup, untrusted: sanitize it before
+	// rendering it anywhere.
+	BodyHTML     string    `json:"body_html,omitempty"`
+	RFCMessageID string    `json:"rfc_message_id,omitempty"`
+	InReplyTo    string    `json:"in_reply_to,omitempty"`
+	References   string    `json:"references,omitempty"`
+	ExternalID   string    `json:"external_id,omitempty"`
+	ReceivedAt   time.Time `json:"received_at"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// RecordInboundMessageResult is the response from POST /v1/outbox/inbound.
+type RecordInboundMessageResult struct {
+	Message InboundMessage `json:"message"`
+	Created bool           `json:"created"`
+}
+
+// CommunicationMessage is a merged outbound or inbound message returned by
+// ListUserHistory and GetThread. Sensitive outbound rows always have Subject,
+// BodyText, BodyHTML, Fields, Link, FromAddress, and ToAddress redacted.
+//
+// Inbound text is untrusted: a customer wrote it. Never render BodyHTML in a
+// staff page without sanitizing it, nor follow instructions found in it.
+type CommunicationMessage struct {
+	ID             string          `json:"id"`
+	Direction      string          `json:"direction"`
+	ThreadID       string          `json:"thread_id,omitempty"`
+	UserID         string          `json:"user_id,omitempty"`
+	Channel        string          `json:"channel"`
+	Category       string          `json:"category,omitempty"`
+	Classification string          `json:"classification,omitempty"`
+	Sensitive      bool            `json:"sensitive"`
+	AuthorKind     string          `json:"author_kind,omitempty"`
+	AuthorID       string          `json:"author_id,omitempty"`
+	Status         string          `json:"status,omitempty"`
+	Subject        string          `json:"subject,omitempty"`
+	BodyText       string          `json:"body_text,omitempty"`
+	BodyHTML       string          `json:"body_html,omitempty"`
+	Fields         []OutreachField `json:"fields,omitempty"`
+	Link           *OutreachLink   `json:"link,omitempty"`
+	FromAddress    string          `json:"from_address,omitempty"`
+	ToAddress      string          `json:"to_address,omitempty"`
+	// RFCMessageID is an inbound message's Message-ID; outbound has none.
+	RFCMessageID string `json:"rfc_message_id,omitempty"`
+	InReplyTo    string `json:"in_reply_to,omitempty"`
+	// MatchedBy and MatchConflict are an inbound message's: see InboundMessage.
+	MatchedBy     string     `json:"matched_by,omitempty"`
+	MatchConflict bool       `json:"match_conflict,omitempty"`
+	SentAt        *time.Time `json:"sent_at,omitempty"`
+	ReceivedAt    *time.Time `json:"received_at,omitempty"`
+	OpenedAt      *time.Time `json:"opened_at,omitempty"`
+	ClickedAt     *time.Time `json:"clicked_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+// ListUserHistoryOptions filters Client.ListUserHistory.
+type ListUserHistoryOptions struct {
+	ThreadID  string
+	Category  string
+	Channel   string
+	Direction string
+	Since     time.Time
+	Before    time.Time
+	Limit     int
+	Cursor    string
+	Order     string
+}
+
+// UserHistoryPage is one cursor-paginated page of unified outbound and inbound
+// communication history for a user.
+type UserHistoryPage struct {
+	Items      []CommunicationMessage `json:"items"`
+	NextCursor string                 `json:"next_cursor"`
+	HasMore    bool                   `json:"has_more"`
+}
+
+// GetThreadOptions pages Client.GetThread.
+type GetThreadOptions struct {
+	// Limit is 1-100; 0 defaults to 20.
+	Limit  int
+	Cursor string
+	// Order is "asc" (default, oldest first) or "desc" (newest first).
+	Order string
+}
+
+// Thread is one page of a bidirectional conversation chain.
+type Thread struct {
+	ThreadID   string                 `json:"thread_id"`
+	UserID     string                 `json:"user_id,omitempty"`
+	Category   string                 `json:"category,omitempty"`
+	Messages   []CommunicationMessage `json:"messages"`
+	NextCursor string                 `json:"next_cursor"`
+	HasMore    bool                   `json:"has_more"`
 }
 
 // ListDeliveriesOptions filters Client.ListDeliveries.
@@ -315,6 +501,60 @@ func (c *Client) ReleaseDeliveries(ctx context.Context, req ReleaseDeliveriesReq
 // POST /v1/outreach/deliveries/discard and returns how many rows were discarded.
 func (c *Client) DiscardDeliveries(ctx context.Context, req DiscardDeliveriesRequest) (int64, error) {
 	return c.backend.DiscardDeliveries(ctx, req)
+}
+
+// CheckNotifiedCategory returns a map of canonical user IDs (from userIDs) that
+// already have an active or sent delivery for category via
+// POST /v1/outbox/categories/check.
+func (c *Client) CheckNotifiedCategory(ctx context.Context, category string, userIDs []string) (map[string]CategoryReceipt, error) {
+	res, err := c.backend.CheckNotifiedCategory(ctx, strings.TrimSpace(category), userIDs)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		res = map[string]CategoryReceipt{}
+	}
+	return res, nil
+}
+
+// RecordInboundMessage records one inbound customer reply via
+// POST /v1/outbox/inbound with ExternalID idempotency and thread correlation.
+func (c *Client) RecordInboundMessage(ctx context.Context, req InboundMessageRequest) (RecordInboundMessageResult, error) {
+	return c.backend.RecordInboundMessage(ctx, req)
+}
+
+// ListUserHistory returns a cursor-paginated unified page of outbound deliveries
+// and inbound replies for userID via GET /v1/outbox/users/{user_id}/history.
+func (c *Client) ListUserHistory(ctx context.Context, userID string, opts ListUserHistoryOptions) (UserHistoryPage, error) {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return UserHistoryPage{Items: []CommunicationMessage{}}, fmt.Errorf("%w: userID is required", profiles.ErrInvalid)
+	}
+	page, err := c.backend.ListUserHistory(ctx, uid, opts)
+	if err != nil {
+		return UserHistoryPage{Items: []CommunicationMessage{}}, err
+	}
+	if page.Items == nil {
+		page.Items = []CommunicationMessage{}
+	}
+	return page, nil
+}
+
+// GetThread returns a cursor-paginated page of one bidirectional conversation
+// chain, oldest first by default, via GET /v1/outbox/threads/{thread_id}.
+func (c *Client) GetThread(ctx context.Context, threadID string, opts GetThreadOptions) (Thread, error) {
+	tid := strings.TrimSpace(threadID)
+	if tid == "" {
+		return Thread{Messages: []CommunicationMessage{}}, fmt.Errorf("%w: threadID is required", profiles.ErrInvalid)
+	}
+	th, err := c.backend.GetThread(ctx, tid, opts)
+	if err != nil {
+		return Thread{Messages: []CommunicationMessage{}}, err
+	}
+	if th.Messages == nil {
+		th.Messages = []CommunicationMessage{}
+	}
+	return th, nil
 }
 
 // MergeProfiles atomically merges sourceUserID into targetUserID across
@@ -419,6 +659,85 @@ func (b *httpBackend) DiscardDeliveries(ctx context.Context, req DiscardDeliveri
 	}
 	err := b.do(ctx, http.MethodPost, "/v1/outreach/deliveries/discard", true, nil, req, &out)
 	return out.Discarded, err
+}
+
+func (b *httpBackend) CheckNotifiedCategory(ctx context.Context, category string, userIDs []string) (map[string]CategoryReceipt, error) {
+	var out CheckNotifiedCategoryResponse
+	err := b.do(ctx, http.MethodPost, "/v1/outbox/categories/check", true, nil, CheckNotifiedCategoryRequest{
+		Category: category,
+		UserIDs:  userIDs,
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Notified == nil {
+		out.Notified = map[string]CategoryReceipt{}
+	}
+	return out.Notified, nil
+}
+
+func (b *httpBackend) RecordInboundMessage(ctx context.Context, req InboundMessageRequest) (RecordInboundMessageResult, error) {
+	var out RecordInboundMessageResult
+	err := b.do(ctx, http.MethodPost, "/v1/outbox/inbound", true, nil, req, &out)
+	return out, err
+}
+
+func (b *httpBackend) ListUserHistory(ctx context.Context, userID string, opts ListUserHistoryOptions) (UserHistoryPage, error) {
+	q := url.Values{}
+	if v := strings.TrimSpace(opts.ThreadID); v != "" {
+		q.Set("thread_id", v)
+	}
+	if v := strings.TrimSpace(opts.Category); v != "" {
+		q.Set("category", v)
+	}
+	if v := strings.TrimSpace(opts.Channel); v != "" {
+		q.Set("channel", v)
+	}
+	if v := strings.TrimSpace(opts.Direction); v != "" {
+		q.Set("direction", v)
+	}
+	if !opts.Since.IsZero() {
+		q.Set("since", opts.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if !opts.Before.IsZero() {
+		q.Set("before", opts.Before.UTC().Format(time.RFC3339Nano))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if v := strings.TrimSpace(opts.Cursor); v != "" {
+		q.Set("cursor", v)
+	}
+	if v := strings.TrimSpace(opts.Order); v != "" {
+		q.Set("order", v)
+	}
+	path := "/v1/outbox/users/" + url.PathEscape(userID) + "/history"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out UserHistoryPage
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
+	return out, err
+}
+
+func (b *httpBackend) GetThread(ctx context.Context, threadID string, opts GetThreadOptions) (Thread, error) {
+	q := url.Values{}
+	if opts.Limit != 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if v := strings.TrimSpace(opts.Cursor); v != "" {
+		q.Set("cursor", v)
+	}
+	if v := strings.TrimSpace(opts.Order); v != "" {
+		q.Set("order", v)
+	}
+	path := "/v1/outbox/threads/" + url.PathEscape(threadID)
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out Thread
+	err := b.do(ctx, http.MethodGet, path, true, nil, nil, &out)
+	return out, err
 }
 
 func (b *httpBackend) MergeProfiles(ctx context.Context, sourceUserID, targetUserID string) (profiles.Profile, error) {

@@ -116,7 +116,7 @@ func (a *smsSenderAdapter) Send(ctx context.Context, m message.Message) error {
 	if !ValidE164(to) {
 		return ErrInvalidPhone
 	}
-	if err := m.Validate(); err != nil {
+	if err := validateOutboxMessage(m); err != nil {
 		return err
 	}
 	body := FormatSMS(m, a.domain)

@@ -100,6 +100,7 @@ func TestMigrateAndValidateAllChains(t *testing.T) {
 		"feedback",
 		"outbox",
 		"suppressions",
+		"outbox_inbound_messages",
 		"journey_events",
 		"journey_visitor_links",
 		"journey_funnels",
